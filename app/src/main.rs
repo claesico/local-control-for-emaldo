@@ -1272,11 +1272,14 @@ fn main() {
         if c.prices.enabled {
             prices::start(
                 dump_dir.clone(),
-                c.prices.area.clone(),
-                c.prices.currency.clone(),
-                c.prices.tz_offset_now(),
-                c.prices.refresh_secs,
-                c.paths.price_cache_days,
+                prices::Refresher {
+                    area: c.prices.area.clone(),
+                    currency: c.prices.currency.clone(),
+                    offset: c.prices.tz_offset_now(),
+                    refresh_secs: c.prices.refresh_secs,
+                    keep_days: c.paths.price_cache_days,
+                    profile_days: c.policy.optimizer.price_profile_days,
+                },
                 telem.clone(),
             );
         }
@@ -1633,11 +1636,14 @@ fn main() {
         );
         prices::start(
             state_dir.clone(),
-            cfg0.prices.area.clone(),
-            cfg0.prices.currency.clone(),
-            cfg0.prices.tz_offset_now(),
-            cfg0.prices.refresh_secs,
-            cfg0.paths.price_cache_days,
+            prices::Refresher {
+                area: cfg0.prices.area.clone(),
+                currency: cfg0.prices.currency.clone(),
+                offset: cfg0.prices.tz_offset_now(),
+                refresh_secs: cfg0.prices.refresh_secs,
+                keep_days: cfg0.paths.price_cache_days,
+                profile_days: cfg0.policy.optimizer.price_profile_days,
+            },
             telem.clone(),
         );
     }

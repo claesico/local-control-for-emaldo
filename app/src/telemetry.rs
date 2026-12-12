@@ -277,6 +277,14 @@ pub struct PricesState {
     /// unpublished, the tail is today's curve shifted +24 h, flagged
     /// `estimated`.
     pub next_slots: Vec<PriceSlot>,
+    /// Median spot price per quarter of the local day (96 entries, index =
+    /// local quarter 0..95, EUR/kWh) over the last N complete published
+    /// delivery days. The planner uses it for unpublished quarters and to
+    /// extend the price horizon past the last known slot. Empty when too
+    /// few days are cached.
+    pub price_profile: Vec<f64>,
+    /// How many complete days the profile was built from (0 = none).
+    pub price_profile_days: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

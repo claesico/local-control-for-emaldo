@@ -481,30 +481,50 @@ pub fn refresh_live_keep(
     })
 }
 
+/// Settings for the background refresher.
+#[derive(Clone, Debug)]
+pub struct Refresher {
+    pub area: String,
+    pub currency: String,
+    /// Local UTC offset the delivery days are keyed by.
+    pub offset: i64,
+    pub refresh_secs: u64,
+    /// Per-day price cache retention.
+    pub keep_days: u64,
+    /// Days of price profile to publish (0 = no profile).
+    pub profile_days: u32,
+}
+
 /// Background refresher: fetch today+tomorrow and publish a compact view into
 /// the telemetry store. Read-only (outbound HTTPS GET). Refreshes every
-/// `refresh_secs`; a failed fetch keeps the last good data.
+/// `refresh_secs`; a failed fetch keeps the last good data. `profile_days`
+/// > 0 also publishes the median price profile built from the per-day cache.
 pub fn start(
     dir: std::path::PathBuf,
-    area: String,
-    currency: String,
-    offset: i64,
-    refresh_secs: u64,
-    keep_days: u64,
+    r: Refresher,
     telem: std::sync::Arc<crate::telemetry::Store>,
 ) {
+    let profile_days = r.profile_days;
     std::thread::Builder::new()
         .name("prices".into())
         .spawn(move || {
             let mut last_ok: Option<Prices> = None;
+            let mut last_profile: Option<(Vec<f64>, u32)> = None;
             let mut delay = 0u64;
             loop {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(delay.min(300)));
                 }
-                match refresh_live_keep(&dir, &area, &currency, offset, keep_days) {
+                match refresh_live_keep(&dir, &r.area, &r.currency, r.offset, r.keep_days) {
                     Ok(p) => {
-                        publish(&telem, &p, offset);
+                        if profile_days > 0 {
+                            if let Some(prof) =
+                                cached_profile(&dir, &r.area, &p.today, r.offset, profile_days)
+                            {
+                                last_profile = Some(prof);
+                            }
+                        }
+                        publish(&telem, &p, r.offset, last_profile.as_ref());
                         telem.add_event(
                             "info",
                             "prices",
@@ -513,16 +533,16 @@ pub fn start(
                                 p.delivery_area,
                                 p.currency,
                                 p.slots.len(),
-                                p.day_mean(&p.today, offset)
+                                p.day_mean(&p.today, r.offset)
                                     .map(|v| (v * 100.0).round() / 100.0)
                             ),
                         );
                         last_ok = Some(p);
-                        delay = refresh_secs.max(300);
+                        delay = r.refresh_secs.max(300);
                     }
                     Err(e) => {
                         if let Some(p) = &last_ok {
-                            publish(&telem, p, offset);
+                            publish(&telem, p, r.offset, last_profile.as_ref());
                         }
                         telem.add_event(
                             "warn",
@@ -553,7 +573,80 @@ fn estimated_tomorrow(p: &Prices, offset: i64) -> Vec<Slot> {
         .collect()
 }
 
-fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
+/// Median spot price (EUR/kWh) per quarter of the local day, over the last
+/// `days` complete published delivery days before `today`, read from the
+/// per-day price cache only (no network; a quiet day with a cold cache
+/// returns fewer days or none). Returns the 96 values and the day count, or
+/// `None` below `MIN_PROFILE_DAYS` days. Quarter index is
+/// `((start + offset) mod 86 400) / 900`, so it drifts an hour across a DST
+/// switch day — the same accepted inaccuracy as `estimated_tomorrow`.
+pub const MIN_PROFILE_DAYS: u32 = 3;
+
+pub fn cached_profile(
+    dir: &Path,
+    area: &str,
+    today: &str,
+    offset: i64,
+    days: u32,
+) -> Option<(Vec<f64>, u32)> {
+    if days == 0 {
+        return None;
+    }
+    let today_days = timectl::ymd_to_unix_days_from_str(today)?;
+    let mut vals: Vec<Vec<f64>> = vec![Vec::new(); 96];
+    let mut used = 0u32;
+    for back in 1..=days {
+        let day = today_days - back as i64;
+        let date = timectl::date_string(day * 86_400, 0);
+        let Some(c) = load_cached(&cache_path(dir, area, &date)) else {
+            continue;
+        };
+        if c.slots.is_empty() {
+            continue;
+        }
+        used += 1;
+        for s in &c.slots {
+            let q = (s.start + offset).rem_euclid(86_400) / 900;
+            vals[q as usize].push(s.eur_kwh());
+        }
+    }
+    if used < MIN_PROFILE_DAYS {
+        return None;
+    }
+    let grand: Vec<f64> = vals.iter().flatten().copied().collect();
+    let fill = median(&mut grand.clone());
+    let profile = (0..96)
+        .map(|q| {
+            if vals[q].is_empty() {
+                fill
+            } else {
+                median(&mut vals[q])
+            }
+        })
+        .collect();
+    Some((profile, used))
+}
+
+/// Median of a slice (mean of the two middle values for even lengths).
+fn median(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        (vals[n / 2 - 1] + vals[n / 2]) / 2.0
+    }
+}
+
+fn publish(
+    telem: &crate::telemetry::Store,
+    p: &Prices,
+    offset: i64,
+    profile: Option<&(Vec<f64>, u32)>,
+) {
     let now = timectl::now_unix();
     let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
     let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
@@ -589,6 +682,8 @@ fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
             tomorrow_mean_eur_mwh: p.tomorrow.as_deref().and_then(|d| p.day_mean(d, offset)),
             slots: p.slots.len(),
             next_slots: next,
+            price_profile: profile.map(|(v, _)| v.clone()).unwrap_or_default(),
+            price_profile_days: profile.map(|(_, d)| *d).unwrap_or(0),
         };
     });
 }
@@ -683,6 +778,68 @@ mod tests {
         assert!(dir.join("prices-SE4-2026-11-24.json").exists()); // 1 day old → kept
         assert!(dir.join("prices-SE4-2026-11-25.json").exists()); // today → kept
         assert!(dir.join("prices-SE4-latest.json").exists()); // never pruned
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write one cached delivery day: every quarter costs `base + q` EUR/MWh.
+    fn write_day(dir: &Path, today_days: i64, back: i64, quarters: usize, base: f64) {
+        let day = today_days - back;
+        let date = timectl::date_string(day * 86_400, 0);
+        let slots: Vec<Slot> = (0..quarters)
+            .map(|q| Slot {
+                start: day * 86_400 + q as i64 * 900,
+                eur_mwh: base + q as f64,
+            })
+            .collect();
+        store_cached(
+            &cache_path(dir, "SE4", &date),
+            &Prices {
+                delivery_area: "SE4".into(),
+                currency: "EUR".into(),
+                today: date,
+                slots,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn cached_profile_is_the_median_of_complete_cached_days() {
+        let dir = std::env::temp_dir().join(format!("lce-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today_days = timectl::ymd_to_unix_days(2026, 12, 8);
+        write_day(&dir, today_days, 1, 96, 100.0);
+        write_day(&dir, today_days, 2, 96, 300.0);
+        write_day(&dir, today_days, 3, 96, 200.0);
+        // Today must not leak into the profile, and a partial day only
+        // contributes the quarters it has.
+        write_day(&dir, today_days, 0, 96, 999.0);
+        write_day(&dir, today_days, 4, 1, 0.0);
+        let (prof, days) = cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+        assert_eq!(days, 4);
+        // Quarter 0 across the days: [0, 100, 200, 300] → median 150.
+        assert!((prof[0] - 0.15).abs() < 1e-12, "{}", prof[0]);
+        // Quarter 50 (missing in the partial day): [150, 250, 350] → 250.
+        assert!((prof[50] - 0.25).abs() < 1e-12, "{}", prof[50]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_profile_needs_three_days() {
+        let dir = std::env::temp_dir().join(format!("lce-profile-few-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today_days = timectl::ymd_to_unix_days(2026, 12, 8);
+        write_day(&dir, today_days, 1, 96, 100.0);
+        assert!(cached_profile(&dir, "SE4", "2026-12-08", 0, 7).is_none());
+        write_day(&dir, today_days, 2, 96, 200.0);
+        assert!(cached_profile(&dir, "SE4", "2026-12-08", 0, 7).is_none());
+        write_day(&dir, today_days, 3, 96, 300.0);
+        let (prof, days) = cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+        assert_eq!(days, 3);
+        // Quarter 10 across the days: [110, 210, 310] → median 210 EUR/MWh.
+        assert!((prof[10] - 0.21).abs() < 1e-12, "{}", prof[10]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

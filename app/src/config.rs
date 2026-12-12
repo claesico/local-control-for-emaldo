@@ -888,6 +888,20 @@ pub struct OptimizerConfig {
     /// pays above that. Use 0 to ignore wear.
     #[serde(default)]
     pub wear_eur_per_kwh: f64,
+    /// Median spot-price profile from the last N complete published delivery
+    /// days, used for the planning horizon's not-yet-published quarters (in
+    /// place of today's curve mirrored +24 h) and, level-adjusted to the
+    /// horizon's mean, for up to `price_extend_hours` beyond the last known
+    /// price. 0 disables both. Needs the per-day price cache (`price_cache_days`
+    /// retention, always ≥ 31 days); with fewer than three cached days the
+    /// planner falls back to the mirrored curve.
+    #[serde(default = "default_price_profile_days")]
+    pub price_profile_days: u32,
+    /// Hours of profile-estimated price horizon planned beyond the last
+    /// published/estimated slot, so the DP can hold a charge for a cheaper
+    /// day after tomorrow. 0 keeps the horizon at the published prices.
+    #[serde(default = "default_price_extend_hours")]
+    pub price_extend_hours: u32,
     /// Plan for this many percent more house load than forecast (0 = plan on
     /// the forecast). Running short in the evening peak costs more than
     /// energy left over, which keeps its value for the next day.
@@ -958,11 +972,21 @@ impl Default for OptimizerConfig {
             sell_from_battery: false,
             pv_routing: false,
             wear_eur_per_kwh: 0.013,
+            price_profile_days: default_price_profile_days(),
+            price_extend_hours: default_price_extend_hours(),
             load_margin_percent: 0.0,
             load_temp: LoadTempConfig::default(),
             planner_settings: Default::default(),
         }
     }
+}
+
+fn default_price_profile_days() -> u32 {
+    7
+}
+
+fn default_price_extend_hours() -> u32 {
+    24
 }
 
 fn default_full_charge_interval() -> u32 {

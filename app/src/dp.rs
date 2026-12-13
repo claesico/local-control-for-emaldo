@@ -821,6 +821,99 @@ mod tests {
         }
     }
 
+    /// Closed loop: replan `per_slot` times a quarter on the forecast, then
+    /// run the current slot against the load the house really has, the way
+    /// the host does (`follow_house`: a Discharge slot covers the house up
+    /// to the discharge limit; other slots keep the planned power). Returns
+    /// the pack energy (Wh) at each slot start and the grid cost (EUR).
+    fn closed_loop(base: &Inputs, actual: &[(i64, f64)], per_slot: i64) -> (Vec<f64>, f64) {
+        let eta = base.round_trip_eff.sqrt();
+        let floor_wh = base.capacity_wh * base.reserve_percent / 100.0;
+        let cap_wh = base.capacity_wh * base.max_soc_percent / 100.0;
+        let dt_h = 0.25 / per_slot as f64;
+        let mut wh = base.capacity_wh * base.soc / 100.0;
+        let mut cost = 0.0;
+        let mut at_start = Vec::new();
+        for (k, &(start, import, _)) in base.prices.iter().enumerate() {
+            at_start.push(wh);
+            let house_w = actual[k].1;
+            for sub in 0..per_slot {
+                let mut i = Inputs { ..*base };
+                i.now = start + sub * 900 / per_slot;
+                i.soc = wh * 100.0 / base.capacity_wh;
+                let p = plan(&i).expect("plan");
+                let mut grid_w = house_w;
+                if p.now_intent == Intent::Discharge && p.now_power_w < 0 {
+                    let avail_w = (wh - floor_wh).max(0.0) * eta / dt_h;
+                    let out_w = house_w.min(base.discharge_limit_w).min(avail_w);
+                    wh -= out_w * dt_h / eta;
+                    grid_w -= out_w;
+                } else if p.now_power_w > 0 {
+                    let room_w = (cap_wh - wh).max(0.0) / eta / dt_h;
+                    let in_w = f64::from(p.now_power_w).min(room_w);
+                    wh += in_w * dt_h * eta;
+                    grid_w += in_w;
+                }
+                cost += grid_w.max(0.0) * dt_h / 1000.0 * import;
+            }
+        }
+        (at_start, cost)
+    }
+
+    #[test]
+    fn dpp_unforecast_car_charge_does_not_empty_the_pack_before_the_peak() {
+        // 12:00-18:00 at 0.20, 18:00-22:00 at 0.30, then a cheap night. The
+        // forecast evening needs about half the pack, so the plan spends the
+        // other half in the afternoon. A car then draws 11 kW from 15:00 to
+        // 17:00 as plain house load, which no forecast knows. A Discharge
+        // slot covers the house, so the car pulls up to the discharge limit;
+        // the replans must notice the pack falling and stop in time, or the
+        // 0.30 evening is bought from the grid.
+        let now = 1_000_000 - 1_000_000 % 900;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|k| {
+                let p = match k {
+                    0..=23 => 0.20,
+                    24..=39 => 0.30,
+                    _ => 0.06,
+                };
+                (now + k * 900, p, 0.0)
+            })
+            .collect();
+        let forecast: Vec<(i64, f64)> = (0..96)
+            .map(|k| (now + k * 900, if (24..40).contains(&k) { 1500.0 } else { 1000.0 }))
+            .collect();
+        let actual: Vec<(i64, f64)> = forecast
+            .iter()
+            .enumerate()
+            .map(|(k, &(t, w))| (t, if (12..20).contains(&k) { w + 11000.0 } else { w }))
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load = &forecast;
+        i.soc = 95.0;
+        i.reserve_percent = 7.0;
+        i.reserve_margin_percent = 0.0;
+        i.max_soc_percent = 95.0;
+        i.charge_limit_w = 10000.0;
+        i.discharge_limit_w = 10000.0;
+        i.min_spread = 0.03;
+        i.wear_eur_per_kwh = 0.013;
+        // The host replans about once a minute; five times a quarter is a
+        // coarser, harder case.
+        let (quiet, _) = closed_loop(&i, &forecast, 5);
+        let (car, _) = closed_loop(&i, &actual, 5);
+        // The afternoon does spend part of the pack (else this proves nothing).
+        assert!(quiet[24] < quiet[0] - 3000.0, "no afternoon discharge: {quiet:?}");
+        // At 18:00 the pack holds what the evening needs, give or take one
+        // replan interval at full power.
+        assert!(
+            car[24] >= quiet[24] - 1000.0,
+            "the car emptied the pack: {:.0} Wh at 18:00 against {:.0} Wh without it",
+            car[24],
+            quiet[24]
+        );
+    }
+
     #[test]
     fn dpp_respects_reserve() {
         let now = 1_000_000;

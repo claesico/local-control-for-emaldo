@@ -475,6 +475,56 @@ wire format"). The driver's passive listener (`--can-probe`,
 `hardware.can_listen`) and its active BMS poller (`hardware.can_poll`)
 decode this live. Modbus RTU carries the polled inverter registers above.
 
+## INVT (other models — reference only)
+
+## BST (Power Store PS1-BAK10-HS10) — recovered 2026-12-13
+
+The Store runs the vendor's third inverter driver (`inverters/bst`), on the
+same CH9344 ports as the Core (inverters 0/2/3, EV gun 4), at 9600 8N1, but
+with its own register space and slave id. Reported live by Leif (Store,
+iot v2.36.8) and confirmed against the binary (disassembly of the
+`inverters/bst` package, addresses in `bst_funcs` below):
+
+| item | BST | HiSolar (our Core) |
+|---|---|---|
+| telemetry | FC03 `0xFE06` x24 | FC03 `0x0FA0` x43 (+ `0x0FAF` x18) |
+| setpoint | **FC06** `0xFE1D`, s16, **sign-inverted** (vendor writes `-p`; `ReadControlData` negates the read-back) | **FC16** block `0x0FD8` (FC06 rejected), s16 as-written |
+| setpoint bounds | +-3600 W per phase (arg check `p+3600` vs bound) | +-3600 W per phase |
+| unsupported | MPPT max power, battery max power, AC toggle (error stubs `bst.(*Inverter).SetMPPTMaximumPower` @ 0xc53f54, `SetBatteryMaximumPower` @ 0xc53f7c, `ToggleAlternatingCurrent` @ 0xc53fa4) | all writable |
+| slave id | **0xFF** (255) on every port | 1 on every port |
+| keepalive | none required; the vendor re-writes 0 to `0xFE1D` on idle (`BatchSetPowers` zero path), the setpoint is latched | latched; driver dead-man zeroes `0x0FD8` |
+| charge voltage | `0xA08D` u16 (`UpdateBatteryChargingVoltage` @ 0xc54c18, literal @ 0xc54d1c) | `0x0FDA` |
+| grid-freq limit | `0xA04D` (0) / `0xA051` (limit) (`SetGridFrequencyUpperLimit` @ 0xc54f14) | n/a |
+
+Function addresses (binary md5 94d351b8…, iot 2.35.x):
+`RegisterStartAddress` 0xc53160 (literal `0xFE06` @ 0xc53170),
+`RegisterDataMaxLength` 0xc53174 (instance u16 field at +0x24),
+`ReadData` 0xc53184 (literal `0xFE06` @ 0xc53778),
+`ReadControlData` 0xc53cf8 (reads `0xFE1D` x1, negates),
+`SetMaximumPower` 0xc53eb4 (literal `0xFE1D` @ 0xc53f50, `rsb` negate),
+`BatchSetPowers` 0xc54bb0 (zero path = the vendor's idle `0xFE1D=0` writes).
+
+The vendor also ships a **BST AC unit** driver (`bst.(*AC)`, flag
+`--inv-bst-ac-addr` default `/dev/ttyCH9344USB7`, slave 0x10): Leif's
+"meter" is this device — `0xDF52` x6 = V1..V3 + frequency, **no active
+power register known**. The vendor additionally polls `0xDF58` and
+`0xDF5A` (`bst.(*AC).readRegisters` @ 0xc520bc, literals @ 0xc51f7c /
+0xc51ff4 / 0xc5201c) and commands `0xA1`/`0xA2` on `0xDF5A`
+(`bst.(*AC).Toggle` @ 0xc51fd0) — power/current is the likeliest content
+of the `0xDF5x` area; dump `0xDF52..0xDF6F` on the live Store to map it.
+
+Driver support: `hardware.inverter_family = "bst"` (UI: Base information →
+Expert → Inverter register family; default **"auto"** probes both dialects
+once at startup — 0x0FA0 on slave 1 vs 0xFE06 on slave 255 — and sticks to
+the one that answers, so a Store needs no config edit), 
+`hardware.inverter_slave_id = 255` (auto-detected: an explicit value wins).
+The driver then polls the raw `0xFE06` block, steers via FC06 `0xFE1D`
+(sign inversion handled by `regs::bst_encode/decode_setpoint`), zeroes it
+at startup/dead-man and verifies by decoded read-back; writes wait until
+the family is detected, and the pre-write snapshot/rollback cover 0xFE1D.
+The 24-register field decode is still TODO(dumps): telemetry powers stay
+unknown until Leif's raw dumps map the offsets.
+
 ## INVT inverter — holding registers 0x3600–0x366B (FC03, slave 1)
 
 The table is `realtimecsv.parseINVTRegisterValues` plus the 108-name table at

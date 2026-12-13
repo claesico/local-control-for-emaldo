@@ -1141,6 +1141,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="sgrid">
         <div class="srow"><label for="cfg_profile">Hardware profile</label><div class="f"><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
           <div class="help">Ports, baud, slave ids and sysfs paths are fixed by the profile; only change it for a different model.</div></div>
+        <div class="srow"><label for="cfg_inv_family">Inverter register family</label><div class="f"><select id="cfg_inv_family"><option value="auto">Auto-detect (probe at startup)</option><option value="hisolar">HiSolar — Power Core</option><option value="bst">BST — Power Store</option></select></div>
+          <div class="help">The register dialect the phase inverters speak: Power Core 2.0 = HiSolar (read 0x0FA0, setpoint 0x0FD8 via FC16); Power Store = BST (read 0xFE06, setpoint 0xFE1D via FC06, sign-inverted). Auto probes both once at startup (0x0FA0 on slave 1 vs 0xFE06 on slave 255) and sticks to the one that answers; writes wait until it has. Pin a family only if the probe cannot run (e.g. writes tests with the bus quiet).</div></div>
         <div class="srow"><label for="cfg_deadman">Setpoint dead-man (s)</label><div class="f"><input id="cfg_deadman" type="number" step="1" value="120"></div>
           <div class="help">If no setpoint decision arrives for this long while a non-zero setpoint is latched, zero it. 0 = off.</div></div>
         <div class="srow"><label for="cfg_can">CAN listen (BMS)</label><div class="f"><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div></div>

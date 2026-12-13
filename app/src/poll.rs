@@ -48,6 +48,11 @@ pub struct Poller {
     /// ...) have been read. They never change while running, so they are read
     /// once at startup and the per-tick path only touches the live signals.
     mcu_full_read: std::sync::atomic::AtomicBool,
+    /// Inverter register family detected by the auto-probe
+    /// (`hardware.inverter_family = "auto"`): Some("hisolar") / Some("bst")
+    /// once one dialect answered. Probed once at startup, then sticky for
+    /// the process lifetime — the dialect cannot change while the box runs.
+    family: Mutex<Option<&'static str>>,
 }
 
 /// How often a port that was silent at connect time is probed again.
@@ -65,6 +70,7 @@ impl Poller {
             mcu_gate: Mutex::new(None),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
+            family: Mutex::new(None),
         });
         let p2 = p.clone();
         std::thread::Builder::new()
@@ -731,6 +737,60 @@ impl Poller {
     /// raw windows are exposed as-is.
     fn read_once(&self) -> Result<(), String> {
         let cfg = self.cfg.get();
+        let cfg_fam = cfg.hardware.inverter_family.as_str();
+        if cfg_fam == "bst" {
+            return self.read_once_bst();
+        }
+        if cfg_fam != "auto" {
+            return self.read_once_hisolar();
+        }
+        // Auto: one probe at startup (reads only), then sticky for the
+        // process lifetime — the inverter dialect cannot change while the
+        // box runs. A silent bus afterwards errors the cycle like any
+        // other read failure; a restart probes again.
+        let fam = match *self.family.lock().unwrap() {
+            Some(f) => f,
+            None => match self.probe_family() {
+                Some(f) => {
+                    self.telem.add_event("info", "hermes", format!(
+                        "inverter family detected: {f} (auto-probe)"));
+                    self.telem.update(|s| s.inverter_family = f.to_string());
+                    *self.family.lock().unwrap() = Some(f);
+                    f
+                }
+                None => {
+                    self.telem.update(|s| s.inverter_family = String::new());
+                    return Err("inverter family auto-probe: neither hisolar (0x0FA0 slave 1) nor bst (0xFE06 slave 255) answered".into());
+                }
+            },
+        };
+        if fam == "bst" {
+            self.read_once_bst()
+        } else {
+            self.read_once_hisolar()
+        }
+    }
+
+    /// One probe per dialect, reads only: HiSolar answers FC03 0x0FA0 on
+    /// slave 1, BST answers FC03 0xFE06 on slave 255. Two registers, not
+    /// one (a one-register FC03 is refused client-side, see do_walk).
+    fn probe_family(&self) -> Option<&'static str> {
+        let t = Duration::from_millis(self.cfg.get().control.inverter_timeout_ms.max(600));
+        if self.bus.read_holding(1, regs::HS_BLOCK_ADDR, 2, t).is_ok() {
+            return Some("hisolar");
+        }
+        if self
+            .bus
+            .read_holding(0xFF, regs::BST_BLOCK_ADDR, 2, t)
+            .is_ok()
+        {
+            return Some("bst");
+        }
+        None
+    }
+
+    fn read_once_hisolar(&self) -> Result<(), String> {
+        let cfg = self.cfg.get();
         let slave = cfg.hardware.inverter_slave_id;
         let timeout = Duration::from_millis(2000);
         let (reads, errs) = self.bus.read_all_inverters(
@@ -805,6 +865,51 @@ impl Poller {
                     }
                 })
                 .collect();
+        });
+        Ok(())
+    }
+
+    /// BST read cycle: FC03 0xFE06 x24 raw (regs.rs; recovered from the
+    /// vendor binary's inverters/bst package). The field decode inside the
+    /// block is not mapped yet, so this exposes the raw windows and marks
+    /// the inverters running without named power fields; the steering
+    /// surface (setpoint 0xFE1D) lives in control.rs, and the grid/power
+    /// truth on a Store comes from the battery CAN until the block (or the
+    /// BST AC unit at 0xDF58/0xDF5A) is decoded against live dumps.
+    fn read_once_bst(&self) -> Result<(), String> {
+        let cfg = self.cfg.get();
+        let slave = cfg.hardware.inverter_slave_id;
+        let timeout = Duration::from_millis(2000);
+        let (reads, errs) = self.bus.read_all_inverters(
+            slave,
+            (regs::BST_BLOCK_ADDR, regs::BST_BLOCK_COUNT),
+            (0, 0),
+            timeout,
+        );
+        if reads.is_empty() {
+            let e = errs
+                .first()
+                .map(|(i, e)| format!("inverter {i}: {e}"))
+                .unwrap_or_else(|| "no inverter ports".into());
+            return Err(format!("bst block: {e}"));
+        }
+        self.telem.update(|s| {
+            s.raw
+                .retain(|k, _| !k.starts_with("0xfe06"));
+            for (i, (block_hex, _)) in reads.iter().enumerate() {
+                let tag = if reads.len() > 1 {
+                    format!(":inv{i}")
+                } else {
+                    String::new()
+                };
+                s.raw.insert(
+                    format!("{:#06x}{tag}", regs::BST_BLOCK_ADDR),
+                    block_hex.clone(),
+                );
+            }
+            for s_inv in s.inverters.iter_mut() {
+                s_inv.running = true;
+            }
         });
         Ok(())
     }
@@ -977,6 +1082,7 @@ mod tests {
             mcu_gate: Mutex::new(None),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
+            family: Mutex::new(None),
         };
         (cfg, poller)
     }

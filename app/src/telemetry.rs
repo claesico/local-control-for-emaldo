@@ -420,6 +420,11 @@ pub struct State {
     #[serde(default)]
     pub external_pv: ExternalPvState,
     pub load: PowerReading,
+    /// Inverter register family the poller detected ("hisolar"/"bst"),
+    /// empty until the auto-probe answered. An explicit
+    /// `hardware.inverter_family` config pins it and this stays empty.
+    #[serde(default)]
+    pub inverter_family: String,
     /// Total inverter -> AC line output ("keep-on"/backup circuits), summed
     /// over all inverters. Vendor channel `KeepOn` = hermes
     /// `RetrieveOutputToLine`, register 0x0FBF of the 0x0FA0 block

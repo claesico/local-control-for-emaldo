@@ -148,6 +148,13 @@ pub struct HardwareConfig {
     /// override the profile.
     #[serde(default = "default_profile")]
     pub profile: String,
+    /// Inverter register family: "auto" (default — one probe at startup
+    /// picks HiSolar or BST), "hisolar" (Power Core: 0x0FA0 telemetry,
+    /// 0x0FD8 setpoint via FC16) or "bst" (Power Store: 0xFE06 telemetry,
+    /// 0xFE1D setpoint via FC06, sign-inverted; see regs.rs). Anything else
+    /// is normalized to "auto" on load.
+    #[serde(default = "default_inv_family")]
+    pub inverter_family: String,
     #[serde(default = "default_serial_port")]
     pub serial_port: String,
     #[serde(default = "default_baud")]
@@ -1711,6 +1718,11 @@ impl HardwareConfig {
         if self.inverter_slave_id == default_inv_slave() {
             self.inverter_slave_id = fx.inv_slave;
         }
+        // Unknown family strings fall back to auto-detect (the probe then
+        // picks hisolar on a Core, bst on a Store).
+        if self.inverter_family != "bst" && self.inverter_family != "auto" {
+            self.inverter_family = "auto".into();
+        }
         if self.mcu_sysfs == default_mcu_sysfs() {
             self.mcu_sysfs = fx.mcu_sysfs;
         }
@@ -1733,10 +1745,15 @@ fn default_profile() -> String {
     "powercore2".into()
 }
 
+fn default_inv_family() -> String {
+    "auto".into()
+}
+
 impl Default for HardwareConfig {
     fn default() -> Self {
         let mut hw = HardwareConfig {
             profile: default_profile(),
+            inverter_family: default_inv_family(),
             serial_port: default_serial_port(),
             serial_baud: default_baud(),
             inverter_slave_id: default_inv_slave(),

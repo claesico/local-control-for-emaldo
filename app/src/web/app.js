@@ -3261,6 +3261,7 @@ function fillSettingsFields(CFG) {
   sellFromCfg = sellSaved;
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
+  $("cfg_inv_family").value = hw.inverter_family || "auto";
   if ($("cfg_grid_fuse")) $("cfg_grid_fuse").value = hw.ev_grid_fuse_a ?? 0;
   if ($("cfg_fuse_reserve")) $("cfg_fuse_reserve").value = hw.ev_fuse_reserve_a ?? 2;
   if ($("cfg_ev_phases")) $("cfg_ev_phases").value = String(hw.ev_phases || 1);
@@ -3732,6 +3733,7 @@ async function saveSettings() {
   c.policy = pol;
   c.hardware = Object.assign(c.hardware || {}, {
     profile: $("cfg_profile").value,
+    inverter_family: $("cfg_inv_family").value || "auto",
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
     poll_interval_secs: n("cfg_poll", 5), display_enabled: b("cfg_display"),
     display_ups_installed: $("cfg_ups").checked,

@@ -55,6 +55,22 @@ pub fn reg_spec(addr: u16) -> Option<&'static RegSpec> {
     HS_WRITABLE.iter().find(|r| r.addr == addr)
 }
 
+/// BST writable registers: the steering setpoint only (see Gate 1).
+const BST_WRITABLE: &[RegSpec] = &[RegSpec {
+    addr: crate::regs::bst_control::MAX_POWER,
+    name: "max_power",
+    min: -3600,
+    max: 3600,
+}];
+
+fn reg_spec_for(bst: bool, addr: u16) -> Option<&'static RegSpec> {
+    if bst {
+        BST_WRITABLE.iter().find(|r| r.addr == addr)
+    } else {
+        reg_spec(addr)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WriteRequest {
     pub register: u16,
@@ -137,10 +153,40 @@ pub struct Controller {
     startup_zeroed: Mutex<bool>,
 }
 
-/// The setpoint register the dead-man zeroes: `0x0FD8` (`SetMaximumPower`,
-/// signed watts, + = charge), the register that actually steers flow. Writing
-/// 0 means "no command — inverter behaves normally".
-const SETPOINT_REG: u16 = crate::regs::hs_control::MAX_POWER;
+/// The setpoint register per inverter family: HiSolar `0x0FD8` (signed
+/// watts, + = charge, FC16 block), BST `0xFE1D` (same steering semantics,
+/// register holds the sign-inverted value, FC06 single write). Writing 0
+/// means "no command — inverter behaves normally".
+fn setpoint_reg_fam(fam: &str) -> u16 {
+    if fam == "bst" {
+        crate::regs::bst_control::MAX_POWER
+    } else {
+        crate::regs::hs_control::MAX_POWER
+    }
+}
+
+impl Controller {
+    /// The effective inverter family: an explicit config value wins; the
+    /// "auto" default follows the poller's one-time detection (empty =
+    /// not detected yet, writes are refused).
+    fn effective_family(&self) -> String {
+        let cfg = self.cfg.get();
+        if cfg.hardware.inverter_family != "auto" {
+            return cfg.hardware.inverter_family.clone();
+        }
+        self.telem.current().inverter_family
+    }
+
+    /// Effective slave id: BST inverters answer on 255 unless a Store
+    /// config pins a different one; HiSolar stays on the configured (1).
+    fn effective_slave(&self, fam: &str, cfg: &crate::config::Config) -> u8 {
+        if fam == "bst" && cfg.hardware.inverter_slave_id == crate::regs::DEFAULT_INVERTER_SLAVE {
+            0xFF
+        } else {
+            cfg.hardware.inverter_slave_id
+        }
+    }
+}
 
 struct RateState {
     last_write: HashMap<u16, Instant>,
@@ -238,10 +284,12 @@ impl Controller {
                 last_zero = None;
                 continue;
             }
+            let fam = self.effective_family();
+            let reg = setpoint_reg_fam(&fam);
             let latched = self
                 .status
                 .lock()
-                .map(|s| s.verified.get(&SETPOINT_REG).copied().unwrap_or(0))
+                .map(|s| s.verified.get(&reg).copied().unwrap_or(0))
                 .unwrap_or(0);
             if latched == 0 {
                 last_zero = None;
@@ -261,7 +309,7 @@ impl Controller {
             // Through the worker so it is journaled and verified like any
             // other write; the "deadman" source bypasses the rate limit.
             let _ = self.tx.send(WriteRequest {
-                register: SETPOINT_REG,
+                register: reg,
                 value: 0,
                 source: "deadman".into(),
                 reason: "dead-man: setpoint callers silent".into(),
@@ -346,8 +394,9 @@ impl Controller {
             &crate::derate::DerateSource::User,
         );
         let v = crate::derate::apply_current_caps(&cfg.policy.derate, v, &st, crate::telemetry::now_unix());
+        let fam = self.effective_family();
         let _ = self.tx.send(WriteRequest {
-            register: SETPOINT_REG,
+            register: setpoint_reg_fam(&fam),
             value: v.watts,
             source: source.into(),
             reason: if v.clamped {
@@ -402,8 +451,22 @@ impl Controller {
             result: String::new(),
             reason: req.reason.clone(),
         };
-        // Gate 1: writable table.
-        let Some(spec) = reg_spec(req.register) else {
+        // Gate 1: writable table. The auto family must be detected first —
+        // writes before detection would go nowhere. BST keeps only the
+        // steering setpoint: the vendor's MPPT/battery-max/AC-toggle entries
+        // are error stubs in its driver (binary-verified), and its
+        // charge-voltage register (0xA08D) is left alone until a Store
+        // window validates it.
+        let fam = self.effective_family();
+        if fam.is_empty() {
+            rec.result = "rejected: inverter family not detected yet".into();
+            self.telem.add_event("info", "control", format!(
+                "rejected write {:#06x}={} ({}): inverter family not detected yet",
+                req.register, req.value, req.source));
+            return rec;
+        }
+        let bst = fam == "bst";
+        let Some(spec) = reg_spec_for(bst, req.register) else {
             rec.result = "rejected: register not in writable table".into();
             self.telem.add_event("warn", "control", format!(
                 "rejected write {:#06x}={} ({}): not writable", req.register, req.value, req.source));
@@ -412,11 +475,15 @@ impl Controller {
         rec.name = spec.name.into();
         // The HiSolar inverter rejects FC06 writes to the 0x0FD8..0x0FDD
         // setpoint block (verified live); it accepts the vendor's FC16 block
-        // write. Registers inside it fan out to every phase inverter.
+        // write. Registers inside it fan out to every phase inverter. The
+        // BST inverters take the opposite shape: FC06 single-register
+        // writes of the sign-inverted setpoint (0xFE1D), fanned out per
+        // port the same way.
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
-        let in_block = req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
-        let fanout = in_block && self.bus.len() > 1;
+        let in_block = !bst && req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
+        let fanout = self.bus.len() > 1
+            && (in_block || (bst && req.register == crate::regs::bst_control::MAX_POWER));
         // Gate 2: range. A system-wide wattage is checked against the
         // per-phase limit x phase count; the fan-out below divides it.
         let phases = if fanout { self.bus.len() as i32 } else { 1 };
@@ -475,7 +542,7 @@ impl Controller {
             }
         }
         // Gate 6: write + read-back verify.
-        let slave = cfg.hardware.inverter_slave_id;
+        let slave = self.effective_slave(&fam, &cfg);
         // Response budget per request, measured after the request has left
         // the UART (modbus::read_frame). Defaults to 1500 ms: the real
         // inverters answer slower than the bench fakes.
@@ -485,8 +552,59 @@ impl Controller {
         // value before any host has spoken Modbus. Before the first
         // non-zero setpoint of this process reaches the hardware, zero the
         // register on every inverter and verify it reads back 0.
-        if req.register == SETPOINT_REG && value != 0 {
+        if req.register == setpoint_reg_fam(&fam) && value != 0 {
             self.ensure_startup_zero(&cfg, slave, timeout);
+        }
+        if bst {
+            // BST steering: FC06 the sign-inverted per-phase setpoint to
+            // every port, verify with a decoded read-back (the vendor's
+            // SetMaximumPower + ReadControlData shape).
+            let per = if req.system_watts && phases > 1 { value / phases } else { value };
+            let raw = match crate::regs::bst_encode_setpoint(per) {
+                Ok(r) => r,
+                Err(e) => {
+                    rec.result = format!("rejected: {e}");
+                    self.telem.add_event("warn", "control", format!(
+                        "rejected bst setpoint {per} ({}): {e}", req.source));
+                    return rec;
+                }
+            };
+            let mut ok = 0;
+            let mut fails = Vec::new();
+            for idx in self.bus.port_indices() {
+                let v = self
+                    .bus
+                    .write_single_at(idx, slave, spec.addr, raw, timeout)
+                    .and_then(|_| {
+                        self.bus.read_block_at_retry(idx, slave, spec.addr, 1, timeout)
+                    });
+                match v {
+                    Ok(b) if b.len() >= 2
+                        && crate::regs::bst_decode_setpoint(u16::from_be_bytes([b[0], b[1]])) == per =>
+                        ok += 1,
+                    Ok(b) => fails.push(format!("inv{idx}: read-back {b:?}")),
+                    Err(e) => fails.push(format!("inv{idx}: {e}")),
+                }
+            }
+            if fails.is_empty() && ok > 0 {
+                rec.result = "written+verified".into();
+                let split = if req.system_watts {
+                    format!(" ({} W/phase x {phases})", per)
+                } else {
+                    String::new()
+                };
+                self.telem.add_event("info", "control", format!(
+                    "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
+            } else if ok > 0 {
+                rec.result = format!("partial: {ok} ok, {fails:?}");
+                self.telem.add_event("warn", "control", format!(
+                    "write {}={} partial: {ok} ok; {fails:?}", spec.name, req.value));
+            } else {
+                rec.result = format!("error: all inverters failed: {fails:?}");
+                self.telem.add_event("error", "control", format!(
+                    "write {}={} failed on all inverters: {fails:?}", spec.name, req.value));
+            }
+            return rec;
         }
         let raw = (value as i64 & 0xFFFF) as u16;
         // Use read-modify-write on the 6-register setpoint block for any
@@ -504,7 +622,7 @@ impl Controller {
             // the split was made for.
             let split = req
                 .phase_offsets
-                .filter(|_| req.system_watts && req.register == SETPOINT_REG && phases == 3 && value == req.value)
+                .filter(|_| req.system_watts && req.register == setpoint_reg_fam(&fam) && phases == 3 && value == req.value)
                 .map(|off| split_setpoints(per, off, spec.min, spec.max));
             let split_raw = split.map(|sp| sp.map(|w| (w as i64 & 0xFFFF) as u16));
             let results = {
@@ -620,11 +738,33 @@ impl Controller {
         if *done {
             return;
         }
+        let fam = self.effective_family();
+        if fam == "bst" {
+            // BST: FC06 zero + decoded read-back per port (single-register
+            // frames are the vendor's own shape for this register).
+            for idx in self.bus.port_indices() {
+                let v = self
+                    .bus
+                    .write_single_at(idx, slave, crate::regs::bst_control::MAX_POWER, 0, timeout)
+                    .and_then(|_| {
+                        self.bus.read_block_at_retry(idx, slave, crate::regs::bst_control::MAX_POWER, 1, timeout)
+                    });
+                match v {
+                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => {}
+                    Ok(b) => self.telem.add_event("warn", "control", format!(
+                        "startup zero inv{idx}: reads {b:?}, expected 0 (latched setpoint survives; the requested write replaces it)")),
+                    Err(e) => self.telem.add_event("warn", "control", format!(
+                        "startup zero inv{idx} failed: {e}")),
+                }
+            }
+            *done = true;
+            return;
+        }
         let results = self.bus.write_setpoint_all(
             slave,
             0x0FD8,
             6,
-            SETPOINT_REG,
+            setpoint_reg_fam(&fam),
             0,
             None,
             timeout,
@@ -722,7 +862,8 @@ impl Controller {
             return Err("bus not connected yet".into());
         }
         let cfg = self.cfg.get();
-        let slave = cfg.hardware.inverter_slave_id;
+        let fam = self.effective_family();
+        let slave = self.effective_slave(&fam, &cfg);
         // The inverter answers a block read far more reliably than a burst of
         // single reads (single reads of 0x0FD8 timed out live). Live probe
         // 2026-11-29: FC03 0x0FD8 x6 (the setpoint block) answers on all
@@ -731,13 +872,24 @@ impl Controller {
         // snapshot covers the setpoint block only. Registers outside it are
         // deliberately NOT snapshotted: a placeholder read of 0 would make
         // rollback WRITE 0 into registers it never touched (e.g. a charging
-        // voltage). Single-register FC03 reads are not attempted anywhere:
-        // the inverter frames requests by 8 bytes and a 7-byte request
-        // desynchronises the answer (docs/REGISTERS.md, RTU framing quirks).
+        // voltage). Single-register FC03 reads are not attempted anywhere on
+        // HiSolar: the inverter frames requests by 8 bytes and a 7-byte
+        // request desynchronises the answer (docs/REGISTERS.md, RTU framing
+        // quirks). BST differs: its vendor ReadControlData reads 0xFE1D x1,
+        // so the BST snapshot is exactly that one register (raw, i.e.
+        // sign-inverted; rollback restores register contents as-is).
         let timeout = Duration::from_millis(3000);
         let mut snap = serde_json::Map::new();
-        let blk_start: u16 = 0x0FD8;
-        let blk_len: u16 = 6; // 0x0FD8..0x0FDD, FC16 write target
+        let (blk_start, blk_len): (u16, u16) = if fam == "bst" {
+            (crate::regs::bst_control::MAX_POWER, 1)
+        } else {
+            (0x0FD8, 6) // FC16 write target
+        };
+        let writable: Vec<(u16, &'static str)> = if fam == "bst" {
+            BST_WRITABLE.iter().map(|s| (s.addr, s.name)).collect()
+        } else {
+            HS_WRITABLE.iter().map(|s| (s.addr, s.name)).collect()
+        };
         let blk = self
             .bus
             .read_holding(slave, blk_start, blk_len, timeout)
@@ -746,10 +898,10 @@ impl Controller {
             return Err(format!("short block read: {}B", blk.len()));
         }
         let words: Vec<u16> = blk.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        for spec in HS_WRITABLE {
-            if spec.addr >= blk_start && spec.addr < blk_start + blk_len {
-                let v = words[(spec.addr - blk_start) as usize];
-                snap.insert(format!("{:#06x}", spec.addr), serde_json::Value::from(v));
+        for (addr, _name) in &writable {
+            if *addr >= blk_start && *addr < blk_start + blk_len {
+                let v = words[(addr - blk_start) as usize];
+                snap.insert(format!("{:#06x}", addr), serde_json::Value::from(v));
             }
             // Outside the setpoint block (0x0FD3 AC toggle, 0x0FE0 charge
             // voltage 2, 0x0FF6 boost): not FC03-readable live, not written
@@ -792,11 +944,14 @@ impl Controller {
         let snap: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let cfg = self.cfg.get();
-        let slave = cfg.hardware.inverter_slave_id;
+        let fam = self.effective_family();
+        let slave = self.effective_slave(&fam, &cfg);
         let timeout = Duration::from_millis(2000);
         // The inverter rejects FC06 writes to the 0x0FD8..0x0FDD setpoint
         // block (same restriction as the normal write path), so restore that
-        // block with one FC16 per port and everything else with FC06.
+        // block with one FC16 per port and everything else with FC06. On
+        // BST the writable set is the single 0xFE1D register (FC06), which
+        // the generic single-write path below already handles.
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
         let in_block = |a: u16| (BLK_START..BLK_START + BLK_LEN).contains(&a);
@@ -914,7 +1069,7 @@ impl Controller {
                 ts: crate::telemetry::now_unix(),
                 source: "rollback".into(),
                 register: format!("{addr:#06x}"),
-                name: reg_spec(addr).map(|s| s.name.into()).unwrap_or_default(),
+                name: reg_spec_for(fam == "bst", addr).map(|s| s.name.into()).unwrap_or_default(),
                 value: val as i32,
                 result: "written+verified".into(),
                 reason: format!("rollback to pre-write snapshot ({} inverter(s))", ok_ports.len()),

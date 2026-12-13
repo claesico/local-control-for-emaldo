@@ -1,3 +1,20 @@
+## Unreleased
+
+- **BST inverter family (Power Store) — dual-family driver with
+  auto-detection.** The vendor's `inverters/bst` package was disassembled
+  (Leif's Store report + our app binary): telemetry FC03 `0xFE06` x24,
+  setpoint FC06 `0xFE1D` s16 sign-inverted, +-3600 W/phase, slave 0xFF,
+  MPPT/battery-max unsupported. `hardware.inverter_family` defaults to
+  **"auto"**: one read-only probe at startup (0x0FA0 on slave 1 vs
+  0xFE06 on slave 255) picks the dialect — a Core keeps running HiSolar,
+  a Store runs BST with no config edit — and the choice sticks for the
+  process lifetime; an explicit family pins it. Writes wait until the
+  family is detected, then go through the BST path (FC06 + decoded
+  read-back verify, startup/dead-man zero, BST-shaped snapshot/
+  rollback). HiSolar behavior is unchanged. The 24-register field decode
+  is still TODO(live dumps). Layout documented in docs/REGISTERS.md
+  "BST".
+
 ## v0.25.0 — 2026-12-13
 
 - **The settings split continues; the setup guide stops leaking into the

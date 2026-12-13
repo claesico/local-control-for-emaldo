@@ -127,16 +127,8 @@ fn simulate(
     let eta = o.round_trip_eff.clamp(0.5, 1.0).sqrt();
     let floor_wh = capacity_wh * soc_lo / 100.0;
     let cap_wh = capacity_wh * soc_hi / 100.0;
-    let charge_w = if policy.charge_limit_w > 0 {
-        policy.charge_limit_w as f64
-    } else {
-        3000.0
-    };
-    let discharge_w = if policy.discharge_limit_w > 0 {
-        policy.discharge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let charge_w = f64::from(policy.charge_limit());
+    let discharge_w = f64::from(policy.discharge_limit());
 
     let mut wh = capacity_wh * soc_start / 100.0;
     let mut cost = 0.0;

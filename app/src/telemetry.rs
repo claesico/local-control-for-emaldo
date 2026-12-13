@@ -75,6 +75,20 @@ pub struct InverterState {
     pub frequency_hz: f64,
     pub dc_temp_c: f64,
     pub faults: Vec<String>,
+    /// Raw fan status byte the inverter reports ("Fans Pack 01-03" in the
+    /// vendor app): HiSolar register 0x0FC9 low byte (vendor
+    /// `parseSlowFromCache`), or the MCU InverterInfo fan byte.
+    /// 0 = stopped, 1 = running; None = not read yet.
+    #[serde(default)]
+    pub fan_raw: Option<u8>,
+}
+
+impl InverterState {
+    /// The fan runs, as the vendor app shows it (raw 1 = RUNNING; any other
+    /// value is shown as not running, a fan fault arrives as an error).
+    pub fn fan_on(&self) -> Option<bool> {
+        self.fan_raw.map(|r| r == 1)
+    }
 }
 
 /// Housekeeping-MCU sysfs snapshot (/sys/class/mcu/mcu1/*). Values are the

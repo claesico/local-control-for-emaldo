@@ -58,21 +58,27 @@ pub struct Report {
 
 fn group_by_slot(samples: &[Sample]) -> Vec<Sample> {
     // History is already one sample per 5-min slot; collapse to 15-min slots
-    // by averaging the samples that fall in each quarter.
+    // by averaging the samples that fall in each quarter. The sleep flag is
+    // carried as "majority of the quarter slept" so a replay can skip slots
+    // the policy spent with the inverters off.
     use std::collections::BTreeMap;
-    let mut acc: BTreeMap<i64, (f64, usize, f64, f64, f64, f64)> = BTreeMap::new();
+    /// Per slot: (load sum, sample count, pv sum, price sum, veh sum, soc
+    /// sum, sleep sample count).
+    type SlotAcc = (f64, usize, f64, f64, f64, f64, u32);
+    let mut acc: BTreeMap<i64, SlotAcc> = BTreeMap::new();
     for s in samples {
         let slot = s.t - s.t.rem_euclid(900);
-        let e = acc.entry(slot).or_insert((0.0, 0, 0.0, 0.0, 0.0, 0.0));
+        let e = acc.entry(slot).or_insert((0.0, 0, 0.0, 0.0, 0.0, 0.0, 0));
         e.0 += s.load;
         e.1 += 1;
         e.2 += s.pv;
         e.3 += s.price;
         e.4 += s.veh;
         e.5 += s.soc;
+        e.6 += u32::from(s.sleep);
     }
     acc.into_iter()
-        .map(|(t, (load, n, pv, price, veh, soc))| {
+        .map(|(t, (load, n, pv, price, veh, soc, sleep))| {
             let n = n.max(1) as f64;
             Sample {
                 t,
@@ -85,6 +91,7 @@ fn group_by_slot(samples: &[Sample]) -> Vec<Sample> {
                 keepon: 0.0,
                 veh: veh / n,
                 sp: 0.0,
+                sleep: sleep * 2 > n as u32,
             }
         })
         .collect()
@@ -392,6 +399,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 

@@ -1,3 +1,12 @@
+## Unreleased
+
+- **Sleep phases are visible in the plan chart's history.** History
+  samples now record the policy's sleep state (`"sleep": true` while the
+  inverters are off), and the Plan page shades recorded sleep spans with
+  the same band the plan uses — so the zero lines and the missing PV in
+  a quiet-hours stretch read as intentional, not as lost data. Recorded
+  from this build forward; older samples predate the flag.
+
 ## v0.26.0 — 2026-12-13
 
 - **BST inverter family (Power Store) — dual-family driver with

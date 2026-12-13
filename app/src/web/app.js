@@ -1970,17 +1970,20 @@ function hasTomorrowPrices(prices, now) {
 }
 
 // Mean of the recorded samples in each `step` seconds, as {t, bat, pv, soc}.
+// `sleep` is the majority vote of the bucket's samples: the policy's sleep
+// slot had the inverters off, so zeros there are intentional.
 function bucketSamples(samples, step, from, until) {
   const buckets = new Map();
   for (const s of samples) {
     if (s.t < from || s.t >= until) continue;
     const t = s.t - (s.t % step);
-    const b = buckets.get(t) || { t, n: 0, bat: 0, pv: 0, soc: 0 };
+    const b = buckets.get(t) || { t, n: 0, bat: 0, pv: 0, soc: 0, sleep: 0 };
     b.n += 1; b.bat += s.bat; b.pv += s.pv; b.soc += s.soc;
+    b.sleep += s.sleep ? 1 : 0;
     buckets.set(t, b);
   }
   return Array.from(buckets.values()).sort((a, b) => a.t - b.t)
-    .map((b) => ({ t: b.t, bat: b.bat / b.n, pv: b.pv / b.n, soc: b.soc / b.n }));
+    .map((b) => ({ t: b.t, bat: b.bat / b.n, pv: b.pv / b.n, soc: b.soc / b.n, sleep: b.sleep * 2 > b.n }));
 }
 
 // Published prices where there are any; the plan fills in the rest.
@@ -2255,6 +2258,20 @@ function renderPlanner(st) {
   const yS = (v) => padT + (1 - v / 100) * height;
 
   let g = "";
+  // Recorded sleep spans (history samples with the sleep flag): the policy
+  // had the inverters off here, so the zero lines and the missing PV are
+  // intentional. Same band style as the plan's sleep slots.
+  let sleepStart = null;
+  const sleepSpans = [];
+  past.forEach((b) => {
+    if (b.sleep && sleepStart === null) sleepStart = b.t;
+    if (!b.sleep && sleepStart !== null) { sleepSpans.push([sleepStart, b.t]); sleepStart = null; }
+  });
+  if (sleepStart !== null) sleepSpans.push([sleepStart, Math.min(planStart, to)]);
+  sleepSpans.forEach(([a, b]) => {
+    g += '<rect x="' + x(a).toFixed(1) + '" y="' + padT + '" width="' + width(b - a).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
+    g += '<text x="' + (x(a) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+  });
   // Slot-intent bands: sleep (inverters off) over the full height,
   // self-use (house served by PV) and idle as thinner bands, so a plan of
   // mostly non-power slots still reads as a plan.

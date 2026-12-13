@@ -293,6 +293,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 

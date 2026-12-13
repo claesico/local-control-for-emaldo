@@ -56,6 +56,11 @@ pub struct Sample {
     /// EV-gun load, W (0 while no gun answers).
     #[serde(default)]
     pub veh: f64,
+    /// The policy's sleep slot was active (inverters off): power flows are
+    /// genuinely zero and PV reads nothing, so the plan chart shades these
+    /// spans instead of showing an unexplained empty stretch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep: bool,
     /// Policy setpoint active at the time, W (+ = charge). Needed to tell
     /// commanded flow apart from the housekeeping bleed in analysis.
     #[serde(default)]
@@ -105,6 +110,7 @@ impl Sample {
             keepon: num(&["keepon"]).unwrap_or(0.0),
             veh: num(&["veh", "ev_w", "ev_power_w"]).unwrap_or(0.0),
             sp: num(&["sp", "setpoint_w"]).unwrap_or(0.0),
+            sleep: num(&["sleep", "sleeping"]).is_some_and(|v| v != 0.0),
         })
     }
 }
@@ -588,6 +594,7 @@ pub fn start(
                         keepon: st.keepon_w,
                         veh: st.vehicle_w,
                         sp: st.policy.setpoint_w as f64,
+                        sleep: st.sleep.sleeping,
                     };
                     append(&dir, &s);
                     // Housekeeping at most hourly, and not on every sample.
@@ -619,6 +626,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 

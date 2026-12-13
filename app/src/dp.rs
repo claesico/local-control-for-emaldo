@@ -735,6 +735,57 @@ mod tests {
     }
 
     #[test]
+    fn dpp_honors_the_reserve_with_only_a_sliver_above_it() {
+        // Production observation 2026-12-13: the pack sat 0.67% above the
+        // reserve and the plan discharged that sliver in the cheapest
+        // quarter of the horizon. That is cent-optimal, not a defect: the
+        // inverters' own standby draw scales with the import price, so
+        // waking in an expensive quarter to arbitrage ~0.05 kWh nets less
+        // than waking in a cheap one. What the plan must never do is cross
+        // the reserve itself.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = match i {
+                    0..=7 => 0.2553,  // now: cheapest of the whole horizon
+                    32..=43 => 0.341, // the day's price peak, 8-11 h in
+                    _ => 0.25,
+                };
+                (now + i as i64 * 900, p, p)
+            })
+            .collect();
+        let pv: Vec<(i64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.0)).collect();
+        let mut i = inp(now, &prices, &pv);
+        i.load_w = 200.0;
+        i.soc = 15.65; // reserve (15%) plus a ~97 Wh sliver
+        i.reserve_percent = 15.0;
+        i.reserve_margin_percent = 0.0; // planner floor = the reserve itself
+        i.sleep_min_slots = 4;
+        i.idle_cost_w = 100.0;
+        i.min_spread = 0.1;
+        let p = plan(&i).expect("plan");
+        let traj = trajectory(&p, i.soc, i.capacity_wh);
+        assert!(
+            traj.iter().all(|&soc| soc >= 15.0 - 1e-6),
+            "reserve crossed: {traj:?} ({})",
+            p.reason
+        );
+        let spent = p
+            .slots
+            .iter()
+            .filter(|s| s.intent == Intent::Discharge)
+            .map(|s| -s.power_w * 0.25)
+            .sum::<f64>();
+        // Everything discharged must come from the sliver, never the reserve.
+        assert!(
+            spent <= i.capacity_wh * (i.soc - 15.0) / 100.0 + 1.0,
+            "discharged {spent} Wh from a {} Wh sliver ({})",
+            i.capacity_wh * (i.soc - 15.0) / 100.0,
+            p.reason
+        );
+    }
+
+    #[test]
     fn dpp_no_prices_is_none() {
         let now = 1_000_000;
         assert!(plan(&inp(now, &[], &[])).is_none());

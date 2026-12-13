@@ -288,6 +288,14 @@ impl WebServer {
             ("GET", "/") | ("GET", "/index.html") => {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
             }
+            // SPA sub-pages: the settings area is split into /settings/setup/
+            // (the settings form) and /settings/solar/ (panels, coordinates,
+            // forecast); the shell serves all of them, app.js picks the pane
+            // from the path.
+            ("GET", "/settings") | ("GET", "/settings/") | ("GET", "/settings/setup")
+            | ("GET", "/settings/setup/") | ("GET", "/settings/solar") | ("GET", "/settings/solar/") => {
+                let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
+            }
             ("GET", "/app.js") => {
                 let _ = respond(stream, 200, "application/javascript", APP_JS.as_bytes());
             }
@@ -847,6 +855,10 @@ impl WebServer {
                             let mut cfg = self.cfg.get();
                             cfg.solar.latitude = loc.latitude;
                             cfg.solar.longitude = loc.longitude;
+                            // Keep the typed address with the coordinates so
+                            // the setup guide and the location fields can
+                            // pre-fill themselves later.
+                            cfg.solar.address = query.trim().to_string();
                             if let Err(e) = self.cfg.save(&cfg) {
                                 let _ = respond(
                                     stream,

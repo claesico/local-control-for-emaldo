@@ -306,6 +306,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <symbol id="i-logs" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8.5h6M9 12h6M9 15.5h4"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
   <symbol id="i-advanced" viewBox="0 0 24 24"><path d="M14.5 4.5a4.5 4.5 0 0 0-4.3 6L4.5 16a2 2 0 0 0 3 3l5.5-5.7a4.5 4.5 0 0 0 6-4.3l-2.6 1-2.2-.6-.6-2.2 1-2.6z"/></symbol>
+  <symbol id="i-solar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke-width="1.6" stroke-linecap="round" fill="none" stroke="currentColor"/></symbol>
 </defs></svg>
 <header>
   <h1 class="logo logo-sm" id="hdr-logo"><img src="/icon.svg" alt=""><span>Local Control for Emaldo</span></h1>
@@ -336,6 +337,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="nav-grp-t">Settings</div>
       <div class="nav-grp-i">
         <button data-tab="settings" data-pane="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span>Setup</span></button>
+        <button data-tab="solar" data-pane="solar"><svg class="ico" aria-hidden="true"><use href="#i-solar"/></svg><span>Solar</span></button>
         <button id="adv-toggle" title="Show technical panes and options"><svg class="ico" aria-hidden="true"><use href="#i-advanced"/></svg><span>Advanced</span></button>
       </div>
     </div>
@@ -634,11 +636,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <span><i style="background:var(--battery)"></i>Charge (up)</span>
         <span><i style="background:var(--load)"></i>Discharge (down)</span>
         <span><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
+        <span><i style="background:#3f9d63"></i>Self-use (house on PV)</span>
+        <span><i style="background:#8a8f98"></i>Idle</span>
         <span><i style="background:#e0a030"></i>Manual override</span>
         <span><i style="background:#eaf6f1"></i>Battery %</span>
       </div>
       <p id="plan_span">
-        <button class="ghost on" data-days="2">48 hours</button>
+        <button class="ghost on" data-days="2">2 days</button>
+        <button class="ghost" data-days="3">3 days</button>
         <button class="ghost" data-days="4">4 days</button>
         <button class="ghost" data-days="7">7 days</button>
         <button class="ghost" data-days="30">30 days</button>
@@ -668,7 +673,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits and reserve still apply.</p>
       <p><b>Manual schedule</b> — you decide what the battery does in each quarter-hour, on the Schedule tab. No planner runs; quarter-hours you leave empty follow the battery's own behaviour.</p>
       <p><b>Quick</b><span class="rec" data-planner="greedy"></span> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
-      <p><b>Optimal</b><span class="rec" data-planner="dp"></span> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
+      <p><b>Optimal</b><span class="rec" data-planner="dp"></span> — the Cost optimizer plans the published day-ahead plus an estimated extra day (up to ~72 hours) in one go for the lowest total bill, taking the buy/sell prices, solar and your usage into account. Prices in the estimated tail are dotted. A little more work for the battery, usually saves a bit more.</p>
       <p><b>Simple</b><span class="rec" data-planner="simple"></span> — charges whenever the price is low (the cheapest hours needed to fill the battery, never more than the cheapest 30&nbsp;% of a day) and uses the battery only when the price is above that low price by the losses, wear and your minimum spread. Otherwise the charge is kept, for backup power. Raise <b>Reserve</b> to keep more at all times.</p>
       <div id="p_mode_plugins"></div>
     </div>
@@ -900,7 +905,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div class="set-tabs" id="set_tabs">
       <button class="ghost on" data-sec="general">General</button>
       <button class="ghost" data-sec="prices">Location and prices</button>
-      <button class="ghost" data-sec="solar">Solar</button>
       <button class="ghost" data-sec="battery">Battery and planner</button>
       <button class="ghost" data-sec="integrations">Integrations</button>
       <button class="ghost" data-sec="expert" data-adv>Expert</button>
@@ -946,9 +950,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <h3>Location</h3>
       <div class="sgrid">
         <div class="srow"><label for="geo_addr">Address</label><div class="f"><input id="geo_addr" placeholder="Street, city"> <button id="geo-go" class="ghost">Look up</button></div>
-          <div class="help" id="geo_msg">Sets latitude and longitude, and suggests the price area.</div></div>
-        <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
-        <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div></div>
+          <div class="help" id="geo_msg">Sets the coordinates on the PV panels tab, and suggests the price area.</div></div>
         <div class="srow"><label>Time zone</label><div class="f"><span id="set_tz_text" class="small"></span></div>
           <div class="help">Follows the battery's own clock, summer time included. A fixed offset can be set under Expert.</div></div>
       </div>
@@ -982,19 +984,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
 
     <!-- Solar -->
-    <div class="set-sec" id="sec_solar" hidden>
-      <div class="sgrid">
-        <div class="srow"><label for="cfg_solar_enabled">Solar forecast</label><div class="f"><select id="cfg_solar_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
-        <div class="srow"><label for="cfg_solar_pr">Performance ratio</label><div class="f"><input id="cfg_solar_pr" type="number" step="0.01" value="0.8"></div>
-          <div class="help">Losses in cables, inverter and heat; 0.8 is typical.</div></div>
-      </div>
-      <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).</p>
-      <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
-      <p><button id="add-string" class="ghost" data-admin>+ add panel string</button>
-        <button id="metno-check" class="ghost">Check the weather at your address (yr.no)</button></p>
-      <p class="muted small">The forecast corrects itself from what your panels actually produce, every time the plan is recalculated.</p>
-      <p class="muted small" id="solar_msg"></p>
-    </div>
 
     <!-- Battery and planner -->
     <div class="set-sec" id="sec_battery" hidden>
@@ -1214,6 +1203,38 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label>Access</label><select id="user_access"><option value="viewer">viewer</option><option value="admin">admin</option></select></div>
     </div>
     <p><button id="user_add">Add user</button> <span id="users_msg" class="muted small"></span></p>
+  </div>
+</section>
+
+<!-- ------------------------------------------------------------ solar -->
+<section id="solar" hidden>
+  <div class="card">
+    <h2>Solar &amp; PV</h2>
+    <p class="muted small">Coordinates, panels and the forecast model. The address lookup under
+      Settings → Location and prices fills in the coordinates.</p>
+    <div id="sec_solar">
+      <h3>Location</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
+        <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div>
+          <div class="help">Where the house stands — the solar forecast and the plan's PV numbers come from it. The address lookup under “Location and prices” fills these in.</div></div>
+      </div>
+      <h3>Panels</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_solar_enabled">Solar forecast</label><div class="f"><select id="cfg_solar_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_solar_mppts">Battery MPPT inputs used</label><div class="f"><input id="cfg_solar_mppts" placeholder="1,2"></div>
+          <div class="help">Which of the battery's own MPPT inputs carry panels (informational). Comma-separated, empty = none.</div></div>
+        <div class="srow"><label for="cfg_solar_pr">Performance ratio</label><div class="f"><input id="cfg_solar_pr" type="number" step="0.01" value="0.8"></div>
+          <div class="help">Losses in cables, inverter and heat; 0.8 is typical.</div></div>
+      </div>
+      <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).
+        <span id="pv_kwp_summary" class="small"></span></p>
+      <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
+      <p><button id="add-string" class="ghost" data-admin>+ add panel string</button>
+        <button id="metno-check" class="ghost">Check the weather at your address (yr.no)</button></p>
+      <p class="muted small">The forecast corrects itself from what your panels actually produce, every time the plan is recalculated.</p>
+    </div>
+    <p data-admin><button id="save-solar" class="primary">Save settings</button> <span id="solar_msg" class="muted small"></span></p>
   </div>
 </section>
 

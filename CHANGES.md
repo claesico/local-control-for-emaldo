@@ -1,3 +1,30 @@
+## Unreleased
+
+- **The Plan tab shows what the planner actually plans.** The chart window
+  extends past the published day-ahead into the plan's estimated tail
+  (capped at the third day's midnight), a **3 days** toggle joins the span
+  buttons, and the graph can be dragged toward the future as well as the
+  past — as far as the planner's estimates reach. Self-use and idle slots
+  now render as labelled bands instead of being invisible, so a plan of
+  mostly non-power slots still reads as a plan. Defaults unchanged.
+- **Setup → Solar is its own page.** `Settings → Solar` (`/settings/solar/`)
+  holds coordinates, panels, MPPT inputs and the forecast model; the rest of
+  the settings stays at `/settings/setup/`. Both are SPA routes with
+  back/forward support, the nav sidebar has a Solar entry, and the strings
+  table shows the installed kWp. The battery's MPPT inputs are now editable.
+- **The setup guide remembers the address.** The address is stored with the
+  coordinates (`solar.address`, written on geocode and on Apply) and
+  pre-fills the guide, the location fields and the PV page on later visits —
+  no more empty fields on an already-configured battery.
+- **dp.rs regression test**: a plan may spend the sliver above the reserve
+  but must never cross the reserve floor (documents the 2026-12-13
+  production observation and the standby-draw economics behind it).
+- `docs/API.md`: the firmware's `/bmt/*` cloud API uses AES-256-CBC with the
+  product `app_secret` and a per-request `iv` (the phone app's RC4 scheme is
+  a different generation); login exchange, endpoint inventory and base-URL
+  drift documented. (Committed separately as
+  "document battery to server communication".)
+
 ## v0.24.1 — 2026-12-12
 
 - **The DP planner sees a price picture beyond the published day-ahead** —

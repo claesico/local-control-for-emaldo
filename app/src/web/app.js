@@ -654,7 +654,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "solar", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -1923,11 +1923,19 @@ function showPlanMessage(text) {
 
 // Time span shown by the Plan graph, in local calendar days. It ends with the
 // last day that has published prices, so it moves on when tomorrow's arrive.
-function planWindow(days, now, publishedTomorrow) {
+function planWindow(days, now, publishedTomorrow, planSlots) {
   const d = new Date(now * 1000);
   const midnight = (offset) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset);
   const last = publishedTomorrow ? 2 : 1;
-  return [midnight(last - days).getTime() / 1000, midnight(last).getTime() / 1000];
+  let end = midnight(last).getTime() / 1000;
+  // The planner may reach past the published day-ahead into its estimated
+  // tail (up to ~24 h); include it, capped at the end of the third day.
+  if (planSlots && planSlots.length) {
+    const lastEnd = Math.max(...planSlots.map((s) => s.start)) + 900;
+    const dayAfter = midnight(last + 1).getTime() / 1000;
+    if (lastEnd > end && lastEnd <= dayAfter + 3600) end = Math.min(lastEnd, dayAfter);
+  }
+  return [midnight(last - days).getTime() / 1000, end];
 }
 
 // `prices.tomorrow` is compared with the date here: just after midnight the
@@ -2016,10 +2024,12 @@ const PLANHIST = {
 };
 const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
-// Never past the default window's end, nor further back than there is data.
-function clampPan(pan, from, to) {
+// Never further back than there is data, and never further ahead than the
+// planner has estimated (pan is negative when dragged toward the future).
+function clampPan(pan, from, to, planEnd) {
   const most = Math.max(0, from - (to - PLAN_HISTORY_SECS));
-  return Math.min(most, Math.max(0, Math.round(pan / 900) * 900));
+  const least = planEnd && planEnd > to ? -Math.ceil((planEnd - to) / 900) * 900 : 0;
+  return Math.min(most, Math.max(least, Math.round(pan / 900) * 900));
 }
 
 // The time under a horizontal chart position, or null outside the plot.
@@ -2184,8 +2194,9 @@ function renderPlanner(st) {
   const prices = lst && lst.prices;
   const days = PLANHIST.days;
   PLANHIST.plan = st;
-  const [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now));
-  PLANHIST.pan = clampPan(PLANHIST.pan, start, end);
+  const [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now), plan);
+  const planEnd = plan.length ? Math.max(...plan.map((s) => s.start)) + 900 : null;
+  PLANHIST.pan = clampPan(PLANHIST.pan, start, end, planEnd);
   const from = start - PLANHIST.pan, to = end - PLANHIST.pan;
   // New samples every quarter-hour; no requests while the mouse is dragging.
   const stamp = [end, Math.floor(now / 900), FX.currency].join(":");
@@ -2220,12 +2231,21 @@ function renderPlanner(st) {
   const yS = (v) => padT + (1 - v / 100) * height;
 
   let g = "";
-  // Sleep slots: band over the full height (inverters off, nothing flows).
+  // Slot-intent bands: sleep (inverters off) over the full height,
+  // self-use (house served by PV) and idle as thinner bands, so a plan of
+  // mostly non-power slots still reads as a plan.
   planned.forEach((s, i) => {
-    if (s.intent !== "sleep") return;
-    g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
-    if (i === 0 || planned[i - 1].intent !== "sleep") {
-      g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+    const band = s.intent === "sleep"
+      ? { y: padT, h: height, fill: "#5a6acf", op: 0.28, label: "sleep", ly: padT + 10, lc: "#aab4ff" }
+      : s.intent === "self_use"
+        ? { y: padT, h: height * 0.5, fill: "#3f9d63", op: 0.16, label: "self-use", ly: padT + 10, lc: "#2f7d4f" }
+        : s.intent === "idle"
+          ? { y: padT, h: height * 0.5, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
+          : null;
+    if (!band) return;
+    g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + band.y.toFixed(1) + '" width="' + width(900).toFixed(1) + '" height="' + band.h.toFixed(1) + '" fill="' + band.fill + '" opacity="' + band.op + '"/>';
+    if (i === 0 || planned[i - 1].intent !== s.intent) {
+      g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + band.ly.toFixed(1) + '" fill="' + band.lc + '" font-size="9">' + band.label + "</text>";
     }
   });
 
@@ -3135,6 +3155,9 @@ function fillSettingsFields(CFG) {
   $("cfg_solar_enabled").value = String(!!so.enabled);
   $("cfg_solar_lat").value = so.latitude ?? "";
   $("cfg_solar_lon").value = so.longitude ?? "";
+  $("geo_addr").value = so.address || "";
+  $("wz_addr").value = so.address || "";
+  $("cfg_solar_mppts").value = (so.connected_mppts || []).join(",");
   $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
@@ -3498,7 +3521,9 @@ function showSeFee() {
 function renderSolarStrings(list) {
   const t = $("cfg_solar_strings");
   t.querySelectorAll("tr.ss").forEach((e) => e.remove());
+  let kwp = 0;
   list.forEach((st) => {
+    kwp += (st.panels || 0) * (st.panel_wp || 0) / 1000;
     const tr = document.createElement("tr");
     tr.className = "ss";
     tr.innerHTML = '<td><input class="ss_name" value="' + esc(st.name || "") + '"></td>'
@@ -3511,8 +3536,26 @@ function renderSolarStrings(list) {
     t.appendChild(tr);
     tr.querySelector(".ss_bi").value = String(!!st.bifacial);
     const rm = tr.querySelector(".rm");
-    if (rm) rm.addEventListener("click", () => tr.remove());
+    if (rm) rm.addEventListener("click", () => { tr.remove(); recountSolarStrings(); });
   });
+  const sum = $("pv_kwp_summary");
+  if (sum) sum.textContent = kwp > 0
+    ? "Installed: " + (Math.round(kwp * 100) / 100) + " kWp over " + list.length + " string" + (list.length === 1 ? "" : "s") + "."
+    : "";
+}
+
+function recountSolarStrings() {
+  const rows = [];
+  $("cfg_solar_strings").querySelectorAll("tr.ss").forEach((tr) => {
+    const v = (c) => parseFloat((tr.querySelector("." + c) || {}).value || "0") || 0;
+    rows.push({ panels: v("ss_panels"), panel_wp: v("ss_wp") });
+  });
+  let kwp = 0;
+  rows.forEach((r) => { kwp += r.panels * r.panel_wp / 1000; });
+  const sum = $("pv_kwp_summary");
+  if (sum) sum.textContent = kwp > 0
+    ? "Installed: " + (Math.round(kwp * 100) / 100) + " kWp over " + rows.length + " string" + (rows.length === 1 ? "" : "s") + "."
+    : "";
 }
 
 function readSolarStrings() {
@@ -3585,6 +3628,8 @@ async function saveSettings() {
   so.enabled = b("cfg_solar_enabled");
   so.latitude = n("cfg_solar_lat", 0);
   so.longitude = n("cfg_solar_lon", 0);
+  so.connected_mppts = ($("cfg_solar_mppts").value || "")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((v) => Number.isFinite(v) && v > 0);
   so.performance_ratio = n("cfg_solar_pr", 0.8);
   so.strings = readSolarStrings();
   c.solar = so;
@@ -3881,7 +3926,10 @@ function wzOpen() {
   const so = (CFG && CFG.solar) || {}, pr = (CFG && CFG.prices) || {}, po = (CFG && CFG.policy) || {}, op = po.optimizer || {};
   WZ.found = null; WZ.broker = null; WZ.pvTouched = false;
   if (pr.area && [...$("wz_area").options].some((o) => o.value === pr.area)) $("wz_area").value = pr.area;
-  $("wz_found").textContent = so.latitude || so.longitude ? "Current location: " + (+so.latitude).toFixed(3) + ", " + (+so.longitude).toFixed(3) : "";
+  $("wz_addr").value = so.address || "";
+  $("wz_found").textContent = so.address
+    ? "Current location: " + so.address
+    : so.latitude || so.longitude ? "Current location: " + (+so.latitude).toFixed(3) + ", " + (+so.longitude).toFixed(3) : "";
   const strings = so.strings || [];
   $("wz_pv").value = !so.enabled && !strings.length ? "no" : "yes";
   if (strings.length) {
@@ -4022,6 +4070,7 @@ async function wzApply() {
   const area = wzArea(), dk = area.startsWith("DK"), goal = wzGoal();
   c.solar = c.solar || {};
   if (WZ.found) { c.solar.latitude = WZ.found.latitude; c.solar.longitude = WZ.found.longitude; }
+  if ($("wz_addr").value.trim()) c.solar.address = $("wz_addr").value.trim();
   c.prices = Object.assign(c.prices || {}, { enabled: true, area, currency: "EUR", display_currency: "", tz_auto: true });
   const op = c.policy.optimizer = c.policy.optimizer || {};
   const tf = Object.assign(op.tariff || {}, TARIFF_PRESETS[dk ? "dk" : area.startsWith("SE") ? "se" : "fi"], { enabled: true });
@@ -4128,7 +4177,12 @@ function wireDriverSettings() {
     else { if (j.suggested && !$("cfg_mqtt_url").value) $("cfg_mqtt_url").value = j.suggested; msg("cfg_mqtt_hint", "no broker found locally; using a guess — edit if needed", "warn"); }
   });
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
+  $("cfg_solar_strings").addEventListener("input", recountSolarStrings);
   $("save-settings").addEventListener("click", saveSettings);
+  if ($("save-solar")) $("save-solar").addEventListener("click", async () => {
+    await saveSettings();
+    msg("solar_msg", "saved ✓");
+  });
   $("cfg_planner").addEventListener("change", () => { readPlannerSettings(); renderPlannerSettings(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
@@ -4408,10 +4462,13 @@ function stopHardware() {
 // path here. Login keeps the URL, so /plan/ lands on the Plan tab once
 // signed in.
 
-const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "hardware", "system", "logs"];
+const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "solar", "hardware", "system", "logs"];
 
 function tabOfPath(path) {
-  const name = ((path || "/").match(/\/([a-z]+)\/?$/) || [])[1] || "overview";
+  const p = path || "/";
+  if (p.startsWith("/settings/solar")) return "solar";
+  if (/^\/settings(\/setup)?\/?$/.test(p)) return "settings";
+  const name = (p.match(/\/([a-z]+)\/?$/) || [])[1] || "overview";
   return APP_TABS.includes(name) ? name : "overview";
 }
 
@@ -4422,7 +4479,10 @@ function openTab(tab, pushUrl) {
   // A tab this role does not have (hidden nav button) falls back to Overview.
   const btn = document.querySelector(`nav button[data-tab="${tab}"]`);
   if (btn && btn.hidden) tab = "overview";
-  if (pushUrl) { try { history.pushState({ tab }, "", "/" + tab + "/"); } catch (e) {} }
+  if (pushUrl) {
+    const url = tab === "settings" ? "/settings/setup/" : "/" + tab + "/";
+    try { history.pushState({ tab }, "", url); } catch (e) {}
+  }
   show(tab);
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();

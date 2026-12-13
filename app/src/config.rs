@@ -1235,6 +1235,9 @@ impl Default for PricesConfig {
 #[serde(default)]
 pub struct SolarConfig {
     pub enabled: bool,
+    /// The street address the setup guide geocoded — kept so the guide and
+    /// the location fields pre-fill themselves on later visits.
+    pub address: String,
     pub latitude: f64,
     pub longitude: f64,
     /// System performance ratio (0..1). 0.8 is a safe default before tuning.
@@ -1282,6 +1285,7 @@ impl Default for SolarConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            address: String::new(),
             latitude: 55.72486,
             longitude: 13.17030,
             performance_ratio: 0.8,

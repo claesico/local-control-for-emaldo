@@ -1445,9 +1445,11 @@ function renderDriverState(st) {
   renderPolicy({ policy: pol, actuator: st.control || {}, prices: st.prices, solar: st.solar }, null);
   if ($("phasebal_status")) {
     const ps = pol.phase_setpoints_w || [], mp = (st.meter || {}).power_w || [];
+    const mok = st.meter && st.meter.available, ca = (st.meter || {}).current_a || [];
+    const amps = mok && ca.length === 3 ? " (" + ca.map((a) => a.toFixed(1)).join(" / ") + " A measured)" : "";
     $("phasebal_status").textContent = ps.length === 3
-      ? "Now: inverters " + ps.join(" / ") + " W, grid phases " + mp.join(" / ") + " W."
-      : (mp.length === 3 ? "Now: equal thirds, grid phases " + mp.join(" / ") + " W." : "");
+      ? "Now: inverters " + ps.join(" / ") + " W, grid phases " + mp.join(" / ") + " W" + amps + "."
+      : (mp.length === 3 ? "Now: equal thirds, grid phases " + mp.join(" / ") + " W" + amps + "." : "");
   }
   renderGridSlotNow(st);
   renderEv(st.ev);

@@ -1993,7 +1993,8 @@ function planTimeAxis(x, from, to, top, bottom) {
   const days = Math.round((to - from) / 86400);
   const labelEvery = days > 10 ? 5 : 1;
   const hours = days <= 2 ? [0, 6, 12, 18] : days <= 4 ? [0, 12] : [0];
-  const line = (at, colour) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="' + colour + '" stroke-width="1"/>';
+  // Theme text colour at low opacity, so the lines show in light mode too.
+  const line = (at, opacity) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="var(--fg)" stroke-opacity="' + opacity + '" stroke-width="1"/>';
   let g = "";
   let day = 0;
   const first = new Date(from * 1000);
@@ -2003,7 +2004,7 @@ function planTimeAxis(x, from, to, top, bottom) {
     const h = d.getHours();
     if (!hours.includes(h)) continue;
     const at = x(d.getTime() / 1000).toFixed(1);
-    g += line(at, h === 0 ? "#ffffff40" : "#ffffff18");
+    g += line(at, h === 0 ? 0.25 : 0.09);
     // The first label starts at the line, clear of the price unit beside it.
     const anchor = +at - x(from) < 15 ? "start" : "middle";
     if (days <= 4) g += '<text x="' + at + '" y="' + (bottom + 16) + '" fill="var(--mut)" font-size="10" text-anchor="' + anchor + '">' + String(h).padStart(2, "0") + ":00</text>";
@@ -2293,7 +2294,7 @@ function renderPlanner(st) {
 
   // Battery level: recorded (solid) before now, projected from the current
   // level through the plan's slot powers (dashed) after it.
-  const socStyle = 'stroke="#eaf6f1" stroke-width="1.6" opacity="0.85"';
+  const socStyle = 'stroke="var(--fg)" stroke-width="1.6" opacity="0.85"';
   g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
   let projected = [];
   if (to > now && lst && lst.battery && lst.battery.capacity_wh > 0 && !recordedOnly) {
@@ -2309,7 +2310,7 @@ function renderPlanner(st) {
   }
   if (projected.length || past.length) {
     [0, 50, 100].forEach((v) => {
-      g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
+      g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="var(--fg)" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
     });
   }
   PLANHIST.view = { from, to, width: W, pad: padL };

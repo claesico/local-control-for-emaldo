@@ -690,6 +690,137 @@ mod tests {
         );
     }
 
+    type Prices = Vec<(i64, f64, f64)>;
+    type Load = Vec<(i64, f64)>;
+
+    /// A clearly profitable day: cheap night, dearer day, dear evening, with
+    /// a house load that takes everything the pack holds. Charging at night
+    /// pays several times over the losses, wear and minimum spread, so no
+    /// realistic setting may talk the planner out of it.
+    fn profitable_day(now: i64) -> (Prices, Load) {
+        let prices = (0..96)
+            .map(|k| {
+                let p = match k {
+                    0..=31 => 0.08,
+                    32..=67 => 0.18,
+                    _ => 0.25,
+                };
+                (now + k * 900, p, 0.0)
+            })
+            .collect();
+        let load = (0..96)
+            .map(|k| (now + k * 900, if k < 32 { 300.0 } else { 2500.0 }))
+            .collect();
+        (prices, load)
+    }
+
+    fn profitable_inp<'a>(
+        now: i64,
+        prices: &'a [(i64, f64, f64)],
+        load: &'a [(i64, f64)],
+    ) -> Inputs<'a> {
+        let mut i = inp(now, prices, &[]);
+        i.load = load;
+        i.soc = 7.0;
+        i.reserve_percent = 7.0;
+        i.reserve_margin_percent = 0.0;
+        i.max_soc_percent = 95.0;
+        i.charge_limit_w = 10000.0;
+        i.min_spread = 0.03;
+        i.wear_eur_per_kwh = 0.013;
+        i.sleep_min_slots = 4;
+        i.idle_cost_w = 150.0;
+        i.self_consumption_w = 160.0;
+        i
+    }
+
+    fn charged_kwh(p: &Plan) -> f64 {
+        p.slots.iter().filter(|s| s.power_w > 0.0).map(|s| s.power_w * 0.25).sum::<f64>() / 1000.0
+    }
+
+    fn discharged_kwh(p: &Plan) -> f64 {
+        p.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w * 0.25).sum::<f64>() / 1000.0
+    }
+
+    #[test]
+    fn dpp_profitable_day_is_planned_across_realistic_settings() {
+        // Sweep the measured and configured values a real unit can have. The
+        // 2026-12-12 failure was one cell of this grid (bleed 160 W, sleep
+        // on, pack at its floor): the plan was empty.
+        let now = 1_000_000;
+        let (prices, load) = profitable_day(now);
+        for bleed in [0.0, 50.0, 160.0, 300.0] {
+            for idle in [0.0, 150.0, 300.0] {
+                for sleep in [0u32, 4] {
+                    for charge_w in [3000.0, 5000.0, 10000.0] {
+                        for soc in [5.0, 7.0, 20.0, 50.0, 95.0] {
+                            let mut i = profitable_inp(now, &prices, &load);
+                            i.self_consumption_w = bleed;
+                            i.idle_cost_w = idle;
+                            i.sleep_min_slots = sleep;
+                            i.charge_limit_w = charge_w;
+                            i.soc = soc;
+                            let p = plan(&i).expect("plan");
+                            let case = format!(
+                                "bleed {bleed} W, idle {idle} W, sleep {sleep}, charge {charge_w} W, soc {soc}%: {}",
+                                p.reason
+                            );
+                            // Room for at least 6 kWh below the cap: the
+                            // night must fill a good part of it.
+                            if soc <= 50.0 {
+                                assert!(charged_kwh(&p) >= 4.0, "no night charge: {case}");
+                            }
+                            // Whatever the start, the dear hours are served
+                            // from the pack.
+                            assert!(discharged_kwh(&p) >= 4.0, "no discharge: {case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dpp_small_input_changes_do_not_collapse_the_plan() {
+        // Far from break-even, a nudge to one input may move a slot or two
+        // but not the plan. A plan that vanishes on a 10 W or 1 % change is
+        // a modelling fault, not an economic decision.
+        let now = 1_000_000;
+        let (prices, load) = profitable_day(now);
+        let base = charged_kwh(&plan(&profitable_inp(now, &prices, &load)).expect("plan"));
+        assert!(base >= 4.0, "baseline charges {base} kWh");
+        let check = |name: &str, i: &Inputs| {
+            let p = plan(i).expect("plan");
+            let got = charged_kwh(&p);
+            assert!(
+                (got - base).abs() <= base * 0.2,
+                "{name}: charge {got:.2} kWh against {base:.2} kWh ({})",
+                p.reason
+            );
+        };
+        for bleed in [0.0, 3.0, 150.0, 170.0, 200.0] {
+            let mut i = profitable_inp(now, &prices, &load);
+            i.self_consumption_w = bleed;
+            check(&format!("bleed {bleed} W"), &i);
+        }
+        for idle in [100.0, 140.0, 160.0, 200.0] {
+            let mut i = profitable_inp(now, &prices, &load);
+            i.idle_cost_w = idle;
+            check(&format!("idle {idle} W"), &i);
+        }
+        for scale in [0.99, 1.01, 0.95, 1.05] {
+            let scaled: Vec<(i64, f64, f64)> =
+                prices.iter().map(|&(t, p, e)| (t, p * scale, e)).collect();
+            let i = profitable_inp(now, &scaled, &load);
+            check(&format!("prices x{scale}"), &i);
+        }
+        for scale in [0.95, 1.05] {
+            let scaled: Vec<(i64, f64)> = load.iter().map(|&(t, w)| (t, w * scale)).collect();
+            let i = profitable_inp(now, &prices, &scaled);
+            check(&format!("load x{scale}"), &i);
+        }
+    }
+
     #[test]
     fn dpp_respects_reserve() {
         let now = 1_000_000;

@@ -334,3 +334,51 @@ fn the_solar_backfill_route_is_gone() {
     );
     assert_eq!(status, 404, "{reply}");
 }
+
+#[test]
+fn the_settings_pages_serve_the_spa_shell() {
+    // The settings area is split into /settings/setup/ and /settings/solar/;
+    // both (and their bare forms) serve the SPA shell with the solar pane.
+    let srv = server("settings-shell");
+    for path in [
+        "/settings",
+        "/settings/",
+        "/settings/setup",
+        "/settings/setup/",
+        "/settings/solar",
+        "/settings/solar/",
+    ] {
+        let request = format!("GET {path} HTTP/1.1\r\n\r\n");
+        let mut ex = Exchange {
+            request: Cursor::new(request.into_bytes()),
+            response: Vec::new(),
+        };
+        srv.serve(&mut ex, false);
+        let response = String::from_utf8_lossy(&ex.response).into_owned();
+        let status = response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 200, "{path} status");
+        assert!(response.contains("Content-Type: text/html"), "{path} type");
+        assert!(response.contains("id=\"solar\""), "{path}: solar pane missing");
+    }
+}
+
+#[test]
+fn the_shell_script_keeps_the_solar_routing_and_fields() {
+    // /app.js must reach the browser with the solar sub-page routing and the
+    // PV settings fields it drives.
+    let srv = server("settings-js");
+    let mut ex = Exchange {
+        request: Cursor::new(b"GET /app.js HTTP/1.1\r\n\r\n".to_vec()),
+        response: Vec::new(),
+    };
+    srv.serve(&mut ex, false);
+    let response = String::from_utf8_lossy(&ex.response).into_owned();
+    assert_eq!(response.split_whitespace().nth(1), Some("200"));
+    assert!(response.contains("settings/solar"), "solar routing lost");
+    assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
+    assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
+}

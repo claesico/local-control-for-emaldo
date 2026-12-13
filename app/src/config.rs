@@ -2698,3 +2698,38 @@ mod driver_config_shape {
         assert_eq!(t["hardware"]["mcu_port"], serde_json::json!("/dev/inner"));
     }
 }
+
+#[cfg(test)]
+mod solar_address_tests {
+    use super::*;
+
+    /// Configs written before `solar.address` existed (everything up to
+    /// v0.24.1) must parse with the field defaulting to empty.
+    #[test]
+    fn legacy_solar_config_parses_without_an_address() {
+        let legacy = r#"{
+            "enabled": true,
+            "latitude": 55.72486,
+            "longitude": 13.1703,
+            "performance_ratio": 0.8,
+            "connected_mppts": [1, 2],
+            "strings": []
+        }"#;
+        let so: SolarConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(so.address, "");
+        assert!(so.enabled);
+    }
+
+    /// A stored address survives the serialize/deserialize round trip.
+    #[test]
+    fn solar_address_round_trips() {
+        let addr = "Harpasset 2, Nöbbelöv, 226 52 Lund";
+        let so = SolarConfig {
+            address: addr.into(),
+            ..Default::default()
+        };
+        let back: SolarConfig =
+            serde_json::from_str(&serde_json::to_string(&so).unwrap()).unwrap();
+        assert_eq!(back.address, addr);
+    }
+}

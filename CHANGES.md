@@ -1,4 +1,4 @@
-## Unreleased
+## v0.26.0 — 2026-12-13
 
 - **BST inverter family (Power Store) — dual-family driver with
   auto-detection.** The vendor's `inverters/bst` package was disassembled

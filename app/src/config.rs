@@ -1440,6 +1440,37 @@ pub struct Config {
     pub history: HistoryConfig,
     #[serde(default)]
     pub external_pv: ExternalPvConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Remote log shipping over OTLP (logship.rs).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// OpenTelemetry collector base URL (OTLP/HTTP, JSON), e.g.
+    /// `http://collector:4318`; logs go to `<url>/v1/logs`. Empty = off.
+    pub otlp_url: String,
+    /// Extra request headers as `k=v,k2=v2` (the OTEL_EXPORTER_OTLP_HEADERS
+    /// form), e.g. `Authorization=Basic <base64>` or an ingestion key.
+    pub otlp_headers: String,
+    /// Resource attributes added to (or replacing) the built-in
+    /// service.name/service.version/host.name, as `k=v,k2=v2`, e.g.
+    /// `deployment.environment=home`.
+    pub otlp_resource_attributes: String,
+    /// Lowest level shipped over OTLP: debug, info, warn or error.
+    pub otlp_min_level: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            otlp_url: String::new(),
+            otlp_headers: String::new(),
+            otlp_resource_attributes: String::new(),
+            otlp_min_level: "info".into(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -2410,6 +2441,9 @@ impl Store {
         if !m.mqtt.password.is_empty() {
             m.mqtt.password = "********".into();
         }
+        if !m.logging.otlp_headers.is_empty() {
+            m.logging.otlp_headers = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -2420,6 +2454,9 @@ impl Store {
         let cur = self.inner.read().unwrap();
         if cfg.mqtt.password == "********" {
             cfg.mqtt.password = cur.mqtt.password.clone();
+        }
+        if cfg.logging.otlp_headers == "********" {
+            cfg.logging.otlp_headers = cur.logging.otlp_headers.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }

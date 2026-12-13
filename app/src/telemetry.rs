@@ -641,6 +641,7 @@ impl Store {
     pub fn add_event(&self, level: &str, source: &str, msg: impl Into<String>) {
         let msg = msg.into();
         eprintln!("{level} [{}] {msg}", source);
+        crate::logship::emit(level, source, &msg);
         let mut g = self.inner.lock().unwrap();
         g.events.push(Event {
             time: now_unix(),

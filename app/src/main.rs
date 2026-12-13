@@ -68,6 +68,7 @@ mod ptytest;
 mod regs;
 mod reserve;
 mod rs485;
+mod logship;
 mod serial;
 mod savings;
 mod simple;
@@ -1341,6 +1342,12 @@ fn main() {
     };
     let _ = std::fs::create_dir_all(&state_dir);
     let dev_id = util::device_id(&state_dir);
+    // Remote log shipping (OTLP); idle while logging.otlp_url is empty.
+    {
+        let c = store.get();
+        let name = if c.device.name.is_empty() { dev_id.clone() } else { c.device.name.clone() };
+        logship::start(store.clone(), name, VERSION);
+    }
     let bus = bus::Bus::new();
     // Single write controller for the whole process (its worker thread
     // serializes every bus write).

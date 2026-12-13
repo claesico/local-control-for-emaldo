@@ -31,6 +31,17 @@
   picked the preset keep their stored value: check *Import markup* under
   Setup → Tariff.
 
+- **Events to an OpenTelemetry collector** — with `logging.otlp_url` set,
+  every logged event is also posted in batches as OTLP/HTTP (JSON) to
+  `<otlp_url>/v1/logs`: `service.name = emaldo-lce`, `service.version` and
+  `host.name` as resource attributes (extendable with
+  `logging.otlp_resource_attributes`), the severity and a `source` attribute
+  per record, optional auth headers (`logging.otlp_headers`, masked in the
+  config API). Works with any OpenTelemetry Collector or OTLP backend
+  (SigNoz, Grafana, Elastic, ...). Off by default; a bounded queue and a
+  backlog with backoff keep a slow or absent collector from affecting the
+  driver. See DRIVER_OPERATION.md, "Remote logging".
+
 ## v0.24.1 — 2026-12-12
 
 - **The DP planner sees a price picture beyond the published day-ahead** —

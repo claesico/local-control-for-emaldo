@@ -147,6 +147,51 @@ A top-level `hardware` block is ignored by the driver role: a config
 with only top-level keys silently leaves MCU polling (and everything
 else in that block) off.
 
+## Remote logging (OpenTelemetry)
+
+Every event the driver logs (the lines of `driver-stderr.log` and the web
+UI's Events) can also be shipped to an OpenTelemetry collector over OTLP,
+which adds what the local log lacks: timestamps, and search by level and
+subsystem from anywhere. Any OpenTelemetry Collector works, as do the
+backends that take OTLP directly (SigNoz, Grafana Alloy/Loki, Elastic, ...).
+A self-hosted SigNoz (community edition, free) is a single Docker Compose
+stack. Off by default; set it in the `driver` sub-object of `config.json`:
+
+    "driver": {
+      "logging": {
+        "otlp_url": "http://collector.lan:4318",
+        "otlp_headers": "Authorization=Basic <base64>",
+        "otlp_resource_attributes": "deployment.environment=home",
+        "otlp_min_level": "info"
+      }
+    }
+
+- `otlp_url`: the collector's base URL (`http://` or `https://`, port,
+  optional sub-path); logs go to `<otlp_url>/v1/logs` as OTLP/HTTP with JSON
+  encoding. Empty = off.
+- `otlp_headers`: extra request headers as `k=v,k2=v2`, the same form as
+  `OTEL_EXPORTER_OTLP_HEADERS` (an `Authorization` header, an ingestion key).
+  The config API masks the whole value.
+- `otlp_resource_attributes`: resource attributes as `k=v,...`, added to the
+  built-in `service.name = emaldo-lce`, `service.version` and `host.name`
+  (the device name); a key given here replaces the built-in one.
+- `otlp_min_level`: lowest level shipped: `debug`, `info` (default), `warn`
+  or `error`.
+
+The settings are re-read continuously, so a change takes effect without a
+restart. Each log record has the time, `severityNumber`/`severityText`
+(INFO 9, WARN 13, ERROR 17), the body `[source] message` (the same text as
+the local log) and a `source` attribute (`control`, `sleep`, `can`, ...). In
+SigNoz, filter on `service.name = emaldo-lce` and `source`.
+
+Shipping never holds up the driver: `emit` is a non-blocking send into a
+bounded queue (2000 lines); batches go out every 3 s or at 500 lines, and
+while the collector is unreachable up to 5000 lines are kept and retried with
+a backoff of 5 s doubling to 5 min, the oldest dropped first. A failed post
+is reported once in the local log (`warn [otlp] post to … failed`) and again
+when shipping resumes. Lines printed directly rather than through
+`add_event` (the startup banner, `ev:`, `can listener:`) stay local only.
+
 ## Capability: driver versus vendor app + bridge
 
 "Vendor + bridge" is the shop configuration: the vendor app owns the hardware

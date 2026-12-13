@@ -1,4 +1,4 @@
-## Unreleased
+## v0.25.0 — 2026-12-13
 
 - **The settings split continues; the setup guide stops leaking into the
   page.** The settings form is now **Base information**

@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Ports from Hannes Westman's fork (klaparp), 0.16.x:**
+  - *MQTT:* `policy/mode` is a bare label from one writer (the retained label
+    and the snapshot), not three writers with different encodings — HA's
+    work-mode select stops erroring. "Quick" is the **greedy** model only;
+    the simple planner reports as **"simple"** (new select option, settable
+    via `set_mode`).
+  - *Grid:* the meter's measured per-phase currents reach the UI
+    (`grid_phase_a` on the live feed, alongside per-phase watts) — apparent
+    current instead of W/230 V, which read a third low on inductive loads.
+  - *Simple planner:* sells against what the stored energy cost (average
+    grid price + wear per kWh taken in, PV surplus free) instead of the
+    day's cheapest charge level, so an expensive day discharges when the
+    battery was filled on a cheaper one; and the cheap-hours window is
+    sized for 70% of the charge limit plus slack, with stepped catch-up
+    tolerance (never at the use price) when the battery would otherwise
+    not be full by the first expensive period.
 - **The Plan tab shows what the planner actually plans.** The chart window
   extends past the published day-ahead into the plan's estimated tail
   (capped at the third day's midnight), a **3 days** toggle joins the span

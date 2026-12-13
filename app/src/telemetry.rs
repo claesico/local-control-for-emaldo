@@ -86,6 +86,9 @@ pub struct InverterState {
 impl InverterState {
     /// The fan runs, as the vendor app shows it (raw 1 = RUNNING; any other
     /// value is shown as not running, a fan fault arrives as an error).
+    /// Read by the discovery tests; the MQTT fan state uses `fan_raw` until
+    /// a consumer for the derived flag lands.
+    #[cfg(test)]
     pub fn fan_on(&self) -> Option<bool> {
         self.fan_raw.map(|r| r == 1)
     }

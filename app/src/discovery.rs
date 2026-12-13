@@ -604,8 +604,10 @@ mod fan_tests {
 
     #[test]
     fn fan_entities_are_announced_once_the_fan_byte_was_read() {
-        let mut st = State::default();
-        st.inverters = vec![crate::telemetry::InverterState::default()];
+        let mut st = State {
+            inverters: vec![crate::telemetry::InverterState::default()],
+            ..State::default()
+        };
         let before = discovery_groups(&st);
         st.inverters[0].fan_raw = Some(1);
         let one = discovery_groups(&st);

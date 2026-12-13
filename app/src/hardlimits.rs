@@ -343,8 +343,7 @@ mod tests {
     fn min_breach_does_not_cancel_a_recharge() {
         let l = HardLimits { min_soc_percent: 5.5, ..HardLimits::default() };
         let now = 1_000;
-        let mut st = State::default();
-        st.updated_at = now;
+        let mut st = State { updated_at: now, ..State::default() };
         st.battery.modules = 3;
         st.battery.soc_percent = 3.0;
         // Standby bleed while the inverters ramp a charge up.

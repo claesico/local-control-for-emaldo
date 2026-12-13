@@ -303,7 +303,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             // 0 W: the bleed is no grid flow, so it neither serves the house
             // nor counts as an export, and the slot is not a discharge.
             let e_base = (e_now - bleed_wh).max(floor_wh);
-            let j_rest = index_of(e_base);
+            // Resting inside a sleep run has the inverters off, and a
+            // powered-down inverter loses nothing: billing the (awake) bleed
+            // there made holding a night charge until the evening look like
+            // a loss, and a 160 W bleed once erased the whole night charge.
+            let j_rest = if can_sleep[k] { j } else { index_of(e_base) };
             let mut best = value_next[j_rest] + if can_sleep[k] { 0.0 } else { awake_eur(k) };
             let mut best_to = j_rest as u16;
             let mut best_w = 0i32;
@@ -643,6 +647,47 @@ mod tests {
         i.soc = 100.0;
         let p = plan(&i).expect("plan");
         assert!(p.slots.iter().all(|s| s.power_w >= 0.0), "{}", p.reason);
+    }
+
+    #[test]
+    fn dpp_sleep_runs_do_not_bleed() {
+        // Live 2026-12-12: at the floor at 21:15, cheap night ahead, dearer
+        // day and evening. The measured bleed (awake) rose to 160 W and the
+        // plan dropped the whole night charge: it billed that bleed in every
+        // slot of the hold, though the hold slots sleep and lose nothing.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|k| {
+                let p = match k {
+                    0..=7 => 0.13,
+                    8..=31 => 0.113,
+                    32..=67 => 0.18,
+                    _ => 0.23,
+                };
+                (now + k * 900, p, 0.0)
+            })
+            .collect();
+        let load: Vec<(i64, f64)> = (0..96)
+            .map(|k| (now + k * 900, if k < 32 { 300.0 } else { 3000.0 }))
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load = &load;
+        i.soc = 6.0;
+        i.reserve_percent = 7.0;
+        i.reserve_margin_percent = 0.0;
+        i.max_soc_percent = 95.0;
+        i.charge_limit_w = 10000.0;
+        i.min_spread = 0.03;
+        i.wear_eur_per_kwh = 0.013;
+        i.sleep_min_slots = 4;
+        i.idle_cost_w = 150.0;
+        i.self_consumption_w = 160.0;
+        let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().any(|s| s.intent == Intent::Charge),
+            "{}",
+            p.reason
+        );
     }
 
     #[test]

@@ -601,6 +601,7 @@ impl Poller {
                         running: i.status != 0,
                         mode: format!("mcu status {}", i.status),
                         faults,
+                        fan_raw: Some(i.fan_status),
                         ..Default::default()
                     });
                 }
@@ -799,6 +800,7 @@ impl Poller {
                         power_w: m.battery_w,
                         frequency_hz: m.grid_freq,
                         dc_temp_c: if map { m.dc_temp } else { 0.0 },
+                        fan_raw: m.fan_raw,
                         ..Default::default()
                     }
                 })
@@ -847,6 +849,10 @@ pub(crate) struct ParsedBlock {
     pub battery_w: f64,
     pub grid_freq: f64,
     pub dc_temp: f64,
+    /// Fan status, register 0x0FC9 low byte (block byte 0x53): 0 = stopped,
+    /// 1 = running. The vendor `parseSlowFromCache` copies exactly this byte
+    /// into the inverter's FanStatus (served as "Fans Pack 0N" in the app).
+    pub fan_raw: Option<u8>,
 }
 
 /// Map the HiSolar 0x0FA0 block onto state fields. Offsets and names are
@@ -856,7 +862,9 @@ pub(crate) struct ParsedBlock {
 ///   0x0FB4 (0x28) battery V x10, 0x0FB5 (0x2A) battery A x10 (+charge),
 ///   0x0FB6 (0x2C) battery W (+charge; vendor negates internally),
 ///   0x0FBD (0x3A) grid Hz x100, 0x0FBF (0x3E) line out W (see keepon_w),
-///   0x0FBE (0x3C) temperature-ish value, scale TODO(validate).
+///   0x0FBE (0x3C) temperature-ish value, scale TODO(validate),
+///   0x0FC9 (0x53, low byte) fan status (vendor parseSlowFromCache,
+///   v2.36.8: `ldrb [buf,#0x53]` -> FanStatus; 0 stop, 1 running).
 /// Grid/PV power is NOT in this block on this model: grid comes from the
 /// b-sensor (meter.rs), PV from MPPT hardware not present here.
 pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
@@ -877,6 +885,7 @@ pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
         battery_w: s16be(0x2C),
         grid_freq: u16be(0x3A) / 100.0,
         dc_temp: s16be(0x3C), // TODO(validate scale)
+        fan_raw: b.get(0x53).copied(),
     }
 }
 
@@ -890,6 +899,7 @@ fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
     }
     s.inverters[0].frequency_hz = m.grid_freq;
     s.inverters[0].dc_temp_c = m.dc_temp;
+    s.inverters[0].fan_raw = m.fan_raw;
     s.inverters[0].running = m.setpoint_w > 1.0 || m.battery_w.abs() > 1.0;
 }
 
@@ -927,6 +937,18 @@ mod tests {
         let m = parse_inverter_block(&b);
         assert_eq!(m.battery_w, -1772.0);
         assert!((m.grid_freq - 49.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fan_status_is_register_0fc9_low_byte() {
+        // Full 43-register block: 0x0FC9 is byte 0x52..0x54, status in 0x53.
+        let mut b = vec![0u8; 0x56];
+        b[0x52..0x54].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(parse_inverter_block(&b).fan_raw, Some(1));
+        b[0x53] = 0;
+        assert_eq!(parse_inverter_block(&b).fan_raw, Some(0));
+        // A short read never invents a fan state.
+        assert_eq!(parse_inverter_block(&b[..0x53]).fan_raw, None);
     }
 
     #[test]

@@ -337,16 +337,21 @@ fn the_solar_backfill_route_is_gone() {
 
 #[test]
 fn the_settings_pages_serve_the_spa_shell() {
-    // The settings area is split into /settings/setup/ and /settings/solar/;
-    // both (and their bare forms) serve the SPA shell with the solar pane.
+    // The settings area is split into /settings/setup/, /settings/base/,
+    // /settings/solar/ and /settings/authentication/; all of them (and their
+    // bare forms) serve the SPA shell.
     let srv = server("settings-shell");
     for path in [
         "/settings",
         "/settings/",
         "/settings/setup",
         "/settings/setup/",
+        "/settings/base",
+        "/settings/base/",
         "/settings/solar",
         "/settings/solar/",
+        "/settings/authentication",
+        "/settings/authentication/",
     ] {
         let request = format!("GET {path} HTTP/1.1\r\n\r\n");
         let mut ex = Exchange {
@@ -363,6 +368,8 @@ fn the_settings_pages_serve_the_spa_shell() {
         assert_eq!(status, 200, "{path} status");
         assert!(response.contains("Content-Type: text/html"), "{path} type");
         assert!(response.contains("id=\"solar\""), "{path}: solar pane missing");
+        assert!(response.contains("id=\"base\""), "{path}: base pane missing");
+        assert!(response.contains("id=\"authentication\""), "{path}: authentication pane missing");
     }
 }
 
@@ -379,6 +386,8 @@ fn the_shell_script_keeps_the_solar_routing_and_fields() {
     let response = String::from_utf8_lossy(&ex.response).into_owned();
     assert_eq!(response.split_whitespace().nth(1), Some("200"));
     assert!(response.contains("settings/solar"), "solar routing lost");
+    assert!(response.contains("settings/base"), "base routing lost");
+    assert!(response.contains("settings/authentication"), "authentication routing lost");
     assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
     assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
 }

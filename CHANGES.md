@@ -1,5 +1,25 @@
 ## Unreleased
 
+- **The settings split continues; the setup guide stops leaking into the
+  page.** The settings form is now **Base information**
+  (`/settings/base/`), and the password and user accounts are
+  **Authentication** (`/settings/authentication/`) — both new entries in
+  the nav's Settings group, next to Setup and Solar. All EV settings are
+  consolidated in the form's **EV charging** section (charger presence,
+  fuse and phases are always there; the charge mode below them appears
+  once a charger is configured), and the section tab in the form
+  highlights while active. Latitude and longitude moved from Solar to
+  **Location and prices**, next to the address lookup that fills them in.
+  The role-pane pass
+  no longer wipes the initial `hidden` of cards that manage their own
+  visibility, so the setup guide (which read as "price area DK1" at the
+  top of `/settings/setup/` even on an SE4 installation) now appears only
+  when opened from its button, and then pre-filled with the current price
+  area.
+- **The grid company field explains what it asks for.** The owner of the
+  grid you are connected to (nätägare / netselskab) — not the company that
+  sells you the electricity; the help text under Base information →
+  Location and prices and in the setup guide says so per country now.
 - **Ports from Hannes Westman's fork (klaparp), 0.16.x:**
   - *MQTT:* `policy/mode` is a bare label from one writer (the retained label
     and the snapshot), not three writers with different encodings — HA's

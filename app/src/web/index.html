@@ -253,6 +253,7 @@ body:not(.adv) [data-adv] { display:none !important; }
 [hidden] { display:none !important; }
 /* Settings: one label column, one field column, help under the field. */
 .set-tabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 14px; }
+.set-tabs button.on { background:var(--acc); color:var(--on-acc); font-weight:700; border-color:var(--acc); }
 .sgrid { display:grid; grid-template-columns:minmax(200px, 36%) 1fr; gap:6px 18px; align-items:center; margin:4px 0 10px; }
 .sgrid .srow { display:contents; }
 .sgrid .srow[hidden] { display:none; }
@@ -305,6 +306,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.5v4.9M12 21.5v-4.9M2.5 12h4.9M21.5 12h-4.9M5.28 5.28l3.46 3.46M18.72 5.28l-3.46 3.46M5.28 18.72l3.46-3.46M18.72 18.72l-3.46-3.46"/></symbol>
   <symbol id="i-logs" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8.5h6M9 12h6M9 15.5h4"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-base" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v4.5M12 7.6v.4"/></symbol>
+  <symbol id="i-auth" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14v2.5"/></symbol>
   <symbol id="i-advanced" viewBox="0 0 24 24"><path d="M14.5 4.5a4.5 4.5 0 0 0-4.3 6L4.5 16a2 2 0 0 0 3 3l5.5-5.7a4.5 4.5 0 0 0 6-4.3l-2.6 1-2.2-.6-.6-2.2 1-2.6z"/></symbol>
   <symbol id="i-solar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke-width="1.6" stroke-linecap="round" fill="none" stroke="currentColor"/></symbol>
 </defs></svg>
@@ -337,7 +340,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="nav-grp-t">Settings</div>
       <div class="nav-grp-i">
         <button data-tab="settings" data-pane="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span>Setup</span></button>
+        <button data-tab="base" data-pane="base"><svg class="ico" aria-hidden="true"><use href="#i-base"/></svg><span>Base information</span></button>
         <button data-tab="solar" data-pane="solar"><svg class="ico" aria-hidden="true"><use href="#i-solar"/></svg><span>Solar</span></button>
+        <button data-tab="authentication" data-pane="authentication"><svg class="ico" aria-hidden="true"><use href="#i-auth"/></svg><span>Authentication</span></button>
         <button id="adv-toggle" title="Show technical panes and options"><svg class="ico" aria-hidden="true"><use href="#i-advanced"/></svg><span>Advanced</span></button>
       </div>
     </div>
@@ -515,7 +520,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       press “Show range” to see older data (only that range is loaded from the
       unit, and it stays in this browser tab until the next reload). Drag on the
       chart to zoom into a period; double-click (or “Fit selection”) to go back.
-      Raw 5-minute samples are kept for the window set in Setup → History
+      Raw 5-minute samples are kept for the window set in Base information → Expert
       (default 30 days); older days are rolled up into one line per day. Everything
       is local — nothing is uploaded.</p>
     <a id="hist-export" class="ghost" href="/api/v1/history/export" download="emaldo-history.jsonl">Download full history (JSONL)</a>
@@ -529,7 +534,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       quarter-hour, only “Net” costs or earns anything. “Followed the house” is the share of the
       quarter-hour in which the battery was covering the house or storing the solar surplus,
       so the aim was zero at the meter; what such a quarter-hour still ends with is what
-      Setup → “End each quarter-hour at zero” works on.</p>
+      Base information → “End each quarter-hour at zero” works on.</p>
     <button id="gs-refresh" class="ghost">Refresh</button>
     <div style="max-height:420px; overflow:auto; margin-top:8px">
       <table id="gs_table"></table>
@@ -544,46 +549,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div id="ev_body" class="muted small">no EV charger</div>
   </div>
 
-  <div class="card" id="ev_ctrl" hidden>
-    <h2>Charge mode</h2>
-    <div class="row">
-      <div>
-        <label class="small">When plugged in</label>
-        <select id="ev_mode">
-          <option value="manual">Manual — only when I press Start</option>
-          <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
-          <option value="cheapest">Cheapest hours — be ready by a time</option>
-        </select>
-      </div>
-      <div id="ev_target_box" style="display:none">
-        <label class="small">Ready by (local time)</label>
-        <input id="ev_ready_by" type="time" value="07:00">
-        <label class="small" style="margin-left:12px">Energy to add (kWh)</label>
-        <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px">
-      </div>
-      <div>
-        <label class="small">Max current cap (A, 0 = charger/fuse)</label>
-        <input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:70px">
-      </div>
-    </div>
-    <p class="small" style="margin:12px 0 6px">PV excess and Cheapest hours start by themselves when their condition is met; Manual only charges after you press Start. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</p>
-    <div class="row" style="margin-top:8px">
-      <div>
-        <label class="small">IoT button (front panel)</label>
-        <select id="ev_iot_button">
-          <option value="off">Off — ignore the button</option>
-          <option value="charge">Start charging on a long press</option>
-        </select>
-      </div>
-      <div>
-        <label class="small">Press time to trigger (s)</label>
-        <input id="ev_iot_hold" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:80px" title="Hold the IoT button at least this long to start charging; a shorter tap is ignored.">
-      </div>
-    </div>
-    <p style="margin:14px 0 0"><button id="ev_save_settings" class="primary">Save</button>
-      <span id="ev_settings_msg" class="small muted"></span></p>
-  </div>
-
   <div class="card" id="ev_manual" hidden>
     <h2>Manual control</h2>
     <div class="row">
@@ -596,7 +561,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       </div>
     </div>
     <p class="muted small" style="margin:8px 0 0">Main fuse, fuse safety margin and EV phases are in
-      <a href="#" onclick="return false" title="Setup → Battery / hardware">Setup</a>.</p>
+      <a href="#" onclick="return false" title="Base information → Integrations">Base information</a>.</p>
     <p class="muted small" id="ev_msg" style="margin:12px 0 0"></p>
   </div>
 
@@ -824,7 +789,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       </div>
       <div class="sgrid">
         <div class="srow"><label for="wz_owner">Grid company</label><div class="f"><input id="wz_owner" class="pick" autocomplete="off" placeholder="as on your bill — click to pick"></div>
-          <div class="help" id="wz_owner_msg">Pick it from the list or type the name on your bill.</div></div>
+          <div class="help" id="wz_owner_msg">The owner of the grid you are connected to (nätägare / netselskab) — not the company that sells you the electricity. Pick it from the list or take it from the grid part of your bill.</div></div>
       </div>
       <div id="wz_other" hidden>
         <p class="muted small">There is no public hourly tariff feed here. Take two numbers from your bill: what you pay
@@ -892,14 +857,18 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div class="wiz-step" data-step="7" hidden>
       <h3>This will be set</h3>
       <ul id="wz_summary" class="small"></ul>
-      <p class="muted small">Everything else keeps its value. You can run the guide again or change any setting below.</p>
+      <p class="muted small">Everything else keeps its value. You can run the guide again or change any setting under Base information.</p>
     </div>
     <p data-admin><button id="wz_back" class="ghost">Back</button> <button id="wz_next" class="primary">Next</button>
       <button id="wz_cancel" class="ghost">Cancel</button> <span id="wz_msg" class="muted small"></span></p>
   </div>
 
+</section>
+
+<!-- ------------------------------------------- base information -->
+<section id="base" hidden>
   <div class="card" data-pane="driver" id="set_card">
-    <h2>Setup</h2>
+    <h2>Base information</h2>
     <p class="muted small">Changes are written to this installation's config when you press <b>Save settings</b>; a few
       hardware fields take effect after a restart. Secrets are never shown.</p>
     <div class="set-tabs" id="set_tabs">
@@ -907,6 +876,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <button class="ghost" data-sec="prices">Location and prices</button>
       <button class="ghost" data-sec="battery">Battery and planner</button>
       <button class="ghost" data-sec="integrations">Integrations</button>
+      <button class="ghost" data-sec="ev">EV charging</button>
       <button class="ghost" data-sec="expert" data-adv>Expert</button>
       <button class="ghost" data-sec="limits">Safety limits</button>
     </div>
@@ -950,7 +920,10 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <h3>Location</h3>
       <div class="sgrid">
         <div class="srow"><label for="geo_addr">Address</label><div class="f"><input id="geo_addr" placeholder="Street, city"> <button id="geo-go" class="ghost">Look up</button></div>
-          <div class="help" id="geo_msg">Sets the coordinates on the PV panels tab, and suggests the price area.</div></div>
+          <div class="help" id="geo_msg">Sets the coordinates below — used by the solar forecast and the plan's PV numbers — and suggests the price area.</div></div>
+        <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
+        <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div>
+          <div class="help">Where the house stands; the address lookup fills these in.</div></div>
         <div class="srow"><label>Time zone</label><div class="f"><span id="set_tz_text" class="small"></span></div>
           <div class="help">Follows the battery's own clock, summer time included. A fixed offset can be set under Expert.</div></div>
       </div>
@@ -971,7 +944,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
           <div class="help">Fills typical values; check them against your bill.</div></div>
         <div class="srow"><label for="cfg_grid_company">Grid company</label><div class="f"><input id="cfg_grid_company" class="pick" autocomplete="off" placeholder="as on your bill — click to pick"> <button id="eds-fetch" class="ghost" data-admin>Fetch hourly tariff</button></div>
-          <div class="help" id="eds_msg">Pick it from the list or type the name on your bill.</div></div>
+          <div class="help" id="eds_msg">The owner of the grid you are connected to (nätägare / netselskab) — not the company that sells you the electricity. Pick it from the list or take it from the grid part of your bill.</div></div>
         <div class="srow"><label for="cfg_tariff_markup">Import markup (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_markup" type="number" step="0.001"></div>
           <div class="help">Everything charged per kWh on top of the spot price: tax, grid tariff, retailer margin.</div></div>
         <div class="srow" id="tariff_extra_row"><label for="cfg_tariff_hourly_extra">With the DK hourly tariff: other charges (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div></div>
@@ -1066,24 +1039,48 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_mqtt_dprefix">Discovery prefix</label><div class="f"><input id="cfg_mqtt_dprefix"></div>
           <div class="help" id="cfg_mqtt_hint"></div></div>
       </div>
+    </div>
+
+    <!-- EV charging -->
+    <div class="set-sec" id="sec_ev" hidden>
       <h3>EV charger</h3>
       <div class="sgrid">
         <div class="srow"><label for="cfg_ev_present">EV charger present</label><div class="f"><input id="cfg_ev_present" type="checkbox"></div>
-          <div class="help">Shows the EV tab, adds EV to the overview graph and the e-ink screen, and polls the charger. Off hides EV everywhere and stops polling.</div></div>
-        <div class="srow"><label for="cfg_grid_fuse">Main fuse / grid connection (A)</label><div class="f"><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16" title="Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit."></div></div>
-        <div class="srow"><label for="cfg_fuse_reserve">Fuse safety margin (A)</label><div class="f"><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2" title="Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A; lower it if you know your fuse type (e.g. a slow smältsäkring tolerates short overloads)."></div></div>
-        <div class="srow"><label for="cfg_ev_phases">EV phases</label><div class="f"><select id="cfg_ev_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div></div>
+          <div class="help">Shows the EV tab, adds EV to the overview graph and the e-ink screen, and polls the charger. Off stops polling and hides the charge mode below. Saved with Save settings.</div></div>
+        <div class="srow"><label for="cfg_grid_fuse">Main fuse / grid connection (A)</label><div class="f"><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16" title="Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit."></div>
+          <div class="help">Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit.</div></div>
+        <div class="srow"><label for="cfg_fuse_reserve">Fuse safety margin (A)</label><div class="f"><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2"></div>
+          <div class="help">Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A; lower it if you know your fuse type (e.g. a slow smältsäkring tolerates short overloads).</div></div>
+        <div class="srow"><label for="cfg_ev_phases">EV phases</label><div class="f"><select id="cfg_ev_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div>
+          <div class="help">How many phases the charger uses; it sets how fast the car can charge.</div></div>
       </div>
-      <h3>External solar inverter</h3>
-      <div class="sgrid">
-        <div class="srow"><label for="cfg_extpv_on">Read an external inverter</label><div class="f"><input id="cfg_extpv_on" type="checkbox"></div>
-          <div class="help">Shows the second PV system on the Overview. Read-only (Modbus TCP).</div></div>
-        <div class="srow"><label for="cfg_extpv_kind">Make</label><div class="f"><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge etc.)</option></select></div></div>
-        <div class="srow"><label for="cfg_extpv_host">Host / IP</label><div class="f"><input id="cfg_extpv_host" placeholder="192.168.1.50"></div></div>
-        <div class="srow"><label for="cfg_extpv_port">Port</label><div class="f"><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="502"></div></div>
-        <div class="srow"><label for="cfg_extpv_unit">Unit id</label><div class="f"><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div></div>
+      <div id="ev_charge_cfg" hidden>
+        <h3>Charge mode</h3>
+        <div class="sgrid">
+        <div class="srow"><label for="ev_mode">When plugged in</label><div class="f">
+          <select id="ev_mode">
+            <option value="manual">Manual — only when I press Start</option>
+            <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
+            <option value="cheapest">Cheapest hours — be ready by a time</option>
+          </select></div>
+          <div class="help">Manual charges only after you press Start; PV excess and Cheapest hours start by themselves when their condition is met. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
+        <div class="srow" id="ev_target_box" style="display:none"><label>Ready by (local time)</label><div class="f">
+          <input id="ev_ready_by" type="time" value="07:00">
+          <label class="cb" style="margin-left:12px">Energy to add (kWh) <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px"></label></div>
+          <div class="help">Cheapest hours: be ready by this time with this much energy added to the car.</div></div>
+        <div class="srow"><label for="ev_max_a">Max current cap (A, 0 = charger/fuse)</label><div class="f"><input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:80px"></div>
+          <div class="help">The most the car may draw; 0 lets the charger and the main fuse decide.</div></div>
+        <div class="srow"><label for="ev_iot_button">IoT button (front panel)</label><div class="f">
+          <select id="ev_iot_button">
+            <option value="off">Off — ignore the button</option>
+            <option value="charge">Start charging on a long press</option>
+          </select></div></div>
+        <div class="srow"><label for="ev_iot_hold">Press time to trigger (s)</label><div class="f"><input id="ev_iot_hold" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:80px"></div>
+          <div class="help">Hold the IoT button at least this long to start charging; a shorter tap is ignored.</div></div>
       </div>
-      <p class="muted small" id="extpv_status">–</p>
+      <p><button id="ev_save_settings" class="primary">Save charge mode</button>
+        <span id="ev_settings_msg" class="small muted"></span></p>
+      </div>
     </div>
 
     <!-- Expert -->
@@ -1186,6 +1183,10 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <button id="reload-config">Reload</button> <span id="cfg_msg" class="muted small"></span></p>
   </div>
 
+</section>
+
+<!-- ------------------------------------------- authentication -->
+<section id="authentication" hidden>
   <div class="card">
     <h2>Password</h2>
     <label>Current <input id="pw-cur" type="password" autocomplete="current-password"></label>
@@ -1214,15 +1215,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <section id="solar" hidden>
   <div class="card">
     <h2>Solar &amp; PV</h2>
-    <p class="muted small">Coordinates, panels and the forecast model. The address lookup under
-      Settings → Location and prices fills in the coordinates.</p>
+    <p class="muted small">Panels and the forecast model. The coordinates come from the address lookup
+      under Base information → Location and prices.</p>
     <div id="sec_solar">
-      <h3>Location</h3>
-      <div class="sgrid">
-        <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
-        <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div>
-          <div class="help">Where the house stands — the solar forecast and the plan's PV numbers come from it. The address lookup under “Location and prices” fills these in.</div></div>
-      </div>
       <h3>Panels</h3>
       <div class="sgrid">
         <div class="srow"><label for="cfg_solar_enabled">Solar forecast</label><div class="f"><select id="cfg_solar_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
@@ -1237,6 +1232,18 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <p><button id="add-string" class="ghost" data-admin>+ add panel string</button>
         <button id="metno-check" class="ghost">Check the weather at your address (yr.no)</button></p>
       <p class="muted small">The forecast corrects itself from what your panels actually produce, every time the plan is recalculated.</p>
+      <div data-pane="driver">
+        <h3>External solar inverter</h3>
+        <div class="sgrid">
+          <div class="srow"><label for="cfg_extpv_on">Read an external inverter</label><div class="f"><input id="cfg_extpv_on" type="checkbox"></div>
+            <div class="help">Shows the second PV system on the Overview. Read-only (Modbus TCP).</div></div>
+          <div class="srow"><label for="cfg_extpv_kind">Make</label><div class="f"><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge etc.)</option></select></div></div>
+          <div class="srow"><label for="cfg_extpv_host">Host / IP</label><div class="f"><input id="cfg_extpv_host" placeholder="192.168.1.50"></div></div>
+          <div class="srow"><label for="cfg_extpv_port">Port</label><div class="f"><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="502"></div></div>
+          <div class="srow"><label for="cfg_extpv_unit">Unit id</label><div class="f"><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div></div>
+        </div>
+        <p class="muted small" id="extpv_status">–</p>
+      </div>
     </div>
     <p data-admin><button id="save-solar" class="primary">Save settings</button> <span id="solar_msg" class="muted small"></span></p>
   </div>

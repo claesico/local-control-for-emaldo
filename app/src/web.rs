@@ -289,11 +289,14 @@ impl WebServer {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
             }
             // SPA sub-pages: the settings area is split into /settings/setup/
-            // (the settings form) and /settings/solar/ (panels, coordinates,
-            // forecast); the shell serves all of them, app.js picks the pane
-            // from the path.
+            // (the setup guide and overview), /settings/base/ (the settings
+            // form and charge mode), /settings/solar/ (panels, coordinates,
+            // forecast) and /settings/authentication/ (password, accounts);
+            // the shell serves all of them, app.js picks the pane from the path.
             ("GET", "/settings") | ("GET", "/settings/") | ("GET", "/settings/setup")
-            | ("GET", "/settings/setup/") | ("GET", "/settings/solar") | ("GET", "/settings/solar/") => {
+            | ("GET", "/settings/setup/") | ("GET", "/settings/solar") | ("GET", "/settings/solar/")
+            | ("GET", "/settings/base") | ("GET", "/settings/base/")
+            | ("GET", "/settings/authentication") | ("GET", "/settings/authentication/") => {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
             }
             ("GET", "/app.js") => {

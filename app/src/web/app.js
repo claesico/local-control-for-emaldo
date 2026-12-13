@@ -654,7 +654,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "solar", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -684,15 +684,21 @@ function applyRolePanes() {
     // Nav buttons carry data-pane as a tab identifier, not a role marker;
     // their visibility is decided below.
     if (e.matches("nav button")) return;
-    e.hidden = e.dataset.pane !== ROLE;
+    // An element that ships hidden manages its own visibility (the setup
+    // guide opens itself from the button, the schedule intros follow the
+    // mode); wiping that here showed the guide with empty defaults on every
+    // page load. The role decides the rest.
+    if (e.dataset.paneHidden === undefined) e.dataset.paneHidden = e.hidden ? "1" : "0";
+    e.hidden = e.dataset.paneHidden === "1" || e.dataset.pane !== ROLE;
   });
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
     // Every tab exists in both roles except the raw log view, which reads
-    // the bridge's log file, and the EV tab, which drives the gun directly
-    // (driver role only).
+    // the bridge's log file, and the driver-only tabs (EV drives the gun,
+    // base information is the driver's settings form).
     b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") ||
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
-               (b.dataset.tab === "batteries" && ROLE !== "driver");
+               (b.dataset.tab === "batteries" && ROLE !== "driver") ||
+               (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
 
@@ -711,7 +717,7 @@ function applyAccess(probe) {
 /// usable (it only previews), as does their own password.
 function lockForViewer() {
   if (ACCESS !== "viewer") return;
-  document.querySelectorAll("#plan input, #plan select, #schedule input, #schedule select, #settings input, #settings select, #system input, #system select")
+  document.querySelectorAll("#plan input, #plan select, #schedule input, #schedule select, #settings input, #settings select, #base input, #base select, #authentication input, #authentication select, #solar input, #solar select, #system input, #system select")
     .forEach((e) => { if (!["pw-cur", "pw-new"].includes(e.id)) e.disabled = true; });
 }
 
@@ -1457,8 +1463,22 @@ function renderDriverState(st) {
 }
 
 // ---------------------------------------------------------------- EV card
+
+// The EV charging section lives inside the settings form (Base information
+// → EV charging) and is always reachable: its charger-present and fuse
+// settings are what switches a charger on. Only the charge-mode block
+// below them exists while a charger is configured — the same switch that
+// shows the EV tab.
+let EV_PRESENT = false;
+function setEvPresent(on) {
+  if (EV_PRESENT === on) return;
+  EV_PRESENT = on;
+  const cfg = $("ev_charge_cfg");
+  if (cfg) cfg.hidden = !on;
+}
+
 function renderEv(ev) {
-  const body = $("ev_body"), ctrl = $("ev_ctrl"), pill = $("ev_pill");
+  const body = $("ev_body"), pill = $("ev_pill");
   const tab = document.querySelector('nav button[data-tab="ev"]');
   if (!body) return;
   // Visibility is an explicit setting ("EV charger present"), not auto-detected
@@ -1470,13 +1490,13 @@ function renderEv(ev) {
     if (off && tab.classList.contains("on")) show("overview");
   }
   if (off) {
-    body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Settings.</span>';
-    if (ctrl) ctrl.hidden = true;
+    body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Base information.</span>';
+    setEvPresent(false);
     if ($("ev_manual")) $("ev_manual").hidden = true;
     if (pill) { pill.textContent = "absent"; pill.className = "pill"; }
     return;
   }
-  if (ctrl) ctrl.hidden = false;
+  setEvPresent(true);
   if ($("ev_manual")) $("ev_manual").hidden = false;
   const sess = ev.session || "idle";
   const charging = (ev.charging_w || 0) > 50;
@@ -2356,7 +2376,7 @@ function fullChargeText(now) {
   if (hardMaxSoc === null || !op) return "";
   if (hardMaxSoc < 99) {
     return "Periodic full charge: OFF. Your hard limit stops charging at " + hardMaxSoc +
-      " %, so the battery never reaches the top where cells balance (Setup → Hard safety limits).";
+      " %, so the battery never reaches the top where cells balance (Base information → Safety limits).";
   }
   if (!op.full_charge_interval_days) return "Periodic full charge: off in the configuration.";
   const due = (op.full_charge_last || 0) + op.full_charge_interval_days * 86400;
@@ -3161,6 +3181,10 @@ function fillSettingsFields(CFG) {
   $("cfg_solar_lon").value = so.longitude ?? "";
   $("geo_addr").value = so.address || "";
   $("wz_addr").value = so.address || "";
+  // The setup guide's step 1 reflects what is set, even before it is opened:
+  // its <select> otherwise sits on the first option (DK1) however the page is
+  // reached.
+  if (pr.area && [...$("wz_area").options].some((o) => o.value === pr.area)) $("wz_area").value = pr.area;
   $("cfg_solar_mppts").value = (so.connected_mppts || []).join(",");
   $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
   renderSolarStrings(so.strings || []);
@@ -3300,7 +3324,7 @@ function fillSettingsFields(CFG) {
   renderSetupOverview();
 }
 
-// Plan tab: the limits are set in Settings; one line says what they are.
+// Plan tab: the limits are set in Base information; one line says what they are.
 function renderLimitsSummary(po) {
   const el = $("p_limits_summary");
   if (!el || ROLE === "bridge") return;
@@ -3308,18 +3332,25 @@ function renderLimitsSummary(po) {
   const lim = (w) => (w > 0 ? w + " W" : "no limit");
   el.innerHTML = "Reserve <b>" + (po.reserve_percent ?? 15) + " %</b> · never below <b>" + (po.absolute_min_percent ?? 10) + " %</b> · charge "
     + lim(po.charge_limit_w || 0) + ", discharge " + lim(po.discharge_limit_w || 0) + " · selling battery energy <b>" + (op.sell_from_battery ? "on" : "off")
-    + '</b> — <a data-goto="battery">change in Settings</a>';
+    + '</b> — <a data-goto="battery">change in Base information</a>';
   el.querySelector("a").addEventListener("click", () => openSettingsSection("battery"));
 }
 
+/// Open the settings form at a section: the form lives on the Base
+/// information page; the solar checks jump to the Solar page.
 function openSettingsSection(sec) {
-  openTab("settings", true);
+  if (sec === "solar") { openTab("solar", true); return; }
+  openTab("base", true);
   showSetSec(sec);
+  const card = $("set_card");
+  if (card) card.scrollIntoView({ behavior: "smooth" });
 }
 function showSetSec(sec) {
   document.querySelectorAll("#set_tabs button").forEach((b) => b.classList.toggle("on", b.dataset.sec === sec));
   document.querySelectorAll("#set_card .set-sec").forEach((d) => { d.hidden = d.id !== "sec_" + sec; });
   const save = $("set_save_row");
+  // The safety limits keep their own two-step confirm; the EV charger
+  // settings are saved with the form-wide row like every other section.
   if (save) save.hidden = sec === "limits";
   if (sec === "prices") loadOwners($("cfg_prices_area").value).then((l) => {
     if (l === null) msg("eds_msg", "The list of grid companies could not be loaded now; type the name.", "warn");
@@ -3375,8 +3406,7 @@ function renderSetupOverview() {
     : '<li class="ok">No problems found in these settings.</li>';
   document.querySelectorAll("#set_overview_card a[data-goto]").forEach((a) => a.addEventListener("click", () => {
     if (a.dataset.goto === "expert" && !advOn()) setAdv(true);
-    showSetSec(a.dataset.goto);
-    $("set_card").scrollIntoView({ behavior: "smooth" });
+    openSettingsSection(a.dataset.goto);
   }));
   document.querySelectorAll("#set_overview_card a[data-tab]").forEach((a) => a.addEventListener("click", () => openTab(a.dataset.tab, true)));
 }
@@ -4164,10 +4194,10 @@ function updateDkRow() {
   const dk = area.startsWith("DK");
   if ($("eds-fetch")) $("eds-fetch").hidden = !dk;
   if ($("eds_msg") && !$("eds_msg").classList.contains("warn")) $("eds_msg").textContent = dk
-    ? "Pick it from the list or type the name on your bill. Fetch stores its hourly tariff from Energi Data Service."
-    : area.startsWith("SE") ? "Pick it from the list (Ei's list, with each area's transfer fee) or type the name on your bill."
-    : area.startsWith("FI") ? "Pick it from the list (Energiavirasto's) or type the name on your bill. Its transfer fee goes in Import markup below."
-    : "Type the name on your bill. Its per-kWh transfer fee goes in Import markup below.";
+    ? "The owner of the grid you are connected to (netselskab) — not the company selling you the electricity. Pick it from the list or take it from the grid part of your bill; Fetch stores its hourly tariff from Energi Data Service."
+    : area.startsWith("SE") ? "The owner of the grid you are connected to (nätägare) — not the company selling you the electricity. Pick it from Ei's list (with each area's transfer fee) or take it from the grid part of your bill."
+    : area.startsWith("FI") ? "The owner of the grid you are connected to (verkonhaltija) — not the company selling you the electricity. Pick it from Energiavirasto's list or take it from the grid part of your bill. Its transfer fee goes in Import markup below."
+    : "The owner of the grid you are connected to — not the company selling you the electricity. Type it as on the grid part of your bill; its per-kWh transfer fee goes in Import markup below.";
   if ($("set_tabs") && !$("sec_prices").hidden) loadOwners(area).then((l) => {
     if (l === null) msg("eds_msg", "The list of grid companies could not be loaded now; type the name.", "warn");
     else showSeFee();
@@ -4470,11 +4500,13 @@ function stopHardware() {
 // path here. Login keeps the URL, so /plan/ lands on the Plan tab once
 // signed in.
 
-const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "solar", "hardware", "system", "logs"];
+const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"];
 
 function tabOfPath(path) {
   const p = path || "/";
   if (p.startsWith("/settings/solar")) return "solar";
+  if (p.startsWith("/settings/base")) return "base";
+  if (p.startsWith("/settings/authentication")) return "authentication";
   if (/^\/settings(\/setup)?\/?$/.test(p)) return "settings";
   const name = (p.match(/\/([a-z]+)\/?$/) || [])[1] || "overview";
   return APP_TABS.includes(name) ? name : "overview";
@@ -4488,15 +4520,21 @@ function openTab(tab, pushUrl) {
   const btn = document.querySelector(`nav button[data-tab="${tab}"]`);
   if (btn && btn.hidden) tab = "overview";
   if (pushUrl) {
-    const url = tab === "settings" ? "/settings/setup/" : "/" + tab + "/";
+    // The settings area keeps one URL per page under /settings/.
+    const url = tab === "settings" ? "/settings/setup/"
+      : tab === "base" ? "/settings/base/"
+      : tab === "solar" ? "/settings/solar/"
+      : tab === "authentication" ? "/settings/authentication/"
+      : "/" + tab + "/";
     try { history.pushState({ tab }, "", url); } catch (e) {}
   }
   show(tab);
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();
-  if (tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else loadConfig(); }
-  if (tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
-  if (tab === "settings" && ROLE === "driver") { loadHardLimits(); }
+  if ((tab === "settings" || tab === "base") && ROLE === "driver") loadConfig();
+  if (tab === "settings" && ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); }
+  if (tab === "base" && ROLE === "driver") { loadHardLimits(); loadEvConfig(); }
+  if (tab === "authentication" && ROLE === "driver" && ACCESS === "admin") loadUsers();
   if (tab === "system") { if (ROLE === "bridge") loadSystem(); else loadUpdate(); }
   if (tab === "logs") loadLogs();
   if (tab === "hardware") startHardware();

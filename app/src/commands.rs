@@ -23,18 +23,20 @@ pub struct CmdCtx {
 /// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
 /// command handlers read a named field. Wrap a scalar into the field that
 /// command expects so both callers work unchanged.
-/// Map "quick"/"optimal" to (mode, planner); pass plain modes through.
+/// Map "quick"/"optimal"/"simple" to (mode, planner); pass plain modes
+/// through.
 fn mode_and_planner(mode: &str) -> Result<(&'static str, Option<&'static str>), String> {
     match mode {
         "quick" => Ok(("optimize", Some("greedy"))),
         "optimal" => Ok(("optimize", Some("dp"))),
+        "simple" => Ok(("optimize", Some("simple"))),
         "auto" => Ok(("auto", None)),
         "idle" => Ok(("idle", None)),
         "charge" => Ok(("charge", None)),
         "discharge" => Ok(("discharge", None)),
         "optimize" => Ok(("optimize", None)),
         other => Err(format!(
-            "invalid mode {other:?} (auto|quick|optimal|idle|charge|discharge|optimize)"
+            "invalid mode {other:?} (auto|quick|simple|optimal|idle|charge|discharge|optimize)"
         )),
     }
 }
@@ -119,19 +121,21 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
     match cmd {
         "set_mode" => {
             let mode = args["mode"].as_str().ok_or("missing mode")?;
-            // "quick" / "optimal" are the two Cost-optimizer planners; they map
-            // to mode=optimize + the matching planner, so an HA select whose
-            // state is the modes topic (auto|quick|optimal|idle|…) round-trips.
-            // `planner` (an explicit {"mode":"optimize","planner":"dp"}) names
-            // the model directly — the web UI sends it because the scalar
+            // "quick" / "simple" / "optimal" are the three Cost-optimizer
+            // planners; they map to mode=optimize + the matching planner, so
+            // an HA select whose state is the modes topic
+            // (auto|quick|simple|optimal|idle|…) round-trips. `planner` (an
+            // explicit {"mode":"optimize","planner":"dp"}) names the model
+            // directly — the web UI sends it because the scalar
             // {"mode":"optimize"} would otherwise leave the planner untouched.
             let (mode, mut planner) = mode_and_planner(mode)?;
             if mode == "optimize" {
                 if let Some(p) = args["planner"].as_str() {
                     planner = match p {
                         "greedy" | "quick" => Some("greedy"),
+                        "simple" => Some("simple"),
                         "dp" | "optimal" => Some("dp"),
-                        other => return Err(format!("invalid planner {other:?} (greedy|dp)")),
+                        other => return Err(format!("invalid planner {other:?} (greedy|simple|dp)")),
                     };
                 }
             }
@@ -143,6 +147,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             })?;
             let label = match planner {
                 Some("dp") => "optimal",
+                Some("simple") => "simple",
                 Some(_) => "quick",
                 None => mode,
             };

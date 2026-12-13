@@ -1141,6 +1141,10 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_d_max_charge">Hardware cap: whole-bank charge (W)</label><div class="f"><input id="cfg_d_max_charge" type="number" step="100" value="10800"></div>
           <div class="help">0 = none. The everyday limit is "Max charge power" under Battery and planner.</div></div>
         <div class="srow"><label for="cfg_d_max_discharge">Hardware cap: whole-bank discharge (W)</label><div class="f"><input id="cfg_d_max_discharge" type="number" step="100" value="10800"></div></div>
+        <div class="srow"><label for="cfg_d_max_bank_a">Battery current cap: whole bank (A, 0 = none)</label><div class="f"><input id="cfg_d_max_bank_a" type="number" min="0" step="5" value="0"></div>
+          <div class="help">Charge and discharge power held to bank voltage × this.</div></div>
+        <div class="srow"><label for="cfg_d_max_pack_a">Battery current cap: per pack (A, 0 = none)</label><div class="f"><input id="cfg_d_max_pack_a" type="number" min="0" step="5" value="0"></div>
+          <div class="help">Power held so the busiest pack stays under this, from the measured pack currents.</div></div>
         <div class="srow"><label for="cfg_d_climit">Proactive current limiting</label><div class="f"><input id="cfg_d_climit" type="checkbox"></div>
           <div class="help">Pack-local cap when the current is high.</div></div>
         <div class="srow"><label for="cfg_d_climit_trip">Current-limit trip (A)</label><div class="f"><input id="cfg_d_climit_trip" type="number" step="1" value="45"></div></div>

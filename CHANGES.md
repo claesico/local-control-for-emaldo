@@ -9,6 +9,27 @@
   picked the preset keep their stored value: check *Import markup* under
   Setup → Tariff.
 
+## v0.24.1 — 2026-12-12
+
+- **The DP planner sees a price picture beyond the published day-ahead** —
+  two new `optimizer` settings, both on by default. `price_profile_days`
+  (7) builds a median spot-price profile per quarter of the local day from
+  the last complete published delivery days in the price cache; the
+  horizon's not-yet-published quarters (today's curve mirrored +24 h until
+  Nordpool publishes) are filled from that profile instead of the mirror,
+  and `price_extend_hours` (24) plans the same profile, level-adjusted so
+  its mean equals the known horizon's mean, past the last known price — so
+  the planner can hold a charge for a cheaper day after tomorrow instead of
+  only valuing stored energy at the end-of-horizon mean. Validated in a
+  shadow comparison over 48 winter days by Leif Kristiansson against his
+  planning model built around exactly this longer price horizon: with
+  identical inputs the algorithms match, and the whole measured difference
+  came from the price picture. The profile needs at least three cached days
+  (`price_cache_days` retention is always ≥ 31); below that the planner
+  falls back to the mirrored curve. The greedy planner is unchanged.
+  Extended prices are flagged `estimated` in the plan like the mirrored
+  tail already was.
+
 ## v0.24.0 — 2026-12-11
 
 - **Grouped navigation, icons and flow detail popups** — the nav is grouped

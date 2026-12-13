@@ -177,6 +177,10 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             inv.frequency_hz.into(),
         );
         p(&format!("inverter/{}/running", inv.index), inv.running.into());
+        if let Some(raw) = inv.fan_raw {
+            p(&format!("inverter/{}/fan", inv.index), (raw == 1).into());
+            p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
+        }
     }
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
@@ -267,6 +271,9 @@ pub fn discovery_groups(st: &State) -> u8 {
         | ((st.policy.mode == "optimize") as u8) << 3
         | (st.meter.available as u8) << 4
         | (st.solar.enabled as u8) << 5
+        // Fan packs: how many inverters have reported one (0-3), so a pack
+        // whose inverter answers later is still announced.
+        | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u8) << 6
 }
 
 pub fn publish_discovery(
@@ -461,6 +468,26 @@ pub fn publish_discovery(
                 "stat_t": format!("{base}/inverter/{}/power_w", inv.index),
                 "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
         );
+        if inv.fan_raw.is_some() {
+            // "Fans Pack 01-03" in the vendor app: one fan pack per inverter.
+            add(
+                "binary_sensor",
+                &format!("inverter_{}_fan", inv.index),
+                &format!("Fan pack {}", inv.index + 1),
+                serde_json::json!({
+                    "stat_t": format!("{base}/inverter/{}/fan", inv.index),
+                    "payload_on": "true", "payload_off": "false",
+                    "dev_cla": "running", "icon": "mdi:fan"}),
+            );
+            add(
+                "sensor",
+                &format!("inverter_{}_fan_raw", inv.index),
+                &format!("Fan pack {} status (raw)", inv.index + 1),
+                serde_json::json!({
+                    "stat_t": format!("{base}/inverter/{}/fan_raw", inv.index),
+                    "entity_category": "diagnostic", "icon": "mdi:fan-alert"}),
+            );
+        }
     }
     // Every other snapshot value gets a diagnostic entity. Values that a
     // hand-written entity already reads are skipped, so nothing appears twice.
@@ -568,5 +595,26 @@ mod tests {
                 .starts_with("WOULD-WRITE"),
             "the dry-run note is the operator's evidence: {attrs}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fan_tests {
+    use super::*;
+
+    #[test]
+    fn fan_entities_are_announced_once_the_fan_byte_was_read() {
+        let mut st = State::default();
+        st.inverters = vec![crate::telemetry::InverterState::default()];
+        let before = discovery_groups(&st);
+        st.inverters[0].fan_raw = Some(1);
+        let one = discovery_groups(&st);
+        assert_ne!(one, before, "re-announce when fans appear");
+        st.inverters.push(crate::telemetry::InverterState { index: 1, fan_raw: Some(0), ..Default::default() });
+        assert_ne!(discovery_groups(&st), one, "and again when another pack appears");
+        st.inverters.truncate(1);
+        assert_eq!(st.inverters[0].fan_on(), Some(true));
+        st.inverters[0].fan_raw = Some(0);
+        assert_eq!(st.inverters[0].fan_on(), Some(false));
     }
 }

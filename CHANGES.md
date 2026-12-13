@@ -24,6 +24,12 @@
   a different generation); login exchange, endpoint inventory and base-URL
   drift documented. (Committed separately as
   "document battery to server communication".)
+  bought, ten times the electricity tax plus a typical transfer fee. As a
+  flat per-kWh cost it inflated each round-trip loss tenfold, so the
+  planners saw no profit in ordinary arbitrage (e.g. 5 c at night against
+  14 c the next evening) and planned no charging at all. Installs that
+  picked the preset keep their stored value: check *Import markup* under
+  Setup → Tariff.
 
 ## v0.24.1 — 2026-12-12
 

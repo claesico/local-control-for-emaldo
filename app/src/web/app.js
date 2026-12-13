@@ -1399,7 +1399,8 @@ function renderDriverState(st) {
         (x.soc_percent || 0) + "% · " + ((x.voltage_mv || 0) / 1000).toFixed(2) + " V · " +
         ((x.current_ma || 0) / 1000).toFixed(2) + " A")).join(""), false);
   }
-  let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, i.running ? "running" : "off")).join("");
+  let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, (i.running ? "running" : "off") +
+    (i.fan_raw == null ? "" : " · fan " + (i.fan_raw === 1 ? "on" : i.fan_raw === 0 ? "off" : "status " + i.fan_raw)))).join("");
   inv += treeRow("MCU", (st.mcu && st.mcu.present) ? "present" : "absent");
   tree += treeGroup("Inverters &amp; MCU", inv);
   let src = treeRow("Grid meter", st.meter && st.meter.available
@@ -3197,6 +3198,8 @@ function fillSettingsFields(CFG) {
   dnum("cfg_d_climit_trip", dr.current_limit_trip_a, 45);
   dnum("cfg_d_climit_rel", dr.current_limit_release_a, 25);
   dnum("cfg_d_climit_hold", dr.current_limit_holdoff_s, 60);
+  dnum("cfg_d_max_bank_a", dr.max_bank_current_a, 0);
+  dnum("cfg_d_max_pack_a", dr.max_pack_current_a, 0);
   const ct = CFG.control || {};
   if ($("cfg_deadman")) $("cfg_deadman").value = ct.deadman_secs ?? 120;
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
@@ -3661,6 +3664,8 @@ async function saveSettings() {
     current_limit_trip_a: n("cfg_d_climit_trip", 45),
     current_limit_release_a: n("cfg_d_climit_rel", 25),
     current_limit_holdoff_s: Math.max(0, Math.round(n("cfg_d_climit_hold", 60))),
+    max_bank_current_a: Math.max(0, n("cfg_d_max_bank_a", 0)),
+    max_pack_current_a: Math.max(0, n("cfg_d_max_pack_a", 0)),
   });
   pol.derate = der;
   if ($("cfg_deadman")) c.control = Object.assign(c.control || {}, { deadman_secs: Math.max(0, Math.round(n("cfg_deadman", 120))) });
@@ -3791,7 +3796,7 @@ async function saveSettings() {
 const TARIFF_PRESETS = {
   dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
   se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  fi: { preset: "fi", import_markup_eur_kwh: 0.40, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
 };
 
 function applyTariffPreset() {

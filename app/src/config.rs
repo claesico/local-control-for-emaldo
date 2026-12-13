@@ -716,6 +716,13 @@ pub struct DerateConfig {
     /// Hold the limiter on this many seconds after the current falls
     /// below the release threshold before asking for it off.
     pub current_limit_holdoff_s: u64,
+    /// Whole-bank battery current ceiling (A, 0 = none), both directions:
+    /// the setpoint is capped at bank voltage x this.
+    pub max_bank_current_a: f64,
+    /// Per-pack battery current ceiling (A, 0 = none). The setpoint is capped
+    /// so the busiest pack stays under it: from the measured share of the
+    /// busiest pack while current flows, else assuming an even share.
+    pub max_pack_current_a: f64,
 }
 
 impl Default for DerateConfig {
@@ -744,6 +751,8 @@ impl Default for DerateConfig {
             current_limit_trip_a: 45.0,
             current_limit_release_a: 25.0,
             current_limit_holdoff_s: 60,
+            max_bank_current_a: 0.0,
+            max_pack_current_a: 0.0,
         }
     }
 }

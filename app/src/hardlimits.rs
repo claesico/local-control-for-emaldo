@@ -167,12 +167,23 @@ impl HardLimits {
 
     /// True when the battery is measurably moving past a limit, whatever set
     /// it in motion (a setpoint stays latched in the inverters).
-    pub fn breached(&self, st: &State, now: u64) -> bool {
+    ///
+    /// `latched_w` is the setpoint the inverters last confirmed. Below the
+    /// minimum, a latched setpoint that is not discharging is not what drains
+    /// the pack: the inverters' standby bleed (about -170 W here) is not
+    /// register-controllable, and a charge setpoint is the only cure for it.
+    /// Writing 0 over it would cancel the recharge before the inverters ramp
+    /// up, every tick (seen live on 2026-12-12: SoC sank from 5.7 % to 2 %
+    /// while the absolute-min defence and this check took turns 0 / +632 W).
+    pub fn breached(&self, st: &State, now: u64, latched_w: Option<i32>) -> bool {
         const IDLE_W: f64 = 100.0;
+        let discharge_latched = latched_w.is_none_or(|w| w < 0);
         match usable_soc(st, now) {
             Some(soc) => {
                 (soc >= self.max_soc_percent && st.battery.power_w > IDLE_W)
-                    || (soc <= self.min_soc_percent && st.battery.power_w < -IDLE_W)
+                    || (soc <= self.min_soc_percent
+                        && st.battery.power_w < -IDLE_W
+                        && discharge_latched)
             }
             None => false,
         }
@@ -326,6 +337,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn min_breach_does_not_cancel_a_recharge() {
+        let l = HardLimits { min_soc_percent: 5.5, ..HardLimits::default() };
+        let now = 1_000;
+        let mut st = State::default();
+        st.updated_at = now;
+        st.battery.modules = 3;
+        st.battery.soc_percent = 3.0;
+        // Standby bleed while the inverters ramp a charge up.
+        st.battery.power_w = -170.0;
+        assert!(!l.breached(&st, now, Some(632)), "a charge setpoint is the cure");
+        assert!(!l.breached(&st, now, Some(0)), "0 W cannot stop the bleed");
+        assert!(l.breached(&st, now, Some(-2000)), "a latched discharge is stopped");
+        assert!(l.breached(&st, now, None), "unknown setpoint: stop to be safe");
+        st.battery.soc_percent = 6.0;
+        assert!(!l.breached(&st, now, Some(-2000)));
+        // The top side is unchanged.
+        st.battery.soc_percent = 100.0;
+        st.battery.power_w = 500.0;
+        assert!(l.breached(&st, now, Some(0)));
     }
 
     #[test]

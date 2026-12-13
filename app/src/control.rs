@@ -217,11 +217,16 @@ impl Controller {
     /// `ExecStopPost` `--zero-setpoint` covers a process exit; this covers the
     /// process staying up but no longer deciding.
     fn deadman_loop(&self) {
+        // A zeroing write that fails (inverters powered off or the bus
+        // gone) is retried at this pace rather than every check.
+        const RETRY: Duration = Duration::from_secs(60);
+        let mut last_zero: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let cfg = self.cfg.get();
             let secs = cfg.control.deadman_secs;
             if !cfg.control.writes_enabled || secs == 0 {
+                last_zero = None;
                 continue;
             }
             let silent = self
@@ -230,6 +235,7 @@ impl Controller {
                 .map(|h| h.elapsed().as_secs())
                 .unwrap_or(0);
             if silent < secs {
+                last_zero = None;
                 continue;
             }
             let latched = self
@@ -238,8 +244,13 @@ impl Controller {
                 .map(|s| s.verified.get(&SETPOINT_REG).copied().unwrap_or(0))
                 .unwrap_or(0);
             if latched == 0 {
+                last_zero = None;
                 continue;
             }
+            if last_zero.is_some_and(|t| t.elapsed() < RETRY) {
+                continue;
+            }
+            last_zero = Some(Instant::now());
             self.telem.add_event(
                 "error",
                 "control",
@@ -334,6 +345,7 @@ impl Controller {
             st.battery.charge_blocked,
             &crate::derate::DerateSource::User,
         );
+        let v = crate::derate::apply_current_caps(&cfg.policy.derate, v, &st, crate::telemetry::now_unix());
         let _ = self.tx.send(WriteRequest {
             register: SETPOINT_REG,
             value: v.watts,

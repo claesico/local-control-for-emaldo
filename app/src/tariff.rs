@@ -192,11 +192,15 @@ impl TariffConfig {
                 hourly_extra_eur_kwh: 0.0,
                 grid_company: String::new(),
             },
-            // Finland: energy tax + grid tariff; 25.5 % VAT.
+            // Finland: electricity tax (class I, 2.253 c/kWh with the
+            // security-of-supply fee) + the DSO's transfer fee (a few cents)
+            // ≈ 0.04 EUR/kWh before VAT; 25.5 % VAT. Was 0.40, ten times too
+            // high: as a flat per-kWh cost it overstates every round-trip
+            // loss tenfold and kills ordinary price arbitrage.
             "fi" => Self {
                 enabled: true,
                 preset: "fi".into(),
-                import_markup_eur_kwh: 0.40,
+                import_markup_eur_kwh: 0.04,
                 import_markup_spot_share: 0.0,
                 hourly_grid_share: 0.0,
                 vat_rate: 0.255,
@@ -276,6 +280,10 @@ mod tests {
         assert!(se.enabled);
         let fi = TariffConfig::preset_values("fi");
         assert!((fi.vat_rate - 0.255).abs() < 1e-9);
+        // Each country's flat markup is cents per kWh, not tens of cents.
+        for p in [&dk, &se, &fi] {
+            assert!(p.import_markup_eur_kwh > 0.01 && p.import_markup_eur_kwh < 0.15);
+        }
     }
 
     #[test]

@@ -200,7 +200,8 @@ impl Engine {
             charge_room.note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
             // A setpoint stays latched in the inverters, so this runs even
             // when the policy is off, asleep or hands-off.
-            if limits.is_some_and(|l| l.current().breached(&st, now)) {
+            let latched_w = self.act.status().confirmed_w;
+            if limits.is_some_and(|l| l.current().breached(&st, now, latched_w)) {
                 self.act.apply_safety(0, "hard limit: battery level limit reached");
                 last_sent = None;
             }
@@ -609,6 +610,10 @@ impl Engine {
             if want_sleep {
                 // No setpoint writes against powered-down inverters; the
                 // cleared last_sent makes the first awake tick re-send.
+                // Sleep is a decision too: beat the dead-man, or it zeroes
+                // the setpoint latched before the sleep against inverters
+                // that are off (a failing write every 2 s, all night).
+                self.act.poke();
                 last_sent = None;
                 continue;
             }
@@ -626,6 +631,7 @@ impl Engine {
                 st.battery.charge_blocked,
                 &crate::derate::DerateSource::Policy,
             );
+            let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
             let applied = verdict.watts;
             self.telem.update(|s| {
                 s.derate.enabled = cfg.derate.enabled;
@@ -1534,19 +1540,42 @@ fn compute_plan(
         .iter()
         .map(|s| (s.start as i64, o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64)))))
         .collect();
-    // Import/export triples for the DP planner.
-    let price_triples: Vec<(i64, f64, f64)> = st
+    // Import/export triples for the DP planner, with a flag per slot for
+    // "estimated" (day-ahead not yet published — today's curve mirrored).
+    let (price_triples, estimated_flags): (Vec<(i64, f64, f64)>, Vec<bool>) = st
         .prices
         .next_slots
         .iter()
         .map(|s| {
             (
-                s.start as i64,
-                o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
-                o.tariff.export_price(s.eur_kwh),
+                (
+                    s.start as i64,
+                    o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+                    o.tariff.export_price(s.eur_kwh),
+                ),
+                s.estimated,
             )
         })
-        .collect();
+        .unzip();
+    // Price-profile planning: unpublished quarters are filled from the median
+    // spot profile of the last N complete published days (instead of today's
+    // curve repeated), and the horizon is extended past the last known price
+    // with the level-adjusted profile, so the DP can hold a charge for a
+    // cheaper day after tomorrow. Validated in Leif Kristiansson's shadow
+    // comparison over 48 winter days; greedy keeps the mirrored curve.
+    let profile: &[f64] = if o.price_profile_days > 0 {
+        &st.prices.price_profile
+    } else {
+        &[]
+    };
+    let (price_triples, profile_estimated_from) = profile_price_triples(
+        price_triples,
+        &estimated_flags,
+        profile,
+        &o.tariff,
+        o.price_extend_hours.min(48) as usize * 4,
+        local_quarter,
+    );
     let pv_raw: Vec<(i64, f64)> = st
         .solar
         .next_hours
@@ -1619,7 +1648,8 @@ fn compute_plan(
         .next_slots
         .iter()
         .find(|s| s.estimated)
-        .map(|s| s.start as i64);
+        .map(|s| s.start as i64)
+        .or(profile_estimated_from);
 
     // Only trust a forecast that actually learned something from the
     // history; otherwise both planners fall back to the current load.
@@ -1988,6 +2018,85 @@ pub fn local_hour(ts: i64) -> usize {
     }
 }
 
+/// Local quarter of day (0..95) of a UNIX timestamp, on the same clock as
+/// `local_hour` (so a profile hour and its tariff hour agree).
+pub fn local_quarter(ts: i64) -> usize {
+    unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (tm.tm_hour.clamp(0, 23) as usize) * 4 + (tm.tm_min as usize) / 15
+    }
+}
+
+/// Price-profile planning for the DP horizon (`profile` is the median spot
+/// price in EUR/kWh per local quarter, 96 entries).
+///
+/// 1. Unpublished quarters of the horizon (the mirrored-curve tail) get the
+///    profile's value for their quarter of the day, instead of repeating
+///    today's curve. A median of recent days tracks the usual daily shape;
+///    the mirror repeats whatever today happened to do.
+/// 2. Up to `extend_slots` quarters beyond the last known price are planned
+///    from the same profile, shifted so the extension's mean price equals the
+///    known horizon's mean. The DP can then hold a charge for a cheaper day
+///    after tomorrow: its end-of-horizon credit still values stored energy at
+///    the mean import price, but the shape of the extension decides *when*
+///    that energy is bought.
+///
+/// `quarter_of` maps a slot start to its local quarter (injected so tests can
+/// pin the clock). Returns the triples and the first extension slot's start —
+/// its prices are estimates and must be flagged as such.
+fn profile_price_triples(
+    mut triples: Vec<(i64, f64, f64)>,
+    estimated: &[bool],
+    profile: &[f64],
+    tariff: &crate::tariff::TariffConfig,
+    extend_slots: usize,
+    quarter_of: impl Fn(i64) -> usize,
+) -> (Vec<(i64, f64, f64)>, Option<i64>) {
+    if profile.len() != 96 || triples.is_empty() {
+        return (triples, None);
+    }
+    for (k, (start, imp, exp)) in triples.iter_mut().enumerate() {
+        if !estimated.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        let q = quarter_of(*start);
+        if q >= 96 {
+            continue;
+        }
+        *imp = tariff.import_price_at(profile[q], Some(q / 4));
+        *exp = tariff.export_price(profile[q]);
+    }
+    let first_ext = match triples.last() {
+        Some(&(start, ..)) => start + 900,
+        None => return (triples, None),
+    };
+    if extend_slots > 0 {
+        // Level adjustment: mean(known horizon) - mean(raw profile), applied
+        // to both price directions, so the extension neither inflates nor
+        // deflates the value of energy carried past the horizon.
+        let n = triples.len() as f64;
+        let mean_imp = triples.iter().map(|(_, i, _)| i).sum::<f64>() / n;
+        let mean_exp = triples.iter().map(|(_, _, e)| e).sum::<f64>() / n;
+        let prof_imp = profile.iter().sum::<f64>() / 96.0;
+        let shift_imp = mean_imp - prof_imp;
+        let shift_exp = mean_exp - prof_imp;
+        for k in 0..extend_slots {
+            let start = first_ext + k as i64 * 900;
+            let q = quarter_of(start).min(95);
+            let spot = profile[q];
+            triples.push((
+                start,
+                tariff.import_price_at(spot + shift_imp, Some(q / 4)),
+                tariff.export_price(spot + shift_exp),
+            ));
+        }
+        return (triples, Some(first_ext));
+    }
+    (triples, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,6 +2117,74 @@ mod tests {
         let mut s = State::default();
         s.battery.soc_percent = soc;
         s
+    }
+
+    #[test]
+    fn profile_fills_unpublished_quarters_and_extends_the_horizon() {
+        let tariff = crate::tariff::TariffConfig::default();
+        // A whole number of days: quarter k of the local day has index k.
+        let day = 86_400 * 19_000;
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        // 16 published quarters, then 8 the day-ahead has not published yet.
+        let triples: Vec<(i64, f64, f64)> = (0..24)
+            .map(|k| (day + k * 900, 0.10 + k as f64 * 0.01, 0.05))
+            .collect();
+        let estimated: Vec<bool> = (0..24).map(|k| k >= 16).collect();
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+
+        let (out, first_ext) =
+            profile_price_triples(triples, &estimated, &profile, &tariff, 8, q_of);
+        assert_eq!(out.len(), 32);
+        assert_eq!(first_ext, Some(day + 24 * 900));
+        // Published quarters keep their prices.
+        assert_eq!(out[0], (day, 0.10, 0.05));
+        assert_eq!(out[15], (day + 15 * 900, 0.10 + 15.0 * 0.01, 0.05));
+        // Unpublished quarters take the profile's price for their quarter.
+        for (k, row) in out.iter().enumerate().take(24).skip(16) {
+            let q = q_of(day + k as i64 * 900);
+            assert_eq!(
+                row,
+                &(day + k as i64 * 900, 0.01 * q as f64, 0.01 * q as f64)
+            );
+        }
+        // The extension is the level-adjusted profile: its mean equals the
+        // known horizon's mean *after* the substitution above, so the
+        // end-of-horizon value of stored energy is unchanged and only the
+        // extension's shape moves the plan.
+        let known_mean = ((0..16).map(|k| 0.10 + k as f64 * 0.01).sum::<f64>()
+            + (16..24).map(|k| 0.01 * k as f64).sum::<f64>())
+            / 24.0;
+        let prof_mean = (0..96).map(|q| 0.01 * q as f64).sum::<f64>() / 96.0;
+        let shift_imp = known_mean - prof_mean;
+        // The substitution replaced the estimated quarters' export prices with
+        // profile-derived ones too, so the export mean accounts for them.
+        let known_mean_exp = (16.0 * 0.05 + (16..24).map(|k| 0.01 * k as f64).sum::<f64>()) / 24.0;
+        let shift_exp = known_mean_exp - prof_mean;
+        for k in 0..8 {
+            let q = q_of(day + (24 + k) as i64 * 900);
+            let (imp, exp) = (out[24 + k].1, out[24 + k].2);
+            assert!((imp - (0.01 * q as f64 + shift_imp)).abs() < 1e-9, "imp {imp}");
+            assert!((exp - (0.01 * q as f64 + shift_exp)).abs() < 1e-9, "exp {exp}");
+        }
+    }
+
+    #[test]
+    fn profile_off_means_unchanged_triples() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let triples = vec![(1000, 0.10, 0.05), (1900, 0.20, 0.05)];
+        let estimated = vec![false, true];
+        // Wrong profile length (feature off or not warmed up) → untouched.
+        let (out, ext) =
+            profile_price_triples(triples.clone(), &estimated, &[0.1; 10], &tariff, 8, q_of);
+        assert_eq!(out, triples);
+        assert_eq!(ext, None);
+        // Substitution without extension leaves the length alone too.
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+        let (out, ext) = profile_price_triples(triples, &estimated, &profile, &tariff, 0, q_of);
+        assert_eq!(out.len(), 2);
+        assert_eq!(ext, None);
+        assert_eq!(out[1].1, profile[q_of(1900)]);
     }
 
     #[test]

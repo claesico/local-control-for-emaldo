@@ -15,10 +15,16 @@ Emaldo devices (Power Core, Power Store, Power Sense) communicate via two channe
 
 | Domain | Purpose |
 |--------|---------|
-| `api.emaldo.com` | Authentication, device management, home management |
+| `api.emaldo.com` | Authentication, device management, home management, firmware OTA |
 | `dp.emaldo.com` | Device statistics (battery, solar, grid, load) |
+| `e2e2.emaldo.com` | e2e relay (UDP 1050/1051), issued by the login response |
+| `doh.emaldo.com` | Vendor DNS-over-HTTPS (v2.35.7+ netmonitor) |
 
-All domains resolve to the same IP (34.79.224.71) but use virtual hosting.
+Infrastructure has drifted since the APK capture (2026-11): as of 2026-12-12,
+api.emaldo.com resolves to a GCP instance whose reverse DNS is the module's
+own device name, while dp.emaldo.com sits on a Cloudflare edge — the two
+domains no longer share an IP. The vendor domain names also do not resolve on
+public UDP resolvers in some networks; TCP DNS and DoH always work.
 
 ### App Credentials
 
@@ -32,6 +38,12 @@ APP_SECRET: FpF4Uqiio9k8p9VUSX36UZxy9wLs7ybT
 ### Request Encryption
 
 All API requests use **RC4 encryption** with the APP_SECRET as the key.
+
+> This RC4 scheme is what the **phone app** speaks (recovered from the APK).
+> The IoT module firmware talks to the same `/bmt/*` endpoints with a
+> different, AES-256-CBC scheme — see
+> [Firmware Module API](#firmware-module-api-bmt-as-spoken-by-the-iot-module)
+> below (captured live 2026-12-12).
 
 #### Request format
 
@@ -123,6 +135,106 @@ try:
 except:
     data = json.loads(decrypted)
 ```
+
+---
+
+## Firmware Module API (`/bmt/*` as spoken by the IoT module)
+
+The **IoT module firmware** (captured live on v2.35.3 against the production
+cloud, 2026-12-12) talks to the same `/bmt/*` endpoints as the phone app, but
+with a different crypto envelope: **AES-256-CBC instead of RC4, base64
+instead of hex, and a per-request `iv` form field.**
+
+### Request format
+
+```
+POST /bmt/<endpoint>/{APP_ID}
+Host: api.emaldo.com
+User-Agent: go-resty/2.7.0 (https://github.com/go-resty/resty)
+Content-Type: application/x-www-form-urlencoded
+```
+
+Body fields (urlencoded):
+
+| Field | Description |
+|-------|-------------|
+| `gm` | Always `"2"` (the phone app sends `"1"`) |
+| `iv` | 16 raw random bytes — the AES IV |
+| `json` | base64(AES-256-CBC(APP_SECRET, iv, JSON payload)), urlencoded |
+| `token` | base64 AES-encrypted auth token (the device `cloud_token`) |
+
+Verified decryptor:
+
+```python
+import base64, urllib.parse
+from Crypto.Cipher import AES   # pycryptodome
+
+def decrypt_body(form_body, app_secret):
+    form = urllib.parse.parse_qs(form_body)
+    iv = form["iv"][0]                       # raw 16 bytes
+    enc = form["json"][0]
+    data = base64.b64decode(enc + "=" * (-len(enc) % 4))
+    pt = AES.new(app_secret.encode(), AES.MODE_CBC, iv.encode()).decrypt(data)
+    n = pt[-1]
+    return pt[:-n] if 0 < n <= 16 else pt
+```
+
+### Response format
+
+Responses are the same `Status/Action/Cmd/ErrorMessage/MessageId/Result`
+envelope as the phone API, usually **plaintext JSON** inside TLS (some data
+plane responses arrive gzip-compressed). Error strings are human-readable,
+e.g. the e2e login rejection:
+
+```json
+{
+  "Status": 0,
+  "Action": "",
+  "Cmd": "",
+  "ErrorMessage": "token contains an invalid number of segments",
+  "MessageId": "",
+  "Result": ""
+}
+```
+
+### e2e login exchange
+
+```
+POST /bmt/e2e-bmt-login/{APP_ID}
+```
+
+Decrypted payload: `{"home_id": "<home_id>", "token": "<cloud_token>"}`. The
+cloud validates the `cloud_token` as a **JWT**. A module whose token is a
+placeholder (or de-registered) is rejected here, retries the login every
+~10 s for a while, then calls `/bmt/e2e-bmt-logout` once and never opens the
+e2e relay channel (no UDP to e2e2.emaldo.com). A valid token would be issued
+by the vendor during registration/appwizard.
+
+### Endpoints observed in a live Configured session (v2.35.3)
+
+```
+POST /bmt/e2e-bmt-login/{APP_ID}            — e2e identity handshake (10 s retry loop on failure)
+POST /bmt/e2e-bmt-logout/{APP_ID}
+POST /bmt/iot-online/{APP_ID}
+POST /bmt/get-global-config/{APP_ID}
+POST /bmt/get-latest-ver-url/{APP_ID}       — OTA manifest check (md5-only integrity)
+POST /bmt/get-sync-24h/{APP_ID}             POST /bmt/submit-sync-24h/{APP_ID}
+POST /bmt/get-balance-contract-status/{APP_ID}
+POST /bmt/get-default-price-percent/{APP_ID}
+POST /bmt/get-add-time/{APP_ID}
+POST /bmt/insert-upgrade-log/{APP_ID}       — firmware-update bookkeeping ("Silent update" etc.)
+POST /bmt/insert-bmt-reboot-log-many/{APP_ID}
+```
+
+The data plane (`dp.emaldo.com`) resolves to a Cloudflare edge and carries
+the heavy polling (prices, forecast solar — ~1 MB/min). Notable behaviour:
+a module whose identity contains placeholder tokens sends these requests
+anyway — the endpoints respond, but every identity-bearing call fails; the
+baseinfo filedb store (`/root/filedb/baseinfo_v1`) is written locally at
+identity persist and is not modified by any cloud exchange.
+
+Full decrypted capture, MITM proxy and re-run recipe (private, not in this
+repo): `~/src/homeassistant/emaldo-capture/emulator-realcloud-20261212/`.
 
 ---
 

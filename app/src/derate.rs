@@ -292,12 +292,142 @@ pub fn apply(
     }
 }
 
+/// Battery voltage assumed when the bank voltage is unknown or implausible
+/// (low on purpose: a lower voltage gives a lower power cap).
+const FALLBACK_BANK_V: f64 = 48.0;
+/// Below this bank current the per-pack shares are too noisy to use.
+const SHARE_MIN_A: f64 = 10.0;
+/// A pack report older than this is not used for the shares.
+const PACK_MAX_AGE_SECS: u64 = 60;
+/// The setpoint is AC; discharging draws this much more from the pack.
+const DISCHARGE_DC_FACTOR: f64 = 1.05;
+
+/// Cap a derated setpoint to the configured bank and per-pack current
+/// ceilings (`max_bank_current_a`, `max_pack_current_a`). Runs after
+/// [`apply`] on the same verdict, so both share its reasons and level.
+pub fn apply_current_caps(
+    cfg: &DerateConfig,
+    mut v: Verdict,
+    st: &crate::telemetry::State,
+    now: u64,
+) -> Verdict {
+    if !cfg.enabled || v.watts == 0 {
+        return v;
+    }
+    let Some((cap_a, why)) = bank_current_cap_a(cfg, st, now, v.watts > 0) else {
+        return v;
+    };
+    let volts = if (40.0..=70.0).contains(&st.battery.voltage_v) {
+        st.battery.voltage_v
+    } else {
+        FALLBACK_BANK_V
+    };
+    let mut cap_w = volts * cap_a;
+    if v.watts < 0 {
+        cap_w /= DISCHARGE_DC_FACTOR;
+    }
+    let cap_w = cap_w.floor().max(0.0) as i32;
+    if v.watts.unsigned_abs() > cap_w as u32 {
+        v.watts = cap_w * v.watts.signum();
+        v.clamped = true;
+        v.reasons.push(format!("current cap {cap_a:.0} A ({why}) at {volts:.1} V = {cap_w} W"));
+    }
+    v
+}
+
+/// The bank current (A) the ceilings allow in the asked direction, and which
+/// ceiling binds. None when no ceiling is configured.
+fn bank_current_cap_a(
+    cfg: &DerateConfig,
+    st: &crate::telemetry::State,
+    now: u64,
+    charging: bool,
+) -> Option<(f64, String)> {
+    let mut best: Option<(f64, String)> = None;
+    let mut take = |a: f64, why: String| {
+        if best.as_ref().is_none_or(|(b, _)| a < *b) {
+            best = Some((a, why));
+        }
+    };
+    if cfg.max_bank_current_a > 0.0 {
+        take(cfg.max_bank_current_a, "bank".into());
+    }
+    if cfg.max_pack_current_a > 0.0 {
+        let packs: Vec<f64> = st
+            .can
+            .batteries
+            .iter()
+            .filter(|p| now.saturating_sub(p.last_seen) <= PACK_MAX_AGE_SECS)
+            .map(|p| p.current_ma as f64 / 1000.0)
+            .collect();
+        let n = if packs.is_empty() { st.battery.modules as usize } else { packs.len() };
+        if n > 0 {
+            // Current flowing the asked way (+ = charging).
+            let along: Vec<f64> = packs.iter().map(|a| if charging { *a } else { -*a }).collect();
+            let total: f64 = along.iter().sum();
+            let busiest = along.iter().cloned().fold(0.0f64, f64::max);
+            let even = cfg.max_pack_current_a * n as f64;
+            let (a, why) = if total >= SHARE_MIN_A && busiest > 0.0 {
+                // The busiest pack carries busiest/total of the bank current.
+                let a = (cfg.max_pack_current_a * total / busiest).min(even);
+                (a, format!("{:.0} A per pack, busiest pack {busiest:.0} of {total:.0} A", cfg.max_pack_current_a))
+            } else {
+                (even, format!("{:.0} A per pack x {n}", cfg.max_pack_current_a))
+            };
+            take(a, why);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cfg() -> DerateConfig {
         DerateConfig::default()
+    }
+
+    fn caps_state(volts: f64, packs_a: &[f64]) -> crate::telemetry::State {
+        let mut st = crate::telemetry::State::default();
+        st.battery.voltage_v = volts;
+        st.battery.modules = packs_a.len() as u32;
+        st.can.batteries = packs_a
+            .iter()
+            .map(|a| crate::telemetry::CanBattery {
+                current_ma: (a * 1000.0) as i32,
+                last_seen: 1_000,
+                ..Default::default()
+            })
+            .collect();
+        st
+    }
+
+    fn capped(c: &DerateConfig, w: i32, st: &crate::telemetry::State) -> i32 {
+        apply_current_caps(c, apply(c, w, 50.0, 20.0, 20.0, 3300, false, &DerateSource::Policy), st, 1_000).watts
+    }
+
+    #[test]
+    fn current_caps_hold_bank_and_busiest_pack() {
+        let mut c = cfg();
+        // Off by default: nothing changes.
+        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[0.0, 0.0, 0.0])), 9000);
+        c.max_bank_current_a = 150.0;
+        c.max_pack_current_a = 50.0;
+        // Idle bank: even share, 150 A x 52 V.
+        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[0.0, 0.0, 0.0])), 7800);
+        // Even charging: still the bank cap.
+        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[40.0, 40.0, 40.0])), 7800);
+        // Uneven: the busiest pack takes 60 of 120 A -> bank 100 A.
+        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[60.0, 30.0, 30.0])), 5200);
+        // Under the cap: unchanged.
+        assert_eq!(capped(&c, 3000, &caps_state(52.0, &[20.0, 20.0, 20.0])), 3000);
+        // Discharge: same cap, less the AC/DC margin; pack currents negative.
+        assert_eq!(capped(&c, -9000, &caps_state(52.0, &[-40.0, -40.0, -40.0])), -7428);
+        // Unknown voltage: the low fallback.
+        assert_eq!(capped(&c, 9000, &caps_state(0.0, &[0.0, 0.0, 0.0])), 7200);
+        // Two packs reporting: 2 x 50 A.
+        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[0.0, 0.0])), 5200);
     }
 
     #[test]

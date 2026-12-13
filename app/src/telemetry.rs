@@ -75,6 +75,20 @@ pub struct InverterState {
     pub frequency_hz: f64,
     pub dc_temp_c: f64,
     pub faults: Vec<String>,
+    /// Raw fan status byte the inverter reports ("Fans Pack 01-03" in the
+    /// vendor app): HiSolar register 0x0FC9 low byte (vendor
+    /// `parseSlowFromCache`), or the MCU InverterInfo fan byte.
+    /// 0 = stopped, 1 = running; None = not read yet.
+    #[serde(default)]
+    pub fan_raw: Option<u8>,
+}
+
+impl InverterState {
+    /// The fan runs, as the vendor app shows it (raw 1 = RUNNING; any other
+    /// value is shown as not running, a fan fault arrives as an error).
+    pub fn fan_on(&self) -> Option<bool> {
+        self.fan_raw.map(|r| r == 1)
+    }
 }
 
 /// Housekeeping-MCU sysfs snapshot (/sys/class/mcu/mcu1/*). Values are the
@@ -277,6 +291,14 @@ pub struct PricesState {
     /// unpublished, the tail is today's curve shifted +24 h, flagged
     /// `estimated`.
     pub next_slots: Vec<PriceSlot>,
+    /// Median spot price per quarter of the local day (96 entries, index =
+    /// local quarter 0..95, EUR/kWh) over the last N complete published
+    /// delivery days. The planner uses it for unpublished quarters and to
+    /// extend the price horizon past the last known slot. Empty when too
+    /// few days are cached.
+    pub price_profile: Vec<f64>,
+    /// How many complete days the profile was built from (0 = none).
+    pub price_profile_days: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

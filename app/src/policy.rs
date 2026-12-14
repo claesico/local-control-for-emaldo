@@ -1629,7 +1629,7 @@ fn compute_plan(
         .collect();
     // Import/export triples for the DP planner, with a flag per slot for
     // "estimated" (day-ahead not yet published — today's curve mirrored).
-    let (price_triples, estimated_flags): (Vec<(i64, f64, f64)>, Vec<bool>) = st
+    let (base_triples, estimated_flags): (Vec<(i64, f64, f64)>, Vec<bool>) = st
         .prices
         .next_slots
         .iter()
@@ -1648,22 +1648,43 @@ fn compute_plan(
     // Price-profile planning: unpublished quarters are filled from the median
     // spot profile of the last N complete published days (instead of today's
     // curve repeated), and the horizon is extended past the last known price
-    // with the level-adjusted profile, so the DP can hold a charge for a
-    // cheaper day after tomorrow. Validated in Leif Kristiansson's shadow
-    // comparison over 48 winter days; greedy keeps the mirrored curve.
+    // so the planner can hold a charge for a cheaper day after tomorrow.
+    // Validated in Leif Kristiansson's shadow comparison over 48 winter days.
     let profile: &[f64] = if o.price_profile_days > 0 {
         &st.prices.price_profile
     } else {
         &[]
     };
+    // The rolling day-after profile is used only by Optimal (dp) and Quick
+    // (greedy); Simple/Patient and external planners keep the previous
+    // shift-adjusted horizon extension.
+    let day_after: &[f64] = if o.price_profile_days > 0 && st.prices.price_day_after.len() == 96 {
+        &st.prices.price_day_after
+    } else {
+        &[]
+    };
+    let extend_slots = o.price_extend_hours.min(48) as usize * 4;
     let (price_triples, profile_estimated_from) = profile_price_triples(
-        price_triples,
+        base_triples.clone(),
         &estimated_flags,
         profile,
+        &[],
         &o.tariff,
-        o.price_extend_hours.min(48) as usize * 4,
+        extend_slots,
         local_quarter,
     );
+    let (planner_triples, _planner_estimated_from) = profile_price_triples(
+        base_triples,
+        &estimated_flags,
+        profile,
+        day_after,
+        &o.tariff,
+        extend_slots,
+        local_quarter,
+    );
+    // Quick (greedy) reasons on the import price of the same series the
+    // Optimal planner uses, so its estimated tomorrow matches Optimal's.
+    let greedy_prices: Vec<(i64, f64)> = planner_triples.iter().map(|(s, i, _)| (*s, *i)).collect();
     let pv_raw: Vec<(i64, f64)> = st
         .solar
         .next_hours
@@ -1846,7 +1867,7 @@ fn compute_plan(
             Vec::new()
         };
         let dp_in = crate::dp::Inputs {
-            prices: &price_triples,
+            prices: &planner_triples,
             pv: &pv,
             load: &load_series,
             load_w: load_w * load_scale,
@@ -1885,7 +1906,7 @@ fn compute_plan(
     }
 
     let inputs = crate::optimizer::Inputs {
-        prices: &prices,
+        prices: &greedy_prices,
         pv: &pv,
         load: &load_series,
         load_w: load_w * load_scale,
@@ -1921,12 +1942,7 @@ fn compute_plan(
         // the time, which the plan cannot know).
         forced_idle: &forced_idle,
         forced: &forced_actions,
-        estimated_from: st
-            .prices
-            .next_slots
-            .iter()
-            .find(|s| s.estimated)
-            .map(|s| s.start as i64),
+        estimated_from,
         sell_from_battery: o.sell_from_battery,
         sleep_min_slots: if policy.sleep.enabled {
             policy.sleep.min_slots
@@ -2194,6 +2210,7 @@ fn profile_price_triples(
     mut triples: Vec<(i64, f64, f64)>,
     estimated: &[bool],
     profile: &[f64],
+    day_after: &[f64],
     tariff: &crate::tariff::TariffConfig,
     extend_slots: usize,
     quarter_of: impl Fn(i64) -> usize,
@@ -2217,9 +2234,32 @@ fn profile_price_triples(
         None => return (triples, None),
     };
     if extend_slots > 0 {
-        // Level adjustment: mean(known horizon) - mean(raw profile), applied
-        // to both price directions, so the extension neither inflates nor
-        // deflates the value of energy carried past the horizon.
+        // Optimal (dp) and Quick (greedy) extend the horizon with the rolling
+        // day-after profile, so a far day stays near the recent median. When
+        // it is not present (too few cached days, or a planner we leave as it
+        // was) fall back to the level-adjusted profile: mean(known horizon) -
+        // mean(raw profile), applied to both price directions, so the
+        // extension neither inflates nor deflates carried energy.
+        if day_after.len() == 96 {
+            // Only calculate up to 2 days into the future. The first
+            // extension slot lands on the day after tomorrow, so the
+            // rolling day-after fills at most the rest of that local day —
+            // a configured longer `price_extend_hours` does not push the
+            // estimate into a third day.
+            let first_q = quarter_of(first_ext).min(95);
+            let cap = 96 - first_q;
+            for k in 0..extend_slots.min(cap) {
+                let start = first_ext + k as i64 * 900;
+                let q = quarter_of(start).min(95);
+                let spot = day_after[q];
+                triples.push((
+                    start,
+                    tariff.import_price_at(spot, Some(q / 4)),
+                    tariff.export_price(spot),
+                ));
+            }
+            return (triples, Some(first_ext));
+        }
         let n = triples.len() as f64;
         let mean_imp = triples.iter().map(|(_, i, _)| i).sum::<f64>() / n;
         let mean_exp = triples.iter().map(|(_, _, e)| e).sum::<f64>() / n;
@@ -2277,7 +2317,7 @@ mod tests {
         let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
 
         let (out, first_ext) =
-            profile_price_triples(triples, &estimated, &profile, &tariff, 8, q_of);
+            profile_price_triples(triples, &estimated, &profile, &[], &tariff, 8, q_of);
         assert_eq!(out.len(), 32);
         assert_eq!(first_ext, Some(day + 24 * 900));
         // Published quarters keep their prices.
@@ -2325,16 +2365,81 @@ mod tests {
         let triples = vec![(1000, 0.10, 0.05), (1900, 0.20, 0.05)];
         let estimated = vec![false, true];
         // Wrong profile length (feature off or not warmed up) → untouched.
-        let (out, ext) =
-            profile_price_triples(triples.clone(), &estimated, &[0.1; 10], &tariff, 8, q_of);
+        let (out, ext) = profile_price_triples(
+            triples.clone(),
+            &estimated,
+            &[0.1; 10],
+            &[],
+            &tariff,
+            8,
+            q_of,
+        );
         assert_eq!(out, triples);
         assert_eq!(ext, None);
         // Substitution without extension leaves the length alone too.
         let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
-        let (out, ext) = profile_price_triples(triples, &estimated, &profile, &tariff, 0, q_of);
+        let (out, ext) =
+            profile_price_triples(triples, &estimated, &profile, &[], &tariff, 0, q_of);
         assert_eq!(out.len(), 2);
         assert_eq!(ext, None);
         assert_eq!(out[1].1, profile[q_of(1900)]);
+    }
+
+    #[test]
+    fn day_after_extension_uses_the_rolling_profile() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 100 * 86_400;
+        // One real slot then one estimated (tomorrow) slot.
+        let triples = vec![(day, 0.10, 0.05), (day + 900, 0.30, 0.05)];
+        let estimated = vec![false, true];
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+        // A day-after profile clearly distinct from the median profile.
+        let day_after: Vec<f64> = (0..96).map(|q| 0.02 * q as f64).collect();
+        let (out, ext) =
+            profile_price_triples(triples, &estimated, &profile, &day_after, &tariff, 4, q_of);
+        // Estimated tomorrow quarter is still the raw median profile (rule 1
+        // is untouched); only the far extension switches to the rolling shape.
+        assert!(
+            (out[1].1 - profile[q_of(day + 900)]).abs() < 1e-9,
+            "{}",
+            out[1].1
+        );
+        assert_eq!(ext, Some(day + 2 * 900));
+        // The four extension slots use day_after[q] with NO horizon-mean shift.
+        for k in 0..4 {
+            let q = q_of(day + (2 + k) as i64 * 900);
+            assert!(
+                (out[2 + k].1 - day_after[q]).abs() < 1e-9,
+                "imp {}",
+                out[2 + k].1
+            );
+            assert!(
+                (out[2 + k].2 - day_after[q]).abs() < 1e-9,
+                "exp {}",
+                out[2 + k].2
+            );
+        }
+    }
+
+    #[test]
+    fn day_after_extension_capped_at_the_end_of_the_far_day() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 300 * 86_400;
+        // The last known slot sits mid-local-day, so the first extension
+        // slot is at local quarter 41 and the two-days-ahead cap is 96-41.
+        let triples = vec![(day + 39 * 900, 0.10, 0.05), (day + 40 * 900, 0.30, 0.05)];
+        let estimated = vec![false, true];
+        let profile: Vec<f64> = vec![0.1; 96];
+        let day_after: Vec<f64> = vec![0.2; 96];
+        let (out, ext) = profile_price_triples(
+            triples, &estimated, &profile, &day_after, &tariff, 200, q_of,
+        );
+        assert_eq!(ext, Some(day + 41 * 900));
+        // Stops at the end of that local day (quarters 41..=95), not 200.
+        assert_eq!(out.len(), 2 + (96 - 41));
+        assert_eq!(q_of(out[out.len() - 1].0), 95);
     }
 
     #[test]

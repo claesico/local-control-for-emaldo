@@ -516,7 +516,7 @@ pub fn start(
         .name("prices".into())
         .spawn(move || {
             let mut last_ok: Option<Prices> = None;
-            let mut last_profile: Option<(Vec<f64>, u32)> = None;
+            let mut last_profile: Option<(Vec<f64>, Vec<f64>, u32)> = None;
             let mut delay = 0u64;
             loop {
                 if delay > 0 {
@@ -583,8 +583,9 @@ fn estimated_tomorrow(p: &Prices, offset: i64) -> Vec<Slot> {
 /// Median spot price (EUR/kWh) per quarter of the local day, over the last
 /// `days` complete published delivery days before `today`, read from the
 /// per-day price cache only (no network; a quiet day with a cold cache
-/// returns fewer days or none). Returns the 96 values and the day count, or
-/// `None` below `MIN_PROFILE_DAYS` days. Quarter index is
+/// returns fewer days or none). Returns the 96 median values, the 96
+/// rolling day-after values and the day count, or `None` below
+/// `MIN_PROFILE_DAYS` days. Quarter index is
 /// `((start + offset) mod 86 400) / 900`, so it drifts an hour across a DST
 /// switch day — the same accepted inaccuracy as `estimated_tomorrow`.
 pub const MIN_PROFILE_DAYS: u32 = 3;
@@ -595,11 +596,13 @@ pub fn cached_profile(
     today: &str,
     offset: i64,
     days: u32,
-) -> Option<(Vec<f64>, u32)> {
+) -> Option<(Vec<f64>, Vec<f64>, u32)> {
     if days == 0 {
         return None;
     }
     let today_days = timectl::ymd_to_unix_days_from_str(today)?;
+    // Per quarter the most recent complete days first (back = 1 is
+    // yesterday), so the day-after window can take the newest `used - 1`.
     let mut vals: Vec<Vec<f64>> = vec![Vec::new(); 96];
     let mut used = 0u32;
     for back in 1..=days {
@@ -622,16 +625,31 @@ pub fn cached_profile(
     }
     let grand: Vec<f64> = vals.iter().flatten().copied().collect();
     let fill = median(&mut grand.clone());
+    // Clone per quarter so `vals` keeps its newest-first order for the
+    // day-after window below (`median` sorts its argument in place).
     let profile = (0..96)
         .map(|q| {
             if vals[q].is_empty() {
                 fill
             } else {
-                median(&mut vals[q])
+                median(&mut vals[q].clone())
             }
         })
+        .collect::<Vec<f64>>();
+    // Day-after-tomorrow estimate: the same per-quarter median shape, but
+    // with the window rolled one day forward so it uses the estimated
+    // tomorrow (the median profile) as one day plus the `used - 1` most
+    // recent real days. This keeps a far day near the recent median instead
+    // of pulling it toward the current horizon's mean.
+    let keep = used.saturating_sub(1) as usize;
+    let day_after = (0..96)
+        .map(|q| {
+            let mut w: Vec<f64> = vals[q].iter().take(keep).copied().collect();
+            w.push(profile[q]);
+            median(&mut w)
+        })
         .collect();
-    Some((profile, used))
+    Some((profile, day_after, used))
 }
 
 /// Median of a slice (mean of the two middle values for even lengths).
@@ -652,7 +670,7 @@ fn publish(
     telem: &crate::telemetry::Store,
     p: &Prices,
     offset: i64,
-    profile: Option<&(Vec<f64>, u32)>,
+    profile: Option<&(Vec<f64>, Vec<f64>, u32)>,
 ) {
     let now = timectl::now_unix();
     let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
@@ -689,8 +707,9 @@ fn publish(
             tomorrow_mean_eur_mwh: p.tomorrow.as_deref().and_then(|d| p.day_mean(d, offset)),
             slots: p.slots.len(),
             next_slots: next,
-            price_profile: profile.map(|(v, _)| v.clone()).unwrap_or_default(),
-            price_profile_days: profile.map(|(_, d)| *d).unwrap_or(0),
+            price_profile: profile.map(|(v, _, _)| v.clone()).unwrap_or_default(),
+            price_day_after: profile.map(|(_, da, _)| da.clone()).unwrap_or_default(),
+            price_profile_days: profile.map(|(_, _, d)| *d).unwrap_or(0),
         };
     });
 }
@@ -827,12 +846,17 @@ mod tests {
         // contributes the quarters it has.
         write_day(&dir, today_days, 0, 96, 999.0);
         write_day(&dir, today_days, 4, 1, 0.0);
-        let (prof, days) = cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+        let (prof, day_after, days) =
+            cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
         assert_eq!(days, 4);
         // Quarter 0 across the days: [0, 100, 200, 300] → median 150.
         assert!((prof[0] - 0.15).abs() < 1e-12, "{}", prof[0]);
         // Quarter 50 (missing in the partial day): [150, 250, 350] → 250.
         assert!((prof[50] - 0.25).abs() < 1e-12, "{}", prof[50]);
+        // Day-after window for quarter 0: the three most recent real days
+        // (100, 200, 300) plus the estimated tomorrow (= profile 150) →
+        // median of [300, 200, 100, 150] = 175.
+        assert!((day_after[0] - 0.175).abs() < 1e-12, "{}", day_after[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -847,7 +871,8 @@ mod tests {
         write_day(&dir, today_days, 2, 96, 200.0);
         assert!(cached_profile(&dir, "SE4", "2026-12-08", 0, 7).is_none());
         write_day(&dir, today_days, 3, 96, 300.0);
-        let (prof, days) = cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+        let (prof, _day_after, days) =
+            cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
         assert_eq!(days, 3);
         // Quarter 10 across the days: [110, 210, 310] → median 210 EUR/MWh.
         assert!((prof[10] - 0.21).abs() < 1e-12, "{}", prof[10]);

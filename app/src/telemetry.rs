@@ -300,6 +300,13 @@ pub struct PricesState {
     /// extend the price horizon past the last known slot. Empty when too
     /// few days are cached.
     pub price_profile: Vec<f64>,
+    /// Per-quarter median spot profile (EUR/kWh, 96 entries) for the day
+    /// after the estimated day, built with the window rolled one day
+    /// forward: the estimated tomorrow (the median profile) as one day plus
+    /// the N-1 most recent real days. The Optimal/Quick planners extend the
+    /// horizon with this instead of pulling a far day toward the current
+    /// horizon mean. Empty when too few days are cached.
+    pub price_day_after: Vec<f64>,
     /// How many complete days the profile was built from (0 = none).
     pub price_profile_days: u32,
 }

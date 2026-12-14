@@ -1,5 +1,24 @@
 ## Unreleased
 
+- **BST (Power Store) driver now reads and steers the inverters.** On a Store
+  the port-attach probe still only tried the HiSolar setpoint block `0x0FDD`,
+  which a BST unit never answers — so no inverter port attached, the family
+  auto-probe and the BST write path had nothing to fan out to, and a policy
+  charge wrote nowhere (the technical panel showed "inverters: –"). The
+  attach probe is now family-agnostic: it tries the HiSolar block **and** the
+  BST telemetry block `0xFE06`, keeping any port where a Modbus slave answers
+  (even with an exception), so a Store attaches exactly like a Core.
+  `poll::read_once_bst` also now decodes the `0xFE06` block into named
+  per-inverter fields — grid frequency (`0xFE13` x0.01) and phase voltage
+  (`0xFE11` x0.1) — instead of only flagging the inverters running; the
+  power-like registers (`0xFE14`/`0xFE15`/`0xFE1A`/`0xFE1B`) read close to the
+  *commanded* setpoint on the discharge side and stay at 0 until a measured
+  register is confirmed, so the pack truth remains the CAN BMS. Field offsets
+  live in `regs::bst_field`, documented in docs/REGISTERS.md "BST". Also
+  corrected REGISTERS.md: the BST AC unit on the vendor's AC port (slave 0x10)
+  is V1..V3 + frequency only, **not** the grid CT — the grid meter is the
+  usual b-sensor on the meter port.
+
 - **New "Patient" planner (ported from Hannes Westman's klaparp fork).** A
   forecaster-based Simple variant that keeps the battery's energy for the
   most expensive hours: when a higher price comes later in the horizon, it

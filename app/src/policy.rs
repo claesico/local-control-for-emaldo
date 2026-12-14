@@ -1649,7 +1649,8 @@ fn compute_plan(
     // spot profile of the last N complete published days (instead of today's
     // curve repeated), and the horizon is extended past the last known price
     // so the planner can hold a charge for a cheaper day after tomorrow.
-    // Validated in Leif Kristiansson's shadow comparison over 48 winter days.
+    // Validated in a shadow comparison over 48 winter days against a
+    // planning model built around exactly this longer price horizon.
     let profile: &[f64] = if o.price_profile_days > 0 {
         &st.prices.price_profile
     } else {

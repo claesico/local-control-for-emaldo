@@ -74,6 +74,11 @@ pub struct InverterState {
     pub power_w: f64,
     pub frequency_hz: f64,
     pub dc_temp_c: f64,
+    /// Phase (AC) voltage the inverter sees, V. HiSolar does not report it
+    /// in the read block; BST does (0xFE11 x0.1, live Store captures).
+    /// 0 = not read / not available for this family.
+    #[serde(default)]
+    pub voltage_v: f64,
     pub faults: Vec<String>,
     /// Raw fan status byte the inverter reports ("Fans Pack 01-03" in the
     /// vendor app): HiSolar register 0x0FC9 low byte (vendor

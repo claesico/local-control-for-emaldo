@@ -481,8 +481,8 @@ decode this live. Modbus RTU carries the polled inverter registers above.
 
 The Store runs the vendor's third inverter driver (`inverters/bst`), on the
 same CH9344 ports as the Core (inverters 0/2/3, EV gun 4), at 9600 8N1, but
-with its own register space and slave id. Reported live by Leif (Store,
-iot v2.36.8) and confirmed against the binary (disassembly of the
+with its own register space and slave id. Reported live from a Store (iot
+v2.36.8) and confirmed against the binary (disassembly of the
 `inverters/bst` package, addresses in `bst_funcs` below):
 
 | item | BST | HiSolar (our Core) |
@@ -505,8 +505,8 @@ Function addresses (binary md5 94d351b8…, iot 2.35.x):
 `BatchSetPowers` 0xc54bb0 (zero path = the vendor's idle `0xFE1D=0` writes).
 
 The vendor also ships a **BST AC unit** driver (`bst.(*AC)`, flag
-`--inv-bst-ac-addr` default `/dev/ttyCH9344USB7`, slave 0x10): Leif's
-"meter" is this device — `0xDF52` x6 = V1..V3 + frequency, **no active
+`--inv-bst-ac-addr` default `/dev/ttyCH9344USB7`, slave 0x10): the AC unit
+this driver can poll — `0xDF52` x6 = V1..V3 + frequency, **no active
 power register known**. The vendor additionally polls `0xDF58` and
 `0xDF5A` (`bst.(*AC).readRegisters` @ 0xc520bc, literals @ 0xc51f7c /
 0xc51ff4 / 0xc5201c) and commands `0xA1`/`0xA2` on `0xDF5A`
@@ -522,8 +522,16 @@ The driver then polls the raw `0xFE06` block, steers via FC06 `0xFE1D`
 (sign inversion handled by `regs::bst_encode/decode_setpoint`), zeroes it
 at startup/dead-man and verifies by decoded read-back; writes wait until
 the family is detected, and the pre-write snapshot/rollback cover 0xFE1D.
-The 24-register field decode is still TODO(dumps): telemetry powers stay
-unknown until Leif's raw dumps map the offsets.
+The 24-register field decode is now partly mapped against live Store
+captures (2026-12-14, idle + a latched ±1000 W/phase setpoint): `0xFE11`
+phase voltage x0.1, `0xFE13` grid frequency x0.01, `0xFE1D` the setpoint
+echo (confirmed). The power-like fields `0xFE14`/`0xFE15` (opposite signs)
+and `0xFE1A`/`0xFE1B` move with power, but on the discharge side `0xFE14`
+read ~+999 for a +1000 W/phase setpoint while the pack only moved ~415 W —
+so they read close to the *commanded* value, not measured battery power.
+`poll::read_once_bst` therefore decodes only frequency + phase voltage into
+named fields and leaves per-inverter power at 0 until a measured register is
+confirmed with the pack charge-MOS closed; the pack truth is the CAN BMS.
 
 ## INVT inverter — holding registers 0x3600–0x366B (FC03, slave 1)
 

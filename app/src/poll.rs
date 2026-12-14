@@ -664,28 +664,54 @@ impl Poller {
     /// Open one inverter port and check that a Modbus slave answers on it.
     /// The handle that was probed is the one returned (see the note on the
     /// CH9344 in `run`); a port that stays silent is closed again.
+    ///
+    /// The probe is family-agnostic: it tries the HiSolar setpoint block
+    /// (`0x0FD8`, the Power Core dialect) on the configured slave, then the
+    /// BST telemetry block (`0xFE06`, the Power Store dialect) on the
+    /// configured slave and again on 0xFF (a Store's slave id, so a user who
+    /// left the Core default `1` configured still attaches). Any Modbus
+    /// answer — including an exception, which a ghost node never produces —
+    /// means a real slave is listening, so the family auto-probe and the
+    /// correct read/write path can take it from there. On a Store the HiSolar
+    /// read gets no answer (the block is not mapped), so without the BST
+    /// fallback the port would look silent and never attach — which is
+    /// exactly why a Store's policy found no inverter ports to actuate (Store
+    /// field report).
     fn probe_port(&self, path: &str, cfg: &crate::config::Config) -> Result<SerialPort, String> {
         let mut port =
             SerialPort::open(path, cfg.hardware.serial_baud).map_err(|e| e.to_string())?;
-        match crate::modbus::read_registers(
-            &mut port,
-            crate::modbus::FC_READ_HOLDING,
-            cfg.hardware.inverter_slave_id,
-            0x0FD8,
-            6,
-            Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
-        ) {
-            Ok(_) => Ok(port),
-            Err(crate::modbus::ModbusError::Exception(_)) => {
-                self.telem.add_event(
-                    "info",
-                    "hermes",
-                    format!("probe {path}: slave answered with an exception"),
-                );
-                Ok(port)
+        let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.max(400));
+        let slave = cfg.hardware.inverter_slave_id;
+        // (slave, addr, count): HiSolar first on the configured slave, then
+        // the Store block on the configured slave and on the Store's 0xFF.
+        let probes = [
+            (slave, 0x0FD8u16, 6u16),
+            (slave, regs::BST_BLOCK_ADDR, 2u16),
+            (0xFF, regs::BST_BLOCK_ADDR, 2u16),
+        ];
+        let mut last_err = String::new();
+        for (sl, addr, count) in probes {
+            match crate::modbus::read_registers(
+                &mut port,
+                crate::modbus::FC_READ_HOLDING,
+                sl,
+                addr,
+                count,
+                timeout,
+            ) {
+                Ok(_) => return Ok(port),
+                Err(crate::modbus::ModbusError::Exception(_)) => {
+                    self.telem.add_event(
+                        "info",
+                        "hermes",
+                        format!("probe {path}: slave answered with an exception"),
+                    );
+                    return Ok(port);
+                }
+                Err(e) => last_err = e.to_string(),
             }
-            Err(e) => Err(format!("opened, {e}")),
         }
+        Err(format!("opened, {last_err}"))
     }
 
     /// Ports that were silent when the bus was attached are tried again here.
@@ -902,6 +928,7 @@ impl Poller {
         }
         self.telem.update(|s| {
             s.raw.retain(|k, _| !k.starts_with("0xfe06"));
+            let mut invs: Vec<InverterState> = Vec::new();
             for (i, (block_hex, _)) in reads.iter().enumerate() {
                 let tag = if reads.len() > 1 {
                     format!(":inv{i}")
@@ -912,10 +939,19 @@ impl Poller {
                     format!("{:#06x}{tag}", regs::BST_BLOCK_ADDR),
                     block_hex.clone(),
                 );
+                let v = parse_bst_block(&hex_to_bytes(block_hex));
+                // A block that answers means the inverter is up; named power
+                // fields are left at 0 until a measured (vs commanded) register
+                // is confirmed on hardware — the pack truth is the CAN BMS.
+                invs.push(InverterState {
+                    index: i as u32,
+                    running: true,
+                    frequency_hz: v.frequency_hz,
+                    voltage_v: v.voltage_v,
+                    ..Default::default()
+                });
             }
-            for s_inv in s.inverters.iter_mut() {
-                s_inv.running = true;
-            }
+            s.inverters = invs;
         });
         Ok(())
     }
@@ -1014,6 +1050,29 @@ fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
     s.inverters[0].running = m.setpoint_w > 1.0 || m.battery_w.abs() > 1.0;
 }
 
+pub(crate) struct BstParsed {
+    pub frequency_hz: f64,
+    pub voltage_v: f64,
+}
+
+/// Decode the confirmed BST `0xFE06` telemetry fields (live Store captures,
+/// 2026-12-14). Only the frequency and phase voltage are mapped as
+/// trustworthy measured values; the power registers read close to the
+/// commanded setpoint (see `regs::bst_field` notes) and are left unmapped.
+pub(crate) fn parse_bst_block(b: &[u8]) -> BstParsed {
+    let reg = |idx: usize| -> i16 {
+        let off = idx * 2;
+        if off + 2 > b.len() {
+            return 0;
+        }
+        i16::from_be_bytes([b[off], b[off + 1]])
+    };
+    BstParsed {
+        frequency_hz: reg(regs::bst_field::GRID_FREQ) as f64 / 100.0,
+        voltage_v: reg(regs::bst_field::V_PHASE) as f64 / 10.0,
+    }
+}
+
 /// Line/backup output power ("KeepOn" channel): u16 W at register 0x0FBF,
 /// byte 0x3E of the 0x0FA0 block (vendor `RetrieveOutputToLine`).
 pub(crate) fn line_out_w(b: &[u8]) -> f64 {
@@ -1037,6 +1096,20 @@ fn hex_to_bytes(h: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bst_block_decodes_frequency_and_phase_voltage() {
+        // A Store idle block, one port, FC03 0xFE06 x24 (regs.rs bst_field).
+        let data = "00020001000100af015500000000000000000000000008ba000413820007fff908be00000000020a0000000000010000";
+        let bytes: Vec<u8> = (0..data.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap())
+            .collect();
+        let p = parse_bst_block(&bytes);
+        // 0xFE11 = 0x08ba = 2234 -> 223.4 V; 0xFE13 = 0x1382 = 4994 -> 49.94 Hz.
+        assert!((p.voltage_v - 223.4).abs() < 1e-6, "{}", p.voltage_v);
+        assert!((p.frequency_hz - 49.94).abs() < 1e-6, "{}", p.frequency_hz);
+    }
 
     #[test]
     fn inverter_block_gives_each_inverter_its_own_power() {

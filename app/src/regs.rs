@@ -37,7 +37,7 @@
 //                     convention: the vendor's SetMaximumPower writes -p
 //                     (rsb before the write) and its ReadControlData
 //                     negates the read-back. The vendor re-writes 0 to
-//                     0xFE1D on idle (Leif's Store capture agrees).
+//                     0xFE1D on idle (live Store captures agree).
 //   not implemented by the vendor driver (error stubs): SetMPPTMaximum-
 //   Power, SetBatteryMaximumPower, ToggleAlternatingCurrent.
 //   AC unit (vendor flag --inv-bst-ac-addr, USB7 slave 0x10): 0xDF52 x6 =
@@ -76,6 +76,32 @@ pub mod hs_control {
 pub const BST_BLOCK_ADDR: u16 = 0xFE06;
 #[allow(dead_code)]
 pub const BST_BLOCK_COUNT: u16 = 24;
+
+/// Field indices INSIDE the 0xFE06 x24 read block (index = 0xFE06 + n),
+/// mapped against live Store captures (2026-12-14: idle + under a latched
+/// ±1000 W/phase setpoint on 0xFE1D). See docs/REGISTERS.md "BST".
+#[allow(dead_code)] // decoded in poll::read_once_bst
+pub mod bst_field {
+    /// Phase (AC) voltage, x0.1 V (2234 -> 223.4 V).
+    pub const V_PHASE: usize = 11; // 0xFE11
+    /// Grid frequency, x0.01 Hz (4994 -> 49.94 Hz).
+    pub const GRID_FREQ: usize = 13; // 0xFE13
+    /// Battery power/current, s16, + = discharge. Reached ~+999 at a +1000
+    /// W/phase setpoint, so on the discharge side this reads close to the
+    /// COMMAND, not the ~415 W the pack actually moved — measured vs target
+    /// is not settled. Do not treat as measured battery W yet.
+    pub const BAT_POWER_DIS: usize = 14; // 0xFE14
+    /// Same quantity, opposite sign (+ = charge). See BAT_POWER_DIS note.
+    pub const BAT_POWER_CHG: usize = 15; // 0xFE15
+    /// Second voltage-like field, x0.1 V.
+    pub const V_PHASE2: usize = 16; // 0xFE16
+    /// Tracks power (+ = discharge); 0xFE1B reached +1075 on discharge.
+    pub const POWER_C: usize = 20; // 0xFE1A
+    pub const POWER_D: usize = 21; // 0xFE1B
+    /// Setpoint echo, s16, + = discharge = the raw value written to 0xFE1D
+    /// (confirmed). bst_decode_setpoint gives our (+ = charge) convention.
+    pub const SETPOINT_ECHO: usize = 23; // 0xFE1D
+}
 
 #[allow(dead_code)] // steering surface for the Store window
 pub mod bst_control {

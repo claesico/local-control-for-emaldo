@@ -7,6 +7,22 @@
   a quiet-hours stretch read as intentional, not as lost data. Recorded
   from this build forward; older samples predate the flag.
 
+- **A power limit of 0 means "no limit" everywhere, in both directions.**
+  0 is the default for `charge_limit_w` and `discharge_limit_w`. With hard
+  limits (driver role) it already became the 10 kW ceiling. Without them the
+  planners read 0 as 3000 W while the code that runs a slot read it as 0 W,
+  so a planned discharge covered nothing and a self-use slot stored nothing;
+  a manual charge used 3000 W. All readers now go through
+  `PolicyConfig::charge_limit()` / `discharge_limit()` (0 = the 10 kW
+  hardware maximum). The backtest and `--plan` follow.
+
+- **DP planner: no bleed while the inverters sleep** — the planner billed the
+  measured standby bleed in every slot, also in the sleep runs where the
+  inverters are off and the pack loses nothing. With a 160 W bleed the cost
+  of holding a cheap night charge until the evening wiped out its gain, and
+  a unit at its floor planned no charge at all. Resting in a sleep run now
+  keeps the pack's energy.
+
 ## v0.26.0 — 2026-12-13
 
 - **BST inverter family (Power Store) — dual-family driver with

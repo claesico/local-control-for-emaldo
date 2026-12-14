@@ -1167,6 +1167,14 @@ impl Default for ControlConfig {
     }
 }
 
+fn effective_power_limit(watts: i32) -> i32 {
+    if watts <= 0 {
+        MAX_BATTERY_POWER_W
+    } else {
+        watts.min(MAX_BATTERY_POWER_W)
+    }
+}
+
 impl PolicyConfig {
     /// Keep both power limits within what the hardware can handle (0 stays
     /// "no limit"). Applied on load and save, so no source can exceed it.
@@ -1174,6 +1182,19 @@ impl PolicyConfig {
         self.charge_limit_w = self.charge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
         self.discharge_limit_w = self.discharge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
         self.fuse_guard.clamp();
+    }
+
+    /// The charge power limit in force, W. 0 in the settings means "no
+    /// limit", which is the most the hardware takes; every reader goes
+    /// through here so that 0 means the same to the planners and to the
+    /// code that runs a slot.
+    pub fn charge_limit(&self) -> i32 {
+        effective_power_limit(self.charge_limit_w)
+    }
+
+    /// The discharge power limit in force, W (0 = no limit, as for charge).
+    pub fn discharge_limit(&self) -> i32 {
+        effective_power_limit(self.discharge_limit_w)
     }
 
     pub fn power_limits_valid(&self) -> bool {

@@ -488,7 +488,7 @@ impl Engine {
                     &cfg.reserve_recharge,
                     &crate::reserve::Inputs {
                         reserve_percent: cfg.reserve_percent,
-                        charge_limit_w: cfg.charge_limit_w,
+                        charge_limit_w: cfg.charge_limit(),
                         soc_percent: st.battery.soc_percent,
                         capacity_wh: st.battery.capacity_wh,
                         prices: &reserve_prices,
@@ -843,7 +843,7 @@ fn override_setpoint(
         1..=100 => {
             let n = slot as f64;
             if soc < n {
-                Some((p.charge_limit_w.max(0), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
+                Some((p.charge_limit(), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
             } else {
                 Some((0, format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)")))
             }
@@ -853,7 +853,7 @@ fn override_setpoint(
             let target = (256 - slot as u32) as f64;
             if soc > target && soc > discharge_floor(p) {
                 Some((
-                    -p.discharge_limit_w.max(0),
+                    -p.discharge_limit(),
                     format!("schedule override: discharge to {target:.0}% (soc {soc:.0}%)"),
                 ))
             } else {
@@ -938,7 +938,7 @@ fn emergency_recharge(
     let soc = st.battery.soc_percent;
     let target = recharge_target_percent(p);
     let need_wh = (target - soc).max(0.0) / 100.0 * st.battery.capacity_wh;
-    let cap_w = if p.charge_limit_w > 0 { p.charge_limit_w } else { 3000 };
+    let cap_w = p.charge_limit();
     // Close the gap within one 0.25 h slot, on top of the bleed: without it
     // the last steps would be smaller than the drain and never arrive.
     let step_w = ((need_wh * 4.0).ceil() as i32)
@@ -1110,7 +1110,7 @@ fn ev_fuse_assist(policy: &crate::config::PolicyConfig, st: &crate::telemetry::S
     if excess_w <= 0.0 {
         return 0;
     }
-    (excess_w.round() as i32).min(policy.discharge_limit_w.max(0))
+    (excess_w.round() as i32).min(policy.discharge_limit())
 }
 
 /// The cached plan's action for the current slot, with the reserve clamp
@@ -1201,7 +1201,7 @@ fn zero_aim_range(
             if st.battery.soc_percent <= discharge_floor(policy) {
                 return None;
             }
-            Some((-policy.discharge_limit_w.max(0), 0))
+            Some((-policy.discharge_limit(), 0))
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => None,
         // Storing the surplus: more or less charging, never discharging.
@@ -1209,7 +1209,7 @@ fn zero_aim_range(
             if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
                 return None;
             }
-            Some((0, policy.charge_limit_w.max(0)))
+            Some((0, policy.charge_limit()))
         }
         _ => None,
     }
@@ -1242,7 +1242,7 @@ fn follow_house(
     let house = st.grid.net_w - st.battery.power_w;
     match intent {
         Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
-            -((house.max(0.0).round() as i32).min(policy.discharge_limit_w.max(0)))
+            -((house.max(0.0).round() as i32).min(policy.discharge_limit()))
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
         Intent::SelfUse => {
@@ -1250,7 +1250,7 @@ fn follow_house(
                 return 0;
             }
             let surplus = (-house).max(0.0).round() as i32;
-            surplus.min(policy.charge_limit_w.max(0))
+            surplus.min(policy.charge_limit())
         }
         _ => w,
     }
@@ -1448,7 +1448,7 @@ fn wake_setpoint(policy: &crate::config::PolicyConfig, st: &crate::telemetry::St
         return 0;
     }
     let house = st.grid.net_w - st.battery.power_w;
-    ((-house).max(0.0).round() as i32).min(policy.charge_limit_w.max(0))
+    ((-house).max(0.0).round() as i32).min(policy.charge_limit())
 }
 
 /// Run the cost-aware optimizer and return (setpoint W, reason, plan).
@@ -1494,7 +1494,7 @@ pub fn preview_plan_with_inputs(
 /// The charge power a plan may count on: the configured limit, or less when
 /// the main fuses have not been leaving that much room.
 fn planning_charge_limit_w(policy: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> i32 {
-    let configured = if policy.charge_limit_w > 0 { policy.charge_limit_w } else { 3000 };
+    let configured = policy.charge_limit();
     match st.policy.fuse.planning_charge_w {
         Some(room) if policy.fuse_guard.enabled => configured.min(room),
         _ => configured,
@@ -1633,11 +1633,7 @@ fn compute_plan(
     .max(policy.absolute_min_percent - o.reserve_margin_percent);
     let max_soc_percent = if balancing { 100.0 } else { o.max_soc_percent };
     let charge_limit_w = f64::from(planning_charge_limit_w(policy, st));
-    let discharge_limit_w = if policy.discharge_limit_w > 0 {
-        policy.discharge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let discharge_limit_w = f64::from(policy.discharge_limit());
     let self_consumption_w = if o.self_consumption_w > 0.0 {
         o.self_consumption_w
     } else {
@@ -1795,11 +1791,7 @@ fn compute_plan(
         reserve_margin_percent: o.reserve_margin_percent,
         max_soc_percent: if balancing { 100.0 } else { o.max_soc_percent },
         charge_limit_w,
-        discharge_limit_w: if policy.discharge_limit_w > 0 {
-            policy.discharge_limit_w as f64
-        } else {
-            3000.0
-        },
+        discharge_limit_w: f64::from(policy.discharge_limit()),
         round_trip_eff: o.round_trip_eff,
         min_spread: o.min_spread_eur_kwh,
         self_consumption_w: if o.self_consumption_w > 0.0 {
@@ -1943,14 +1935,14 @@ fn compute_setpoint_balanced(
             if soc >= p.override_high as f64 {
                 0
             } else {
-                p.charge_limit_w.max(0)
+                p.charge_limit()
             }
         }
         "discharge" => {
             if soc <= discharge_floor(p) {
                 0
             } else {
-                -p.discharge_limit_w.max(0)
+                -p.discharge_limit()
             }
         }
         "selfuse" => {
@@ -1964,7 +1956,7 @@ fn compute_setpoint_balanced(
             //   battery_power = −house = battery.power_w − grid.net_w
             let house = st.grid.net_w - st.battery.power_w;
             let want = -house.round() as i32;
-            let (lo, hi) = (-p.discharge_limit_w.max(0), p.charge_limit_w.max(0));
+            let (lo, hi) = (-p.discharge_limit(), p.charge_limit());
             let plain = want.clamp(lo, hi);
             let offset = if now > 0 { slot_balance_w(&p.slot_balance, &st.meter, now) } else { 0 };
             let w = (plain + offset).clamp(lo, hi);
@@ -2629,6 +2621,38 @@ mod tests {
         sell.optimizer.sell_from_battery = true;
         s.grid.net_w = 400.0;
         assert_eq!(follow_house(Intent::Discharge, -1200, &sell, &s), -1200);
+    }
+
+    #[test]
+    fn a_zero_power_limit_means_no_limit_in_both_directions() {
+        // 0 is the default and "no limit". Without hard limits (bridge role)
+        // nothing rewrote it, the planners read it as 3000 W and the code
+        // that runs a slot read it as 0 W: a planned discharge delivered
+        // nothing and a SelfUse slot stored nothing.
+        use crate::optimizer::Intent;
+        let max = crate::config::MAX_BATTERY_POWER_W;
+        let mut c = cfg_with("optimize");
+        c.charge_limit_w = 0;
+        c.discharge_limit_w = 0;
+        assert_eq!(c.charge_limit(), max);
+        assert_eq!(c.discharge_limit(), max);
+        let mut s = state_with_soc(60.0);
+        // Discharge slot: the house is covered, up to the hardware maximum.
+        s.grid.net_w = 2500.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -2500);
+        s.grid.net_w = 25_000.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -max);
+        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &s), Some((-max, 0)));
+        // SelfUse slot: the surplus is stored.
+        s.grid.net_w = -1800.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 1800);
+        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &c, &s), Some((0, max)));
+        // The planner plans with the same figure.
+        assert_eq!(planning_charge_limit_w(&c, &s), max);
+        // A set limit is used as it is.
+        c.charge_limit_w = 2000;
+        c.discharge_limit_w = 1500;
+        assert_eq!((c.charge_limit(), c.discharge_limit()), (2000, 1500));
     }
 
     // Daylight gate: one thermostat for the inverter switches. The contexts

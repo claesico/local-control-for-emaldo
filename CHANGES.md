@@ -1,3 +1,17 @@
+## Unreleased
+
+- **A `powerstore` hardware profile.** Setting `hardware.profile = "powerstore"`
+  now supplies the BST Power Store layout in one switch — inverters on
+  USB0/USB2/USB3 at slave 0xFF, the register family pinned to `bst`, the b-sensor
+  grid meter enabled, and CAN_BMS polling enabled (the Store's battery truth is
+  the CAN bus, and closing the charge-MOS so charging actually flows depends on
+  it). Without it a Store owner had to set family, slave, ports, `can_poll` and
+  the meter by hand. Any explicit field still overrides the profile, and the
+  default `powercore2` Core profile is unchanged. The three inverter ports are
+  listed positionally (port i drives phase i), matching the Core convention; the
+  Store's physical phase wiring is not yet confirmed on a live unit, so a phase
+  mismatch is corrected with `policy.phase_balance.inverter_phases`.
+
 ## v0.27.0 — 2026-12-14
 
 - **BST (Power Store) driver now reads and steers the inverters.** On a Store

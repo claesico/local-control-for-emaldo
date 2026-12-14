@@ -144,8 +144,10 @@ pub struct HardwareConfig {
     /// Hardware profile supplying the fixed ports/baud/slaves/sysfs for a
     /// known model. "powercore2" (default) = the live HiSolar unit:
     /// inverters USB3/USB0/USB2 @9600 slave 1, b-sensor USB1 @9600 slave 1,
-    /// MCU sysfs /sys/class/mcu/mcu1, CAN can0. Explicit fields below still
-    /// override the profile.
+    /// MCU sysfs /sys/class/mcu/mcu1, CAN can0. "powerstore" = the BST Power
+    /// Store: inverters USB0/USB2/USB3 @9600 slave 0xFF, family pinned to
+    /// "bst", b-sensor meter on, CAN_BMS polling on (battery truth is the CAN
+    /// bus). Explicit fields below still override the profile.
     #[serde(default = "default_profile")]
     pub profile: String,
     /// Inverter register family: "auto" (default — one probe at startup
@@ -1691,6 +1693,34 @@ fn profile_fixed(profile: &str) -> Option<ProfileFixed> {
             meter_baud: 9600,
             meter_slave: 1,
             can_iface: "can0".into(),
+            family: "auto",
+            can_poll: false,
+            meter_enabled: false,
+        }),
+        // Power Store (BST family): inverters on USB0/USB2/USB3 at slave 0xFF,
+        // b-sensor grid meter on USB1 slave 1, battery truth over the CAN BMS
+        // (no MCU sysfs on this unit). Pin the family to `bst` so a Store needs
+        // no expert config to "just work"; explicit fields still win. The three
+        // ports are listed positionally (port i -> phase i via the default
+        // inverter_phases [0,1,2]); the Store's physical phase wiring is not
+        // yet confirmed on a live unit, so a mismatch is corrected with
+        // policy.phase_balance.inverter_phases, not by editing this list.
+        "powerstore" => Some(ProfileFixed {
+            inverter_ports: vec![
+                "/dev/ttyCH9344USB0".into(), // L1 (phase 0)
+                "/dev/ttyCH9344USB2".into(), // L2 (phase 1)
+                "/dev/ttyCH9344USB3".into(), // L3 (phase 2)
+            ],
+            baud: 9600,
+            inv_slave: 0xFF,
+            mcu_sysfs: "/sys/class/mcu/mcu1".into(),
+            meter_port: "/dev/ttyCH9344USB1".into(),
+            meter_baud: 9600,
+            meter_slave: 1,
+            can_iface: "can0".into(),
+            family: "bst",
+            can_poll: true,
+            meter_enabled: true,
         }),
         _ => None,
     }
@@ -1705,6 +1735,13 @@ pub struct ProfileFixed {
     pub meter_baud: u32,
     pub meter_slave: u8,
     pub can_iface: String,
+    /// Register family to pin when the user left `inverter_family` at the
+    /// "auto" default ("" / "auto" = leave auto-detect on).
+    pub family: &'static str,
+    /// Turn CAN_BMS polling on for models whose battery truth is the CAN bus.
+    pub can_poll: bool,
+    /// Turn b-sensor grid-meter sampling on for models that ship one wired.
+    pub meter_enabled: bool,
 }
 
 impl HardwareConfig {
@@ -1764,7 +1801,12 @@ impl HardwareConfig {
             self.inverter_slave_id = fx.inv_slave;
         }
         // Unknown family strings fall back to auto-detect (the probe then
-        // picks hisolar on a Core, bst on a Store).
+        // picks hisolar on a Core, bst on a Store). A profile may pin the
+        // family for its model, but only when the user left it at the "auto"
+        // default — an explicit family always wins.
+        if self.inverter_family == default_inv_family() && fx.family != "auto" {
+            self.inverter_family = fx.family.to_string();
+        }
         if self.inverter_family != "bst" && self.inverter_family != "auto" {
             self.inverter_family = "auto".into();
         }
@@ -1782,6 +1824,15 @@ impl HardwareConfig {
         }
         if self.can_iface == default_can_iface() {
             self.can_iface = fx.can_iface;
+        }
+        // Turn on the features a model needs by default; an explicit false is
+        // never seen (serde default is false, indistinguishable from unset), so
+        // this only flips a field up, never down.
+        if fx.can_poll {
+            self.can_poll = true;
+        }
+        if fx.meter_enabled {
+            self.meter_enabled = true;
         }
     }
 }
@@ -2492,6 +2543,59 @@ mod profile_tests {
         };
         hw.resolve(); // must not clobber the explicit single-port bench setup
         assert_eq!(hw.inverter_ports, vec!["/tmp/ttyW"]);
+    }
+
+    #[test]
+    fn each_profile_supplies_one_port_per_phase() {
+        // `phase_balance.inverter_phases` is indexed positionally by
+        // `hardware.inverter_ports`, and its default [0, 1, 2] means port i
+        // drives phase i (L1/L2/L3). Every known profile must therefore list
+        // exactly three ports in that order; reordering a profile's ports
+        // would silently re-assign phases.
+        for profile in ["powercore2", "powerstore"] {
+            let fx = profile_fixed(profile).expect("known profile");
+            assert_eq!(fx.inverter_ports.len(), 3, "{profile}: one port per phase");
+            let default_phases = PhaseBalanceConfig::default().inverter_phases;
+            assert_eq!(default_phases, [0, 1, 2], "{profile}: port index == phase");
+        }
+    }
+
+    #[test]
+    fn powerstore_profile_pins_bst_and_enables_can_and_meter() {
+        let mut hw = HardwareConfig {
+            profile: "powerstore".into(),
+            ..Default::default()
+        };
+        hw.resolve();
+        assert_eq!(hw.inverter_family, "bst");
+        assert_eq!(hw.inverter_slave_id, 0xFF);
+        assert!(hw.can_poll, "Store battery truth is the CAN BMS");
+        assert!(hw.meter_enabled, "Store ships a wired grid CT");
+    }
+
+    #[test]
+    fn powerstore_profile_still_lets_explicit_fields_win() {
+        let mut hw = HardwareConfig {
+            profile: "powerstore".into(),
+            inverter_slave_id: 7,
+            ..Default::default()
+        };
+        hw.resolve();
+        // The profile pins family/slave only where the user left defaults.
+        assert_eq!(hw.inverter_family, "bst");
+        assert_eq!(hw.inverter_slave_id, 7, "an explicit slave wins over 0xFF");
+    }
+
+    #[test]
+    fn powercore2_profile_leaves_can_and_meter_off_by_default() {
+        let mut hw = HardwareConfig {
+            profile: "powercore2".into(),
+            ..Default::default()
+        };
+        hw.resolve();
+        assert_eq!(hw.inverter_family, "auto");
+        assert!(!hw.can_poll);
+        assert!(!hw.meter_enabled);
     }
 
     #[test]

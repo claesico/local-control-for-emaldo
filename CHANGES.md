@@ -1,4 +1,4 @@
-## Unreleased
+## v0.27.0 — 2026-12-14
 
 - **BST (Power Store) driver now reads and steers the inverters.** On a Store
   the port-attach probe still only tried the HiSolar setpoint block `0x0FDD`,

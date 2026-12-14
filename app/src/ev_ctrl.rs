@@ -502,10 +502,10 @@ impl Ctx {
         // and never answers serial, even with the inverters "on" in sysfs.
         if let Some(bus) = &self.bus {
             if bus.is_connected() {
-                let timeout =
-                    std::time::Duration::from_millis(self.cfg.get().control.inverter_timeout_ms.max(400));
-                let (ok, _errs) =
-                    bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
+                let timeout = std::time::Duration::from_millis(
+                    self.cfg.get().control.inverter_timeout_ms.max(400),
+                );
+                let (ok, _errs) = bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
                 if ok > 0 {
                     self.telem.add_event(
                         "info",
@@ -584,14 +584,23 @@ fn handle_command(
                     ev::MAX_CURRENT_A
                 ));
             }
-            ctx.idle_amps.store(amps, std::sync::atomic::Ordering::SeqCst);
-            Ok(format!("current set to {amps} A for the next charge (not started)"))
+            ctx.idle_amps
+                .store(amps, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!(
+                "current set to {amps} A for the next charge (not started)"
+            ))
         }
         Action::Start | Action::SetCurrent => {
             // Start, or change the current of an already-running session.
             // For a fresh Start, prefer the current the user set while idle.
             let idle = ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst);
-            let req = if amps != 0 { amps } else if idle != 0 { idle } else { 0 };
+            let req = if amps != 0 {
+                amps
+            } else if idle != 0 {
+                idle
+            } else {
+                0
+            };
             let amps = if req != 0 { req } else { default_amps(&st) };
             if !(ev::MIN_CURRENT_A..=ev::MAX_CURRENT_A).contains(&amps) {
                 return Err(format!(
@@ -859,7 +868,8 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // EV-busy signal is seen). Once the inverters are healthy,
                 // start the gun. Give up after a minute.
                 ctx.ev_enable_sysfs(&hw);
-                let settled = telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
+                let settled =
+                    telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
                 if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
                     s.phase = Phase::Stopping;
                     s.target_amps = 0;
@@ -1322,9 +1332,18 @@ mod tests {
         let res = handle_command(&ctx, &mut session, Action::Start, 10, "test");
         assert_eq!(res.unwrap(), "waking inverters, then charging");
         let s = session.as_ref().expect("session registered");
-        assert!(s.phase.active(), "waking counts as active (keeps the rail up)");
+        assert!(
+            s.phase.active(),
+            "waking counts as active (keeps the rail up)"
+        );
         let sysfs = ctx.cfg.get().hardware.mcu_sysfs;
-        for n in ["inverter_0", "inverter_1", "inverter_2", "ev_green", "ev_red"] {
+        for n in [
+            "inverter_0",
+            "inverter_1",
+            "inverter_2",
+            "ev_green",
+            "ev_red",
+        ] {
             let v = std::fs::read_to_string(std::path::Path::new(&sysfs).join(n))
                 .unwrap_or_else(|e| panic!("sysfs {n}: {e}"));
             assert_eq!(v, "1", "rail node {n}");

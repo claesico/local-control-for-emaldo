@@ -125,7 +125,8 @@ impl Sink {
 
     fn flush(&mut self, s: &Settings, meta: &Meta) {
         let Some(target) = &s.target else { return };
-        let due = self.first_at.is_some_and(|t| t.elapsed() >= FLUSH) || self.backlog.len() >= BATCH;
+        let due =
+            self.first_at.is_some_and(|t| t.elapsed() >= FLUSH) || self.backlog.len() >= BATCH;
         if !due || self.backlog.is_empty() || self.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -135,7 +136,11 @@ impl Sink {
         match post(target, "/v1/logs", "application/json", &s.headers, &body) {
             Ok(()) => {
                 self.backlog.drain(..n);
-                self.first_at = if self.backlog.is_empty() { None } else { Some(Instant::now() - FLUSH) };
+                self.first_at = if self.backlog.is_empty() {
+                    None
+                } else {
+                    Some(Instant::now() - FLUSH)
+                };
                 self.retry_at = None;
                 self.backoff = BACKOFF_MIN;
                 if self.failing {
@@ -147,7 +152,10 @@ impl Sink {
                 // Not through add_event: that would queue a line about every
                 // failed post of the lines before it.
                 if !self.failing {
-                    eprintln!("warn [otlp] post to {} failed: {e}; keeping up to {BACKLOG} lines", target.host);
+                    eprintln!(
+                        "warn [otlp] post to {} failed: {e}; keeping up to {BACKLOG} lines",
+                        target.host
+                    );
                 }
                 self.failing = true;
                 self.retry_at = Some(Instant::now() + self.backoff);
@@ -290,13 +298,20 @@ impl Target {
     }
 }
 
-fn post(t: &Target, path: &str, content_type: &str, headers: &[(String, String)], body: &str) -> Result<(), String> {
+fn post(
+    t: &Target,
+    path: &str,
+    content_type: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
 
     let ip = crate::dns::resolve(&t.host).map_err(|e| format!("resolve {}: {e}", t.host))?;
     let addr = SocketAddr::new(ip, t.port);
-    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("connect {addr}: {e}"))?;
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(15)));
     let extra: String = headers
@@ -316,20 +331,31 @@ fn post(t: &Target, path: &str, content_type: &str, headers: &[(String, String)]
     );
     let mut resp = Vec::new();
     if t.tls {
-        let conn = rustls::ClientConnection::new(crate::tls::client_config(false), crate::tls::server_name(&t.host)?)
-            .map_err(|e| format!("tls: {e}"))?;
+        let conn = rustls::ClientConnection::new(
+            crate::tls::client_config(false),
+            crate::tls::server_name(&t.host)?,
+        )
+        .map_err(|e| format!("tls: {e}"))?;
         let mut s = rustls::StreamOwned::new(conn, sock);
-        s.write_all(req.as_bytes()).and_then(|_| s.write_all(body.as_bytes())).map_err(|e| format!("write: {e}"))?;
+        s.write_all(req.as_bytes())
+            .and_then(|_| s.write_all(body.as_bytes()))
+            .map_err(|e| format!("write: {e}"))?;
         // A server may close without a TLS close_notify; what was read counts.
         let _ = s.read_to_end(&mut resp);
     } else {
         let mut s = sock;
-        s.write_all(req.as_bytes()).and_then(|_| s.write_all(body.as_bytes())).map_err(|e| format!("write: {e}"))?;
+        s.write_all(req.as_bytes())
+            .and_then(|_| s.write_all(body.as_bytes()))
+            .map_err(|e| format!("write: {e}"))?;
         let _ = s.read_to_end(&mut resp);
     }
     let head = String::from_utf8_lossy(&resp[..resp.len().min(200)]);
     let status = head.lines().next().unwrap_or("").to_string();
-    match status.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()) {
+    match status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+    {
         Some(code) if (200..300).contains(&code) => Ok(()),
         Some(_) => Err(format!("http: {status}")),
         None => Err("no http response".into()),
@@ -350,18 +376,31 @@ mod tests {
     }
 
     fn meta() -> Meta {
-        Meta { device: "Power Core".into(), version: "0.24.0" }
+        Meta {
+            device: "Power Core".into(),
+            version: "0.24.0",
+        }
     }
 
     #[test]
     fn urls_parse_with_defaults_and_sub_paths() {
         assert_eq!(
             Target::parse("https://otel.example.org"),
-            Some(Target { tls: true, host: "otel.example.org".into(), port: 443, base: String::new() })
+            Some(Target {
+                tls: true,
+                host: "otel.example.org".into(),
+                port: 443,
+                base: String::new()
+            })
         );
         assert_eq!(
             Target::parse("http://10.0.0.5:4318/otel/"),
-            Some(Target { tls: false, host: "10.0.0.5".into(), port: 4318, base: "/otel".into() })
+            Some(Target {
+                tls: false,
+                host: "10.0.0.5".into(),
+                port: 4318,
+                base: "/otel".into()
+            })
         );
         assert_eq!(Target::parse(""), None);
         assert_eq!(Target::parse("otel.example.org"), None);
@@ -373,10 +412,15 @@ mod tests {
         let a = line("error", "control", "write failed");
         let b = line("info", "sleep", "inverters off");
         let extra = parse_pairs("deployment.environment=home, host.name=garage");
-        let v: serde_json::Value = serde_json::from_str(&otlp_body(&[&a, &b], &meta(), &extra)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&otlp_body(&[&a, &b], &meta(), &extra)).unwrap();
         let rl = &v["resourceLogs"][0];
         let res = rl["resource"]["attributes"].as_array().unwrap();
-        let get = |k: &str| res.iter().find(|a| a["key"] == k).map(|a| a["value"]["stringValue"].clone());
+        let get = |k: &str| {
+            res.iter()
+                .find(|a| a["key"] == k)
+                .map(|a| a["value"]["stringValue"].clone())
+        };
         assert_eq!(get("service.name").unwrap(), "emaldo-lce");
         assert_eq!(get("service.version").unwrap(), "0.24.0");
         assert_eq!(get("deployment.environment").unwrap(), "home");
@@ -398,7 +442,10 @@ mod tests {
         assert_eq!(
             parse_pairs("Authorization=Basic dXNlcjpwdw==, x-key = abc ,=skip,bad"),
             vec![
-                ("Authorization".to_string(), "Basic dXNlcjpwdw==".to_string()),
+                (
+                    "Authorization".to_string(),
+                    "Basic dXNlcjpwdw==".to_string()
+                ),
                 ("x-key".to_string(), "abc".to_string())
             ]
         );
@@ -414,7 +461,11 @@ mod tests {
         let t = Target::parse(&url).expect("url");
         let a = line("warn", "can", "pack 1-1: charge MOS open");
         let b = line("info", "sleep", "inverters off");
-        let body = otlp_body(&[&a, &b], &meta(), &parse_pairs("deployment.environment=test"));
+        let body = otlp_body(
+            &[&a, &b],
+            &meta(),
+            &parse_pairs("deployment.environment=test"),
+        );
         post(&t, "/v1/logs", "application/json", &[], &body).expect("collector accepts the batch");
     }
 
@@ -427,7 +478,12 @@ mod tests {
 
     #[test]
     fn an_unset_sink_keeps_nothing_and_a_set_one_filters_by_level() {
-        let off = Settings { target: None, min_level: "info".into(), headers: vec![], resource: vec![] };
+        let off = Settings {
+            target: None,
+            min_level: "info".into(),
+            headers: vec![],
+            resource: vec![],
+        };
         let on = Settings {
             target: Target::parse("http://127.0.0.1:9"),
             min_level: "warn".into(),

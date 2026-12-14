@@ -224,7 +224,10 @@ impl api::Planner for SimplePlanner {
         // the charge tolerance only; selling is decided from the stored energy's cost).
         let by_day: Vec<Levels> = lows
             .iter()
-            .map(|&low| Levels { low, high: use_from(low, input).max(low) })
+            .map(|&low| Levels {
+                low,
+                high: use_from(low, input).max(low),
+            })
             .collect();
         // Energy already in the battery is assumed to have cost the cheapest charge
         // level of the plan: its real price is not known.
@@ -256,12 +259,17 @@ impl api::Planner for SimplePlanner {
                 let pv = value_at(&input.pv, start, 0.0).max(0.0);
                 let load = value_at(&input.load, start, input.load_now_w).max(0.0);
                 let before_drain = stored;
-                stored = (stored - input.self_consumption_w.max(0.0) * slot_h).max(stored.min(floor_wh));
+                stored =
+                    (stored - input.self_consumption_w.max(0.0) * slot_h).max(stored.min(floor_wh));
                 stored_cost = withdraw(before_drain, stored_cost, before_drain - stored);
                 stored_at.push(stored);
                 let room_w = (full_wh - stored).max(0.0) / one_way / slot_h;
                 let available_w = (stored - floor_wh).max(0.0) * one_way / slot_h;
-                let average = if stored > 0.0 { stored_cost / (stored / 1000.0) } else { horizon_low };
+                let average = if stored > 0.0 {
+                    stored_cost / (stored / 1000.0)
+                } else {
+                    horizon_low
+                };
                 let breakeven = sell_from(average, input);
                 if slots.is_empty() {
                     now_average = average;
@@ -271,20 +279,29 @@ impl api::Planner for SimplePlanner {
                 let holding = hold_for_later && later_best[k] - wear > price + min_spread;
                 let mut intent = Intent::Idle;
                 let mut power = 0.0;
-                let forced = input.forced.iter().find(|(t, _)| *t == start).map(|&(_, c)| c);
+                let forced = input
+                    .forced
+                    .iter()
+                    .find(|(t, _)| *t == start)
+                    .map(|&(_, c)| c);
                 if let Some(c @ 1..=100) = forced {
                     // The schedule charges to c % here at full power.
                     let target = input.capacity_wh * c as f64 / 100.0;
                     if stored < target {
                         intent = Intent::Charge;
-                        power = input.charge_limit_w.min((target - stored) / one_way / slot_h);
+                        power = input
+                            .charge_limit_w
+                            .min((target - stored) / one_way / slot_h);
                     }
                 } else if let Some(c @ 129..=255) = forced {
                     // ... or discharges to (256 - c) %, never below the floor.
-                    let target = (input.capacity_wh * (256 - c as u32) as f64 / 100.0).max(floor_wh);
+                    let target =
+                        (input.capacity_wh * (256 - c as u32) as f64 / 100.0).max(floor_wh);
                     if stored > target {
                         intent = Intent::Discharge;
-                        power = -input.discharge_limit_w.min((stored - target) * one_way / slot_h);
+                        power = -input
+                            .discharge_limit_w
+                            .min((stored - target) * one_way / slot_h);
                     }
                 } else if input.forced_idle.contains(&start) {
                     // The schedule pins this quarter-hour.
@@ -343,7 +360,12 @@ impl api::Planner for SimplePlanner {
                     estimated: input.estimated_from.is_some_and(|from| start >= from),
                 });
             }
-            Pass { slots, stored_at, now_average, now_breakeven }
+            Pass {
+                slots,
+                stored_at,
+                now_average,
+                now_breakeven,
+            }
         };
 
         // Catch-up: the first period dear enough to use the battery needs it full. If
@@ -354,7 +376,9 @@ impl api::Planner for SimplePlanner {
             .position(|&(start, price)| price >= by_day[day_of(start) as usize].high)
             .filter(|&k| k > 0);
         let short_of_full = |pass: &Pass| {
-            peak.is_some_and(|k| pass.stored_at[k] < full_wh - FULL_MARGIN_SHARE * input.capacity_wh)
+            peak.is_some_and(|k| {
+                pass.stored_at[k] < full_wh - FULL_MARGIN_SHARE * input.capacity_wh
+            })
         };
         let mut best = simulate(CATCH_UP_SHARES[0]);
         for &share in &CATCH_UP_SHARES[1..] {
@@ -366,7 +390,12 @@ impl api::Planner for SimplePlanner {
                 best = next;
             }
         }
-        let Pass { mut slots, now_average, now_breakeven, .. } = best;
+        let Pass {
+            mut slots,
+            now_average,
+            now_breakeven,
+            ..
+        } = best;
         mark_sleep(&mut slots, input.sleep_min_slots as usize, |s| {
             s.price >= by_day[day_of(s.start) as usize].high
         });
@@ -391,8 +420,12 @@ mod tests {
     use super::*;
     use api::Planner;
 
-    const PLAIN: SimplePlanner = SimplePlanner { hold_for_later: false };
-    const PATIENT: SimplePlanner = SimplePlanner { hold_for_later: true };
+    const PLAIN: SimplePlanner = SimplePlanner {
+        hold_for_later: false,
+    };
+    const PATIENT: SimplePlanner = SimplePlanner {
+        hold_for_later: true,
+    };
 
     /// A day of quarter-hours: eight hours at each of three prices.
     fn input(prices: [f64; 3], soc: f64) -> api::PlannerInput {
@@ -415,7 +448,10 @@ mod tests {
     }
 
     fn intents(plan: &Plan, block: usize) -> Vec<Intent> {
-        plan.slots[block * 32..(block + 1) * 32].iter().map(|s| s.intent).collect()
+        plan.slots[block * 32..(block + 1) * 32]
+            .iter()
+            .map(|s| s.intent)
+            .collect()
     }
 
     #[test]
@@ -423,19 +459,31 @@ mod tests {
         let plan = PLAIN.plan(&input([0.26, 0.31, 0.40], 15.0)).unwrap();
         assert_eq!(plan.now_intent, Intent::Charge);
         assert_eq!(plan.now_power_w, 2000);
-        assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Idle), "0.31 is neither low nor high");
+        assert!(
+            intents(&plan, 1).iter().all(|i| *i == Intent::Idle),
+            "0.31 is neither low nor high"
+        );
         assert_eq!(intents(&plan, 2)[0], Intent::Discharge);
     }
 
     #[test]
     fn a_half_empty_battery_charges_a_little_above_low_a_full_one_does_not() {
         // low 0.26, use from about 0.346: tolerance reaches 0.26 + 0.5 x 0.086 x emptiness.
-        let level = Levels { low: 0.26, high: 0.346 };
+        let level = Levels {
+            low: 0.26,
+            high: 0.346,
+        };
         let (floor, full) = (2250.0, 14250.0);
-        assert!((charge_ceiling(level, floor, floor, full, CHARGE_TOLERANCE_SHARE) - 0.303).abs() < 1e-9);
+        assert!(
+            (charge_ceiling(level, floor, floor, full, CHARGE_TOLERANCE_SHARE) - 0.303).abs()
+                < 1e-9
+        );
         let half = charge_ceiling(level, 8250.0, floor, full, CHARGE_TOLERANCE_SHARE);
         assert!(half > 0.26 && half < 0.303, "{half}");
-        assert_eq!(charge_ceiling(level, full, floor, full, CHARGE_TOLERANCE_SHARE), 0.26);
+        assert_eq!(
+            charge_ceiling(level, full, floor, full, CHARGE_TOLERANCE_SHARE),
+            0.26
+        );
         // Never reaches the use price, so charging never undoes a discharge.
         assert!(charge_ceiling(level, 0.0, floor, full, CHARGE_TOLERANCE_SHARE) < level.high);
     }
@@ -446,14 +494,24 @@ mod tests {
         let mut slow = input([0.26, 0.31, 0.40], 90.0);
         slow.charge_limit_w = 500.0;
         let plan = PLAIN.plan(&slow).unwrap();
-        assert!(intents(&plan, 1).iter().all(|i| *i != Intent::Charge), "0.31 is not low");
-        assert!(intents(&plan, 2).contains(&Intent::Discharge), "the top must still be used");
+        assert!(
+            intents(&plan, 1).iter().all(|i| *i != Intent::Charge),
+            "0.31 is not low"
+        );
+        assert!(
+            intents(&plan, 2).contains(&Intent::Discharge),
+            "the top must still be used"
+        );
     }
 
     #[test]
     fn stays_charged_when_the_difference_is_too_small() {
         let plan = PLAIN.plan(&input([0.26, 0.28, 0.30], 15.0)).unwrap();
-        assert_eq!(plan.now_intent, Intent::Charge, "low is charged whatever follows");
+        assert_eq!(
+            plan.now_intent,
+            Intent::Charge,
+            "low is charged whatever follows"
+        );
         assert!(plan.slots.iter().all(|s| s.intent != Intent::Discharge));
     }
 
@@ -471,7 +529,11 @@ mod tests {
         let mut soc = 50.0;
         for s in &plan.slots {
             let wh = s.power_w * 0.25;
-            soc += if wh > 0.0 { wh * 0.9_f64.sqrt() } else { wh / 0.9_f64.sqrt() } / 150.0;
+            soc += if wh > 0.0 {
+                wh * 0.9_f64.sqrt()
+            } else {
+                wh / 0.9_f64.sqrt()
+            } / 150.0;
             assert!((14.9..=95.1).contains(&soc), "{soc}");
         }
     }
@@ -493,8 +555,14 @@ mod tests {
         let mut day = input([0.26, 0.45, 0.60], 100.0);
         day.sleep_min_slots = 4;
         let plan = PLAIN.plan(&day).unwrap();
-        assert!(intents(&plan, 2).iter().all(|i| *i != Intent::Sleep), "top price slept");
-        assert!(intents(&plan, 0).contains(&Intent::Sleep), "cheap band should sleep");
+        assert!(
+            intents(&plan, 2).iter().all(|i| *i != Intent::Sleep),
+            "top price slept"
+        );
+        assert!(
+            intents(&plan, 0).contains(&Intent::Sleep),
+            "cheap band should sleep"
+        );
     }
 
     #[test]
@@ -505,7 +573,10 @@ mod tests {
         day.sell_from_battery = true;
         day.load = (0..96).map(|k| (k * 900, 0.0)).collect();
         let sold = |plan: &Plan, block: usize| {
-            intents(plan, block).iter().filter(|i| **i == Intent::Discharge).count()
+            intents(plan, block)
+                .iter()
+                .filter(|i| **i == Intent::Discharge)
+                .count()
         };
         let plain = PLAIN.plan(&day).unwrap();
         assert!(sold(&plain, 1) > 0, "plain Simple sells in the middle band");
@@ -526,7 +597,10 @@ mod tests {
         day.sell_from_battery = false;
         day.load = (0..96).map(|k| (k * 900, 1500.0)).collect();
         let plan = PATIENT.plan(&day).unwrap();
-        let peak = intents(&plan, 2).iter().filter(|i| **i == Intent::Discharge).count();
+        let peak = intents(&plan, 2)
+            .iter()
+            .filter(|i| **i == Intent::Discharge)
+            .count();
         assert!(peak >= 28, "{peak} of 32 peak slots run from the battery");
     }
 
@@ -539,8 +613,14 @@ mod tests {
         day.load = (0..96).map(|k| (k * 900, 1000.0)).collect();
         let plan = PATIENT.plan(&day).unwrap();
         let middle = intents(&plan, 1);
-        assert!(middle.iter().all(|i| *i == Intent::Hold), "middle band is held on grid power");
-        let sold_at_peak = intents(&plan, 2).iter().filter(|i| **i == Intent::Discharge).count();
+        assert!(
+            middle.iter().all(|i| *i == Intent::Hold),
+            "middle band is held on grid power"
+        );
+        let sold_at_peak = intents(&plan, 2)
+            .iter()
+            .filter(|i| **i == Intent::Discharge)
+            .count();
         assert!(sold_at_peak >= 8, "peak sells: {sold_at_peak}");
     }
 
@@ -553,7 +633,11 @@ mod tests {
         day.forced = vec![(0, 236), (900, 236), (40 * 900, 100)];
         let plan = PLAIN.plan(&day).unwrap();
         assert_eq!(plan.slots[0].intent, Intent::Discharge);
-        assert!(plan.slots[0].power_w <= -3999.0, "{}", plan.slots[0].power_w);
+        assert!(
+            plan.slots[0].power_w <= -3999.0,
+            "{}",
+            plan.slots[0].power_w
+        );
         assert_eq!(plan.slots[40].intent, Intent::Charge);
         // Unforced, a 50 % pack at a flat price is never discharged.
         let plain = PLAIN.plan(&input([0.31, 0.31, 0.31], 50.0)).unwrap();
@@ -594,8 +678,14 @@ mod tests {
         }));
         let plan = PLAIN.plan(&two_days).unwrap();
         let day_one = &plan.slots[96..192];
-        assert!(!day_one[..64].iter().any(|s| s.intent == Intent::Discharge), "0.31 and 0.33 lose money");
-        assert!(day_one[64..].iter().any(|s| s.intent == Intent::Discharge), "0.40 clears the cost");
+        assert!(
+            !day_one[..64].iter().any(|s| s.intent == Intent::Discharge),
+            "0.31 and 0.33 lose money"
+        );
+        assert!(
+            day_one[64..].iter().any(|s| s.intent == Intent::Discharge),
+            "0.40 clears the cost"
+        );
     }
 
     #[test]
@@ -603,7 +693,10 @@ mod tests {
         // 12 kWh usable at 10 kW: 5 slots at full power, 7 at 70 %, plus the slack.
         let slots = fill_slots(12_000.0, 1.0, 10_000.0, 0.25);
         assert_eq!(slots, 7 + EXTRA_FILL_SLOTS);
-        assert!(slots > 5 + 2, "must leave real slack over the full-power count");
+        assert!(
+            slots > 5 + 2,
+            "must leave real slack over the full-power count"
+        );
     }
 
     /// One day, 15 min slots: `cheap` quarter-hours at 0.26, then `mid` at `mid_price`,
@@ -630,7 +723,9 @@ mod tests {
         // tolerance but still under the use price (about 0.346), so it is used to catch up.
         let plan = PLAIN.plan(&behind_schedule(30, 10, 0.285)).unwrap();
         assert!(
-            plan.slots[30..40].iter().any(|s| s.intent == Intent::Charge),
+            plan.slots[30..40]
+                .iter()
+                .any(|s| s.intent == Intent::Charge),
             "must top up before the peak"
         );
     }
@@ -639,7 +734,9 @@ mod tests {
     fn catching_up_never_charges_at_the_use_price() {
         let plan = PLAIN.plan(&behind_schedule(30, 10, 0.40)).unwrap();
         assert!(
-            plan.slots[30..40].iter().all(|s| s.intent != Intent::Charge),
+            plan.slots[30..40]
+                .iter()
+                .all(|s| s.intent != Intent::Charge),
             "0.40 is above what discharging pays, so charging then would be a loss"
         );
     }

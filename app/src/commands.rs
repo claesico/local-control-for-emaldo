@@ -117,8 +117,11 @@ pub fn authorize_mqtt_command(args: &serde_json::Value, secret: &str) -> Result<
 
 pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<String, String> {
     let args = &scalar_arg(cmd, args);
-    ctx.telem
-        .add_event("info", "cmd", format!("{cmd} {}", truncate(&args.to_string(), 120)));
+    ctx.telem.add_event(
+        "info",
+        "cmd",
+        format!("{cmd} {}", truncate(&args.to_string(), 120)),
+    );
     match cmd {
         "set_mode" => {
             let mode = args["mode"].as_str().ok_or("missing mode")?;
@@ -137,7 +140,11 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                         "simple" => Some("simple"),
                         "patient" => Some("patient"),
                         "dp" | "optimal" => Some("dp"),
-                        other => return Err(format!("invalid planner {other:?} (greedy|simple|patient|dp)")),
+                        other => {
+                            return Err(format!(
+                                "invalid planner {other:?} (greedy|simple|patient|dp)"
+                            ))
+                        }
                     };
                 }
             }
@@ -198,7 +205,13 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 return Err("missing amps".into());
             }
             let wait = std::time::Duration::from_millis(
-                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+                ctx.cfg
+                    .get()
+                    .hardware
+                    .ev_timeout_ms
+                    .max(100)
+                    .saturating_mul(4)
+                    + 2000,
             );
             hub.request(action, amps, ctx.source, wait)
         }
@@ -213,17 +226,29 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 other => return Err(format!("invalid ev switch payload {other:?}")),
             };
             let wait = std::time::Duration::from_millis(
-                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+                ctx.cfg
+                    .get()
+                    .hardware
+                    .ev_timeout_ms
+                    .max(100)
+                    .saturating_mul(4)
+                    + 2000,
             );
             hub.request(action, 0, ctx.source, wait)
         }
         "ev_mode" => {
-            let mode = args["mode"].as_str().ok_or("missing mode (manual|pv_excess|cheapest)")?;
+            let mode = args["mode"]
+                .as_str()
+                .ok_or("missing mode (manual|pv_excess|cheapest)")?;
             let normalized = match mode {
                 "auto" | "pv_excess" | "surplus" => "pv_excess",
                 "manual" => "manual",
                 "cheapest" => "cheapest",
-                other => return Err(format!("invalid ev mode {other:?} (manual|pv_excess|cheapest)")),
+                other => {
+                    return Err(format!(
+                        "invalid ev mode {other:?} (manual|pv_excess|cheapest)"
+                    ))
+                }
             };
             update_config(ctx, |c| c.hardware.ev_charge_mode = normalized.to_string())?;
             Ok(format!("ev mode set to {normalized}"))
@@ -240,7 +265,11 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             let slots: Vec<u8> = match args["slots"].as_array() {
                 Some(arr) => arr
                     .iter()
-                    .map(|v| v.as_u64().map(|n| n as u8).ok_or("slot not a byte".to_string()))
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|n| n as u8)
+                            .ok_or("slot not a byte".to_string())
+                    })
                     .collect::<Result<_, _>>()?,
                 None => Vec::new(),
             };
@@ -301,8 +330,16 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                     }
                     c.policy.override_repeat = repeat;
                     c.policy.override_until = until;
-                    c.policy.override_set_by = if n == 0 { String::new() } else { "mqtt/api".into() };
-                    c.policy.override_set_at = if n == 0 { 0 } else { crate::telemetry::now_unix() };
+                    c.policy.override_set_by = if n == 0 {
+                        String::new()
+                    } else {
+                        "mqtt/api".into()
+                    };
+                    c.policy.override_set_at = if n == 0 {
+                        0
+                    } else {
+                        crate::telemetry::now_unix()
+                    };
                 })?;
             }
             if n == 0 {
@@ -338,7 +375,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 .or_else(|| args["default"].as_u64())
                 .ok_or("missing value")? as u8;
             if !matches!(v, 0x80 | 0x00 | 101) {
-                return Err("override_default must be 0x80 (idle), 0x00 or 101 (cover house)".into());
+                return Err(
+                    "override_default must be 0x80 (idle), 0x00 or 101 (cover house)".into(),
+                );
             }
             update_config(ctx, |c| c.policy.override_default = v)?;
             Ok(format!("override_default set to {v:#04x}"))
@@ -351,7 +390,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             // A setpoint write to 0x0FD8 also passes the protection derating
             // (temperature/cell-voltage/SOC), like any policy setpoint.
             if reg == crate::regs::hs_control::MAX_POWER {
-                let v = ctx.ctrl.request_system_derated(value, "api", "api write_register");
+                let v = ctx
+                    .ctrl
+                    .request_system_derated(value, "api", "api write_register");
                 if v.clamped {
                     return Ok(format!(
                         "{reg:#06x}={value} derated to {} W ({}) and queued (gated by control)",
@@ -362,7 +403,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             } else {
                 ctx.ctrl.request(reg, value, "api", "api write_register");
             }
-            Ok(format!("write {reg:#06x}={value} queued (gated by control)"))
+            Ok(format!(
+                "write {reg:#06x}={value} queued (gated by control)"
+            ))
         }
         // Read-only holding-register read (fc 0x03) for window validation.
         "read_register" => {
@@ -419,9 +462,18 @@ mod scalar_payload {
     // HA writes a bare value on cmd_t; the handlers read a named field.
     #[test]
     fn bare_numbers_map_to_their_field() {
-        assert_eq!(scalar_arg("set_reserve", &serde_json::json!(20)), serde_json::json!({"percent": 20}));
-        assert_eq!(scalar_arg("set_charge_limit", &serde_json::json!(1500)), serde_json::json!({"watts": 1500}));
-        assert_eq!(scalar_arg("set_mode", &serde_json::json!("auto")), serde_json::json!({"mode": "auto"}));
+        assert_eq!(
+            scalar_arg("set_reserve", &serde_json::json!(20)),
+            serde_json::json!({"percent": 20})
+        );
+        assert_eq!(
+            scalar_arg("set_charge_limit", &serde_json::json!(1500)),
+            serde_json::json!({"watts": 1500})
+        );
+        assert_eq!(
+            scalar_arg("set_mode", &serde_json::json!("auto")),
+            serde_json::json!({"mode": "auto"})
+        );
     }
 
     // An object is passed through untouched, so the REST/JSON callers and
@@ -441,7 +493,10 @@ mod override_deadlines {
 
     #[test]
     fn default_is_24h() {
-        assert_eq!(override_deadline(&serde_json::json!({}), false, false, NOW), Ok(NOW + 24 * 3600));
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), false, false, NOW),
+            Ok(NOW + 24 * 3600)
+        );
     }
 
     #[test]
@@ -459,22 +514,39 @@ mod override_deadlines {
     #[test]
     fn bad_deadlines_are_refused() {
         assert!(override_deadline(&serde_json::json!({"until": NOW}), false, false, NOW).is_err());
-        assert!(override_deadline(&serde_json::json!({"until": NOW - 5}), false, false, NOW).is_err());
-        assert!(override_deadline(&serde_json::json!({"expires_in": 0}), false, false, NOW).is_err());
         assert!(
-            override_deadline(&serde_json::json!({"until": NOW + 900, "expires_in": 900}), false, false, NOW)
-                .is_err()
+            override_deadline(&serde_json::json!({"until": NOW - 5}), false, false, NOW).is_err()
         );
+        assert!(
+            override_deadline(&serde_json::json!({"expires_in": 0}), false, false, NOW).is_err()
+        );
+        assert!(override_deadline(
+            &serde_json::json!({"until": NOW + 900, "expires_in": 900}),
+            false,
+            false,
+            NOW
+        )
+        .is_err());
         // A repeating table has no deadline.
-        assert!(override_deadline(&serde_json::json!({"until": NOW + 900}), true, false, NOW).is_err());
+        assert!(
+            override_deadline(&serde_json::json!({"until": NOW + 900}), true, false, NOW).is_err()
+        );
         // ... and neither does a clear.
-        assert!(override_deadline(&serde_json::json!({"expires_in": 900}), false, true, NOW).is_err());
+        assert!(
+            override_deadline(&serde_json::json!({"expires_in": 900}), false, true, NOW).is_err()
+        );
     }
 
     #[test]
     fn repeating_and_clearing_have_no_deadline() {
-        assert_eq!(override_deadline(&serde_json::json!({}), true, false, NOW), Ok(0));
-        assert_eq!(override_deadline(&serde_json::json!({}), false, true, NOW), Ok(0));
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), true, false, NOW),
+            Ok(0)
+        );
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), false, true, NOW),
+            Ok(0)
+        );
     }
 }
 
@@ -493,7 +565,10 @@ mod mode_mapping {
         // The HA "Work mode" select sends these bare labels to cmd/set_mode;
         // both map to mode=optimize with the matching planner.
         assert_eq!(mode_and_planner("simple"), Ok(("optimize", Some("simple"))));
-        assert_eq!(mode_and_planner("patient"), Ok(("optimize", Some("patient"))));
+        assert_eq!(
+            mode_and_planner("patient"),
+            Ok(("optimize", Some("patient")))
+        );
     }
 
     #[test]
@@ -504,7 +579,10 @@ mod mode_mapping {
         let a = serde_json::json!({ "mode": "optimize", "planner": "dp" });
         let (m, mut planner) = mode_and_planner(a["mode"].as_str().unwrap()).unwrap();
         assert_eq!((m, planner), ("optimize", None));
-        planner = match a["planner"].as_str().unwrap() { "dp" | "optimal" => Some("dp"), _ => None };
+        planner = match a["planner"].as_str().unwrap() {
+            "dp" | "optimal" => Some("dp"),
+            _ => None,
+        };
         assert_eq!(planner, Some("dp"));
     }
 

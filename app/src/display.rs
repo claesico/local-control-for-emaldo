@@ -539,8 +539,8 @@ impl Renderer {
         let w = cv.xres as i32;
         let h = cv.yres as i32;
         let m = 26; // margin: the first ~24 px of the panel are not addressable
-        // The panel speaks the same units as the web page: one setting
-        // (web.flow_unit) for W, A and €/h (or kr/h).
+                    // The panel speaks the same units as the web page: one setting
+                    // (web.flow_unit) for W, A and €/h (or kr/h).
         let flow = FlowUnit::new(&self.cfg, st);
 
         // Charge/discharge and import/export directions are shown as filled
@@ -720,7 +720,11 @@ impl FlowUnit {
 /// currency at Nord Pool's day rate. Values are market-currency units
 /// until a rate is known — then read in the market currency, like the
 /// page does — and no price at all means None, which reads as watts.
-fn shown_price(cfg: &Config, cfg_store: &ConfigStore, st: &crate::telemetry::State) -> Option<(f64, String)> {
+fn shown_price(
+    cfg: &Config,
+    cfg_store: &ConfigStore,
+    st: &crate::telemetry::State,
+) -> Option<(f64, String)> {
     let now = st.updated_at;
     let slot = st
         .prices
@@ -755,7 +759,10 @@ fn trim_num(mag: f64, whole_from: f64) -> String {
     if mag >= whole_from {
         format!("{mag:.0}")
     } else {
-        format!("{mag:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+        format!("{mag:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
     }
 }
 
@@ -961,19 +968,37 @@ mod tests {
 
     #[test]
     fn panel_flow_figures_follow_the_web_unit() {
-        let watt = FlowUnit { kind: "watt".into(), price: None };
+        let watt = FlowUnit {
+            kind: "watt".into(),
+            price: None,
+        };
         assert_eq!(watt.fmt(264.0), "264 W");
-        let amp = FlowUnit { kind: "ampere".into(), price: None };
+        let amp = FlowUnit {
+            kind: "ampere".into(),
+            price: None,
+        };
         assert_eq!(amp.fmt(600.0), "2.61 A");
         assert_eq!(amp.fmt(-2300.0), "10 A"); // magnitudes; the arrow says which way
-        let cost = FlowUnit { kind: "cost".into(), price: Some((1.45, "SEK".into())) };
+        let cost = FlowUnit {
+            kind: "cost".into(),
+            price: Some((1.45, "SEK".into())),
+        };
         assert_eq!(cost.fmt(1000.0), "1.45kr/h");
-        let eur = FlowUnit { kind: "cost".into(), price: Some((0.2, "EUR".into())) };
+        let eur = FlowUnit {
+            kind: "cost".into(),
+            price: Some((0.2, "EUR".into())),
+        };
         assert_eq!(eur.fmt(1000.0), "0.2€/h");
         // Cost without prices falls back to watts; anything unknown too.
-        let blind = FlowUnit { kind: "cost".into(), price: None };
+        let blind = FlowUnit {
+            kind: "cost".into(),
+            price: None,
+        };
         assert_eq!(blind.fmt(264.0), "264 W");
-        let odd = FlowUnit { kind: "furlongs".into(), price: None };
+        let odd = FlowUnit {
+            kind: "furlongs".into(),
+            price: None,
+        };
         assert_eq!(odd.fmt(264.0), "264 W");
     }
 

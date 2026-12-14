@@ -101,13 +101,24 @@ impl PhaseBalancer {
     /// `total_w / 3` for each inverter port, in whole watts summing to zero.
     /// None when the equal split should be used (off, no fresh meter, or
     /// nothing to share).
-    pub fn step(&mut self, cfg: &PhaseBalanceConfig, meter: &MeterState, total_w: i32, now: u64) -> Option<[i32; 3]> {
+    pub fn step(
+        &mut self,
+        cfg: &PhaseBalanceConfig,
+        meter: &MeterState,
+        total_w: i32,
+        now: u64,
+    ) -> Option<[i32; 3]> {
         let map = cfg.inverter_phases;
         let valid_map = {
             let mut seen = [false; 3];
-            map.iter().all(|p| (*p as usize) < 3 && !std::mem::replace(&mut seen[*p as usize], true))
+            map.iter()
+                .all(|p| (*p as usize) < 3 && !std::mem::replace(&mut seen[*p as usize], true))
         };
-        if !cfg.enabled || !valid_map || !meter.available || now.saturating_sub(meter.updated_at) > METER_FRESH_SECS {
+        if !cfg.enabled
+            || !valid_map
+            || !meter.available
+            || now.saturating_sub(meter.updated_at) > METER_FRESH_SECS
+        {
             return None;
         }
         if total_w == 0 {
@@ -117,7 +128,8 @@ impl PhaseBalancer {
         }
         // One correction per meter sample, and only on a sample taken after
         // the inverters had time to act on the previous write.
-        if meter.updated_at != self.corrected_at && meter.updated_at >= self.wrote_at + SETTLE_SECS {
+        if meter.updated_at != self.corrected_at && meter.updated_at >= self.wrote_at + SETTLE_SECS
+        {
             let m = [
                 meter.power_w[map[0] as usize] as f64,
                 meter.power_w[map[1] as usize] as f64,
@@ -135,7 +147,11 @@ impl PhaseBalancer {
             self.corrected_at = meter.updated_at;
         }
         let total = total_w as f64;
-        let (lo, hi) = if total < 0.0 { (-PHASE_MAX_W, 0.0) } else { (0.0, PHASE_MAX_W) };
+        let (lo, hi) = if total < 0.0 {
+            (-PHASE_MAX_W, 0.0)
+        } else {
+            (0.0, PHASE_MAX_W)
+        };
         let sp = project(total, self.offsets, lo, hi);
         let per = total / 3.0;
         // What could not be applied is forgotten, so a saturated phase does
@@ -212,7 +228,12 @@ mod tests {
     /// A house with the given per-phase load and three inverters that deliver
     /// exactly their setpoint: run the loop and return the final meter and
     /// per-port setpoints.
-    fn settle(c: &PhaseBalanceConfig, house: [i32; 3], total: i32, rounds: usize) -> ([i32; 3], [i32; 3]) {
+    fn settle(
+        c: &PhaseBalanceConfig,
+        house: [i32; 3],
+        total: i32,
+        rounds: usize,
+    ) -> ([i32; 3], [i32; 3]) {
         let mut b = PhaseBalancer::default();
         let per = total / 3;
         let mut sp = [per; 3];
@@ -293,8 +314,12 @@ mod tests {
     fn equal_split_without_a_fresh_meter_or_when_off() {
         let mut b = PhaseBalancer::default();
         let m = meter(1000, [1000, 0, 0]);
-        assert!(b.step(&PhaseBalanceConfig::default(), &m, -900, 1000).is_none());
-        assert!(b.step(&cfg(), &m, -900, 1000 + METER_FRESH_SECS + 1).is_none());
+        assert!(b
+            .step(&PhaseBalanceConfig::default(), &m, -900, 1000)
+            .is_none());
+        assert!(b
+            .step(&cfg(), &m, -900, 1000 + METER_FRESH_SECS + 1)
+            .is_none());
         assert!(b.step(&cfg(), &m, 0, 1000).is_none());
         let mut gone = m.clone();
         gone.available = false;
@@ -310,10 +335,19 @@ mod tests {
         let c = cfg();
         let first = b.step(&c, &meter(1000, [900, 0, 0]), -900, 1000).unwrap();
         // Same sample again: no further shift.
-        assert_eq!(b.step(&c, &meter(1000, [900, 0, 0]), -900, 1001).unwrap(), first);
+        assert_eq!(
+            b.step(&c, &meter(1000, [900, 0, 0]), -900, 1001).unwrap(),
+            first
+        );
         // A sample taken right after the write is not acted on either.
         b.wrote(1004);
-        assert_eq!(b.step(&c, &meter(1005, [900, 0, 0]), -900, 1005).unwrap(), first);
-        assert_ne!(b.step(&c, &meter(1008, [900, 0, 0]), -900, 1008).unwrap(), first);
+        assert_eq!(
+            b.step(&c, &meter(1005, [900, 0, 0]), -900, 1005).unwrap(),
+            first
+        );
+        assert_ne!(
+            b.step(&c, &meter(1008, [900, 0, 0]), -900, 1008).unwrap(),
+            first
+        );
     }
 }

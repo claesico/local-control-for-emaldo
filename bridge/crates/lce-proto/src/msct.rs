@@ -69,10 +69,16 @@ pub struct Opt {
 
 impl Opt {
     pub fn new(code: u8, val: impl Into<Vec<u8>>) -> Self {
-        Opt { code, val: val.into() }
+        Opt {
+            code,
+            val: val.into(),
+        }
     }
     pub fn ascii(code: u8, s: &str) -> Self {
-        Opt { code, val: s.as_bytes().to_vec() }
+        Opt {
+            code,
+            val: s.as_bytes().to_vec(),
+        }
     }
 }
 
@@ -181,10 +187,12 @@ impl Frame {
             .or_else(|| self.tag_after(&TAG_END, 32))
     }
     pub fn group(&self) -> Option<&[u8]> {
-        self.get(OPT_GROUP).or_else(|| self.tag_after(&TAG_GROUP, 32))
+        self.get(OPT_GROUP)
+            .or_else(|| self.tag_after(&TAG_GROUP, 32))
     }
     pub fn receiver(&self) -> Option<&[u8]> {
-        self.get(OPT_RECEIVER).or_else(|| self.tag_after(&TAG_RECEIVER, 32))
+        self.get(OPT_RECEIVER)
+            .or_else(|| self.tag_after(&TAG_RECEIVER, 32))
     }
     pub fn iv(&self) -> Option<&[u8]> {
         self.get(OPT_IV)
@@ -206,14 +214,26 @@ impl Frame {
 
     /// METHOD option: ASCII method name, or a 2-byte `[type, mode]` command.
     pub fn method(&self) -> Option<&[u8]> {
-        self.opts.iter().find(|o| o.code == OPT_METHOD).map(|o| o.val.as_slice())
+        self.opts
+            .iter()
+            .find(|o| o.code == OPT_METHOD)
+            .map(|o| o.val.as_slice())
     }
 
     /// `[type, mode]` for numeric commands (METHOD option of length 2).
     pub fn cmd(&self) -> Option<[u8; 2]> {
         self.method()
-            .and_then(|m| if m.len() == 2 { Some([m[0], m[1]]) } else { None })
-            .or_else(|| self.tag_after(&TAG_CMD, 2).and_then(|v| <[u8; 2]>::try_from(v).ok()))
+            .and_then(|m| {
+                if m.len() == 2 {
+                    Some([m[0], m[1]])
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.tag_after(&TAG_CMD, 2)
+                    .and_then(|v| <[u8; 2]>::try_from(v).ok())
+            })
     }
 
     /// Replace the first option of `code` whose length matches `val`.
@@ -300,7 +320,8 @@ pub fn alive(c: &Creds) -> Vec<u8> {
 /// `alive` with the session nonce and message id supplied, so the golden
 /// vectors (which pin both) can be checked byte-for-byte.
 pub fn alive_with(c: &Creds, nonce: &str, msgid: &str) -> Vec<u8> {
-    let body = crate::codec::aes_cbc_encrypt(c.end_secret.as_bytes(), nonce.as_bytes(), &time_body());
+    let body =
+        crate::codec::aes_cbc_encrypt(c.end_secret.as_bytes(), nonce.as_bytes(), &time_body());
     build(
         HEAD_REQUEST,
         &[
@@ -375,7 +396,8 @@ pub fn subscribe(
     msgid: &str,
     payload: &[u8],
 ) -> Vec<u8> {
-    let body = crate::codec::aes_cbc_encrypt(c.chat_secret.as_bytes(), session_nonce.as_bytes(), payload);
+    let body =
+        crate::codec::aes_cbc_encrypt(c.chat_secret.as_bytes(), session_nonce.as_bytes(), payload);
     build(
         HEAD_REQUEST,
         &[
@@ -406,7 +428,8 @@ pub fn set_override(
     msgid: &str,
     payload: &[u8],
 ) -> Vec<u8> {
-    let body = crate::codec::aes_cbc_encrypt(c.chat_secret.as_bytes(), session_nonce.as_bytes(), payload);
+    let body =
+        crate::codec::aes_cbc_encrypt(c.chat_secret.as_bytes(), session_nonce.as_bytes(), payload);
     build(
         HEAD_REQUEST,
         &[
@@ -455,7 +478,10 @@ fn ack_vendor(frame: &Frame) -> Vec<u8> {
     opts.push(Opt::new(OPT_END_ID, frame.sender().unwrap_or(b"").to_vec()));
     opts.push(Opt::new(OPT_GROUP, frame.group().unwrap_or(b"").to_vec()));
     if frame.get(OPT_APP_ID).is_some() {
-        opts.push(Opt::new(OPT_APP_ID, frame.get(OPT_APP_ID).unwrap().to_vec()));
+        opts.push(Opt::new(
+            OPT_APP_ID,
+            frame.get(OPT_APP_ID).unwrap().to_vec(),
+        ));
     }
     opts.push(Opt::new(OPT_IV, frame.iv().unwrap_or(b"").to_vec()));
     if let Some(m) = frame.method() {
@@ -534,7 +560,10 @@ pub fn ack_from_template(tpl: &[u8], frame: &Frame) -> Option<Vec<u8>> {
             d[i + 2..i + 18].copy_from_slice(&iv[..16.min(iv.len())]);
         }
     }
-    if let (Some(i), Some(req)) = (find(&d, &[0x86, OPT_MSGID]), find(&frame.raw, &[0x86, OPT_MSGID])) {
+    if let (Some(i), Some(req)) = (
+        find(&d, &[0x86, OPT_MSGID]),
+        find(&frame.raw, &[0x86, OPT_MSGID]),
+    ) {
         let ascii_end = |b: &[u8], mut j: usize| {
             while j < b.len() && (0x20..=0x7e).contains(&b[j]) {
                 j += 1;
@@ -547,7 +576,10 @@ pub fn ack_from_template(tpl: &[u8], frame: &Frame) -> Option<Vec<u8>> {
             d[i + 2..i + 2 + tlen].copy_from_slice(&frame.raw[req + 2..req + 2 + rlen]);
         }
     }
-    if let (Some(t), Some(u)) = (find(&frame.raw, &[0x82, OPT_STATUS]), find(&d, &[0x82, OPT_STATUS])) {
+    if let (Some(t), Some(u)) = (
+        find(&frame.raw, &[0x82, OPT_STATUS]),
+        find(&d, &[0x82, OPT_STATUS]),
+    ) {
         if frame.raw.len() >= t + 18 && d.len() >= u + 18 {
             d[u..u + 18].copy_from_slice(&frame.raw[t..t + 18]);
         }
@@ -612,7 +644,10 @@ mod tests {
         let mut f = Frame::parse(&d);
         let new = rand_alnum(32);
         assert!(f.set_first(OPT_RECEIVER, new.as_bytes()));
-        assert_eq!(Frame::parse(&f.to_bytes()).receiver().unwrap(), new.as_bytes());
+        assert_eq!(
+            Frame::parse(&f.to_bytes()).receiver().unwrap(),
+            new.as_bytes()
+        );
     }
 
     #[test]
@@ -671,71 +706,131 @@ mod tests {
         let slots96 = [0x80u8; 96];
         type Case<'a> = (&'a str, Vec<u8>, usize, &'a [u8], &'a [u8]);
         let cases: [Case<'_>; 6] = [
-            ("alive", alive_with(&c, &nonce, mid), 141, key_end.as_bytes(), b"{\"__time\":"),
-            ("heartbeat", heartbeat(&c, &device, &nonce, mid), 216, key_chat.as_bytes(), b"{\"__time\":"),
-            ("wake", wake(&c, &device, &nonce, mid), 193, key_chat.as_bytes(), b"{\"__time\":"),
-            ("subscribe-0x30", subscribe(&c, &device, 0x30, 0xA0, &nonce, mid, b"\x01"), 209, key_chat.as_bytes(), b"\x01"),
-            ("request-0x06", subscribe(&c, &device, 0x06, 0x10, &nonce, mid, b"\x00"), 209, key_chat.as_bytes(), b"\x00"),
-            ("set-override", set_override(&c, &device, &nonce, mid, &slots96), 212, key_chat.as_bytes(), &slots96),
+            (
+                "alive",
+                alive_with(&c, &nonce, mid),
+                141,
+                key_end.as_bytes(),
+                b"{\"__time\":",
+            ),
+            (
+                "heartbeat",
+                heartbeat(&c, &device, &nonce, mid),
+                216,
+                key_chat.as_bytes(),
+                b"{\"__time\":",
+            ),
+            (
+                "wake",
+                wake(&c, &device, &nonce, mid),
+                193,
+                key_chat.as_bytes(),
+                b"{\"__time\":",
+            ),
+            (
+                "subscribe-0x30",
+                subscribe(&c, &device, 0x30, 0xA0, &nonce, mid, b"\x01"),
+                209,
+                key_chat.as_bytes(),
+                b"\x01",
+            ),
+            (
+                "request-0x06",
+                subscribe(&c, &device, 0x06, 0x10, &nonce, mid, b"\x00"),
+                209,
+                key_chat.as_bytes(),
+                b"\x00",
+            ),
+            (
+                "set-override",
+                set_override(&c, &device, &nonce, mid, &slots96),
+                212,
+                key_chat.as_bytes(),
+                &slots96,
+            ),
         ];
         // Option regions exactly as emitted by the Python builders.
         let goldens: [(&str, &str); 6] = [
-            ("alive", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "85f5616c697665",
-                "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
-                "10b76170706c69636174696f6e2f6a736f6e")),
-            ("heartbeat", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "a0a26464646464646464646464646464646464646464646464646464646464646464",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "81f101",
-                "89f5686561727462656174",
-                "a0b54141414141414141414141414141414141414141414141414141414141414141",
-                "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
-                "10b76170706c69636174696f6e2f6a736f6e")),
-            ("wake", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "a0a26464646464646464646464646464646464646464646464646464646464646464",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "81f101",
-                "84f577616b65",
-                "a0b54141414141414141414141414141414141414141414141414141414141414141",
-                "1bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534")),
-            ("subscribe-0x30", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "a0a26464646464646464646464646464646464646464646464646464646464646464",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "81f101",
-                "a0b54141414141414141414141414141414141414141414141414141414141414141",
-                "82f530a0",
-                "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
-                "10b76170706c69636174696f6e2f62797465")),
-            ("request-0x06", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "a0a26464646464646464646464646464646464646464646464646464646464646464",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "81f101",
-                "a0b54141414141414141414141414141414141414141414141414141414141414141",
-                "82f50610",
-                "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
-                "10b76170706c69636174696f6e2f62797465")),
-            ("set-override", concat!(
-                "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
-                "a0a16767676767676767676767676767676767676767676767676767676767676767",
-                "84f100000001",
-                "a0a26464646464646464646464646464646464646464646464646464646464646464",
-                "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
-                "a0b54141414141414141414141414141414141414141414141414141414141414141",
-                "82f51aa0",
-                "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
-                "10b76170706c69636174696f6e2f62797465")),
+            (
+                "alive",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "85f5616c697665",
+                    "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
+                    "10b76170706c69636174696f6e2f6a736f6e"
+                ),
+            ),
+            (
+                "heartbeat",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "a0a26464646464646464646464646464646464646464646464646464646464646464",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "81f101",
+                    "89f5686561727462656174",
+                    "a0b54141414141414141414141414141414141414141414141414141414141414141",
+                    "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
+                    "10b76170706c69636174696f6e2f6a736f6e"
+                ),
+            ),
+            (
+                "wake",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "a0a26464646464646464646464646464646464646464646464646464646464646464",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "81f101",
+                    "84f577616b65",
+                    "a0b54141414141414141414141414141414141414141414141414141414141414141",
+                    "1bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534"
+                ),
+            ),
+            (
+                "subscribe-0x30",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "a0a26464646464646464646464646464646464646464646464646464646464646464",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "81f101",
+                    "a0b54141414141414141414141414141414141414141414141414141414141414141",
+                    "82f530a0",
+                    "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
+                    "10b76170706c69636174696f6e2f62797465"
+                ),
+            ),
+            (
+                "request-0x06",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "a0a26464646464646464646464646464646464646464646464646464646464646464",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "81f101",
+                    "a0b54141414141414141414141414141414141414141414141414141414141414141",
+                    "82f50610",
+                    "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
+                    "10b76170706c69636174696f6e2f62797465"
+                ),
+            ),
+            (
+                "set-override",
+                concat!(
+                    "d9a0a06161616161616161616161616161616161616161616161616161616161616161",
+                    "a0a16767676767676767676767676767676767676767676767676767676767676767",
+                    "84f100000001",
+                    "a0a26464646464646464646464646464646464646464646464646464646464646464",
+                    "90a34e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+                    "a0b54141414141414141414141414141414141414141414141414141414141414141",
+                    "82f51aa0",
+                    "9bf6616e645f4d4d4d4d4d4d4d4d4d4d31373935363131373535303534",
+                    "10b76170706c69636174696f6e2f62797465"
+                ),
+            ),
         ];
         for (name, frame, region_len, key, expect) in cases {
             let golden = goldens.iter().find(|(n, _)| *n == name).unwrap().1;

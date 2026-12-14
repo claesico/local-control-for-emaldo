@@ -137,10 +137,22 @@ struct CurrentLimit {
 
 impl CurrentLimit {
     fn new() -> Self {
-        CurrentLimit { on: false, last_toggle: Instant::now(), last_off: Instant::now(), fires: 0 }
+        CurrentLimit {
+            on: false,
+            last_toggle: Instant::now(),
+            last_off: Instant::now(),
+            fires: 0,
+        }
     }
 
-    fn drive(&mut self, sock: &CanSocket, packs: &[(u8, u8)], amps: f64, d: &crate::config::DerateConfig, writes: bool) -> bool {
+    fn drive(
+        &mut self,
+        sock: &CanSocket,
+        packs: &[(u8, u8)],
+        amps: f64,
+        d: &crate::config::DerateConfig,
+        writes: bool,
+    ) -> bool {
         let want = if self.on {
             // Release once the current has fallen below the release level for
             // the hold-off (or immediately on a big drop).
@@ -155,7 +167,11 @@ impl CurrentLimit {
                 self.last_toggle = Instant::now();
                 return self.on;
             }
-            let frame = if want { current_limit_on_frame() } else { current_limit_off_frame() };
+            let frame = if want {
+                current_limit_on_frame()
+            } else {
+                current_limit_off_frame()
+            };
             let mut sent = 0;
             for (cab, seat) in packs {
                 let addr = (cab << 4) | (seat & 0x0F);
@@ -493,7 +509,13 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 let d = &cfg0.policy.derate;
                 let st = telem.current();
                 let on = if d.enabled && d.proactive_current_limit {
-                    climit.drive(&sock, &packs, st.battery.current_a.abs(), d, cfg0.control.writes_enabled)
+                    climit.drive(
+                        &sock,
+                        &packs,
+                        st.battery.current_a.abs(),
+                        d,
+                        cfg0.control.writes_enabled,
+                    )
                 } else {
                     false
                 };
@@ -502,7 +524,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                         if on { "warn" } else { "info" },
                         "battery",
                         if on {
-                            format!("proactive current limiting ON ({:.0} A > {:.0} A)", st.battery.current_a.abs(), d.current_limit_trip_a)
+                            format!(
+                                "proactive current limiting ON ({:.0} A > {:.0} A)",
+                                st.battery.current_a.abs(),
+                                d.current_limit_trip_a
+                            )
                         } else {
                             "proactive current limiting OFF".to_string()
                         },

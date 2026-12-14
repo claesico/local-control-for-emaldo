@@ -72,8 +72,12 @@ pub fn build_url(cfg: &SolarConfig) -> String {
     let az = {
         // compass (0=N,90=E,180=S,270=W) -> Open-Meteo (0=S,-90=E,90=W,±180=N)
         let mut d = az.rem_euclid(360.0) - 180.0; // -180..180 relative to south
-        if d > 180.0 { d -= 360.0; }
-        if d <= -180.0 { d += 360.0; }
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        if d <= -180.0 {
+            d += 360.0;
+        }
         d
     };
     format!(
@@ -426,7 +430,9 @@ mod tests {
         cfg.strings = vec![mk(90.0)]; // east
         assert!(build_url(&cfg).contains("azimuth=-90.0"), "east -> -90");
         cfg.strings = vec![mk(270.0)]; // west
-        assert!(build_url(&cfg).contains("azimuth=-90.0") || build_url(&cfg).contains("azimuth=90.0"));
+        assert!(
+            build_url(&cfg).contains("azimuth=-90.0") || build_url(&cfg).contains("azimuth=90.0")
+        );
     }
 
     #[test]

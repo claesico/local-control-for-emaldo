@@ -19,8 +19,8 @@
 // Everything lands in the write journal (writes.log, JSON lines, rotated
 // at 1 MB) and the event ring.
 
-use crate::bus::Bus;
 use crate::bus::retry_stale_s;
+use crate::bus::Bus;
 use crate::config::Store as ConfigStore;
 use crate::telemetry::Store as TelemStore;
 use serde::Serialize;
@@ -42,13 +42,48 @@ pub struct RegSpec {
 /// docs/REGISTERS.md). Voltage bounds are conservative placeholders until
 /// the live window confirms units.
 pub const HS_WRITABLE: &[RegSpec] = &[
-    RegSpec { addr: 0x0FD3, name: "ac_on_off", min: 0, max: 1 }, // ToggleAlternatingCurrent
-    RegSpec { addr: 0x0FD8, name: "max_power", min: -3600, max: 3600 }, // SetMaximumPower
-    RegSpec { addr: 0x0FD9, name: "mppt_max_power", min: -3600, max: 3600 }, // SetMPPTMaximumPower
-    RegSpec { addr: 0x0FDA, name: "bat_charge_voltage", min: 0, max: 10000 }, // UpdateBatteryChargingVoltage
-    RegSpec { addr: 0x0FDD, name: "bat_max_power", min: -3600, max: 3600 }, // SetBatteryMaximumPower
-    RegSpec { addr: 0x0FE0, name: "bat_charge_voltage2", min: 0, max: 10000 },
-    RegSpec { addr: 0x0FF6, name: "boost_on_off", min: 0, max: 1 }, // ToggleBoost (HS_1_5)
+    RegSpec {
+        addr: 0x0FD3,
+        name: "ac_on_off",
+        min: 0,
+        max: 1,
+    }, // ToggleAlternatingCurrent
+    RegSpec {
+        addr: 0x0FD8,
+        name: "max_power",
+        min: -3600,
+        max: 3600,
+    }, // SetMaximumPower
+    RegSpec {
+        addr: 0x0FD9,
+        name: "mppt_max_power",
+        min: -3600,
+        max: 3600,
+    }, // SetMPPTMaximumPower
+    RegSpec {
+        addr: 0x0FDA,
+        name: "bat_charge_voltage",
+        min: 0,
+        max: 10000,
+    }, // UpdateBatteryChargingVoltage
+    RegSpec {
+        addr: 0x0FDD,
+        name: "bat_max_power",
+        min: -3600,
+        max: 3600,
+    }, // SetBatteryMaximumPower
+    RegSpec {
+        addr: 0x0FE0,
+        name: "bat_charge_voltage2",
+        min: 0,
+        max: 10000,
+    },
+    RegSpec {
+        addr: 0x0FF6,
+        name: "boost_on_off",
+        min: 0,
+        max: 1,
+    }, // ToggleBoost (HS_1_5)
 ];
 
 pub fn reg_spec(addr: u16) -> Option<&'static RegSpec> {
@@ -103,7 +138,10 @@ pub struct WriteRecord {
 /// target set to 0 W (idle) — confirmed by the inverter"). The technical
 /// `register name=value -> result` form stays in `last_result`.
 fn plain_write_result(rec: &WriteRecord) -> String {
-    if matches!(rec.name.as_str(), "max_power" | "bat_max_power" | "mppt_max_power") {
+    if matches!(
+        rec.name.as_str(),
+        "max_power" | "bat_max_power" | "mppt_max_power"
+    ) {
         let w = rec.value.abs();
         let dir = if rec.value > 0 {
             "charging"
@@ -130,7 +168,10 @@ fn plain_write_result(rec: &WriteRecord) -> String {
     };
     match rec.result.as_str() {
         "written+verified" => format!("{what} set to {} — confirmed by the hardware", rec.value),
-        "would-write" => format!("{what} would be set to {} — read-only mode, nothing was sent", rec.value),
+        "would-write" => format!(
+            "{what} would be set to {} — read-only mode, nothing was sent",
+            rec.value
+        ),
         r if r.starts_with("rejected") => format!("{what} change refused: {r}"),
         r => format!("Setting {what} failed: {r}"),
     }
@@ -349,7 +390,14 @@ impl Controller {
 
     /// `request_system` with a per-phase split: `offsets` is added to the
     /// equal third on each inverter port (phasebal.rs).
-    pub fn request_system_split(&self, register: u16, watts: i32, offsets: [i32; 3], source: &str, reason: &str) {
+    pub fn request_system_split(
+        &self,
+        register: u16,
+        watts: i32,
+        offsets: [i32; 3],
+        source: &str,
+        reason: &str,
+    ) {
         self.beat();
         let _ = self.tx.send(WriteRequest {
             register,
@@ -379,7 +427,12 @@ impl Controller {
     /// policy path derates upstream in policy.rs; a direct MQTT/REST command
     /// must go through the same protection, so it is clamped here before it
     /// can reach the worker. Protection-blocked directions become 0.
-    pub fn request_system_derated(&self, watts: i32, source: &str, reason: &str) -> crate::derate::Verdict {
+    pub fn request_system_derated(
+        &self,
+        watts: i32,
+        source: &str,
+        reason: &str,
+    ) -> crate::derate::Verdict {
         let cfg = self.cfg.get();
         let st = self.telem.current();
         self.beat();
@@ -393,14 +446,24 @@ impl Controller {
             st.battery.charge_blocked,
             &crate::derate::DerateSource::User,
         );
-        let v = crate::derate::apply_current_caps(&cfg.policy.derate, v, &st, crate::telemetry::now_unix());
+        let v = crate::derate::apply_current_caps(
+            &cfg.policy.derate,
+            v,
+            &st,
+            crate::telemetry::now_unix(),
+        );
         let fam = self.effective_family();
         let _ = self.tx.send(WriteRequest {
             register: setpoint_reg_fam(&fam),
             value: v.watts,
             source: source.into(),
             reason: if v.clamped {
-                format!("{reason} (derated {} -> {} W: {})", watts, v.watts, v.summary())
+                format!(
+                    "{reason} (derated {} -> {} W: {})",
+                    watts,
+                    v.watts,
+                    v.summary()
+                )
             } else {
                 reason.into()
             },
@@ -421,7 +484,10 @@ impl Controller {
             let rec = self.process(&req);
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
-            st.last_result = format!("{} {}={} -> {}", rec.register, rec.name, rec.value, rec.result);
+            st.last_result = format!(
+                "{} {}={} -> {}",
+                rec.register, rec.name, rec.value, rec.result
+            );
             st.last_plain = plain_write_result(&rec);
             st.write_count += 1;
             st.snapshot_taken |= rec.result == "written+verified";
@@ -460,16 +526,27 @@ impl Controller {
         let fam = self.effective_family();
         if fam.is_empty() {
             rec.result = "rejected: inverter family not detected yet".into();
-            self.telem.add_event("info", "control", format!(
-                "rejected write {:#06x}={} ({}): inverter family not detected yet",
-                req.register, req.value, req.source));
+            self.telem.add_event(
+                "info",
+                "control",
+                format!(
+                    "rejected write {:#06x}={} ({}): inverter family not detected yet",
+                    req.register, req.value, req.source
+                ),
+            );
             return rec;
         }
         let bst = fam == "bst";
         let Some(spec) = reg_spec_for(bst, req.register) else {
             rec.result = "rejected: register not in writable table".into();
-            self.telem.add_event("warn", "control", format!(
-                "rejected write {:#06x}={} ({}): not writable", req.register, req.value, req.source));
+            self.telem.add_event(
+                "warn",
+                "control",
+                format!(
+                    "rejected write {:#06x}={} ({}): not writable",
+                    req.register, req.value, req.source
+                ),
+            );
             return rec;
         };
         rec.name = spec.name.into();
@@ -488,15 +565,23 @@ impl Controller {
         // per-phase limit x phase count; the fan-out below divides it.
         let phases = if fanout { self.bus.len() as i32 } else { 1 };
         let (lo, hi) = if req.system_watts {
-            (spec.min.saturating_mul(phases), spec.max.saturating_mul(phases))
+            (
+                spec.min.saturating_mul(phases),
+                spec.max.saturating_mul(phases),
+            )
         } else {
             (spec.min, spec.max)
         };
         if req.value < lo || req.value > hi {
             rec.result = format!("rejected: out of range {lo}..{hi}");
-            self.telem.add_event("warn", "control", format!(
-                "rejected write {}={} ({}): out of range {lo}..{hi}",
-                spec.name, req.value, req.source));
+            self.telem.add_event(
+                "warn",
+                "control",
+                format!(
+                    "rejected write {}={} ({}): out of range {lo}..{hi}",
+                    spec.name, req.value, req.source
+                ),
+            );
             return rec;
         }
         // Gate 2b: hard limits. A violating setpoint is lowered rather than
@@ -504,40 +589,75 @@ impl Controller {
         let value = match self.hard_limited(req, phases) {
             Ok((value, why)) => {
                 if let Some(why) = why {
-                    rec.reason = format!("hard limit ({why}): {} -> {value}; {}", req.value, rec.reason);
-                    self.telem.add_event("warn", "control", format!(
-                        "hard limit ({why}): {}={} lowered to {value} ({})", spec.name, req.value, req.source));
+                    rec.reason = format!(
+                        "hard limit ({why}): {} -> {value}; {}",
+                        req.value, rec.reason
+                    );
+                    self.telem.add_event(
+                        "warn",
+                        "control",
+                        format!(
+                            "hard limit ({why}): {}={} lowered to {value} ({})",
+                            spec.name, req.value, req.source
+                        ),
+                    );
                 }
                 rec.value = value;
                 value
             }
             Err(why) => {
                 rec.result = format!("rejected: {why}");
-                self.telem.add_event("warn", "control", format!(
-                    "rejected write {}={} ({}): {why}", spec.name, req.value, req.source));
+                self.telem.add_event(
+                    "warn",
+                    "control",
+                    format!(
+                        "rejected write {}={} ({}): {why}",
+                        spec.name, req.value, req.source
+                    ),
+                );
                 return rec;
             }
         };
         // Gate 3: rate limits.
-        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback" || req.source == "deadman" || req.source == SAFETY_SOURCE) {
+        if let Err(why) = self.rate_check(
+            req.register,
+            cfg.control.min_write_interval_ms,
+            cfg.control.max_writes_per_minute,
+            req.source == "rollback" || req.source == "deadman" || req.source == SAFETY_SOURCE,
+        ) {
             rec.result = format!("rejected: {why}");
-            self.telem.add_event("warn", "control", format!(
-                "rate-limited write {}={} ({}): {why}", spec.name, req.value, req.source));
+            self.telem.add_event(
+                "warn",
+                "control",
+                format!(
+                    "rate-limited write {}={} ({}): {why}",
+                    spec.name, req.value, req.source
+                ),
+            );
             return rec;
         }
         // Gate 4: writes enabled?
         if !cfg.control.writes_enabled {
             rec.result = "would-write".into();
-            self.telem.add_event("info", "control", format!(
-                "DRY-RUN write {}={} ({}, {}): not sent (control.writes_enabled=false)",
-                spec.name, req.value, req.source, req.reason));
+            self.telem.add_event(
+                "info",
+                "control",
+                format!(
+                    "DRY-RUN write {}={} ({}, {}): not sent (control.writes_enabled=false)",
+                    spec.name, req.value, req.source, req.reason
+                ),
+            );
             return rec;
         }
         // Gate 5: snapshot before the first real write.
         if req.source != "rollback" {
             if let Err(e) = self.ensure_snapshot() {
                 rec.result = format!("error: snapshot failed: {e}");
-                self.telem.add_event("error", "control", format!("snapshot failed: {e}; write aborted"));
+                self.telem.add_event(
+                    "error",
+                    "control",
+                    format!("snapshot failed: {e}; write aborted"),
+                );
                 return rec;
             }
         }
@@ -559,13 +679,20 @@ impl Controller {
             // BST steering: FC06 the sign-inverted per-phase setpoint to
             // every port, verify with a decoded read-back (the vendor's
             // SetMaximumPower + ReadControlData shape).
-            let per = if req.system_watts && phases > 1 { value / phases } else { value };
+            let per = if req.system_watts && phases > 1 {
+                value / phases
+            } else {
+                value
+            };
             let raw = match crate::regs::bst_encode_setpoint(per) {
                 Ok(r) => r,
                 Err(e) => {
                     rec.result = format!("rejected: {e}");
-                    self.telem.add_event("warn", "control", format!(
-                        "rejected bst setpoint {per} ({}): {e}", req.source));
+                    self.telem.add_event(
+                        "warn",
+                        "control",
+                        format!("rejected bst setpoint {per} ({}): {e}", req.source),
+                    );
                     return rec;
                 }
             };
@@ -576,12 +703,18 @@ impl Controller {
                     .bus
                     .write_single_at(idx, slave, spec.addr, raw, timeout)
                     .and_then(|_| {
-                        self.bus.read_block_at_retry(idx, slave, spec.addr, 1, timeout)
+                        self.bus
+                            .read_block_at_retry(idx, slave, spec.addr, 1, timeout)
                     });
                 match v {
-                    Ok(b) if b.len() >= 2
-                        && crate::regs::bst_decode_setpoint(u16::from_be_bytes([b[0], b[1]])) == per =>
-                        ok += 1,
+                    Ok(b)
+                        if b.len() >= 2
+                            && crate::regs::bst_decode_setpoint(u16::from_be_bytes([
+                                b[0], b[1],
+                            ])) == per =>
+                    {
+                        ok += 1
+                    }
                     Ok(b) => fails.push(format!("inv{idx}: read-back {b:?}")),
                     Err(e) => fails.push(format!("inv{idx}: {e}")),
                 }
@@ -593,16 +726,34 @@ impl Controller {
                 } else {
                     String::new()
                 };
-                self.telem.add_event("info", "control", format!(
-                    "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
+                self.telem.add_event(
+                    "info",
+                    "control",
+                    format!(
+                        "write {}={}{} ({}, {}) verified on {ok} inverter(s)",
+                        spec.name, req.value, split, req.source, req.reason
+                    ),
+                );
             } else if ok > 0 {
                 rec.result = format!("partial: {ok} ok, {fails:?}");
-                self.telem.add_event("warn", "control", format!(
-                    "write {}={} partial: {ok} ok; {fails:?}", spec.name, req.value));
+                self.telem.add_event(
+                    "warn",
+                    "control",
+                    format!(
+                        "write {}={} partial: {ok} ok; {fails:?}",
+                        spec.name, req.value
+                    ),
+                );
             } else {
                 rec.result = format!("error: all inverters failed: {fails:?}");
-                self.telem.add_event("error", "control", format!(
-                    "write {}={} failed on all inverters: {fails:?}", spec.name, req.value));
+                self.telem.add_event(
+                    "error",
+                    "control",
+                    format!(
+                        "write {}={} failed on all inverters: {fails:?}",
+                        spec.name, req.value
+                    ),
+                );
             }
             return rec;
         }
@@ -615,18 +766,30 @@ impl Controller {
             // window under the bus lock; no separate read pass.
             // A system-wide wattage is divided per phase first: the bank
             // delivers phases x register value otherwise.
-            let per = if req.system_watts { value / phases } else { value };
+            let per = if req.system_watts {
+                value / phases
+            } else {
+                value
+            };
             let per_raw = (per as i64 & 0xFFFF) as u16;
             // Per-phase split: only for the setpoint itself, with all three
             // phase inverters attached, and when no gate changed the value
             // the split was made for.
             let split = req
                 .phase_offsets
-                .filter(|_| req.system_watts && req.register == setpoint_reg_fam(&fam) && phases == 3 && value == req.value)
+                .filter(|_| {
+                    req.system_watts
+                        && req.register == setpoint_reg_fam(&fam)
+                        && phases == 3
+                        && value == req.value
+                })
                 .map(|off| split_setpoints(per, off, spec.min, spec.max));
             let split_raw = split.map(|sp| sp.map(|w| (w as i64 & 0xFFFF) as u16));
             let results = {
-                crate::modbus::probe(&format!("write_setpoint_all enter ports={:?}", self.bus.port_indices()));
+                crate::modbus::probe(&format!(
+                    "write_setpoint_all enter ports={:?}",
+                    self.bus.port_indices()
+                ));
                 self.bus.write_setpoint_all(
                     slave,
                     BLK_START,
@@ -643,9 +806,7 @@ impl Controller {
             for (i, r) in &results {
                 match r {
                     Ok(()) => ok += 1,
-                    Err(e) => {
-                        fails.push(format!("inv{i}: {e}"))
-                    }
+                    Err(e) => fails.push(format!("inv{i}: {e}")),
                 }
             }
             if results.is_empty() {
@@ -658,16 +819,34 @@ impl Controller {
                     None if req.system_watts => format!(" ({} W/phase x {phases})", per),
                     None => String::new(),
                 };
-                self.telem.add_event("info", "control", format!(
-                    "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
+                self.telem.add_event(
+                    "info",
+                    "control",
+                    format!(
+                        "write {}={}{} ({}, {}) verified on {ok} inverter(s)",
+                        spec.name, req.value, split, req.source, req.reason
+                    ),
+                );
             } else if ok > 0 {
                 rec.result = format!("partial: {ok} ok, {fails:?}");
-                self.telem.add_event("warn", "control", format!(
-                    "write {}={} partial: {ok} ok; {fails:?}", spec.name, req.value));
+                self.telem.add_event(
+                    "warn",
+                    "control",
+                    format!(
+                        "write {}={} partial: {ok} ok; {fails:?}",
+                        spec.name, req.value
+                    ),
+                );
             } else {
                 rec.result = format!("error: all inverters failed: {fails:?}");
-                self.telem.add_event("error", "control", format!(
-                    "write {}={} failed on all inverters: {fails:?}", spec.name, req.value));
+                self.telem.add_event(
+                    "error",
+                    "control",
+                    format!(
+                        "write {}={} failed on all inverters: {fails:?}",
+                        spec.name, req.value
+                    ),
+                );
             }
             return rec;
         }
@@ -675,7 +854,9 @@ impl Controller {
             match self.bus.read_holding(slave, BLK_START, BLK_LEN, timeout) {
                 Ok(b) if b.len() as u16 >= BLK_LEN * 2 => {
                     let mut vals: Vec<u16> = b
-                        .as_chunks::<2>().0.iter()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     vals[(req.register - BLK_START) as usize] = raw;
@@ -695,27 +876,41 @@ impl Controller {
             self.bus.write_single(slave, req.register, raw, timeout)
         };
         match write_res {
-            Ok(()) => match self.bus.read_holding(slave, req.register, 1, timeout) {
-                Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == raw => {
-                    rec.result = "written+verified".into();
-                    self.telem.add_event("info", "control", format!(
-                        "write {}={} ({}, {}) verified", spec.name, req.value, req.source, req.reason));
-                }
-                Ok(b) => {
-                    rec.result = format!("error: read-back mismatch (got {b:?})");
-                    self.telem.add_event("error", "control", format!(
+            Ok(()) => {
+                match self.bus.read_holding(slave, req.register, 1, timeout) {
+                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == raw => {
+                        rec.result = "written+verified".into();
+                        self.telem.add_event(
+                            "info",
+                            "control",
+                            format!(
+                                "write {}={} ({}, {}) verified",
+                                spec.name, req.value, req.source, req.reason
+                            ),
+                        );
+                    }
+                    Ok(b) => {
+                        rec.result = format!("error: read-back mismatch (got {b:?})");
+                        self.telem.add_event("error", "control", format!(
                         "READ-BACK MISMATCH on {}: wrote {raw}, read {b:?} — check hardware", spec.name));
+                    }
+                    Err(e) => {
+                        rec.result = format!("error: read-back failed: {e}");
+                        self.telem.add_event(
+                            "error",
+                            "control",
+                            format!("read-back after write to {} failed: {e}", spec.name),
+                        );
+                    }
                 }
-                Err(e) => {
-                    rec.result = format!("error: read-back failed: {e}");
-                    self.telem.add_event("error", "control", format!(
-                        "read-back after write to {} failed: {e}", spec.name));
-                }
-            },
+            }
             Err(e) => {
                 rec.result = format!("error: write failed: {e}");
-                self.telem.add_event("error", "control", format!(
-                    "write {}={} failed: {e}", spec.name, req.value));
+                self.telem.add_event(
+                    "error",
+                    "control",
+                    format!("write {}={} failed: {e}", spec.name, req.value),
+                );
             }
         }
         rec
@@ -728,12 +923,7 @@ impl Controller {
     /// the 6-register block shape: single-register FC03 frames badly on
     /// this device. A failure is logged loudly but does not stop the
     /// requested write, which replaces the latched value anyway.
-    fn ensure_startup_zero(
-        &self,
-        cfg: &crate::config::Config,
-        slave: u8,
-        timeout: Duration,
-    ) {
+    fn ensure_startup_zero(&self, cfg: &crate::config::Config, slave: u8, timeout: Duration) {
         let mut done = self.startup_zeroed.lock().unwrap();
         if *done {
             return;
@@ -747,7 +937,13 @@ impl Controller {
                     .bus
                     .write_single_at(idx, slave, crate::regs::bst_control::MAX_POWER, 0, timeout)
                     .and_then(|_| {
-                        self.bus.read_block_at_retry(idx, slave, crate::regs::bst_control::MAX_POWER, 1, timeout)
+                        self.bus.read_block_at_retry(
+                            idx,
+                            slave,
+                            crate::regs::bst_control::MAX_POWER,
+                            1,
+                            timeout,
+                        )
                     });
                 match v {
                     Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => {}
@@ -805,37 +1001,68 @@ impl Controller {
 
     /// The register value the hard limits allow for this request, and why it
     /// differs from the requested one. (Ported from Hannes Westman's fork.)
-    fn hard_limited(&self, req: &WriteRequest, phases: i32) -> Result<(i32, Option<String>), String> {
+    fn hard_limited(
+        &self,
+        req: &WriteRequest,
+        phases: i32,
+    ) -> Result<(i32, Option<String>), String> {
         use crate::regs::hs_control::{BAT_MAX_POWER, MAX_POWER};
         let cfg = self.cfg.get();
         let limits = self.cfg.limits();
         // Register units -> whole-bank watts.
         let scale = cfg.control.power_scale.max(1);
-        let per_unit = if req.system_watts { scale } else { scale.saturating_mul(phases) };
+        let per_unit = if req.system_watts {
+            scale
+        } else {
+            scale.saturating_mul(phases)
+        };
         match req.register {
             MAX_POWER => {
-                let soc = crate::hardlimits::usable_soc(&self.telem.current(), crate::telemetry::now_unix());
+                let soc = crate::hardlimits::usable_soc(
+                    &self.telem.current(),
+                    crate::telemetry::now_unix(),
+                );
                 let (watts, why) = limits.gate(req.value.saturating_mul(per_unit), soc);
-                Ok((if why.is_some() { watts / per_unit } else { req.value }, why))
+                Ok((
+                    if why.is_some() {
+                        watts / per_unit
+                    } else {
+                        req.value
+                    },
+                    why,
+                ))
             }
             // A cap only: it cannot move energy, but must not exceed ours.
             BAT_MAX_POWER => {
                 let top = limits.current().max_power_w / per_unit;
                 let value = req.value.clamp(-top, top);
-                Ok((value, (value != req.value).then(|| "power cap above the maximum".into())))
+                Ok((
+                    value,
+                    (value != req.value).then(|| "power cap above the maximum".into()),
+                ))
             }
             // Charge voltages and switches could defeat the level limits.
             _ => Err("register is locked by the hard limits".into()),
         }
     }
 
-    fn rate_check(&self, register: u16, min_interval_ms: u64, max_per_min: u32, bypass: bool) -> Result<(), String> {
+    fn rate_check(
+        &self,
+        register: u16,
+        min_interval_ms: u64,
+        max_per_min: u32,
+        bypass: bool,
+    ) -> Result<(), String> {
         if bypass {
             return Ok(());
         }
         let mut st = self.rate.lock().unwrap();
         let now = Instant::now();
-        while st.window.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+        while st
+            .window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+        {
             st.window.pop_front();
         }
         if st.window.len() >= max_per_min as usize {
@@ -843,7 +1070,9 @@ impl Controller {
         }
         if let Some(last) = st.last_write.get(&register) {
             if now.duration_since(*last) < Duration::from_millis(min_interval_ms) {
-                return Err(format!("min interval {min_interval_ms}ms for {register:#06x}"));
+                return Err(format!(
+                    "min interval {min_interval_ms}ms for {register:#06x}"
+                ));
             }
         }
         st.last_write.insert(register, now);
@@ -897,7 +1126,12 @@ impl Controller {
         if (blk.len() as u16) < blk_len * 2 {
             return Err(format!("short block read: {}B", blk.len()));
         }
-        let words: Vec<u16> = blk.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let words: Vec<u16> = blk
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
         for (addr, _name) in &writable {
             if *addr >= blk_start && *addr < blk_start + blk_len {
                 let v = words[(addr - blk_start) as usize];
@@ -910,8 +1144,11 @@ impl Controller {
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(snap))
             .map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        self.telem.add_event("info", "control", format!(
-            "pre-write snapshot saved to {}", path.display()));
+        self.telem.add_event(
+            "info",
+            "control",
+            format!("pre-write snapshot saved to {}", path.display()),
+        );
         Ok(())
     }
 
@@ -930,8 +1167,13 @@ impl Controller {
                 regs.push(u16::from_be_bytes([chunk[0], chunk[1]]).to_string());
             }
         }
-        let out = format!("{register:#06x} +{count}: {} (dec: {})", hex.join(" "), regs.join(", "));
-        self.telem.add_event("info", "control", format!("read {out}"));
+        let out = format!(
+            "{register:#06x} +{count}: {} (dec: {})",
+            hex.join(" "),
+            regs.join(", ")
+        );
+        self.telem
+            .add_event("info", "control", format!("read {out}"));
         Ok(out)
     }
 
@@ -941,8 +1183,7 @@ impl Controller {
         let path = self.state_dir.join("prerollback.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("no snapshot at {}: {e}", path.display()))?;
-        let snap: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let snap: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let cfg = self.cfg.get();
         let fam = self.effective_family();
         let slave = self.effective_slave(&fam, &cfg);
@@ -976,8 +1217,11 @@ impl Controller {
         // inverter is never asked for a new frame before its last reply.
         let block_writes: Vec<(u16, u16)> =
             want.iter().copied().filter(|(a, _)| in_block(*a)).collect();
-        let single_writes: Vec<(u16, u16)> =
-            want.iter().copied().filter(|(a, _)| !in_block(*a)).collect();
+        let single_writes: Vec<(u16, u16)> = want
+            .iter()
+            .copied()
+            .filter(|(a, _)| !in_block(*a))
+            .collect();
         let mut done: Vec<String> = Vec::new();
         let mut ok_ports: Vec<(usize, Vec<(u16, u16)>)> = Vec::new();
         let mut port_errors = Vec::new();
@@ -986,11 +1230,16 @@ impl Controller {
                 let mut verified = Vec::new();
                 if !block_writes.is_empty() {
                     let b = retry_stale_s(|| {
-                        self.bus.read_block_at_retry(i, slave, BLK_START, BLK_LEN, timeout)
+                        self.bus
+                            .read_block_at_retry(i, slave, BLK_START, BLK_LEN, timeout)
                     })
                     .map_err(|e| format!("read block: {e}"))?;
-                    let mut vals: Vec<u16> =
-                        b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    let mut vals: Vec<u16> = b
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
                     if vals.len() < BLK_LEN as usize {
                         return Err(format!("short block {}B", b.len()));
                     }
@@ -1004,8 +1253,11 @@ impl Controller {
                         verified.push((addr, val));
                     }
                     if changed {
-                        retry_stale_s(|| self.bus.write_block_at_retry(i, slave, BLK_START, &vals, timeout))
-                            .map_err(|e| format!("write block: {e}"))?;
+                        retry_stale_s(|| {
+                            self.bus
+                                .write_block_at_retry(i, slave, BLK_START, &vals, timeout)
+                        })
+                        .map_err(|e| format!("write block: {e}"))?;
                     }
                 }
                 for &(addr, val) in &single_writes {
@@ -1023,10 +1275,15 @@ impl Controller {
                     Vec::new()
                 } else {
                     let b = retry_stale_s(|| {
-                        self.bus.read_block_at_retry(i, slave, BLK_START, BLK_LEN, timeout)
+                        self.bus
+                            .read_block_at_retry(i, slave, BLK_START, BLK_LEN, timeout)
                     })
                     .map_err(|e| format!("verify read: {e}"))?;
-                    b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+                    b.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect()
                 };
                 for &(addr, val) in &verified {
                     let got = if in_block(addr) {
@@ -1039,7 +1296,9 @@ impl Controller {
                     };
                     if got != Some(val) {
                         if std::env::var_os("EMALDO_FRAME_PROBE").is_some() {
-                            crate::modbus::probe(&format!("verify i{i} {addr:#06x} got={got:?} want={val}"));
+                            crate::modbus::probe(&format!(
+                                "verify i{i} {addr:#06x} got={got:?} want={val}"
+                            ));
                         }
                         return Err(format!("verify {addr:#06x} {got:?} != {val}"));
                     }
@@ -1055,13 +1314,26 @@ impl Controller {
             return Err(format!("rollback: no inverter restored ({port_errors:?})"));
         }
         if !port_errors.is_empty() {
-            self.telem.add_event("warn", "control", format!(
-                "rollback: {} of {} port(s) not restored: {port_errors:?}",
-                port_errors.len(), ok_ports.len() + port_errors.len()));
+            self.telem.add_event(
+                "warn",
+                "control",
+                format!(
+                    "rollback: {} of {} port(s) not restored: {port_errors:?}",
+                    port_errors.len(),
+                    ok_ports.len() + port_errors.len()
+                ),
+            );
         }
         for (port, verified) in ok_ports.iter() {
-            self.telem.add_event("info", "control", format!(
-                "rollback: inverter {} restored {} register(s)", port, verified.len()));
+            self.telem.add_event(
+                "info",
+                "control",
+                format!(
+                    "rollback: inverter {} restored {} register(s)",
+                    port,
+                    verified.len()
+                ),
+            );
         }
         for &(addr, val) in &want {
             done.push(format!("{addr:#06x}={val}"));
@@ -1069,14 +1341,22 @@ impl Controller {
                 ts: crate::telemetry::now_unix(),
                 source: "rollback".into(),
                 register: format!("{addr:#06x}"),
-                name: reg_spec_for(fam == "bst", addr).map(|s| s.name.into()).unwrap_or_default(),
+                name: reg_spec_for(fam == "bst", addr)
+                    .map(|s| s.name.into())
+                    .unwrap_or_default(),
                 value: val as i32,
                 result: "written+verified".into(),
-                reason: format!("rollback to pre-write snapshot ({} inverter(s))", ok_ports.len()),
+                reason: format!(
+                    "rollback to pre-write snapshot ({} inverter(s))",
+                    ok_ports.len()
+                ),
             });
         }
-        self.telem
-            .add_event("info", "control", format!("rollback complete: {}", done.join(", ")));
+        self.telem.add_event(
+            "info",
+            "control",
+            format!("rollback complete: {}", done.join(", ")),
+        );
         Ok(format!("restored {} registers", done.len()))
     }
 
@@ -1092,7 +1372,11 @@ pub fn append_write_record(state_dir: &std::path::Path, rec: &WriteRecord) {
             let _ = std::fs::rename(&path, state_dir.join("writes.log.1"));
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         if let Ok(line) = serde_json::to_string(rec) {
             let _ = f.write_all(line.as_bytes());
             let _ = f.write_all(b"\n");
@@ -1220,8 +1504,13 @@ impl Actuator for RegisterActuator {
         if reg != watts {
             return self.apply(watts, reason);
         }
-        self.ctrl
-            .request_system_split(crate::regs::hs_control::MAX_POWER, reg, offsets, "policy", reason);
+        self.ctrl.request_system_split(
+            crate::regs::hs_control::MAX_POWER,
+            reg,
+            offsets,
+            "policy",
+            reason,
+        );
     }
 
     fn apply_safety(&self, watts: i32, reason: &str) {
@@ -1229,8 +1518,12 @@ impl Actuator for RegisterActuator {
         // rate limits cannot delay a demanded reduction.
         let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
         let reg = watts.clamp(-sys_max, sys_max);
-        self.ctrl
-            .request_system(crate::regs::hs_control::MAX_POWER, reg, SAFETY_SOURCE, reason);
+        self.ctrl.request_system(
+            crate::regs::hs_control::MAX_POWER,
+            reg,
+            SAFETY_SOURCE,
+            reason,
+        );
     }
 
     fn status(&self) -> Applied {
@@ -1256,10 +1549,19 @@ mod tests {
 
     #[test]
     fn split_keeps_every_phase_on_the_side_of_the_total() {
-        assert_eq!(split_setpoints(-850, [-1140, 460, 680], -3600, 3600), [-1990, -390, -170]);
+        assert_eq!(
+            split_setpoints(-850, [-1140, 460, 680], -3600, 3600),
+            [-1990, -390, -170]
+        );
         // An offset past zero or past the per-phase limit is cut off.
-        assert_eq!(split_setpoints(-400, [-3500, 500, 3000], -3600, 3600), [-3600, 0, 0]);
-        assert_eq!(split_setpoints(1000, [-1200, 600, 3000], -3600, 3600), [0, 1600, 3600]);
+        assert_eq!(
+            split_setpoints(-400, [-3500, 500, 3000], -3600, 3600),
+            [-3600, 0, 0]
+        );
+        assert_eq!(
+            split_setpoints(1000, [-1200, 600, 3000], -3600, 3600),
+            [0, 1600, 3600]
+        );
     }
 
     /// Watts reach the register unscaled (issue #20: "Max charge 10000 W"
@@ -1291,7 +1593,10 @@ mod tests {
         // 1000. With no inverter ports attached the write is journaled as a
         // would-write at the system value.
         assert!(journal.contains("\"value\":10000"), "{journal}");
-        assert!(!journal.contains("\"value\":1000,"), "dividing again: {journal}");
+        assert!(
+            !journal.contains("\"value\":1000,"),
+            "dividing again: {journal}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1307,12 +1612,22 @@ mod tests {
             reason: String::new(),
         };
         let p = plain_write_result(&rec("max_power", 0, "written+verified"));
-        assert!(p.contains("0 W") && p.contains("idle") && p.contains("confirmed"), "{p}");
+        assert!(
+            p.contains("0 W") && p.contains("idle") && p.contains("confirmed"),
+            "{p}"
+        );
         let p = plain_write_result(&rec("max_power", 2000, "written+verified"));
         assert!(p.contains("2000 W") && p.contains("charging"), "{p}");
         let p = plain_write_result(&rec("max_power", -1500, "would-write"));
-        assert!(p.contains("1500 W") && p.contains("discharging") && p.contains("read-only"), "{p}");
-        let p = plain_write_result(&rec("max_power", 9000, "rejected: out of range -3600..3600"));
+        assert!(
+            p.contains("1500 W") && p.contains("discharging") && p.contains("read-only"),
+            "{p}"
+        );
+        let p = plain_write_result(&rec(
+            "max_power",
+            9000,
+            "rejected: out of range -3600..3600",
+        ));
         assert!(p.contains("refused"), "{p}");
         let p = plain_write_result(&rec("ac_on_off", 1, "written+verified"));
         assert!(p.contains("inverter switch"), "{p}");

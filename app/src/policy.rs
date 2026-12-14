@@ -118,7 +118,13 @@ fn planner_history(dir: &std::path::Path) -> Vec<lce_planner_api::Sample> {
 fn planner_state_dir(dir: &std::path::Path, id: &str) -> Option<String> {
     let safe: String = id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let p = dir.join("planners").join(safe);
     std::fs::create_dir_all(&p).ok()?;
@@ -139,7 +145,12 @@ impl Engine {
         act: Arc<dyn Actuator>,
         sleep: Option<Arc<crate::sleep::SleepController>>,
     ) -> Arc<Engine> {
-        let e = Arc::new(Engine { src, telem, act, sleep });
+        let e = Arc::new(Engine {
+            src,
+            telem,
+            act,
+            sleep,
+        });
         let e2 = e.clone();
         std::thread::Builder::new()
             .name("policy".into())
@@ -202,7 +213,8 @@ impl Engine {
             // when the policy is off, asleep or hands-off.
             let latched_w = self.act.status().confirmed_w;
             if limits.is_some_and(|l| l.current().breached(&st, now, latched_w)) {
-                self.act.apply_safety(0, "hard limit: battery level limit reached");
+                self.act
+                    .apply_safety(0, "hard limit: battery level limit reached");
                 last_sent = None;
             }
 
@@ -227,7 +239,8 @@ impl Engine {
                 // active action (e.g. 101 cover-the-house), the next tick
                 // simply drives that instead, so no stop is needed.
                 if cfg.mode == "auto" && cfg.override_default == 0x80 {
-                    self.act.apply(0, "one-shot override expired: stop setpoint");
+                    self.act
+                        .apply(0, "one-shot override expired: stop setpoint");
                     last_sent = None;
                 }
             }
@@ -263,9 +276,15 @@ impl Engine {
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
             if stale && (cfg.mode != "auto" || boosting) {
-                self.telem.add_event("error", "policy", format!(
-                    "watchdog: telemetry stale {}s with mode={} — setpoint 0",
-                    now.saturating_sub(st.updated_at), cfg.mode));
+                self.telem.add_event(
+                    "error",
+                    "policy",
+                    format!(
+                        "watchdog: telemetry stale {}s with mode={} — setpoint 0",
+                        now.saturating_sub(st.updated_at),
+                        cfg.mode
+                    ),
+                );
                 if last_sent != Some(0) {
                     last_sent = Some(0);
                     ticks_since_send = 0;
@@ -359,10 +378,9 @@ impl Engine {
                         // Learned load profile and PV calibration for the DP
                         // planner, rebuilt only when the plan itself recomputes
                         // (not per tick).
-                        let forecast = self
-                            .src
-                            .history_dir()
-                            .map(|d| crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp));
+                        let forecast = self.src.history_dir().map(|d| {
+                            crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp)
+                        });
                         if let Some(f) = &forecast {
                             let info = crate::loadforecast::summarize(
                                 f,
@@ -422,7 +440,10 @@ impl Engine {
                 // only runs in awake slots.
                 if self.sleep.is_some() && cfg.sleep.enabled {
                     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                    let cur = plan.slots.iter().find(|s| s.start <= now_i && s.start + 900 > now_i);
+                    let cur = plan
+                        .slots
+                        .iter()
+                        .find(|s| s.start <= now_i && s.start + 900 > now_i);
                     let mut prewake = false;
                     if let Some(c) = cur {
                         let end = c.start + 900;
@@ -445,7 +466,9 @@ impl Engine {
                 sun_up = self
                     .src
                     .site()
-                    .map(|s| crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0)
+                    .map(|s| {
+                        crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0
+                    })
                     .unwrap_or(false);
                 // The daylight gate needs the same boot lead time before a
                 // non-sleep slot as a planned sleep does.
@@ -479,8 +502,12 @@ impl Engine {
             // Let the battery sink a little below the reserve, then bring it back
             // in the cheapest quarter-hours (or at once) instead of trickling.
             // (Ported from Hannes Westman's fork.)
-            let reserve_prices: Vec<(u64, f64)> =
-                st.prices.next_slots.iter().map(|s| (s.start, s.eur_kwh)).collect();
+            let reserve_prices: Vec<(u64, f64)> = st
+                .prices
+                .next_slots
+                .iter()
+                .map(|s| (s.start, s.eur_kwh))
+                .collect();
             let reserve_charge = if cfg.mode == "auto" {
                 None
             } else {
@@ -567,7 +594,10 @@ impl Engine {
                 Some(limits) => {
                     let soc = crate::hardlimits::usable_soc(&st, now);
                     match limits.gate(setpoint_w, soc) {
-                        (w, Some(why)) => (w, format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}")),
+                        (w, Some(why)) => (
+                            w,
+                            format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
+                        ),
                         (w, None) => (w, reason),
                     }
                 }
@@ -636,8 +666,10 @@ impl Engine {
             self.telem.update(|s| {
                 s.derate.enabled = cfg.derate.enabled;
                 s.derate.level = verdict.level_percent();
-                s.derate.charge_percent = (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
-                s.derate.discharge_percent = (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.charge_percent =
+                    (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.discharge_percent =
+                    (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
                 s.derate.charge_blocked = verdict.charge_blocked;
                 s.derate.discharge_blocked = verdict.discharge_blocked;
                 s.derate.requested_w = reg;
@@ -674,7 +706,9 @@ impl Engine {
             // the re-probe lands last, and an unre-keyed map would drive the
             // phases apart until a restart.
             let mut split_cfg = cfg.phase_balance;
-            split_cfg.inverter_phases = self.act.resolve_phase_map(&cfg.phase_balance.inverter_phases);
+            split_cfg.inverter_phases = self
+                .act
+                .resolve_phase_map(&cfg.phase_balance.inverter_phases);
             let split = phases.step(&split_cfg, &st.meter, reg, now);
             let split_moved = match (split, last_split) {
                 (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
@@ -687,7 +721,8 @@ impl Engine {
                     None => Vec::new(),
                 };
             });
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved {
+            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved
+            {
                 last_sent = Some(reg);
                 last_split = split;
                 ticks_since_send = 0;
@@ -746,7 +781,11 @@ impl PlanKey {
             charge_limit_w: planning_charge_limit_w(cfg, st),
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
-            sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
+            sleep_min: if cfg.sleep.enabled {
+                cfg.sleep.min_slots
+            } else {
+                0
+            },
             balancing: full_charge_window(
                 cfg.optimizer.full_charge_interval_days,
                 cfg.optimizer.full_charge_last,
@@ -760,7 +799,11 @@ impl PlanKey {
                     t.enabled,
                     (t.w_per_degree * 10.0) as i64,
                     (t.below_c * 10.0) as i64,
-                    if t.enabled { crate::outtemp::updated_at() } else { 0 },
+                    if t.enabled {
+                        crate::outtemp::updated_at()
+                    } else {
+                        0
+                    },
                 )
             },
         }
@@ -843,9 +886,15 @@ fn override_setpoint(
         1..=100 => {
             let n = slot as f64;
             if soc < n {
-                Some((p.charge_limit(), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
+                Some((
+                    p.charge_limit(),
+                    format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)"),
+                ))
             } else {
-                Some((0, format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)")))
+                Some((
+                    0,
+                    format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)"),
+                ))
             }
         }
         101..=127 => None,
@@ -857,7 +906,10 @@ fn override_setpoint(
                     format!("schedule override: discharge to {target:.0}% (soc {soc:.0}%)"),
                 ))
             } else {
-                Some((0, format!("schedule override: discharge target {target:.0}% (soc {soc:.0}%)")))
+                Some((
+                    0,
+                    format!("schedule override: discharge target {target:.0}% (soc {soc:.0}%)"),
+                ))
             }
         }
     }
@@ -899,7 +951,12 @@ fn hold_power_w(p: &crate::config::PolicyConfig, bleed_ema: f64) -> i32 {
     } else {
         bleed_ema
     };
-    (if bleed > 0.0 { bleed.ceil() as i32 } else { 200 }).max(50)
+    (if bleed > 0.0 {
+        bleed.ceil() as i32
+    } else {
+        200
+    })
+    .max(50)
 }
 
 /// SoC an emergency recharge runs up to.
@@ -1011,7 +1068,10 @@ fn plain_summary(
     }
     if reason.starts_with("manual charge") {
         return if setpoint_w > 0 {
-            format!("Emergency charge: charging at {} until the time is up, then back to normal.", power(setpoint_w))
+            format!(
+                "Emergency charge: charging at {} until the time is up, then back to normal.",
+                power(setpoint_w)
+            )
         } else {
             "Emergency charge: the battery is not taking more right now; it rests until the time is up.".into()
         };
@@ -1026,14 +1086,22 @@ fn plain_summary(
         if rest == "idle" {
             return "Your schedule says: keep the battery idle in this quarter-hour.".into();
         }
-        if let Some(n) = rest.strip_prefix("charge to ").and_then(|r| r.split('%').next()) {
+        if let Some(n) = rest
+            .strip_prefix("charge to ")
+            .and_then(|r| r.split('%').next())
+        {
             return if setpoint_w > 0 {
                 format!("Your schedule says: charge the battery to {n}% (now at {soc:.0}%), charging at {}.", power(setpoint_w))
             } else {
-                format!("Your schedule's charge target ({n}%) is already reached — the battery rests.")
+                format!(
+                    "Your schedule's charge target ({n}%) is already reached — the battery rests."
+                )
             };
         }
-        if let Some(n) = rest.strip_prefix("discharge to ").and_then(|r| r.split('%').next()) {
+        if let Some(n) = rest
+            .strip_prefix("discharge to ")
+            .and_then(|r| r.split('%').next())
+        {
             return if setpoint_w < 0 {
                 format!("Your schedule says: use stored energy until the battery reaches {n}% (now at {soc:.0}%).")
             } else {
@@ -1088,7 +1156,6 @@ fn plain_summary(
     }
 }
 
-
 /// Battery discharge (W, positive number) to cover a grid-import spike during
 /// EV charging so house + EV stays under `fuse_limit_a − fuse_margin_a`. Zero
 /// unless the assist is on, the car is charging, import exceeds the budget and
@@ -1136,7 +1203,8 @@ fn current_action(
     let mut balance = Balance::default();
     if let Some((lo, hi)) = range {
         balance.aim = true;
-        let corrected = (w + slot_balance_w(&policy.slot_balance, &st.meter, now as u64)).clamp(lo, hi);
+        let corrected =
+            (w + slot_balance_w(&policy.slot_balance, &st.meter, now as u64)).clamp(lo, hi);
         balance.offset_w = corrected - w;
         w = corrected;
     }
@@ -1167,7 +1235,11 @@ pub struct Balance {
 /// A positive net (bought so far) gives a negative offset: discharge more, or store
 /// less, so the slot sells the same amount back before it ends. 0 outside
 /// the window, without a fresh meter, or when the table is not on this slot.
-fn slot_balance_w(cfg: &crate::config::SlotBalanceConfig, meter: &crate::telemetry::MeterState, now: u64) -> i32 {
+fn slot_balance_w(
+    cfg: &crate::config::SlotBalanceConfig,
+    meter: &crate::telemetry::MeterState,
+    now: u64,
+) -> i32 {
     if !cfg.enabled || !meter.available || now.saturating_sub(meter.updated_at) > 30 {
         return 0;
     }
@@ -1439,7 +1511,9 @@ impl DaylightGate {
         if ctx.planned_sleep {
             Gate::Abstain
         } else {
-            Gate::Doze(format!("doze: PV {pv_w:.0} W under the inverters' overhead"))
+            Gate::Doze(format!(
+                "doze: PV {pv_w:.0} W under the inverters' overhead"
+            ))
         }
     }
 }
@@ -1493,7 +1567,10 @@ pub fn preview_plan_with_inputs(
 
 /// The charge power a plan may count on: the configured limit, or less when
 /// the main fuses have not been leaving that much room.
-fn planning_charge_limit_w(policy: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> i32 {
+fn planning_charge_limit_w(
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> i32 {
     let configured = policy.charge_limit();
     match st.policy.fuse.planning_charge_w {
         Some(room) if policy.fuse_guard.enabled => configured.min(room),
@@ -1527,8 +1604,12 @@ fn compute_plan(
     // A balancing window raises the cap to 100% so the BMS balances at the
     // top; the phantom-charge fix keeps the unreachable last percent from
     // gluing a token charge onto the current slot.
-    let (balancing, _) =
-        full_charge_window(o.full_charge_interval_days, o.full_charge_last, now, st.battery.soc_percent);
+    let (balancing, _) = full_charge_window(
+        o.full_charge_interval_days,
+        o.full_charge_last,
+        now,
+        st.battery.soc_percent,
+    );
     // The planner reasons over the price the house actually pays to import a
     // kWh (spot + tariff + VAT) when the tariff model is enabled; otherwise
     // this is the raw spot. Export pricing is handled where sales are planned.
@@ -1538,7 +1619,13 @@ fn compute_plan(
         .prices
         .next_slots
         .iter()
-        .map(|s| (s.start as i64, o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64)))))
+        .map(|s| {
+            (
+                s.start as i64,
+                o.tariff
+                    .import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+            )
+        })
         .collect();
     // Import/export triples for the DP planner, with a flag per slot for
     // "estimated" (day-ahead not yet published — today's curve mirrored).
@@ -1550,7 +1637,8 @@ fn compute_plan(
             (
                 (
                     s.start as i64,
-                    o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+                    o.tariff
+                        .import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
                     o.tariff.export_price(s.eur_kwh),
                 ),
                 s.estimated,
@@ -1581,7 +1669,9 @@ fn compute_plan(
         .next_hours
         .iter()
         .map(|s| {
-            let demo = std::env::var("EMALDO_DEV_PV_AT").ok().and_then(|v| v.parse::<i64>().ok());
+            let demo = std::env::var("EMALDO_DEV_PV_AT")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok());
             let w = match demo {
                 Some(t) if (s.start as i64 - t).abs() < 450 => 6000.0,
                 Some(_) => 0.0,
@@ -1650,7 +1740,10 @@ fn compute_plan(
     // Only trust a forecast that actually learned something from the
     // history; otherwise both planners fall back to the current load.
     let load_series: Vec<(i64, f64)> = match forecast {
-        Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s) * load_scale)).collect(),
+        Some(f) if f.learned => prices
+            .iter()
+            .map(|(s, _)| (*s, f.at(*s) * load_scale))
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -1666,7 +1759,10 @@ fn compute_plan(
         && (crate::planners::is_registered(planner) || crate::planners::is_sidecar(planner))
     {
         let load_series: Vec<(i64, f64)> = match forecast {
-            Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s) * load_scale)).collect(),
+            Some(f) if f.learned => prices
+                .iter()
+                .map(|(s, _)| (*s, f.at(*s) * load_scale))
+                .collect(),
             _ => Vec::new(),
         };
         let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
@@ -1701,20 +1797,36 @@ fn compute_plan(
             ev_slots,
             now,
             slot_secs: 900,
-            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+            sleep_min_slots: if policy.sleep.enabled {
+                policy.sleep.min_slots
+            } else {
+                0
+            },
             idle_cost_w: policy.sleep.doze_pv_w,
-            history: ctx.history_dir.as_deref().map(planner_history).unwrap_or_default(),
+            history: ctx
+                .history_dir
+                .as_deref()
+                .map(planner_history)
+                .unwrap_or_default(),
             estimated_from,
             pv_raw: pv_raw.clone(),
             site: ctx.site.clone(),
-            state_dir: ctx.history_dir.as_deref().and_then(|d| planner_state_dir(d, planner)),
+            state_dir: ctx
+                .history_dir
+                .as_deref()
+                .and_then(|d| planner_state_dir(d, planner)),
             settings: lce_planner_api::resolve_settings(
                 &crate::planners::settings_for(planner),
                 o.planner_settings.get(planner),
             ),
         };
         let (mut plan, used) = crate::planners::run(planner, &pin);
-        overlay_forced(&mut plan, &forced_actions, charge_limit_w, discharge_limit_w);
+        overlay_forced(
+            &mut plan,
+            &forced_actions,
+            charge_limit_w,
+            discharge_limit_w,
+        );
         if !plan.slots.is_empty() {
             let mut w = plan.now_power_w;
             if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
@@ -1756,7 +1868,11 @@ fn compute_plan(
             estimated_from,
             now,
             slot_secs: 900,
-            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+            sleep_min_slots: if policy.sleep.enabled {
+                policy.sleep.min_slots
+            } else {
+                0
+            },
             idle_cost_w: policy.sleep.doze_pv_w,
         };
         if let Some(plan) = crate::dp::plan(&dp_in) {
@@ -1774,7 +1890,7 @@ fn compute_plan(
         load: &load_series,
         load_w: load_w * load_scale,
         soc: st.battery.soc_percent,
-        capacity_wh,        // The planner's floor (reserve + margin) must never sit below the
+        capacity_wh, // The planner's floor (reserve + margin) must never sit below the
         // defended absolute minimum, or the plan would schedule discharges
         // the per-tick defence then refuses.
         // The planner's floor (reserve + margin) must never sit below the
@@ -1812,7 +1928,11 @@ fn compute_plan(
             .find(|s| s.estimated)
             .map(|s| s.start as i64),
         sell_from_battery: o.sell_from_battery,
-        sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+        sleep_min_slots: if policy.sleep.enabled {
+            policy.sleep.min_slots
+        } else {
+            0
+        },
         now,
         slot_secs: 900,
     };
@@ -1830,7 +1950,12 @@ fn compute_plan(
 /// its own action there; where that action goes the wrong way, show what the
 /// host will really do (full power towards the target). An idle slot is left
 /// alone: it is also what a planner shows for a target already reached.
-fn overlay_forced(plan: &mut crate::optimizer::Plan, forced: &[(i64, u8)], charge_w: f64, discharge_w: f64) {
+fn overlay_forced(
+    plan: &mut crate::optimizer::Plan,
+    forced: &[(i64, u8)],
+    charge_w: f64,
+    discharge_w: f64,
+) {
     use crate::optimizer::Intent;
     for s in plan.slots.iter_mut() {
         if let Some((_, c)) = forced.iter().find(|(t, _)| *t == s.start) {
@@ -1867,7 +1992,12 @@ fn action_for_slot(p: &crate::config::PolicyConfig, slot: u8, soc: f64) -> Strin
         102..=127 => p.mode.clone(), // invalid per spec
         _ => {
             let target = 256 - slot as u32;
-            if soc > target as f64 { "discharge" } else { "idle" }.into()
+            if soc > target as f64 {
+                "discharge"
+            } else {
+                "idle"
+            }
+            .into()
         }
     }
 }
@@ -1875,7 +2005,10 @@ fn action_for_slot(p: &crate::config::PolicyConfig, slot: u8, soc: f64) -> Strin
 /// Compute the desired battery power setpoint in watts (+ = charge).
 /// Returns (setpoint, human-readable reason).
 #[cfg(test)]
-pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> (i32, String) {
+pub fn compute_setpoint(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> (i32, String) {
     let (w, reason, _) = compute_setpoint_balanced(p, st, 0);
     (w, reason)
 }
@@ -1910,7 +2043,11 @@ fn compute_setpoint_balanced(
                 }
                 0x00 => action = "idle".into(),
                 1..=100 => {
-                    action = if soc < slot as f64 { "charge".into() } else { "idle".into() };
+                    action = if soc < slot as f64 {
+                        "charge".into()
+                    } else {
+                        "idle".into()
+                    };
                 }
                 // 101 = "cover the house" (local extension, outside the
                 // vendor's 1..=100/129..=255 space): discharge what the
@@ -1919,7 +2056,11 @@ fn compute_setpoint_balanced(
                 102..=127 => {} // invalid per spec: keep mode
                 _ => {
                     let target = 256 - slot as u32;
-                    action = if soc > target as f64 { "discharge".into() } else { "idle".into() };
+                    action = if soc > target as f64 {
+                        "discharge".into()
+                    } else {
+                        "idle".into()
+                    };
                 }
             }
         }
@@ -1958,9 +2099,16 @@ fn compute_setpoint_balanced(
             let want = -house.round() as i32;
             let (lo, hi) = (-p.discharge_limit(), p.charge_limit());
             let plain = want.clamp(lo, hi);
-            let offset = if now > 0 { slot_balance_w(&p.slot_balance, &st.meter, now) } else { 0 };
+            let offset = if now > 0 {
+                slot_balance_w(&p.slot_balance, &st.meter, now)
+            } else {
+                0
+            };
             let w = (plain + offset).clamp(lo, hi);
-            balance = Balance { aim: true, offset_w: w - plain };
+            balance = Balance {
+                aim: true,
+                offset_w: w - plain,
+            };
             w
         }
         "idle" => 0,
@@ -1988,7 +2136,11 @@ fn compute_setpoint_balanced(
     if w != before_clamps {
         balance = Balance::default();
     }
-    (w, format!("mode={action};{slot_note} soc={soc:.1}%"), balance)
+    (
+        w,
+        format!("mode={action};{slot_note} soc={soc:.1}%"),
+        balance,
+    )
 }
 
 fn local_hour_min() -> (u32, u32) {
@@ -2155,8 +2307,14 @@ mod tests {
         for k in 0..8 {
             let q = q_of(day + (24 + k) as i64 * 900);
             let (imp, exp) = (out[24 + k].1, out[24 + k].2);
-            assert!((imp - (0.01 * q as f64 + shift_imp)).abs() < 1e-9, "imp {imp}");
-            assert!((exp - (0.01 * q as f64 + shift_exp)).abs() < 1e-9, "exp {exp}");
+            assert!(
+                (imp - (0.01 * q as f64 + shift_imp)).abs() < 1e-9,
+                "imp {imp}"
+            );
+            assert!(
+                (exp - (0.01 * q as f64 + shift_exp)).abs() < 1e-9,
+                "exp {exp}"
+            );
         }
     }
 
@@ -2205,12 +2363,18 @@ mod tests {
 
     #[test]
     fn site_is_only_offered_with_pv_configured() {
-        let mut s = crate::config::SolarConfig { enabled: false, ..Default::default() };
+        let mut s = crate::config::SolarConfig {
+            enabled: false,
+            ..Default::default()
+        };
         assert!(site_of(&s).is_none());
         s.enabled = true;
         let site = site_of(&s).unwrap();
         assert_eq!(site.latitude, s.latitude);
-        assert_eq!(site.pv_strings.len(), s.strings.iter().filter(|x| x.kwp() > 0.0).count());
+        assert_eq!(
+            site.pv_strings.len(),
+            s.strings.iter().filter(|x| x.kwp() > 0.0).count()
+        );
     }
 
     #[test]
@@ -2219,9 +2383,24 @@ mod tests {
         let mut c = cfg_with("optimize");
         let s = state_with_battery(50.0);
         // optimize intents
-        let sum = plain_summary(&c, &s, 2000, "optimize: soc=50% ...", Some((Intent::Charge, 0.05)));
-        assert!(sum.contains("charging") && sum.contains("cheap") && sum.contains("0.05"), "{sum}");
-        let sum = plain_summary(&c, &s, -1500, "optimize: ...", Some((Intent::Discharge, 0.42)));
+        let sum = plain_summary(
+            &c,
+            &s,
+            2000,
+            "optimize: soc=50% ...",
+            Some((Intent::Charge, 0.05)),
+        );
+        assert!(
+            sum.contains("charging") && sum.contains("cheap") && sum.contains("0.05"),
+            "{sum}"
+        );
+        let sum = plain_summary(
+            &c,
+            &s,
+            -1500,
+            "optimize: ...",
+            Some((Intent::Discharge, 0.42)),
+        );
         assert!(sum.contains("expensive") && sum.contains("0.42"), "{sum}");
         let sum = plain_summary(&c, &s, 200, "optimize: ...", Some((Intent::Hold, 0.10)));
         assert!(sum.contains("standby drain"), "{sum}");
@@ -2229,12 +2408,24 @@ mod tests {
         let sum = plain_summary(&c, &s, 0, "optimize: ...", Some((Intent::Discharge, 0.42)));
         assert!(sum.contains("paused"), "{sum}");
         // schedule override beats the mode
-        let sum = plain_summary(&c, &s, 2000, "schedule override: charge to 80% (soc 50%)", None);
+        let sum = plain_summary(
+            &c,
+            &s,
+            2000,
+            "schedule override: charge to 80% (soc 50%)",
+            None,
+        );
         assert!(sum.contains("schedule") && sum.contains("80%"), "{sum}");
         let sum = plain_summary(&c, &s, 0, "schedule override: idle", None);
         assert!(sum.contains("idle"), "{sum}");
         // absolute-min defence and watchdog
-        let sum = plain_summary(&c, &s, 200, "absolute-min defence: soc=19.0% <= 20%, hold +200W (was: idle)", None);
+        let sum = plain_summary(
+            &c,
+            &s,
+            200,
+            "absolute-min defence: soc=19.0% <= 20%, hold +200W (was: idle)",
+            None,
+        );
         assert!(sum.contains("protected minimum"), "{sum}");
         let sum = plain_summary(&c, &s, 0, "watchdog: stale telemetry", None);
         assert!(sum.contains("Safety stop"), "{sum}");
@@ -2242,22 +2433,38 @@ mod tests {
         c.mode = "auto".into();
         assert!(plain_summary(&c, &s, 0, "mode=auto; soc=50.0%", None).contains("not steering"));
         c.mode = "idle".into();
-        assert!(plain_summary(&c, &s, 0, "mode=idle; soc=50.0%", None).contains("neither charging nor discharging"));
+        assert!(plain_summary(&c, &s, 0, "mode=idle; soc=50.0%", None)
+            .contains("neither charging nor discharging"));
         c.mode = "charge".into();
         assert!(plain_summary(&c, &s, 2000, "mode=charge; soc=50.0%", None).contains("72%"));
     }
 
     #[test]
     fn modes() {
-        assert_eq!(compute_setpoint(&cfg_with("idle"), &state_with_soc(50.0)).0, 0);
-        assert_eq!(compute_setpoint(&cfg_with("charge"), &state_with_soc(50.0)).0, 2000);
-        assert_eq!(compute_setpoint(&cfg_with("discharge"), &state_with_soc(50.0)).0, -1500);
+        assert_eq!(
+            compute_setpoint(&cfg_with("idle"), &state_with_soc(50.0)).0,
+            0
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("charge"), &state_with_soc(50.0)).0,
+            2000
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("discharge"), &state_with_soc(50.0)).0,
+            -1500
+        );
     }
 
     #[test]
     fn reserve_and_high_clamps() {
-        assert_eq!(compute_setpoint(&cfg_with("discharge"), &state_with_soc(15.0)).0, 0);
-        assert_eq!(compute_setpoint(&cfg_with("charge"), &state_with_soc(80.0)).0, 0); // high=72
+        assert_eq!(
+            compute_setpoint(&cfg_with("discharge"), &state_with_soc(15.0)).0,
+            0
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("charge"), &state_with_soc(80.0)).0,
+            0
+        ); // high=72
     }
 
     #[test]
@@ -2266,7 +2473,7 @@ mod tests {
         c.override_slots = vec![0x80; 96];
         // force slot 0 by testing the slot logic via a full-day table:
         c.override_slots[0] = 60; // charge when soc < 60
-        // slot index depends on local time; test all slots instead:
+                                  // slot index depends on local time; test all slots instead:
         c.override_slots = vec![60; 96];
         assert_eq!(compute_setpoint(&c, &state_with_soc(50.0)).0, 2000);
         assert_eq!(compute_setpoint(&c, &state_with_soc(70.0)).0, 0);
@@ -2299,27 +2506,45 @@ mod tests {
     #[test]
     fn absolute_min_defends_with_hold() {
         let c = cfg_with("idle"); // absolute_min defaults to 10
-        // Below the floor an idle setpoint becomes a hold at the measured bleed.
+                                  // Below the floor an idle setpoint becomes a hold at the measured bleed.
         let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 0, "idle".into());
         assert_eq!(w, 170);
         assert!(r.contains("absolute-min defence"), "{r}");
         // A discharge setpoint is raised too (clamp zeroes it, defence holds).
-        let (w, _) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, -1500, "discharge".into());
+        let (w, _) = defend_absolute_min(
+            &c,
+            &state_with_battery(8.0),
+            170.0,
+            -1500,
+            "discharge".into(),
+        );
         assert_eq!(w, 170);
         // Between absolute min (10) and the reserve (15) only the reserve
         // applies: no defence hold.
-        assert_eq!(defend_absolute_min(&c, &state_with_battery(12.0), 170.0, 0, "idle".into()).0, 0);
+        assert_eq!(
+            defend_absolute_min(&c, &state_with_battery(12.0), 170.0, 0, "idle".into()).0,
+            0
+        );
         // Bleed not yet measured: conservative fallback.
-        assert_eq!(defend_absolute_min(&c, &state_with_battery(8.0), 0.0, 0, "idle".into()).0, 200);
+        assert_eq!(
+            defend_absolute_min(&c, &state_with_battery(8.0), 0.0, 0, "idle".into()).0,
+            200
+        );
         // Config override beats the EMA.
         let mut c2 = cfg_with("idle");
         c2.optimizer.self_consumption_w = 250.0;
-        assert_eq!(defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0, 250);
+        assert_eq!(
+            defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0,
+            250
+        );
     }
 
     /// absolute_min 10, margin 1, charge cap 2000, 15 kWh.
     fn recharge_cfg() -> PolicyConfig {
-        PolicyConfig { emergency_charge_enabled: true, ..cfg_with("idle") }
+        PolicyConfig {
+            emergency_charge_enabled: true,
+            ..cfg_with("idle")
+        }
     }
 
     #[test]
@@ -2336,8 +2561,15 @@ mod tests {
     fn emergency_recharge_is_opt_in_and_needs_battery_data() {
         let off = cfg_with("idle");
         assert!(!recharge_wanted(true, &off, &state_with_battery(6.0)));
-        assert!(!recharge_wanted(false, &recharge_cfg(), &state_with_soc(0.0)));
-        let no_floor = PolicyConfig { absolute_min_percent: 0.0, ..recharge_cfg() };
+        assert!(!recharge_wanted(
+            false,
+            &recharge_cfg(),
+            &state_with_soc(0.0)
+        ));
+        let no_floor = PolicyConfig {
+            absolute_min_percent: 0.0,
+            ..recharge_cfg()
+        };
         assert!(!recharge_wanted(false, &no_floor, &state_with_battery(0.0)));
     }
 
@@ -2357,7 +2589,13 @@ mod tests {
     #[test]
     fn emergency_recharge_step_always_exceeds_the_bleed() {
         // 0.1 % of 15 kWh = 15 Wh = 60 W over a slot, plus the 170 W bleed.
-        let (w, _) = emergency_recharge(&recharge_cfg(), &state_with_battery(10.9), 170.0, 0, "idle".into());
+        let (w, _) = emergency_recharge(
+            &recharge_cfg(),
+            &state_with_battery(10.9),
+            170.0,
+            0,
+            "idle".into(),
+        );
         assert!((230..=231).contains(&w), "w={w}");
     }
 
@@ -2365,7 +2603,8 @@ mod tests {
     fn absolute_min_leaves_charge_and_above_floor_alone() {
         let c = cfg_with("idle");
         // Charging setpoints pass through untouched.
-        let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 3000, "charge".into());
+        let (w, r) =
+            defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 3000, "charge".into());
         assert_eq!((w, r.as_str()), (3000, "charge"));
         // Above the floor nothing changes.
         let (w, r) = defend_absolute_min(&c, &state_with_battery(50.0), 170.0, 0, "idle".into());
@@ -2376,7 +2615,10 @@ mod tests {
         // Floor 0 disables the defence.
         let mut c3 = cfg_with("idle");
         c3.absolute_min_percent = 0.0;
-        assert_eq!(defend_absolute_min(&c3, &state_with_battery(0.0), 170.0, 0, "idle".into()).0, 0);
+        assert_eq!(
+            defend_absolute_min(&c3, &state_with_battery(0.0), 170.0, 0, "idle".into()).0,
+            0
+        );
     }
 
     #[test]
@@ -2427,16 +2669,34 @@ mod tests {
         assert_eq!(full_charge_window(14, 0, 1_000_000, 50.0), (false, true));
         let last = 1_000_000;
         // Before the interval is over: idle.
-        assert_eq!(full_charge_window(14, last, last + 13 * day, 50.0), (false, false));
+        assert_eq!(
+            full_charge_window(14, last, last + 13 * day, 50.0),
+            (false, false)
+        );
         // Window open: active, no stamp.
-        assert_eq!(full_charge_window(14, last, last + 14 * day, 96.0), (true, false));
-        assert_eq!(full_charge_window(14, last, last + 14 * day + day - 1, 96.0), (true, false));
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day, 96.0),
+            (true, false)
+        );
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day + day - 1, 96.0),
+            (true, false)
+        );
         // Target reached inside the window: close and stamp.
-        assert_eq!(full_charge_window(14, last, last + 14 * day + 3600, 99.0), (false, true));
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day + 3600, 99.0),
+            (false, true)
+        );
         // 24 h over without reaching the target: close and stamp anyway.
-        assert_eq!(full_charge_window(14, last, last + 15 * day, 97.5), (false, true));
+        assert_eq!(
+            full_charge_window(14, last, last + 15 * day, 97.5),
+            (false, true)
+        );
         // After the stamp the cycle restarts from the new last.
-        assert_eq!(full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0), (false, false));
+        assert_eq!(
+            full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0),
+            (false, false)
+        );
     }
 
     #[test]
@@ -2539,7 +2799,10 @@ mod tests {
         assert_ne!(slot_balance_w(&c, &m, now), 0);
         // Off, stale meter, or a table still on the previous slot.
         let (m, now) = meter_in_slot(450, 50.0);
-        assert_eq!(slot_balance_w(&crate::config::SlotBalanceConfig::default(), &m, now), 0);
+        assert_eq!(
+            slot_balance_w(&crate::config::SlotBalanceConfig::default(), &m, now),
+            0
+        );
         let mut stale = m.clone();
         stale.updated_at = now - 31;
         assert_eq!(slot_balance_w(&c, &stale, now), 0);
@@ -2558,7 +2821,10 @@ mod tests {
         c.discharge_limit_w = 3000;
         c.charge_limit_w = 2000;
         let s = state_with_battery(50.0);
-        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &s), Some((-3000, 0)));
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, &c, &s),
+            Some((-3000, 0))
+        );
         assert_eq!(zero_aim_range(Intent::SelfUse, 0, &c, &s), Some((0, 2000)));
         assert_eq!(zero_aim_range(Intent::Charge, 2000, &c, &s), None);
         assert_eq!(zero_aim_range(Intent::Idle, 0, &c, &s), None);
@@ -2585,7 +2851,13 @@ mod tests {
         s.grid.net_w = 800.0; // house 800 W, battery idle
         let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
         assert_eq!(w, -1200);
-        assert_eq!(b, Balance { aim: true, offset_w: -400 });
+        assert_eq!(
+            b,
+            Balance {
+                aim: true,
+                offset_w: -400
+            }
+        );
         // The discharge limit still holds.
         s.grid.net_w = 2900.0;
         let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
@@ -2642,7 +2914,10 @@ mod tests {
         assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -2500);
         s.grid.net_w = 25_000.0;
         assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -max);
-        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &s), Some((-max, 0)));
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, &c, &s),
+            Some((-max, 0))
+        );
         // SelfUse slot: the surplus is stored.
         s.grid.net_w = -1800.0;
         assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 1800);
@@ -2661,7 +2936,12 @@ mod tests {
     const T0: u64 = 1_780_000_000 - 1_780_000_000 % 3600; // top of an hour
 
     fn asleep_ctx() -> GateCtx {
-        GateCtx { sun_up: true, planned_sleep: true, wake_soon: false, idle: true }
+        GateCtx {
+            sun_up: true,
+            planned_sleep: true,
+            wake_soon: false,
+            idle: true,
+        }
     }
 
     #[test]
@@ -2671,25 +2951,52 @@ mod tests {
         let t = T0;
         let ctx = asleep_ctx();
         // Night: no gate opinion.
-        let night = GateCtx { sun_up: false, ..asleep_ctx() };
-        assert!(matches!(g.decide(&cfg, &night, 0.0, t), Gate::Abstain), "night");
+        let night = GateCtx {
+            sun_up: false,
+            ..asleep_ctx()
+        };
+        assert!(
+            matches!(g.decide(&cfg, &night, 0.0, t), Gate::Abstain),
+            "night"
+        );
         // Daylight sleep: the hour's probe wakes for probe_secs, then sleeps.
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t), Gate::Run(_)), "probe starts");
-        assert!(matches!(g.decide(&cfg, &ctx, 100.0, t + 60), Gate::Run(_)), "probing");
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 125), Gate::Abstain), "probe over");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t), Gate::Run(_)),
+            "probe starts"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 100.0, t + 60), Gate::Run(_)),
+            "probing"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t + 125), Gate::Abstain),
+            "probe over"
+        );
         assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 1800), Gate::Abstain));
         // Next hour: PV found during the probe keeps it awake past the probe.
         let t2 = t + 3600;
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t2), Gate::Run(_)), "next probe");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t2), Gate::Run(_)),
+            "next probe"
+        );
         match g.decide(&cfg, &ctx, 800.0, t2 + 30) {
             Gate::Run(why) => assert!(why.contains("PV 800 W"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
         }
         // Still above the release threshold (150 W): stays awake.
-        assert!(matches!(g.decide(&cfg, &ctx, 200.0, t2 + 900), Gate::Run(_)), "latched");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 200.0, t2 + 900), Gate::Run(_)),
+            "latched"
+        );
         // Below the release threshold: back to sleep until the next probe.
-        assert!(matches!(g.decide(&cfg, &ctx, 100.0, t2 + 1200), Gate::Abstain), "released");
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t2 + 1300), Gate::Abstain));
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 100.0, t2 + 1200), Gate::Abstain),
+            "released"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &ctx, 0.0, t2 + 1300),
+            Gate::Abstain
+        ));
     }
 
     #[test]
@@ -2704,12 +3011,21 @@ mod tests {
         }
         assert!(matches!(g.decide(&cfg, &ctx, 0.0, T0 + 1900), Gate::Run(_)));
         cfg.daylight = "sleep".into();
-        assert!(matches!(g.decide(&cfg, &ctx, 5000.0, T0), Gate::Abstain), "daylight sleep");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 5000.0, T0), Gate::Abstain),
+            "daylight sleep"
+        );
         // "awake" also forbids the doze on the idle side.
         let mut g2 = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         cfg.daylight = "awake".into();
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, T0), Gate::Run(_)), "no doze when awake mode");
+        assert!(
+            matches!(g2.decide(&cfg, &idle, 0.0, T0), Gate::Run(_)),
+            "no doze when awake mode"
+        );
     }
 
     #[test]
@@ -2719,28 +3035,52 @@ mod tests {
         // Night, upcoming slot, or work to do: no doze. (A fresh gate on a
         // planned sleep probes once — that path has its own test.)
         for ctx in [
-            GateCtx { sun_up: false, ..asleep_ctx() },
-            GateCtx { wake_soon: true, ..asleep_ctx() },
-            GateCtx { idle: false, ..asleep_ctx() },
+            GateCtx {
+                sun_up: false,
+                ..asleep_ctx()
+            },
+            GateCtx {
+                wake_soon: true,
+                ..asleep_ctx()
+            },
+            GateCtx {
+                idle: false,
+                ..asleep_ctx()
+            },
         ] {
             let mut g = DaylightGate::default();
-            assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 3730), Gate::Abstain), "{ctx:?}");
+            assert!(
+                matches!(g.decide(&cfg, &ctx, 0.0, t + 3730), Gate::Abstain),
+                "{ctx:?}"
+            );
         }
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         // PV above the doze threshold: no arming.
         assert!(matches!(g.decide(&cfg, &idle, 200.0, t), Gate::Abstain));
         // Below the threshold but not for long enough: still awake.
         assert!(matches!(g.decide(&cfg, &idle, 100.0, t), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 100.0, t + 299), Gate::Abstain));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 100.0, t + 299),
+            Gate::Abstain
+        ));
         // Five minutes of underrun: doze.
         match g.decide(&cfg, &idle, 100.0, t + 300) {
             Gate::Doze(why) => assert!(why.contains("doze"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 360), Gate::Doze(_)), "keeps dozing");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 0.0, t + 360), Gate::Doze(_)),
+            "keeps dozing"
+        );
         // A job appears: wake and disarm; arming then restarts from scratch.
-        let busy = GateCtx { idle: false, ..asleep_ctx() };
+        let busy = GateCtx {
+            idle: false,
+            ..asleep_ctx()
+        };
         assert!(matches!(g.decide(&cfg, &busy, 0.0, t + 400), Gate::Abstain));
         assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 401), Gate::Abstain));
     }
@@ -2752,37 +3092,83 @@ mod tests {
         // PV-underrun doze during the day — but without ever probing.
         let cfg = crate::config::SleepConfig::default(); // 150 W doze, 300 s
         let mut g = DaylightGate::default();
-        let night_idle = GateCtx { sun_up: false, planned_sleep: false, wake_soon: false, idle: true };
+        let night_idle = GateCtx {
+            sun_up: false,
+            planned_sleep: false,
+            wake_soon: false,
+            idle: true,
+        };
         let t = T0;
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 299), Gate::Abstain));
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t), Gate::Abstain),
+            "arming"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &night_idle, 0.0, t + 299),
+            Gate::Abstain
+        ));
         match g.decide(&cfg, &night_idle, 0.0, t + 300) {
             Gate::Doze(why) => assert!(why.contains("night idle"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
         // An hour boundary at night is not a probe: it keeps dozing.
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 900), Gate::Doze(_)));
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 3700), Gate::Doze(_)), "no night probe");
+        assert!(matches!(
+            g.decide(&cfg, &night_idle, 0.0, t + 900),
+            Gate::Doze(_)
+        ));
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 3700), Gate::Doze(_)),
+            "no night probe"
+        );
         // Work appears (e.g. a reserve-recharge quarter starts): hand back
         // to the plan and re-arm from scratch once it is over.
-        let busy = GateCtx { idle: false, ..night_idle };
-        assert!(matches!(g.decide(&cfg, &busy, 0.0, t + 3800), Gate::Abstain), "work wakes it");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 3801), Gate::Abstain), "re-arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 4101), Gate::Doze(_)), "dozes again");
+        let busy = GateCtx {
+            idle: false,
+            ..night_idle
+        };
+        assert!(
+            matches!(g.decide(&cfg, &busy, 0.0, t + 3800), Gate::Abstain),
+            "work wakes it"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 3801), Gate::Abstain),
+            "re-arming"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 4101), Gate::Doze(_)),
+            "dozes again"
+        );
     }
 
     #[test]
     fn gate_awake_mode_still_dozes_after_dark() {
         // `daylight = "awake"` only forbids daytime dozing — the mode's own
         // promise is "sleep only after dark".
-        let cfg = crate::config::SleepConfig { daylight: "awake".into(), ..Default::default() };
+        let cfg = crate::config::SleepConfig {
+            daylight: "awake".into(),
+            ..Default::default()
+        };
         let mut g = DaylightGate::default();
-        let night_idle = GateCtx { sun_up: false, planned_sleep: false, wake_soon: false, idle: true };
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, T0), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, T0 + 300), Gate::Doze(_)), "night doze");
+        let night_idle = GateCtx {
+            sun_up: false,
+            planned_sleep: false,
+            wake_soon: false,
+            idle: true,
+        };
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, T0), Gate::Abstain),
+            "arming"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, T0 + 300), Gate::Doze(_)),
+            "night doze"
+        );
         // By day the same mode still refuses the doze.
         let mut g2 = DaylightGate::default();
-        let day_idle = GateCtx { sun_up: true, ..night_idle };
+        let day_idle = GateCtx {
+            sun_up: true,
+            ..night_idle
+        };
         match g2.decide(&cfg, &day_idle, 0.0, T0) {
             Gate::Run(why) => assert!(why.contains("sun up"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
@@ -2793,57 +3179,105 @@ mod tests {
     fn gate_probes_hourly_in_a_doze_and_wakes_on_recovery() {
         let cfg = crate::config::SleepConfig::default(); // probe 120 s
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         let t = T0;
         assert!(matches!(g.decide(&cfg, &idle, 100.0, t), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 100.0, t + 300), Gate::Doze(_)));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 100.0, t + 300),
+            Gate::Doze(_)
+        ));
         // Steady doze until the next hour's probe.
         assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 900), Gate::Doze(_)));
         // Next hour: wake for the probe window.
         let t2 = t + 3600;
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, t2), Gate::Run(_)), "probe wake");
-        assert!(matches!(g.decide(&cfg, &idle, 400.0, t2 + 60), Gate::Run(_)), "measuring");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 0.0, t2), Gate::Run(_)),
+            "probe wake"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &idle, 400.0, t2 + 60), Gate::Run(_)),
+            "measuring"
+        );
         // Probe ends with PV at/above the wake threshold: stay awake on the latch.
         match g.decide(&cfg, &idle, 400.0, t2 + 125) {
             Gate::Run(why) => assert!(why.contains("PV 400 W"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
         }
-        assert!(matches!(g.decide(&cfg, &idle, 400.0, t2 + 200), Gate::Run(_)), "harvesting");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 400.0, t2 + 200), Gate::Run(_)),
+            "harvesting"
+        );
         // Re-arm a doze: probe ends still dark: back to sleep.
         let mut g2 = DaylightGate::default();
         assert!(matches!(g2.decide(&cfg, &idle, 50.0, t2), Gate::Abstain));
-        assert!(matches!(g2.decide(&cfg, &idle, 50.0, t2 + 300), Gate::Doze(_)));
+        assert!(matches!(
+            g2.decide(&cfg, &idle, 50.0, t2 + 300),
+            Gate::Doze(_)
+        ));
         let t3 = t2 + 3600;
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, t3), Gate::Run(_)), "probe wake");
+        assert!(
+            matches!(g2.decide(&cfg, &idle, 0.0, t3), Gate::Run(_)),
+            "probe wake"
+        );
         match g2.decide(&cfg, &idle, 180.0, t3 + 125) {
             Gate::Doze(why) => assert!(why.contains("doze"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, t3 + 200), Gate::Doze(_)));
+        assert!(matches!(
+            g2.decide(&cfg, &idle, 0.0, t3 + 200),
+            Gate::Doze(_)
+        ));
     }
 
     #[test]
     fn gate_doze_disabled_by_master_switch() {
-        let cfg = crate::config::SleepConfig { enabled: false, ..Default::default() };
+        let cfg = crate::config::SleepConfig {
+            enabled: false,
+            ..Default::default()
+        };
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         assert!(matches!(g.decide(&cfg, &idle, 0.0, T0), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, T0 + 3600), Gate::Abstain));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 0.0, T0 + 3600),
+            Gate::Abstain
+        ));
     }
 
     #[test]
     fn gate_hands_back_to_the_plan_at_a_planned_sleep_boundary() {
         let cfg = crate::config::SleepConfig::default();
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         let t = T0;
         // Doze by day...
-        assert!(matches!(g.decide(&cfg, &idle, 50.0, t), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &idle, 50.0, t + 300), Gate::Doze(_)));
+        assert!(
+            matches!(g.decide(&cfg, &idle, 50.0, t), Gate::Abstain),
+            "arming"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &idle, 50.0, t + 300),
+            Gate::Doze(_)
+        ));
         // ...the night's planned sleep takes over seamlessly (no state flip).
         let asleep = asleep_ctx();
-        assert!(matches!(g.decide(&cfg, &asleep, 0.0, t + 3600), Gate::Run(_)), "probe continues");
-        assert!(matches!(g.decide(&cfg, &asleep, 0.0, t + 3800), Gate::Abstain), "planned sleep owns it");
+        assert!(
+            matches!(g.decide(&cfg, &asleep, 0.0, t + 3600), Gate::Run(_)),
+            "probe continues"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &asleep, 0.0, t + 3800), Gate::Abstain),
+            "planned sleep owns it"
+        );
     }
 
     #[test]
@@ -2982,7 +3416,13 @@ mod opt_tests {
             .map(|i| PriceSlot {
                 start: (now + i * 900) as u64,
                 local_hhmm: String::new(),
-                eur_kwh: if i < 32 { 0.10 } else if i < 64 { 0.35 } else { 0.12 },
+                eur_kwh: if i < 32 {
+                    0.10
+                } else if i < 64 {
+                    0.35
+                } else {
+                    0.12
+                },
                 estimated: false,
             })
             .collect();
@@ -3005,12 +3445,23 @@ mod opt_tests {
         let s = st_with(50.0);
         let ctx = PlannerContext::default();
         let mut c = cfg_opt();
-        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
-        assert_eq!(plan.reason, "terminal_value=Some(Number(1.0))", "default when nothing is stored");
-        let stored: lce_planner_api::Settings = serde_json::from_str(r#"{"terminal_value": 5}"#).unwrap();
-        c.optimizer.planner_settings.insert("test-settings".into(), stored);
-        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
-        assert_eq!(plan.reason, "terminal_value=Some(Number(2.0))", "clamped to the declared max");
+        let plan =
+            preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(
+            plan.reason, "terminal_value=Some(Number(1.0))",
+            "default when nothing is stored"
+        );
+        let stored: lce_planner_api::Settings =
+            serde_json::from_str(r#"{"terminal_value": 5}"#).unwrap();
+        c.optimizer
+            .planner_settings
+            .insert("test-settings".into(), stored);
+        let plan =
+            preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(
+            plan.reason, "terminal_value=Some(Number(2.0))",
+            "clamped to the declared max"
+        );
     }
 
     #[test]
@@ -3033,12 +3484,19 @@ mod opt_tests {
         }
         let est = s.prices.next_slots[48].start as i64;
         let pv_t = s.prices.next_slots[0].start;
-        s.solar.next_hours =
-            vec![crate::telemetry::SolarSlot { start: pv_t, local_hhmm: String::new(), power_w: 2000.0 }];
+        s.solar.next_hours = vec![crate::telemetry::SolarSlot {
+            start: pv_t,
+            local_hhmm: String::new(),
+            power_w: 2000.0,
+        }];
         let site = lce_planner_api::Site {
             latitude: 55.3,
             longitude: 10.3,
-            pv_strings: vec![lce_planner_api::PvString { kwp: 8.75, tilt_deg: 27.0, azimuth_deg: 173.0 }],
+            pv_strings: vec![lce_planner_api::PvString {
+                kwp: 8.75,
+                tilt_deg: 27.0,
+                azimuth_deg: 173.0,
+            }],
         };
 
         // A stub sidecar: capture the request body, answer 500 so the host
@@ -3062,25 +3520,34 @@ mod opt_tests {
             }
             let mut body = vec![0u8; len];
             r.read_exact(&mut body).unwrap();
-            let _ = r.get_mut().write_all(b"HTTP/1.1 500 stub
+            let _ = r.get_mut().write_all(
+                b"HTTP/1.1 500 stub
 Content-Length: 0
 Connection: close
 
-");
+",
+            );
             String::from_utf8(body).unwrap()
         });
-        let ctx = PlannerContext { history_dir: Some(dir.clone()), site: Some(site.clone()) };
+        let ctx = PlannerContext {
+            history_dir: Some(dir.clone()),
+            site: Some(site.clone()),
+        };
         let plan = preview_plan_with_inputs(&cfg_opt(), &s, &url, None, None, &ctx);
         assert!(plan.is_some(), "the greedy fallback still plans");
         let body = server.join().unwrap();
-        let pin: lce_planner_api::PlannerInput = serde_json::from_str(&body).expect("PlannerInput json");
+        let pin: lce_planner_api::PlannerInput =
+            serde_json::from_str(&body).expect("PlannerInput json");
         assert_eq!(pin.history.len(), 1);
         assert_eq!(pin.history[0].load, 400.0);
         assert_eq!(pin.estimated_from, Some(est));
         assert_eq!(pin.pv_raw, vec![(pv_t as i64, 2000.0)]);
         assert_eq!(pin.site, Some(site));
         let sd = pin.state_dir.expect("state_dir");
-        assert!(std::path::Path::new(&sd).is_dir() && sd.contains("planners"), "{sd}");
+        assert!(
+            std::path::Path::new(&sd).is_dir() && sd.contains("planners"),
+            "{sd}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3093,9 +3560,18 @@ Connection: close
         let s = st_with(50.0);
         let (w, reason, plan) = compute_optimized(&c, &s);
         assert!(!plan.slots.is_empty(), "plan empty: {reason}");
-        let has_charge = plan.slots.iter().any(|x| x.intent == crate::optimizer::Intent::Charge);
-        let has_discharge = plan.slots.iter().any(|x| x.intent == crate::optimizer::Intent::Discharge);
-        assert!(has_charge && has_discharge, "charge={has_charge} discharge={has_discharge}");
+        let has_charge = plan
+            .slots
+            .iter()
+            .any(|x| x.intent == crate::optimizer::Intent::Charge);
+        let has_discharge = plan
+            .slots
+            .iter()
+            .any(|x| x.intent == crate::optimizer::Intent::Discharge);
+        assert!(
+            has_charge && has_discharge,
+            "charge={has_charge} discharge={has_discharge}"
+        );
         // reason mentions optimize
         assert!(reason.contains("optimize"));
         let _ = w;
@@ -3125,30 +3601,48 @@ Connection: close
     #[test]
     fn both_planners_charge_on_cheap_non_solar_slots() {
         let mut c = cfg_opt();
-        c.sleep.enabled = true;    // default on: sleep is allowed in the test
+        c.sleep.enabled = true; // default on: sleep is allowed in the test
         let mut s = st_with(40.0); // room below the 95% cap
-        s.pv.power_w = 0.0;        // no solar in the forecast
+        s.pv.power_w = 0.0; // no solar in the forecast
         for planner in ["greedy", "dp"] {
-            let plan = preview_plan_with_inputs(&c, &s, planner, None, None, &PlannerContext::default())
-                .unwrap_or_else(|| panic!("{planner}: no plan"));
+            let plan =
+                preview_plan_with_inputs(&c, &s, planner, None, None, &PlannerContext::default())
+                    .unwrap_or_else(|| panic!("{planner}: no plan"));
             let charge: f64 = plan
                 .slots
                 .iter()
-                .filter(|x| matches!(x.intent, crate::optimizer::Intent::Charge | crate::optimizer::Intent::SelfUse))
+                .filter(|x| {
+                    matches!(
+                        x.intent,
+                        crate::optimizer::Intent::Charge | crate::optimizer::Intent::SelfUse
+                    )
+                })
                 .map(|x| x.power_w.max(0.0) * 0.25)
                 .sum();
-            assert!(charge > 100.0, "{planner}: only {charge:.0} Wh planned to charge; slots={:?}", plan.slots.iter().map(|x| (x.price, x.intent)).take(40).collect::<Vec<_>>());
+            assert!(
+                charge > 100.0,
+                "{planner}: only {charge:.0} Wh planned to charge; slots={:?}",
+                plan.slots
+                    .iter()
+                    .map(|x| (x.price, x.intent))
+                    .take(40)
+                    .collect::<Vec<_>>()
+            );
             // And charging is not swallowed by the sleep pass: the plan must
             // contain a charge slot, not only idle/hold/sleep (what a user
             // reads as "it never charges, it only sleeps").
-            let kinds: Vec<&str> = plan.slots.iter().map(|x| match x.intent {
-                crate::optimizer::Intent::Charge => "charge",
-                crate::optimizer::Intent::SelfUse => "selfuse",
-                crate::optimizer::Intent::Discharge => "discharge",
-                crate::optimizer::Intent::Hold => "hold",
-                crate::optimizer::Intent::Sleep => "sleep",
-                crate::optimizer::Intent::Idle => "idle",
-            }).collect();
+            let kinds: Vec<&str> = plan
+                .slots
+                .iter()
+                .map(|x| match x.intent {
+                    crate::optimizer::Intent::Charge => "charge",
+                    crate::optimizer::Intent::SelfUse => "selfuse",
+                    crate::optimizer::Intent::Discharge => "discharge",
+                    crate::optimizer::Intent::Hold => "hold",
+                    crate::optimizer::Intent::Sleep => "sleep",
+                    crate::optimizer::Intent::Idle => "idle",
+                })
+                .collect();
             assert!(
                 kinds.iter().any(|k| *k == "charge" || *k == "selfuse"),
                 "{planner}: plan has no charge slot at all ({:?})",
@@ -3163,8 +3657,10 @@ Connection: close
         // applying anything (config is untouched).
         let c = cfg_opt();
         let s = st_with(50.0);
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy plan");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp plan");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default())
+            .expect("greedy plan");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+            .expect("dp plan");
         assert!(!g.slots.is_empty() && !d.slots.is_empty());
         assert!(g.reason.contains("optimize"), "greedy reason: {}", g.reason);
         assert!(d.reason.starts_with("dp"), "dp reason: {}", d.reason);
@@ -3190,14 +3686,24 @@ Connection: close
                     152..=167 => 0.70, // evening peak (best)
                     _ => 0.30,
                 };
-                PriceSlot { start: (now + i * 900) as u64, local_hhmm: String::new(), eur_kwh: p, estimated: false }
+                PriceSlot {
+                    start: (now + i * 900) as u64,
+                    local_hhmm: String::new(),
+                    eur_kwh: p,
+                    estimated: false,
+                }
             })
             .collect();
         let c = cfg_opt();
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default())
+            .expect("greedy");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+            .expect("dp");
         let sig = |p: &crate::optimizer::Plan| -> Vec<(i64, i32)> {
-            p.slots.iter().map(|s| (s.start, s.power_w as i32)).collect()
+            p.slots
+                .iter()
+                .map(|s| (s.start, s.power_w as i32))
+                .collect()
         };
         assert_ne!(sig(&g), sig(&d), "greedy and dp produced identical plans");
     }
@@ -3214,18 +3720,27 @@ Connection: close
         s.prices.next_slots = (0..96)
             .map(|i| {
                 let p = if (40..56).contains(&i) { 0.60 } else { 0.10 };
-                PriceSlot { start: (now + i * 900) as u64, local_hhmm: String::new(), eur_kwh: p, estimated: false }
+                PriceSlot {
+                    start: (now + i * 900) as u64,
+                    local_hhmm: String::new(),
+                    eur_kwh: p,
+                    estimated: false,
+                }
             })
             .collect();
         let max_dis = |margin: f64| -> f64 {
             let mut c = cfg_opt();
             c.optimizer.load_margin_percent = margin;
-            let p = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp");
+            let p = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+                .expect("dp");
             p.slots.iter().map(|s| -s.power_w).fold(0.0, f64::max)
         };
         let (base, more) = (max_dis(0.0), max_dis(50.0));
         assert!(base > 400.0 && base < 600.0, "base discharge {base}");
-        assert!(more > base * 1.35, "margin did not raise the discharge: {base} -> {more}");
+        assert!(
+            more > base * 1.35,
+            "margin did not raise the discharge: {base} -> {more}"
+        );
     }
 
     #[test]
@@ -3241,10 +3756,16 @@ Connection: close
         preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx).expect("plan");
         let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
         assert_eq!(rec.load_now_w, 2000.0);
-        assert!(rec.load.is_empty(), "no learned forecast: the current load is the load input");
+        assert!(
+            rec.load.is_empty(),
+            "no learned forecast: the current load is the load input"
+        );
         c.optimizer.load_margin_percent = 20.0;
         preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx).expect("plan");
         let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
-        assert_eq!(rec.load_now_w, 2400.0, "20 % load margin on the plugin's load_now_w");
+        assert_eq!(
+            rec.load_now_w, 2400.0,
+            "20 % load margin on the plugin's load_now_w"
+        );
     }
 }

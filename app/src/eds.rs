@@ -124,7 +124,12 @@ pub fn parse_owners(body: &str) -> Result<Vec<String>, String> {
         records: Vec<Rec>,
     }
     let raw: List = serde_json::from_str(body.trim()).map_err(|e| format!("json: {e}"))?;
-    let mut v: Vec<String> = raw.records.into_iter().filter_map(|r| r.owner).filter(|o| !o.trim().is_empty()).collect();
+    let mut v: Vec<String> = raw
+        .records
+        .into_iter()
+        .filter_map(|r| r.owner)
+        .filter(|o| !o.trim().is_empty())
+        .collect();
     v.sort();
     v.dedup();
     Ok(v)
@@ -154,7 +159,10 @@ mod tests {
     fn owners_are_listed_once_each_in_order() {
         let body = r#"{"records":[{"ChargeOwner":"Radius Elnet A/S"},{"ChargeOwner":"Cerius A/S"},
             {"ChargeOwner":"Radius Elnet A/S"},{"ChargeOwner":""},{"ChargeOwner":null}]}"#;
-        assert_eq!(parse_owners(body).unwrap(), vec!["Cerius A/S", "Radius Elnet A/S"]);
+        assert_eq!(
+            parse_owners(body).unwrap(),
+            vec!["Cerius A/S", "Radius Elnet A/S"]
+        );
         assert!(owners_path("2025-01-01").contains("start=2025-01-01"));
     }
 
@@ -216,6 +224,9 @@ mod tests {
     fn owners_missing_records_or_owner_fields_yield_empty_list() {
         assert_eq!(parse_owners("{}").unwrap(), Vec::<String>::new());
         assert_eq!(parse_owners("{\"total\":7}").unwrap(), Vec::<String>::new());
-        assert_eq!(parse_owners("{\"records\":[{}]}").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_owners("{\"records\":[{}]}").unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

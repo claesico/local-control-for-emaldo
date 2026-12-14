@@ -270,7 +270,10 @@ fn the_theme_survives_a_config_put_and_reaches_the_role_probe() {
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
     assert_eq!(role["theme"], json!("system"));
     let light = json!({"web.theme": "light"});
-    assert_eq!(send(&server, "POST", "/api/v1/config", &admin, light).0, 200);
+    assert_eq!(
+        send(&server, "POST", "/api/v1/config", &admin, light).0,
+        200
+    );
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
     assert_eq!(role["theme"], json!("light"));
 }
@@ -291,10 +294,23 @@ fn the_grid_owner_list_is_for_admin_sessions_only() {
         401
     );
     assert_eq!(
-        send(&server, "GET", "/api/v1/tariff/dk/owners", &guest, Value::Null).0,
+        send(
+            &server,
+            "GET",
+            "/api/v1/tariff/dk/owners",
+            &guest,
+            Value::Null
+        )
+        .0,
         403
     );
-    let (status, reply) = send(&server, "GET", "/api/v1/tariff/dk/owners", &admin, Value::Null);
+    let (status, reply) = send(
+        &server,
+        "GET",
+        "/api/v1/tariff/dk/owners",
+        &admin,
+        Value::Null,
+    );
     assert_ne!(status, 401, "{reply}");
     assert_ne!(status, 403, "{reply}");
 }
@@ -315,8 +331,14 @@ fn the_grid_company_list_is_served_without_a_login() {
         let name = companies[0]["name"].as_str().expect(country);
         assert!(!name.trim().is_empty(), "{country} company without a name");
     }
-    assert_eq!(list["se"]["companies"][0]["name"], json!("AB Borlänge Energi Elnät"));
-    assert_eq!(list["fi"]["companies"][0]["name"], json!("Alajärven Sähkö Oy"));
+    assert_eq!(
+        list["se"]["companies"][0]["name"],
+        json!("AB Borlänge Energi Elnät")
+    );
+    assert_eq!(
+        list["fi"]["companies"][0]["name"],
+        json!("Alajärven Sähkö Oy")
+    );
 }
 
 #[test]
@@ -367,9 +389,18 @@ fn the_settings_pages_serve_the_spa_shell() {
             .unwrap_or(0);
         assert_eq!(status, 200, "{path} status");
         assert!(response.contains("Content-Type: text/html"), "{path} type");
-        assert!(response.contains("id=\"solar\""), "{path}: solar pane missing");
-        assert!(response.contains("id=\"base\""), "{path}: base pane missing");
-        assert!(response.contains("id=\"authentication\""), "{path}: authentication pane missing");
+        assert!(
+            response.contains("id=\"solar\""),
+            "{path}: solar pane missing"
+        );
+        assert!(
+            response.contains("id=\"base\""),
+            "{path}: base pane missing"
+        );
+        assert!(
+            response.contains("id=\"authentication\""),
+            "{path}: authentication pane missing"
+        );
     }
 }
 
@@ -387,7 +418,10 @@ fn the_shell_script_keeps_the_solar_routing_and_fields() {
     assert_eq!(response.split_whitespace().nth(1), Some("200"));
     assert!(response.contains("settings/solar"), "solar routing lost");
     assert!(response.contains("settings/base"), "base routing lost");
-    assert!(response.contains("settings/authentication"), "authentication routing lost");
+    assert!(
+        response.contains("settings/authentication"),
+        "authentication routing lost"
+    );
     assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
     assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
 }

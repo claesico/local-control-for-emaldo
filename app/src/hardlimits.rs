@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PolicyConfig, FUSE_LIMIT_PERCENT_RANGE, MAIN_FUSE_A_RANGE, MAX_BATTERY_POWER_W};
+use crate::config::{
+    PolicyConfig, FUSE_LIMIT_PERCENT_RANGE, MAIN_FUSE_A_RANGE, MAX_BATTERY_POWER_W,
+};
 use crate::telemetry::State;
 
 pub const FILE_NAME: &str = "hardlimits.json";
@@ -66,15 +68,30 @@ impl HardLimits {
     /// Bounds no file or request can go beyond.
     pub fn validate(&self) -> Result<(), String> {
         let check = |ok: bool, message: &str| if ok { Ok(()) } else { Err(message.to_string()) };
-        check((5.0..=50.0).contains(&self.min_soc_percent), "minimum battery level must be 5..50 %")?;
-        check((50.0..=100.0).contains(&self.max_soc_percent), "maximum battery level must be 50..100 %")?;
-        check(self.min_soc_percent < self.max_soc_percent, "minimum level must be below the maximum")?;
+        check(
+            (5.0..=50.0).contains(&self.min_soc_percent),
+            "minimum battery level must be 5..50 %",
+        )?;
+        check(
+            (50.0..=100.0).contains(&self.max_soc_percent),
+            "maximum battery level must be 50..100 %",
+        )?;
+        check(
+            self.min_soc_percent < self.max_soc_percent,
+            "minimum level must be below the maximum",
+        )?;
         check(
             FUSE_LIMIT_PERCENT_RANGE.contains(&self.max_fuse_load_percent),
             "maximum fuse load must be 50..100 %",
         )?;
-        check(MAIN_FUSE_A_RANGE.contains(&self.max_main_fuse_a), "largest main fuse must be 6..125 A")?;
-        check((0..=MAX_BATTERY_POWER_W).contains(&self.max_power_w), "maximum power must be 0..10000 W")
+        check(
+            MAIN_FUSE_A_RANGE.contains(&self.max_main_fuse_a),
+            "largest main fuse must be 6..125 A",
+        )?;
+        check(
+            (0..=MAX_BATTERY_POWER_W).contains(&self.max_power_w),
+            "maximum power must be 0..10000 W",
+        )
     }
 
     /// Tighten a policy to these limits. Works on a copy in memory: the
@@ -82,16 +99,26 @@ impl HardLimits {
     pub fn apply_to_policy(&self, policy: &mut PolicyConfig) {
         policy.reserve_percent = policy.reserve_percent.max(self.min_soc_percent);
         policy.absolute_min_percent = policy.absolute_min_percent.max(self.min_soc_percent);
-        policy.optimizer.max_soc_percent = policy.optimizer.max_soc_percent.min(self.max_soc_percent);
+        policy.optimizer.max_soc_percent =
+            policy.optimizer.max_soc_percent.min(self.max_soc_percent);
         if self.max_soc_percent < BALANCING_TARGET_PERCENT {
             policy.optimizer.full_charge_interval_days = 0;
         }
         // 0 means "no limit" in the settings, so it becomes the ceiling.
-        let cap = |watts: i32| if watts <= 0 { self.max_power_w } else { watts.min(self.max_power_w) };
+        let cap = |watts: i32| {
+            if watts <= 0 {
+                self.max_power_w
+            } else {
+                watts.min(self.max_power_w)
+            }
+        };
         policy.charge_limit_w = cap(policy.charge_limit_w);
         policy.discharge_limit_w = cap(policy.discharge_limit_w);
         policy.fuse_guard.enabled = true;
-        policy.fuse_guard.limit_percent = policy.fuse_guard.limit_percent.min(self.max_fuse_load_percent);
+        policy.fuse_guard.limit_percent = policy
+            .fuse_guard
+            .limit_percent
+            .min(self.max_fuse_load_percent);
         policy.fuse_guard.main_fuse_a = policy.fuse_guard.main_fuse_a.min(self.max_main_fuse_a);
     }
 
@@ -99,23 +126,37 @@ impl HardLimits {
     pub fn violation(&self, policy: &PolicyConfig) -> Option<String> {
         let min = self.min_soc_percent;
         if policy.reserve_percent < min || policy.absolute_min_percent < min {
-            return Some(format!("reserve and absolute minimum must be at least {min} % (hard limit)"));
+            return Some(format!(
+                "reserve and absolute minimum must be at least {min} % (hard limit)"
+            ));
         }
         if policy.optimizer.max_soc_percent > self.max_soc_percent {
-            return Some(format!("maximum charge level must be at most {} % (hard limit)", self.max_soc_percent));
+            return Some(format!(
+                "maximum charge level must be at most {} % (hard limit)",
+                self.max_soc_percent
+            ));
         }
         if policy.charge_limit_w > self.max_power_w || policy.discharge_limit_w > self.max_power_w {
-            return Some(format!("max charge and discharge must be at most {} W (hard limit)", self.max_power_w));
+            return Some(format!(
+                "max charge and discharge must be at most {} W (hard limit)",
+                self.max_power_w
+            ));
         }
         let fuse = &policy.fuse_guard;
         if !fuse.enabled {
             return Some("main fuse protection cannot be switched off (hard limit)".into());
         }
         if fuse.limit_percent > self.max_fuse_load_percent {
-            return Some(format!("fuse limit must be at most {} % (hard limit)", self.max_fuse_load_percent));
+            return Some(format!(
+                "fuse limit must be at most {} % (hard limit)",
+                self.max_fuse_load_percent
+            ));
         }
         if fuse.main_fuse_a > self.max_main_fuse_a {
-            return Some(format!("main fuse size must be at most {} A (hard limit)", self.max_main_fuse_a));
+            return Some(format!(
+                "main fuse size must be at most {} A (hard limit)",
+                self.max_main_fuse_a
+            ));
         }
         None
     }
@@ -155,10 +196,16 @@ impl HardLimits {
             return (0, Some("no current battery level".into()));
         };
         if wanted_w > 0 && soc >= self.max_soc_percent {
-            return (0, Some(format!("battery at the {} % maximum", self.max_soc_percent)));
+            return (
+                0,
+                Some(format!("battery at the {} % maximum", self.max_soc_percent)),
+            );
         }
         if wanted_w < 0 && soc <= self.min_soc_percent {
-            return (0, Some(format!("battery at the {} % minimum", self.min_soc_percent)));
+            return (
+                0,
+                Some(format!("battery at the {} % minimum", self.min_soc_percent)),
+            );
         }
         let capped = wanted_w.clamp(-self.max_power_w, self.max_power_w);
         let why = (capped != wanted_w).then(|| format!("power above {} W", self.max_power_w));
@@ -218,17 +265,26 @@ pub struct LimitStore {
 }
 
 fn read_file(path: &Path) -> Loaded {
-    let fault = |message: String| Loaded { limits: HardLimits::default(), fault: Some(message) };
+    let fault = |message: String| Loaded {
+        limits: HardLimits::default(),
+        fault: Some(message),
+    };
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Loaded { limits: HardLimits::default(), fault: None }
+            return Loaded {
+                limits: HardLimits::default(),
+                fault: None,
+            }
         }
         Err(e) => return fault(format!("cannot read {FILE_NAME}: {e}")),
     };
     match serde_json::from_str::<HardLimits>(&text) {
         Ok(limits) => match limits.validate() {
-            Ok(()) => Loaded { limits, fault: None },
+            Ok(()) => Loaded {
+                limits,
+                fault: None,
+            },
             Err(e) => fault(format!("{FILE_NAME}: {e}")),
         },
         Err(e) => fault(format!("{FILE_NAME} is not valid: {e}")),
@@ -237,7 +293,12 @@ fn read_file(path: &Path) -> Loaded {
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp-limits");
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
@@ -248,7 +309,11 @@ impl LimitStore {
     pub fn load(dir: &Path) -> LimitStore {
         let path = dir.join(FILE_NAME);
         let loaded = RwLock::new(read_file(&path));
-        LimitStore { path, loaded, pending: Mutex::new(None) }
+        LimitStore {
+            path,
+            loaded,
+            pending: Mutex::new(None),
+        }
     }
 
     /// Create the file with the defaults on first start. An existing file is
@@ -313,14 +378,19 @@ impl LimitStore {
         let limits = change.limits;
         *pending = None;
         self.write(&limits)?;
-        *self.loaded.write().unwrap() = Loaded { limits, fault: None };
+        *self.loaded.write().unwrap() = Loaded {
+            limits,
+            fault: None,
+        };
         Ok(limits)
     }
 
     /// Atomic write, keeping the replaced file under a timestamped name.
     fn write(&self, limits: &HardLimits) -> Result<(), String> {
         if let Ok(old) = std::fs::read_to_string(&self.path) {
-            let backup = self.path.with_file_name(format!("{FILE_NAME}.{}.bak", crate::telemetry::now_unix()));
+            let backup = self
+                .path
+                .with_file_name(format!("{FILE_NAME}.{}.bak", crate::telemetry::now_unix()));
             write_private(&backup, &old).map_err(|e| format!("cannot back up {FILE_NAME}: {e}"))?;
         }
         let text = serde_json::to_string_pretty(limits).map_err(|e| e.to_string())?;
@@ -341,17 +411,32 @@ mod tests {
 
     #[test]
     fn min_breach_does_not_cancel_a_recharge() {
-        let l = HardLimits { min_soc_percent: 5.5, ..HardLimits::default() };
+        let l = HardLimits {
+            min_soc_percent: 5.5,
+            ..HardLimits::default()
+        };
         let now = 1_000;
-        let mut st = State { updated_at: now, ..State::default() };
+        let mut st = State {
+            updated_at: now,
+            ..State::default()
+        };
         st.battery.modules = 3;
         st.battery.soc_percent = 3.0;
         // Standby bleed while the inverters ramp a charge up.
         st.battery.power_w = -170.0;
-        assert!(!l.breached(&st, now, Some(632)), "a charge setpoint is the cure");
+        assert!(
+            !l.breached(&st, now, Some(632)),
+            "a charge setpoint is the cure"
+        );
         assert!(!l.breached(&st, now, Some(0)), "0 W cannot stop the bleed");
-        assert!(l.breached(&st, now, Some(-2000)), "a latched discharge is stopped");
-        assert!(l.breached(&st, now, None), "unknown setpoint: stop to be safe");
+        assert!(
+            l.breached(&st, now, Some(-2000)),
+            "a latched discharge is stopped"
+        );
+        assert!(
+            l.breached(&st, now, None),
+            "unknown setpoint: stop to be safe"
+        );
         st.battery.soc_percent = 6.0;
         assert!(!l.breached(&st, now, Some(-2000)));
         // The top side is unchanged.
@@ -390,16 +475,25 @@ mod tests {
         assert!(l.violation(&p).is_some());
         l.apply_to_policy(&mut p);
         assert_eq!(l.violation(&p), None);
-        assert_eq!((p.reserve_percent, p.optimizer.max_soc_percent), (10.0, 95.0));
+        assert_eq!(
+            (p.reserve_percent, p.optimizer.max_soc_percent),
+            (10.0, 95.0)
+        );
         assert_eq!(p.optimizer.full_charge_interval_days, 0);
         assert_eq!(p.charge_limit_w, 10_000);
         assert!(p.fuse_guard.enabled);
-        assert_eq!((p.fuse_guard.limit_percent, p.fuse_guard.main_fuse_a), (90, 20));
+        assert_eq!(
+            (p.fuse_guard.limit_percent, p.fuse_guard.main_fuse_a),
+            (90, 20)
+        );
     }
 
     #[test]
     fn only_changed_settings_are_refused() {
-        let l = HardLimits { max_soc_percent: 90.0, ..HardLimits::default() };
+        let l = HardLimits {
+            max_soc_percent: 90.0,
+            ..HardLimits::default()
+        };
         let mut stored = PolicyConfig::default();
         stored.optimizer.max_soc_percent = 95.0;
         let mut wanted = stored.clone();
@@ -415,7 +509,10 @@ mod tests {
         let store = LimitStore::load(&dir);
         assert_eq!(store.fault(), None);
         store.ensure_file().unwrap();
-        let strict = HardLimits { min_soc_percent: 20.0, ..HardLimits::default() };
+        let strict = HardLimits {
+            min_soc_percent: 20.0,
+            ..HardLimits::default()
+        };
         std::fs::write(dir.join(FILE_NAME), serde_json::to_string(&strict).unwrap()).unwrap();
         let store = LimitStore::load(&dir);
         store.ensure_file().unwrap();
@@ -443,7 +540,10 @@ mod tests {
         let dir = temp_dir("change");
         let store = LimitStore::load(&dir);
         store.ensure_file().unwrap();
-        let wanted = HardLimits { max_soc_percent: 90.0, ..HardLimits::default() };
+        let wanted = HardLimits {
+            max_soc_percent: 90.0,
+            ..HardLimits::default()
+        };
         assert!(store.confirm("000000").is_err(), "nothing proposed");
 
         let code = store.propose(wanted).unwrap();
@@ -451,7 +551,10 @@ mod tests {
         for _ in 0..CONFIRM_ATTEMPTS {
             assert!(store.confirm(wrong).is_err());
         }
-        assert!(store.confirm(&code).is_err(), "discarded after repeated wrong codes");
+        assert!(
+            store.confirm(&code).is_err(),
+            "discarded after repeated wrong codes"
+        );
         assert_eq!(store.current(), HardLimits::default());
 
         let code = store.propose(wanted).unwrap();
@@ -460,10 +563,21 @@ mod tests {
         assert_eq!(LimitStore::load(&dir).current(), wanted);
         let backups = std::fs::read_dir(&dir)
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".bak")
+            })
             .count();
         assert_eq!(backups, 1);
-        assert!(store.propose(HardLimits { min_soc_percent: 0.0, ..wanted }).is_err());
+        assert!(store
+            .propose(HardLimits {
+                min_soc_percent: 0.0,
+                ..wanted
+            })
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

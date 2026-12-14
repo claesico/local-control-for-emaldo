@@ -422,7 +422,13 @@ pub struct ReserveRechargeConfig {
 
 impl Default for ReserveRechargeConfig {
     fn default() -> Self {
-        Self { enabled: true, start_percent: 1.0, band_percent: 2.0, power_w: 500, window_minutes: 120 }
+        Self {
+            enabled: true,
+            start_percent: 1.0,
+            band_percent: 2.0,
+            power_w: 500,
+            window_minutes: 120,
+        }
     }
 }
 
@@ -639,7 +645,11 @@ pub struct FuseGuardConfig {
 
 impl Default for FuseGuardConfig {
     fn default() -> Self {
-        FuseGuardConfig { enabled: true, main_fuse_a: 16, limit_percent: 80 }
+        FuseGuardConfig {
+            enabled: true,
+            main_fuse_a: 16,
+            limit_percent: 80,
+        }
     }
 }
 
@@ -655,10 +665,13 @@ impl FuseGuardConfig {
     }
 
     pub fn clamp(&mut self) {
-        self.main_fuse_a = self.main_fuse_a.clamp(*MAIN_FUSE_A_RANGE.start(), *MAIN_FUSE_A_RANGE.end());
-        self.limit_percent = self
-            .limit_percent
-            .clamp(*FUSE_LIMIT_PERCENT_RANGE.start(), *FUSE_LIMIT_PERCENT_RANGE.end());
+        self.main_fuse_a = self
+            .main_fuse_a
+            .clamp(*MAIN_FUSE_A_RANGE.start(), *MAIN_FUSE_A_RANGE.end());
+        self.limit_percent = self.limit_percent.clamp(
+            *FUSE_LIMIT_PERCENT_RANGE.start(),
+            *FUSE_LIMIT_PERCENT_RANGE.end(),
+        );
     }
 }
 
@@ -1071,7 +1084,6 @@ fn default_inverter_timeout_ms() -> u64 {
     1500
 }
 
-
 fn default_mode() -> String {
     "auto".into()
 }
@@ -1365,7 +1377,10 @@ pub struct PathsConfig {
 
 impl Default for PathsConfig {
     fn default() -> Self {
-        Self { state_dir: String::new(), price_cache_days: 3 }
+        Self {
+            state_dir: String::new(),
+            price_cache_days: 3,
+        }
     }
 }
 
@@ -1386,7 +1401,10 @@ pub struct HistoryConfig {
 
 impl Default for HistoryConfig {
     fn default() -> Self {
-        Self { raw_days: 30, rollup_days: 0 }
+        Self {
+            raw_days: 30,
+            rollup_days: 0,
+        }
     }
 }
 
@@ -1436,7 +1454,9 @@ impl ExternalPvConfig {
     pub fn valid(&self) -> bool {
         let host = self.host.trim();
         let host_ok = host.len() <= 253
-            && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
         host_ok && self.port > 0 && (1..=247).contains(&self.unit_id)
     }
 }
@@ -1526,7 +1546,10 @@ pub fn ch9344_ports() -> Vec<String> {
     if let Ok(dir) = std::fs::read_dir("/dev") {
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name.strip_prefix("ttyCH9344USB").and_then(|n| n.parse::<u32>().ok()) {
+            if let Some(n) = name
+                .strip_prefix("ttyCH9344USB")
+                .and_then(|n| n.parse::<u32>().ok())
+            {
                 out.push((n, format!("/dev/{name}")));
             }
         }
@@ -1705,7 +1728,8 @@ impl HardwareConfig {
         let present = ch9344_ports();
         if !present.is_empty() {
             let missing = |ps: &Vec<String>| ps.iter().any(|p| !std::path::Path::new(p).exists());
-            let remap = missing(&self.inverter_ports) || !std::path::Path::new(&self.meter_port).exists();
+            let remap =
+                missing(&self.inverter_ports) || !std::path::Path::new(&self.meter_port).exists();
             if remap {
                 let n_inv = self.inverter_ports.len().max(1).min(present.len());
                 let split = present.len().saturating_sub(n_inv);
@@ -1905,7 +1929,9 @@ pub mod shared {
                 out.push(c);
             } else if c == '/' && chars.peek() == Some(&'/') {
                 while let Some(&n) = chars.peek() {
-                    if n == '\n' { break; }
+                    if n == '\n' {
+                        break;
+                    }
                     chars.next();
                 }
             } else {
@@ -1928,23 +1954,38 @@ pub mod shared {
     /// file can never reach disk.
     pub fn rewrite_owned(base: &str, new: &Value) -> String {
         let fallback = || serde_json::to_string_pretty(new).unwrap_or_else(|_| "{}".into());
-        let Some(new_obj) = new.as_object() else { return fallback() };
+        let Some(new_obj) = new.as_object() else {
+            return fallback();
+        };
         // The root object starts at the first `{` that is outside comments and
         // strings: scanning the raw text would anchor on `{` inside a comment.
         let chars: Vec<char> = strip_comments(base).chars().collect();
-        let Some(spans) = top_level_spans(&chars) else { return fallback() };
+        let Some(spans) = top_level_spans(&chars) else {
+            return fallback();
+        };
         // (start of value, end of value) in byte offsets, from char offsets.
-        let byte_at = |i: usize| chars[..i.min(chars.len())].iter().map(|c| c.len_utf8()).sum::<usize>();
+        let byte_at = |i: usize| {
+            chars[..i.min(chars.len())]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
+        };
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut seen: Vec<&String> = Vec::new();
         for sp in &spans {
-            let Some(v) = new_obj.get(&sp.key) else { continue };
+            let Some(v) = new_obj.get(&sp.key) else {
+                continue;
+            };
             seen.push(&sp.key);
             if sp.start == sp.end {
                 // A key whose value is absent cannot occur in valid JSON.
                 return fallback();
             }
-            edits.push((byte_at(sp.start), byte_at(sp.end), render_value(v, sp.indent)));
+            edits.push((
+                byte_at(sp.start),
+                byte_at(sp.end),
+                render_value(v, sp.indent),
+            ));
         }
         // Any key of `new` that the file does not have yet is appended.
         let missing: Vec<&String> = new_obj.keys().filter(|k| !seen.contains(k)).collect();
@@ -1953,9 +1994,19 @@ pub mod shared {
             let insert_at = byte_at(root_close(&chars));
             let mut tail = String::new();
             for (k, v) in new_obj {
-                if seen.contains(&k) { continue; }
-                let comma = if spans.is_empty() && tail.is_empty() { "" } else { "," };
-                tail.push_str(&format!("{comma}\n  \"{}\": {}", escape_key(k), render_value(v, 2)));
+                if seen.contains(&k) {
+                    continue;
+                }
+                let comma = if spans.is_empty() && tail.is_empty() {
+                    ""
+                } else {
+                    ","
+                };
+                tail.push_str(&format!(
+                    "{comma}\n  \"{}\": {}",
+                    escape_key(k),
+                    render_value(v, 2)
+                ));
             }
             if !tail.is_empty() {
                 edits.push((insert_at, insert_at, tail));
@@ -1971,7 +2022,9 @@ pub mod shared {
             let (Some(oa), Some(ob)) = (strip_offset(base, a), strip_offset(base, b)) else {
                 return fallback();
             };
-            if oa < at || ob < oa || ob > plain.len() { return fallback(); }
+            if oa < at || ob < oa || ob > plain.len() {
+                return fallback();
+            }
             out.push_str(&plain[at..oa]);
             out.push_str(&text);
             at = ob;
@@ -2016,13 +2069,19 @@ pub mod shared {
                 i += 1;
             } else if rest.starts_with("//") {
                 // Skip the comment and its line break: neither is produced.
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             } else {
                 produced += c.len_utf8();
                 i += c.len_utf8();
             }
         }
-        if produced == target { Some(bytes.len()) } else { None }
+        if produced == target {
+            Some(bytes.len())
+        } else {
+            None
+        }
     }
 
     struct Span {
@@ -2034,11 +2093,13 @@ pub mod shared {
     }
 
     fn escape_key(k: &str) -> String {
-        k.chars().map(|c| match c {
-            '"' => "\\\"".to_string(),
-            '\\' => "\\\\".to_string(),
-            c => c.to_string(),
-        }).collect()
+        k.chars()
+            .map(|c| match c {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            })
+            .collect()
     }
 
     fn render_value(v: &Value, indent: usize) -> String {
@@ -2055,7 +2116,13 @@ pub mod shared {
         let mut escaped = false;
         for (i, &c) in chars.iter().enumerate() {
             if in_string {
-                if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { in_string = false }
+                if escaped {
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == '"' {
+                    in_string = false
+                }
                 continue;
             }
             match c {
@@ -2063,7 +2130,9 @@ pub mod shared {
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
-                    if depth == 0 { return i; }
+                    if depth == 0 {
+                        return i;
+                    }
                 }
                 _ => {}
             }
@@ -2073,14 +2142,23 @@ pub mod shared {
 
     /// End char offset (exclusive) of the JSON value starting at `i`.
     fn skip_value(chars: &[char], mut i: usize, close: usize) -> usize {
-        while i < close && chars[i].is_whitespace() { i += 1; }
-        if i >= close { return i; }
+        while i < close && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= close {
+            return i;
+        }
         match chars[i] {
             '"' => {
                 i += 1;
                 while i < close {
-                    if chars[i] == '\\' { i += 2; continue; }
-                    if chars[i] == '"' { return i + 1; }
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        return i + 1;
+                    }
                     i += 1;
                 }
                 i
@@ -2092,15 +2170,22 @@ pub mod shared {
                         '"' => {
                             i += 1;
                             while i < close {
-                                if chars[i] == '\\' { i += 1; continue; }
-                                if chars[i] == '"' { break; }
+                                if chars[i] == '\\' {
+                                    i += 1;
+                                    continue;
+                                }
+                                if chars[i] == '"' {
+                                    break;
+                                }
                                 i += 1;
                             }
                         }
                         '{' | '[' => depth += 1,
                         '}' | ']' => {
                             depth -= 1;
-                            if depth == 0 { return i + 1; }
+                            if depth == 0 {
+                                return i + 1;
+                            }
                         }
                         _ => {}
                     }
@@ -2109,7 +2194,9 @@ pub mod shared {
                 i
             }
             _ => {
-                while i < close && chars[i] != ',' { i += 1; }
+                while i < close && chars[i] != ',' {
+                    i += 1;
+                }
                 i
             }
         }
@@ -2124,17 +2211,27 @@ pub mod shared {
         let mut end_root = None;
         for (i, &c) in chars.iter().enumerate() {
             if in_string {
-                if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { in_string = false }
+                if escaped {
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == '"' {
+                    in_string = false
+                }
                 continue;
             }
             match c {
                 '"' => in_string = true,
                 '{' => {
                     depth += 1;
-                    if depth == 1 { start_root = Some(i); }
+                    if depth == 1 {
+                        start_root = Some(i);
+                    }
                 }
                 '}' => {
-                    if depth == 1 { end_root = Some(i); }
+                    if depth == 1 {
+                        end_root = Some(i);
+                    }
                     depth -= 1;
                 }
                 _ => {}
@@ -2145,29 +2242,57 @@ pub mod shared {
         let mut i = open + 1;
         while i < close {
             // A top-level key starts at depth 1.
-            while i < close && chars[i].is_whitespace() { i += 1; }
-            if i >= close || chars[i] != '"' { break; }
+            while i < close && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= close || chars[i] != '"' {
+                break;
+            }
             let key_start = i + 1;
             let mut j = key_start;
             while j < close {
-                if chars[j] == '\\' { j += 2; continue; }
-                if chars[j] == '"' { break; }
+                if chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '"' {
+                    break;
+                }
                 j += 1;
             }
             let key: String = chars[key_start..j].iter().collect();
             let mut k = j + 1;
-            while k < close && chars[k].is_whitespace() { k += 1; }
-            if k >= close || chars[k] != ':' { return None; }
+            while k < close && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= close || chars[k] != ':' {
+                return None;
+            }
             let mut v = k + 1;
-            while v < close && chars[v].is_whitespace() { v += 1; }
+            while v < close && chars[v].is_whitespace() {
+                v += 1;
+            }
             let vend = skip_value(chars, v, close);
             // Indentation of the value's own line (its column).
-            let line_start = chars[..v].iter().rposition(|c| *c == '\n').map(|p| p + 1).unwrap_or(0);
+            let line_start = chars[..v]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map(|p| p + 1)
+                .unwrap_or(0);
             let indent = v.saturating_sub(line_start);
-            out.push(Span { key, start: v, end: vend, indent });
+            out.push(Span {
+                key,
+                start: v,
+                end: vend,
+                indent,
+            });
             i = vend;
-            while i < close && chars[i].is_whitespace() { i += 1; }
-            if i < close && chars[i] == ',' { i += 1; }
+            while i < close && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < close && chars[i] == ',' {
+                i += 1;
+            }
         }
         Some(out)
     }
@@ -2185,7 +2310,9 @@ pub mod shared {
                 Err(_) => Value::Object(Default::default()),
             }
         };
-        let obj = doc.as_object_mut().ok_or("config document is not an object")?;
+        let obj = doc
+            .as_object_mut()
+            .ok_or("config document is not an object")?;
         obj.insert(
             "driver".into(),
             serde_json::to_value(cfg).map_err(|e| e.to_string())?,
@@ -2264,7 +2391,10 @@ mod profile_tests {
 
     #[test]
     fn a_forced_theme_round_trips() {
-        let web = WebConfig { theme: "light".into(), ..WebConfig::default() };
+        let web = WebConfig {
+            theme: "light".into(),
+            ..WebConfig::default()
+        };
         let back: WebConfig = serde_json::from_value(serde_json::to_value(&web).unwrap()).unwrap();
         assert_eq!(back.theme, "light");
     }
@@ -2299,7 +2429,11 @@ mod profile_tests {
         assert_eq!(hw.profile, "powercore2");
         assert_eq!(
             hw.inverter_ports,
-            vec!["/dev/ttyCH9344USB3", "/dev/ttyCH9344USB0", "/dev/ttyCH9344USB2"]
+            vec![
+                "/dev/ttyCH9344USB3",
+                "/dev/ttyCH9344USB0",
+                "/dev/ttyCH9344USB2"
+            ]
         );
         assert_eq!(hw.serial_baud, 9600);
         assert_eq!(hw.inverter_slave_id, 1);
@@ -2312,7 +2446,9 @@ mod profile_tests {
         // 0-3 on one boot, 4-7 after a re-plug: the layout is positional, so
         // both must produce three inverters and one meter from what exists.
         for base in [0u32, 4] {
-            let nodes: Vec<String> = (base..base + 4).map(|i| format!("/dev/ttyCH9344USB{i}")).collect();
+            let nodes: Vec<String> = (base..base + 4)
+                .map(|i| format!("/dev/ttyCH9344USB{i}"))
+                .collect();
             let mut hw = HardwareConfig {
                 inverter_ports: nodes[..3].to_vec(),
                 meter_port: nodes[3].clone(),
@@ -2338,7 +2474,11 @@ mod profile_tests {
         // exist the mapping is re-derived from what is present.
         let present = std::path::Path::new("/dev/ttyCH9344USB3").exists();
         if !present {
-            assert_eq!(hw.inverter_ports.len(), 2, "no ports on this host: config untouched");
+            assert_eq!(
+                hw.inverter_ports.len(),
+                2,
+                "no ports on this host: config untouched"
+            );
         } else {
             assert!(std::path::Path::new(&hw.inverter_ports[0]).exists());
         }
@@ -2389,14 +2529,19 @@ impl Store {
             inner: RwLock::new(cfg),
             path: path.to_path_buf(),
             boost: crate::boost::BoostStore::load(path.parent().unwrap_or_else(|| Path::new("."))),
-            limits: crate::hardlimits::LimitStore::load(path.parent().unwrap_or_else(|| Path::new("."))),
+            limits: crate::hardlimits::LimitStore::load(
+                path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
             save_lock: std::sync::Mutex::new(()),
         }))
     }
 
     /// Directory holding the config (and our state files: journal, history).
     pub fn dir(&self) -> std::path::PathBuf {
-        self.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+        self.path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
     pub fn get(&self) -> Config {
@@ -2521,9 +2666,18 @@ mod shared_doc_tests {
         assert_eq!(after, doc, "every value must survive the rewrite: {text}");
         assert!(text.contains("new name"));
         // The operator's notes survive a save; only values change.
-        assert!(text.contains("// shared config"), "header comment lost: {text}");
-        assert!(text.contains("// cloud leg off"), "inline comment lost: {text}");
-        assert!(text.contains("\"ui_port\": 4443"), "untouched value rewritten: {text}");
+        assert!(
+            text.contains("// shared config"),
+            "header comment lost: {text}"
+        );
+        assert!(
+            text.contains("// cloud leg off"),
+            "inline comment lost: {text}"
+        );
+        assert!(
+            text.contains("\"ui_port\": 4443"),
+            "untouched value rewritten: {text}"
+        );
         assert_eq!(text.matches("\"mode\"").count(), 1, "duplicate key: {text}");
     }
 
@@ -2562,7 +2716,11 @@ mod shared_doc_tests {
         // The driver owns the hardware it runs on; the bridge leaves the
         // register path to the vendor app.
         assert!(ControlConfig::default().writes_enabled);
-        assert!(!crate::bridge::config::Config::default().control.writes_enabled);
+        assert!(
+            !crate::bridge::config::Config::default()
+                .control
+                .writes_enabled
+        );
     }
 
     #[test]
@@ -2579,7 +2737,8 @@ mod shared_doc_tests {
         assert!(!p.derate.enabled);
         assert_eq!(p.derate.max_charge_w, 5000);
         assert_eq!(p.derate.max_discharge_w, 10800);
-        let c: ControlConfig = serde_json::from_value(serde_json::json!({"deadman_secs": 30})).unwrap();
+        let c: ControlConfig =
+            serde_json::from_value(serde_json::json!({"deadman_secs": 30})).unwrap();
         assert_eq!(c.deadman_secs, 30);
         assert_eq!(ControlConfig::default().deadman_secs, 120);
     }
@@ -2587,7 +2746,8 @@ mod shared_doc_tests {
     #[test]
     fn optimizer_planner_defaults_to_greedy_and_parses_dp() {
         assert_eq!(OptimizerConfig::default().planner, "greedy");
-        let o: OptimizerConfig = serde_json::from_value(serde_json::json!({"planner": "dp"})).unwrap();
+        let o: OptimizerConfig =
+            serde_json::from_value(serde_json::json!({"planner": "dp"})).unwrap();
         assert_eq!(o.planner, "dp");
         let o: OptimizerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(o.planner, "greedy");
@@ -2599,8 +2759,13 @@ mod shared_doc_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"control": {"writes_enabled": true, "power_scale": 10}}"#).unwrap();
-        let store = crate::bridge::config::Store::<crate::bridge::config::Config>::load(&path).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"control": {"writes_enabled": true, "power_scale": 10}}"#,
+        )
+        .unwrap();
+        let store =
+            crate::bridge::config::Store::<crate::bridge::config::Config>::load(&path).unwrap();
         assert!(store.get().control.writes_enabled, "the file said true");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2650,8 +2815,14 @@ mod shared_doc_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let doc = shared::parse(&text).unwrap();
         assert_eq!(doc["mode"], serde_json::json!("local"));
-        assert_eq!(doc["driver"]["policy"]["reserve_percent"], serde_json::json!(44.0));
-        assert!(text.contains("// bridge keys"), "the operator's note must survive the save: {text}");
+        assert_eq!(
+            doc["driver"]["policy"]["reserve_percent"],
+            serde_json::json!(44.0)
+        );
+        assert!(
+            text.contains("// bridge keys"),
+            "the operator's note must survive the save: {text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2660,7 +2831,11 @@ mod shared_doc_tests {
         let dir = std::env::temp_dir().join(format!("emaldo-shared-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"mode":"local","users":{"op":{"salt":"s","hash":"h","iterations":1}}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mode":"local","users":{"op":{"salt":"s","hash":"h","iterations":1}}}"#,
+        )
+        .unwrap();
 
         let store = Store::load(&path).unwrap();
         let mut cfg = store.get();
@@ -2668,10 +2843,14 @@ mod shared_doc_tests {
         cfg.policy.reserve_percent = 27.0;
         store.save(&cfg).unwrap();
 
-        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["mode"], serde_json::json!("local"));
         assert_eq!(doc["users"]["op"]["hash"], serde_json::json!("h"));
-        assert_eq!(doc["driver"]["device"]["name"], serde_json::json!("Power Core"));
+        assert_eq!(
+            doc["driver"]["device"]["name"],
+            serde_json::json!("Power Core")
+        );
 
         // Round trip: what we wrote is what the next start reads.
         let again = Store::load(&path).unwrap().get();
@@ -2766,8 +2945,7 @@ mod solar_address_tests {
             address: addr.into(),
             ..Default::default()
         };
-        let back: SolarConfig =
-            serde_json::from_str(&serde_json::to_string(&so).unwrap()).unwrap();
+        let back: SolarConfig = serde_json::from_str(&serde_json::to_string(&so).unwrap()).unwrap();
         assert_eq!(back.address, addr);
     }
 }

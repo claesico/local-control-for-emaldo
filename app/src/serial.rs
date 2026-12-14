@@ -61,7 +61,10 @@ impl SerialPort {
                     return Err(format!("tcgetattr: {err}"));
                 }
                 // Raw char device: the kernel driver already owns the UART.
-                return Ok(SerialPort { file, path: port.to_string() });
+                return Ok(SerialPort {
+                    file,
+                    path: port.to_string(),
+                });
             }
             libc::cfmakeraw(&mut t);
             t.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CSIZE);
@@ -96,7 +99,10 @@ impl SerialPort {
             };
             let _ = libc::ioctl(fd, TIOCSRS485, &rs);
         }
-        Ok(SerialPort { file, path: port.to_string() })
+        Ok(SerialPort {
+            file,
+            path: port.to_string(),
+        })
     }
 
     /// Blocking read with timeout. Returns the number of bytes read.

@@ -66,7 +66,11 @@ fn scaled_i16(regs: &[u16], at: usize) -> f64 {
 }
 
 fn text(regs: &[u16]) -> String {
-    let bytes: Vec<u8> = regs.iter().flat_map(|r| r.to_be_bytes()).take_while(|b| *b != 0).collect();
+    let bytes: Vec<u8> = regs
+        .iter()
+        .flat_map(|r| r.to_be_bytes())
+        .take_while(|b| *b != 0)
+        .collect();
     String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
@@ -98,7 +102,9 @@ pub fn decode(regs: &[u16]) -> Result<Reading, String> {
     let energy_wh = (u32::from(regs[AC_ENERGY]) << 16) | u32::from(regs[AC_ENERGY + 1]);
     let energy_scale = i32::from(regs[AC_ENERGY + 2] as i16).clamp(-10, 10);
     Ok(Reading {
-        model: format!("{} {}", text(&regs[MANUFACTURER]), text(&regs[MODEL])).trim().to_string(),
+        model: format!("{} {}", text(&regs[MANUFACTURER]), text(&regs[MODEL]))
+            .trim()
+            .to_string(),
         ac_power_w: scaled_i16(regs, AC_POWER),
         dc_power_w: scaled_i16(regs, DC_POWER),
         lifetime_kwh: f64::from(energy_wh) * 10f64.powi(energy_scale) / 1000.0,
@@ -142,24 +148,38 @@ impl Client {
         request.extend_from_slice(&[0, 0, 0, 6, unit, function]);
         request.extend_from_slice(&start.to_be_bytes());
         request.extend_from_slice(&count.to_be_bytes());
-        self.stream.write_all(&request).map_err(|e| format!("send failed: {e}"))?;
+        self.stream
+            .write_all(&request)
+            .map_err(|e| format!("send failed: {e}"))?;
 
         let mut header = [0u8; 7];
-        self.stream.read_exact(&mut header).map_err(|e| format!("no answer: {e}"))?;
+        self.stream
+            .read_exact(&mut header)
+            .map_err(|e| format!("no answer: {e}"))?;
         let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
         if header[0..2] != self.transaction.to_be_bytes() || !(2..=254).contains(&length) {
             return Err("malformed answer".into());
         }
         let mut body = vec![0u8; length - 1];
-        self.stream.read_exact(&mut body).map_err(|e| format!("truncated answer: {e}"))?;
+        self.stream
+            .read_exact(&mut body)
+            .map_err(|e| format!("truncated answer: {e}"))?;
         if body[0] == function | 0x80 {
-            return Err(format!("inverter refused the read (exception {})", body.get(1).unwrap_or(&0)));
+            return Err(format!(
+                "inverter refused the read (exception {})",
+                body.get(1).unwrap_or(&0)
+            ));
         }
         let expected = usize::from(count) * 2;
         if body[0] != function || body.len() != expected + 2 {
             return Err("unexpected answer".into());
         }
-        Ok(body[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect())
+        Ok(body[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect())
     }
 }
 
@@ -238,7 +258,9 @@ pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
                 // Log changes only, not every failed poll.
                 if was_ok != Some(ok) {
                     match &result {
-                        Ok(r) => telem.add_event("info", "extpv", format!("connected: {}", r.model)),
+                        Ok(r) => {
+                            telem.add_event("info", "extpv", format!("connected: {}", r.model))
+                        }
                         Err(e) => telem.add_event("warn", "extpv", e.clone()),
                     }
                     was_ok = Some(ok);
@@ -426,7 +448,10 @@ mod tests {
     }
 
     fn energies(readings: &[Result<Reading, String>]) -> Vec<f64> {
-        readings.iter().map(|r| r.as_ref().unwrap().lifetime_kwh).collect()
+        readings
+            .iter()
+            .map(|r| r.as_ref().unwrap().lifetime_kwh)
+            .collect()
     }
 
     #[test]

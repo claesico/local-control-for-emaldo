@@ -63,13 +63,21 @@ pub fn registry() -> Vec<Entry> {
             id: "simple",
             label: "Simple",
             order: 2,
-            make: || Arc::new(crate::simple::SimplePlanner { hold_for_later: false }),
+            make: || {
+                Arc::new(crate::simple::SimplePlanner {
+                    hold_for_later: false,
+                })
+            },
         },
         Entry {
             id: "patient",
             label: "Patient",
             order: 3,
-            make: || Arc::new(crate::simple::SimplePlanner { hold_for_later: true }),
+            make: || {
+                Arc::new(crate::simple::SimplePlanner {
+                    hold_for_later: true,
+                })
+            },
         },
     ];
     // --- third-party models (feature-gated) -------------------------------
@@ -520,7 +528,10 @@ mod tests {
     fn a_planner_describes_itself_through_the_registry() {
         let reg = registry();
         let get = |id: &str| reg.iter().find(|e| e.id == id).unwrap().description();
-        assert_eq!(get("test-settings"), "Greedy with one setting, for the tests.");
+        assert_eq!(
+            get("test-settings"),
+            "Greedy with one setting, for the tests."
+        );
         // The built-ins are explained by the page itself.
         assert_eq!(get("greedy"), "");
     }

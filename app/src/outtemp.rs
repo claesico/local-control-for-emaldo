@@ -91,13 +91,25 @@ impl Series {
     /// Add `other`'s hours, replacing the ones both have, and drop hours older
     /// than the keep window before `now`.
     fn merge(&mut self, other: Series, now: i64) {
-        let mut all: std::collections::BTreeMap<i64, f64> =
-            self.hours.iter().copied().zip(self.temp_c.iter().copied()).collect();
+        let mut all: std::collections::BTreeMap<i64, f64> = self
+            .hours
+            .iter()
+            .copied()
+            .zip(self.temp_c.iter().copied())
+            .collect();
         // A moved installation's old temperatures say nothing about the new place.
-        if (self.latitude - other.latitude).abs() > 0.05 || (self.longitude - other.longitude).abs() > 0.05 {
+        if (self.latitude - other.latitude).abs() > 0.05
+            || (self.longitude - other.longitude).abs() > 0.05
+        {
             all.clear();
         }
-        all.extend(other.hours.iter().copied().zip(other.temp_c.iter().copied()));
+        all.extend(
+            other
+                .hours
+                .iter()
+                .copied()
+                .zip(other.temp_c.iter().copied()),
+        );
         all.retain(|h, _| *h >= now - KEEP_SECS);
         self.hours = all.keys().copied().collect();
         self.temp_c = all.values().copied().collect();
@@ -167,7 +179,12 @@ fn store_cached(dir: &std::path::Path, s: &Series) {
 
 /// Fetch, merge into the cache, and return the whole series. Read-only
 /// outbound HTTPS.
-pub fn refresh(dir: &std::path::Path, lat: f64, lon: f64, past_days: u64) -> Result<Series, String> {
+pub fn refresh(
+    dir: &std::path::Path,
+    lat: f64,
+    lon: f64,
+    past_days: u64,
+) -> Result<Series, String> {
     let body = crate::prices::https_get(HOST, 443, &build_path(lat, lon, past_days))?;
     let mut fresh = parse(&body)?;
     let now = crate::timectl::now_unix();

@@ -84,7 +84,8 @@ pub fn server_config(
     // tickets let a returning browser skip the key signature, the costliest
     // part of a handshake on the battery's 1-core CPU.
     // (Ported from Hannes Westman's fork.)
-    cfg.ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| format!("tls tickets: {e}"))?;
+    cfg.ticketer =
+        rustls::crypto::ring::Ticketer::new().map_err(|e| format!("tls tickets: {e}"))?;
     Ok(Arc::new(cfg))
 }
 

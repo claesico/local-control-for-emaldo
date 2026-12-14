@@ -330,7 +330,9 @@ pub fn apply_current_caps(
     if v.watts.unsigned_abs() > cap_w as u32 {
         v.watts = cap_w * v.watts.signum();
         v.clamped = true;
-        v.reasons.push(format!("current cap {cap_a:.0} A ({why}) at {volts:.1} V = {cap_w} W"));
+        v.reasons.push(format!(
+            "current cap {cap_a:.0} A ({why}) at {volts:.1} V = {cap_w} W"
+        ));
     }
     v
 }
@@ -360,19 +362,35 @@ fn bank_current_cap_a(
             .filter(|p| now.saturating_sub(p.last_seen) <= PACK_MAX_AGE_SECS)
             .map(|p| p.current_ma as f64 / 1000.0)
             .collect();
-        let n = if packs.is_empty() { st.battery.modules as usize } else { packs.len() };
+        let n = if packs.is_empty() {
+            st.battery.modules as usize
+        } else {
+            packs.len()
+        };
         if n > 0 {
             // Current flowing the asked way (+ = charging).
-            let along: Vec<f64> = packs.iter().map(|a| if charging { *a } else { -*a }).collect();
+            let along: Vec<f64> = packs
+                .iter()
+                .map(|a| if charging { *a } else { -*a })
+                .collect();
             let total: f64 = along.iter().sum();
             let busiest = along.iter().cloned().fold(0.0f64, f64::max);
             let even = cfg.max_pack_current_a * n as f64;
             let (a, why) = if total >= SHARE_MIN_A && busiest > 0.0 {
                 // The busiest pack carries busiest/total of the bank current.
                 let a = (cfg.max_pack_current_a * total / busiest).min(even);
-                (a, format!("{:.0} A per pack, busiest pack {busiest:.0} of {total:.0} A", cfg.max_pack_current_a))
+                (
+                    a,
+                    format!(
+                        "{:.0} A per pack, busiest pack {busiest:.0} of {total:.0} A",
+                        cfg.max_pack_current_a
+                    ),
+                )
             } else {
-                (even, format!("{:.0} A per pack x {n}", cfg.max_pack_current_a))
+                (
+                    even,
+                    format!("{:.0} A per pack x {n}", cfg.max_pack_current_a),
+                )
             };
             take(a, why);
         }
@@ -404,7 +422,13 @@ mod tests {
     }
 
     fn capped(c: &DerateConfig, w: i32, st: &crate::telemetry::State) -> i32 {
-        apply_current_caps(c, apply(c, w, 50.0, 20.0, 20.0, 3300, false, &DerateSource::Policy), st, 1_000).watts
+        apply_current_caps(
+            c,
+            apply(c, w, 50.0, 20.0, 20.0, 3300, false, &DerateSource::Policy),
+            st,
+            1_000,
+        )
+        .watts
     }
 
     #[test]
@@ -417,13 +441,25 @@ mod tests {
         // Idle bank: even share, 150 A x 52 V.
         assert_eq!(capped(&c, 9000, &caps_state(52.0, &[0.0, 0.0, 0.0])), 7800);
         // Even charging: still the bank cap.
-        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[40.0, 40.0, 40.0])), 7800);
+        assert_eq!(
+            capped(&c, 9000, &caps_state(52.0, &[40.0, 40.0, 40.0])),
+            7800
+        );
         // Uneven: the busiest pack takes 60 of 120 A -> bank 100 A.
-        assert_eq!(capped(&c, 9000, &caps_state(52.0, &[60.0, 30.0, 30.0])), 5200);
+        assert_eq!(
+            capped(&c, 9000, &caps_state(52.0, &[60.0, 30.0, 30.0])),
+            5200
+        );
         // Under the cap: unchanged.
-        assert_eq!(capped(&c, 3000, &caps_state(52.0, &[20.0, 20.0, 20.0])), 3000);
+        assert_eq!(
+            capped(&c, 3000, &caps_state(52.0, &[20.0, 20.0, 20.0])),
+            3000
+        );
         // Discharge: same cap, less the AC/DC margin; pack currents negative.
-        assert_eq!(capped(&c, -9000, &caps_state(52.0, &[-40.0, -40.0, -40.0])), -7428);
+        assert_eq!(
+            capped(&c, -9000, &caps_state(52.0, &[-40.0, -40.0, -40.0])),
+            -7428
+        );
         // Unknown voltage: the low fallback.
         assert_eq!(capped(&c, 9000, &caps_state(0.0, &[0.0, 0.0, 0.0])), 7200);
         // Two packs reporting: 2 x 50 A.

@@ -248,7 +248,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         // would export battery energy without selling allowed.
         let step_cost = |e_base: f64, target_j: usize, allow_export: bool| -> Option<f64> {
             let delta = energy_of(target_j) - e_base;
-            let grid_e = if delta >= 0.0 { delta / eta } else { delta * eta };
+            let grid_e = if delta >= 0.0 {
+                delta / eta
+            } else {
+                delta * eta
+            };
             let dis_wh = (-grid_e).max(0.0);
             let to_house_wh = dis_wh.min(house_w * slot_h);
             let to_grid_wh = dis_wh - to_house_wh;
@@ -735,11 +739,21 @@ mod tests {
     }
 
     fn charged_kwh(p: &Plan) -> f64 {
-        p.slots.iter().filter(|s| s.power_w > 0.0).map(|s| s.power_w * 0.25).sum::<f64>() / 1000.0
+        p.slots
+            .iter()
+            .filter(|s| s.power_w > 0.0)
+            .map(|s| s.power_w * 0.25)
+            .sum::<f64>()
+            / 1000.0
     }
 
     fn discharged_kwh(p: &Plan) -> f64 {
-        p.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w * 0.25).sum::<f64>() / 1000.0
+        p.slots
+            .iter()
+            .filter(|s| s.power_w < 0.0)
+            .map(|s| -s.power_w * 0.25)
+            .sum::<f64>()
+            / 1000.0
     }
 
     #[test]
@@ -881,12 +895,30 @@ mod tests {
             })
             .collect();
         let forecast: Vec<(i64, f64)> = (0..96)
-            .map(|k| (now + k * 900, if (24..40).contains(&k) { 1500.0 } else { 1000.0 }))
+            .map(|k| {
+                (
+                    now + k * 900,
+                    if (24..40).contains(&k) {
+                        1500.0
+                    } else {
+                        1000.0
+                    },
+                )
+            })
             .collect();
         let actual: Vec<(i64, f64)> = forecast
             .iter()
             .enumerate()
-            .map(|(k, &(t, w))| (t, if (12..20).contains(&k) { w + 11000.0 } else { w }))
+            .map(|(k, &(t, w))| {
+                (
+                    t,
+                    if (12..20).contains(&k) {
+                        w + 11000.0
+                    } else {
+                        w
+                    },
+                )
+            })
             .collect();
         let mut i = inp(now, &prices, &[]);
         i.load = &forecast;
@@ -903,7 +935,10 @@ mod tests {
         let (quiet, _) = closed_loop(&i, &forecast, 5);
         let (car, _) = closed_loop(&i, &actual, 5);
         // The afternoon does spend part of the pack (else this proves nothing).
-        assert!(quiet[24] < quiet[0] - 3000.0, "no afternoon discharge: {quiet:?}");
+        assert!(
+            quiet[24] < quiet[0] - 3000.0,
+            "no afternoon discharge: {quiet:?}"
+        );
         // At 18:00 the pack holds what the evening needs, give or take one
         // replan interval at full power.
         assert!(
@@ -956,15 +991,29 @@ mod tests {
         i.forced = &forced;
         let p = plan(&i).expect("plan");
         assert_eq!(p.slots[0].intent, Intent::Discharge);
-        assert!(p.slots[0].power_w <= -2900.0, "full power: {}", p.slots[0].power_w);
+        assert!(
+            p.slots[0].power_w <= -2900.0,
+            "full power: {}",
+            p.slots[0].power_w
+        );
         assert_eq!(p.slots[1].intent, Intent::Discharge);
         assert_eq!(p.slots[40].intent, Intent::Charge);
         assert!(p.slots[40].power_w > 2900.0);
         // The energy the override took out is bought back in the cheap block
         // before the dear one, so the dear block is still served from the pack.
         let free = plan(&inp(now, &prices, &[])).expect("plan");
-        let bought = |q: &Plan| q.slots[2..32].iter().map(|s| s.power_w.max(0.0)).sum::<f64>();
-        assert!(bought(&p) > bought(&free), "{} vs {}", bought(&p), bought(&free));
+        let bought = |q: &Plan| {
+            q.slots[2..32]
+                .iter()
+                .map(|s| s.power_w.max(0.0))
+                .sum::<f64>()
+        };
+        assert!(
+            bought(&p) > bought(&free),
+            "{} vs {}",
+            bought(&p),
+            bought(&free)
+        );
     }
 
     #[test]
@@ -1135,7 +1184,13 @@ mod tests {
         let now = 1_000_000;
         // Flat night prices with one expensive quarter in the middle.
         let prices: Vec<(i64, f64, f64)> = (0..96)
-            .map(|i| (now + i as i64 * 900, if i == 48 { 0.40 } else { 0.20 }, 0.20))
+            .map(|i| {
+                (
+                    now + i as i64 * 900,
+                    if i == 48 { 0.40 } else { 0.20 },
+                    0.20,
+                )
+            })
             .collect();
         // With the standby draw unpriced, a token discharge into the
         // expensive quarter is free profit (no wear, no spread hurdle).
@@ -1236,7 +1291,8 @@ mod tests {
     }
 
     #[test]
-    fn dpp_export_gated_by_sell_flag() {        // Cheap night, an expensive block with house load served from the pack,
+    fn dpp_export_gated_by_sell_flag() {
+        // Cheap night, an expensive block with house load served from the pack,
         // and a huge pack so the discharge far exceeds the house demand. With
         // selling off, the plan must not discharge more than the house uses.
         let now = 1_000_000;

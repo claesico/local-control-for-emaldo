@@ -22,7 +22,14 @@ fn bad_request(message: impl Into<String>) -> (u16, String) {
 impl WebServer {
     /// Handle a `/api/v1/hardlimits...` or `/api/v1/update...` request. The
     /// caller has already checked the session and the access level.
-    pub(super) fn safety_api(&self, stream: &mut impl Write, user: &str, method: &str, route: &str, body: &[u8]) {
+    pub(super) fn safety_api(
+        &self,
+        stream: &mut impl Write,
+        user: &str,
+        method: &str,
+        route: &str,
+        body: &[u8],
+    ) {
         let request: Value = serde_json::from_slice(body).unwrap_or_default();
         let outcome = match (method, route) {
             ("GET", "/api/v1/hardlimits") => Ok(self.limits_view()),
@@ -66,7 +73,11 @@ impl WebServer {
             .limits()
             .confirm(request["code"].as_str().unwrap_or(""))
             .map_err(bad_request)?;
-        self.telem.add_event("warn", "limits", format!("hard limits changed from {before:?} to {after:?}"));
+        self.telem.add_event(
+            "warn",
+            "limits",
+            format!("hard limits changed from {before:?} to {after:?}"),
+        );
         Ok(self.limits_view())
     }
 
@@ -75,7 +86,8 @@ impl WebServer {
         self.updater
             .set_token(request["token"].as_str().unwrap_or("").trim())
             .map_err(bad_request)?;
-        self.telem.add_event("info", "update", "GitHub token changed");
+        self.telem
+            .add_event("info", "update", "GitHub token changed");
         Ok(json!(self.updater.status()))
     }
 
@@ -83,7 +95,8 @@ impl WebServer {
         self.confirm_identity(user, request)?;
         let version = request["version"].as_str().unwrap_or("");
         let message = self.updater.install(version).map_err(|e| {
-            self.telem.add_event("warn", "update", format!("update to {version} failed: {e}"));
+            self.telem
+                .add_event("warn", "update", format!("update to {version} failed: {e}"));
             bad_request(e)
         })?;
         self.telem.add_event("warn", "update", message.clone());

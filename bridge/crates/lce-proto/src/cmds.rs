@@ -16,34 +16,118 @@ pub struct Cmd {
     pub mode: u8,
 }
 
-pub const C_INVERTER_INFO: Cmd = Cmd { kind: 0x04, mode: 0x10 };
-pub const C_BATTERY_INFO: Cmd = Cmd { kind: 0x06, mode: 0x10 };
-pub const C_VPP_STATE: Cmd = Cmd { kind: 0x06, mode: 0xA0 };
-pub const C_CABINET_STATE: Cmd = Cmd { kind: 0x0D, mode: 0x10 };
-pub const C_CABINET_ALL: Cmd = Cmd { kind: 0x0E, mode: 0x10 };
-pub const C_SCHEDULE_RESERVE: Cmd = Cmd { kind: 0x18, mode: 0xA0 };
-pub const C_SET_OVERRIDE: Cmd = Cmd { kind: 0x1A, mode: 0xA0 };
-pub const C_OVERRIDE_STATE: Cmd = Cmd { kind: 0x1B, mode: 0xA0 };
-pub const C_SET_RESERVE_MODE: Cmd = Cmd { kind: 0x19, mode: 0xA0 };
-pub const C_EV_MODE: Cmd = Cmd { kind: 0x20, mode: 0xA0 };
-pub const C_EV_SET_MODE: Cmd = Cmd { kind: 0x22, mode: 0xA0 };
-pub const C_EV_INSTANT_CHARGE: Cmd = Cmd { kind: 0x29, mode: 0xA0 };
-pub const C_POWER_FLOW: Cmd = Cmd { kind: 0x30, mode: 0xA0 };
-pub const C_EV_INSTANT: Cmd = Cmd { kind: 0x31, mode: 0xA0 };
-pub const C_THIRD_PARTY_PV: Cmd = Cmd { kind: 0x41, mode: 0xA0 };
-pub const C_FCR_STATE: Cmd = Cmd { kind: 0x45, mode: 0x10 };
-pub const C_CUSTOM_SCHEDULE: Cmd = Cmd { kind: 0x46, mode: 0xA0 };
-pub const C_PEAK_REDUNDANCY: Cmd = Cmd { kind: 0x57, mode: 0xA0 };
-pub const C_PEAK_PCT: Cmd = Cmd { kind: 0x58, mode: 0xA0 };
-pub const C_PEAK_SCHEDULE_SET: Cmd = Cmd { kind: 0x5A, mode: 0xA0 };
-pub const C_RESERVE_CONFIG: Cmd = Cmd { kind: 0x5B, mode: 0xA0 };
-pub const C_PEAK_SCHEDULE: Cmd = Cmd { kind: 0x5C, mode: 0xA0 };
-pub const C_SELLING_PROTECTION_SET: Cmd = Cmd { kind: 0x5E, mode: 0xA0 };
-pub const C_SELLING_PROTECTION: Cmd = Cmd { kind: 0x5F, mode: 0xA0 };
-pub const C_EMERGENCY_CHARGE: Cmd = Cmd { kind: 0x01, mode: 0xA0 };
-pub const C_VPP_SET: Cmd = Cmd { kind: 0x05, mode: 0xA0 };
-pub const C_MANUAL_SELLING_SET: Cmd = Cmd { kind: 0x80, mode: 0xA0 };
-pub const C_MANUAL_SELLING: Cmd = Cmd { kind: 0x81, mode: 0xA0 };
+pub const C_INVERTER_INFO: Cmd = Cmd {
+    kind: 0x04,
+    mode: 0x10,
+};
+pub const C_BATTERY_INFO: Cmd = Cmd {
+    kind: 0x06,
+    mode: 0x10,
+};
+pub const C_VPP_STATE: Cmd = Cmd {
+    kind: 0x06,
+    mode: 0xA0,
+};
+pub const C_CABINET_STATE: Cmd = Cmd {
+    kind: 0x0D,
+    mode: 0x10,
+};
+pub const C_CABINET_ALL: Cmd = Cmd {
+    kind: 0x0E,
+    mode: 0x10,
+};
+pub const C_SCHEDULE_RESERVE: Cmd = Cmd {
+    kind: 0x18,
+    mode: 0xA0,
+};
+pub const C_SET_OVERRIDE: Cmd = Cmd {
+    kind: 0x1A,
+    mode: 0xA0,
+};
+pub const C_OVERRIDE_STATE: Cmd = Cmd {
+    kind: 0x1B,
+    mode: 0xA0,
+};
+pub const C_SET_RESERVE_MODE: Cmd = Cmd {
+    kind: 0x19,
+    mode: 0xA0,
+};
+pub const C_EV_MODE: Cmd = Cmd {
+    kind: 0x20,
+    mode: 0xA0,
+};
+pub const C_EV_SET_MODE: Cmd = Cmd {
+    kind: 0x22,
+    mode: 0xA0,
+};
+pub const C_EV_INSTANT_CHARGE: Cmd = Cmd {
+    kind: 0x29,
+    mode: 0xA0,
+};
+pub const C_POWER_FLOW: Cmd = Cmd {
+    kind: 0x30,
+    mode: 0xA0,
+};
+pub const C_EV_INSTANT: Cmd = Cmd {
+    kind: 0x31,
+    mode: 0xA0,
+};
+pub const C_THIRD_PARTY_PV: Cmd = Cmd {
+    kind: 0x41,
+    mode: 0xA0,
+};
+pub const C_FCR_STATE: Cmd = Cmd {
+    kind: 0x45,
+    mode: 0x10,
+};
+pub const C_CUSTOM_SCHEDULE: Cmd = Cmd {
+    kind: 0x46,
+    mode: 0xA0,
+};
+pub const C_PEAK_REDUNDANCY: Cmd = Cmd {
+    kind: 0x57,
+    mode: 0xA0,
+};
+pub const C_PEAK_PCT: Cmd = Cmd {
+    kind: 0x58,
+    mode: 0xA0,
+};
+pub const C_PEAK_SCHEDULE_SET: Cmd = Cmd {
+    kind: 0x5A,
+    mode: 0xA0,
+};
+pub const C_RESERVE_CONFIG: Cmd = Cmd {
+    kind: 0x5B,
+    mode: 0xA0,
+};
+pub const C_PEAK_SCHEDULE: Cmd = Cmd {
+    kind: 0x5C,
+    mode: 0xA0,
+};
+pub const C_SELLING_PROTECTION_SET: Cmd = Cmd {
+    kind: 0x5E,
+    mode: 0xA0,
+};
+pub const C_SELLING_PROTECTION: Cmd = Cmd {
+    kind: 0x5F,
+    mode: 0xA0,
+};
+pub const C_EMERGENCY_CHARGE: Cmd = Cmd {
+    kind: 0x01,
+    mode: 0xA0,
+};
+pub const C_VPP_SET: Cmd = Cmd {
+    kind: 0x05,
+    mode: 0xA0,
+};
+pub const C_MANUAL_SELLING_SET: Cmd = Cmd {
+    kind: 0x80,
+    mode: 0xA0,
+};
+pub const C_MANUAL_SELLING: Cmd = Cmd {
+    kind: 0x81,
+    mode: 0xA0,
+};
 
 // ---------------------------------------------------------------------------
 // Override slot vocabulary (96 slots/day, 15 min each)
@@ -151,7 +235,11 @@ pub fn parse_power_flow(p: &[u8]) -> Option<PowerFlow> {
         bsensor_valid: p[17] == 1,
         solar_efficiency: p[18],
         thirdparty_pv_on: p[19] == 1,
-        dual_power_w: if p.len() >= 22 { Some(s16(p, 20) * 100) } else { None },
+        dual_power_w: if p.len() >= 22 {
+            Some(s16(p, 20) * 100)
+        } else {
+            None
+        },
     })
 }
 
@@ -252,7 +340,9 @@ pub fn parse_cabinet_state(p: &[u8]) -> Option<CabinetState> {
     if 5 + n > p.len() {
         return None;
     }
-    let version = String::from_utf8_lossy(&p[5..5 + n]).trim_matches('\0').to_string();
+    let version = String::from_utf8_lossy(&p[5..5 + n])
+        .trim_matches('\0')
+        .to_string();
     if version.is_empty() && n > 0 {
         // phantom-cabinet guard: absent cabinets answer with an all-NUL version
         return None;
@@ -352,12 +442,7 @@ pub fn parse_override_state(p: &[u8]) -> Option<OverrideState> {
 }
 
 /// `0x1A` write payload: `[hi lo en count slots...]`.
-pub fn encode_override_write(
-    high: u8,
-    low: u8,
-    enabled: u8,
-    slots: &[u8],
-) -> Vec<u8> {
+pub fn encode_override_write(high: u8, low: u8, enabled: u8, slots: &[u8]) -> Vec<u8> {
     let mut p = vec![high, low, enabled, slots.len() as u8];
     p.extend_from_slice(slots);
     p
@@ -609,7 +694,11 @@ pub fn parse_peak_schedule(p: &[u8]) -> Option<PeakSchedule> {
         end_seconds: u32(p, 7),
         repeat_days: p[11],
         min_peak_power_w: u16(p, 12),
-        created_ts: if p.len() >= 20 { Some(u32(p, 16)) } else { None },
+        created_ts: if p.len() >= 20 {
+            Some(u32(p, 16))
+        } else {
+            None
+        },
     })
 }
 
@@ -637,14 +726,23 @@ mod tests {
 
         let mut junk = ok.clone();
         junk[14..16].copy_from_slice(&10778u16.to_le_bytes());
-        assert!(super::parse_battery_info(&junk).is_none(), "SOC 10778 is not a pack");
+        assert!(
+            super::parse_battery_info(&junk).is_none(),
+            "SOC 10778 is not a pack"
+        );
 
         let mut hot = ok.clone();
         hot[22..24].copy_from_slice(&4112u16.to_le_bytes());
-        assert!(super::parse_battery_info(&hot).is_none(), "SOH 4112 is not a pack");
+        assert!(
+            super::parse_battery_info(&hot).is_none(),
+            "SOH 4112 is not a pack"
+        );
         let mut hot = ok.clone();
         hot[2..4].copy_from_slice(&9689u16.to_le_bytes()); // 695.75 degC
-        assert!(super::parse_battery_info(&hot).is_none(), "a 695 degC BMS is not a pack");
+        assert!(
+            super::parse_battery_info(&hot).is_none(),
+            "a 695 degC BMS is not a pack"
+        );
     }
 
     use super::*;
@@ -668,17 +766,26 @@ mod tests {
         assert_eq!(w.len(), 100);
         let r = override_write_to_read(&w);
         let st = parse_override_state(&r).unwrap();
-        assert_eq!((st.high_marker, st.low_marker, st.enabled, st.slot_count), (72, 20, 1, 96));
+        assert_eq!(
+            (st.high_marker, st.low_marker, st.enabled, st.slot_count),
+            (72, 20, 1, 96)
+        );
         assert_eq!(st.slots, slots);
     }
 
     #[test]
     fn slot_actions_encode_against_written_markers() {
         assert_eq!(slot_action("charge-low", 20, 72), Some(20));
-        assert_eq!(slot_action("discharge-high", 20, 72), Some((256u16 - 72) as u8));
+        assert_eq!(
+            slot_action("discharge-high", 20, 72),
+            Some((256u16 - 72) as u8)
+        );
         assert_eq!(slot_action("none", 20, 72), Some(0x80));
         assert_eq!(slot_action("bogus", 20, 72), None);
-        assert_eq!(slot_label((256u16 - 20) as u8, 20, 72), "discharge-low (20%)");
+        assert_eq!(
+            slot_label((256u16 - 20) as u8, 20, 72),
+            "discharge-low (20%)"
+        );
     }
 
     #[test]

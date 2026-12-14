@@ -109,7 +109,11 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("ev/target_current_a", st.ev.target_current_a.into());
     p(
         "ev/auto_mode",
-        serde_json::Value::String(if st.ev.auto { "auto".into() } else { "manual".into() }),
+        serde_json::Value::String(if st.ev.auto {
+            "auto".into()
+        } else {
+            "manual".into()
+        }),
     );
     p("policy/override_default", policy.override_default.into());
     p(
@@ -146,13 +150,22 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("derate/enabled", st.derate.enabled.into());
     p("derate/level_percent", st.derate.level.into());
     p("derate/charge_percent", st.derate.charge_percent.into());
-    p("derate/discharge_percent", st.derate.discharge_percent.into());
+    p(
+        "derate/discharge_percent",
+        st.derate.discharge_percent.into(),
+    );
     p("derate/charge_blocked", st.derate.charge_blocked.into());
-    p("derate/discharge_blocked", st.derate.discharge_blocked.into());
+    p(
+        "derate/discharge_blocked",
+        st.derate.discharge_blocked.into(),
+    );
     p("derate/requested_w", st.derate.requested_w.into());
     p("derate/applied_w", st.derate.applied_w.into());
     p("derate/limit", st.derate.limit.clone().into());
-    p("battery/current_limiting", st.battery.current_limiting.into());
+    p(
+        "battery/current_limiting",
+        st.battery.current_limiting.into(),
+    );
     p("pv/power_w", st.pv.power_w.into());
     p("load/net_w", st.load.net_w.into());
     if st.prices.enabled || !st.prices.today.is_empty() {
@@ -171,7 +184,12 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         }
     }
     if st.policy.mode == "optimize" {
-        p("plan/now_intent", format!("{:?}", st.policy.plan.now_intent).to_lowercase().into());
+        p(
+            "plan/now_intent",
+            format!("{:?}", st.policy.plan.now_intent)
+                .to_lowercase()
+                .into(),
+        );
         p("plan/now_power_w", st.policy.plan.now_power_w.into());
         p("plan/est_saving_eur", st.policy.plan.est_saving_eur.into());
         p("plan/reason", st.policy.reason.clone().into());
@@ -191,12 +209,18 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         p("solar/kwp", st.solar.kwp.into());
     }
     for inv in &st.inverters {
-        p(&format!("inverter/{}/power_w", inv.index), inv.power_w.into());
+        p(
+            &format!("inverter/{}/power_w", inv.index),
+            inv.power_w.into(),
+        );
         p(
             &format!("inverter/{}/frequency_hz", inv.index),
             inv.frequency_hz.into(),
         );
-        p(&format!("inverter/{}/running", inv.index), inv.running.into());
+        p(
+            &format!("inverter/{}/running", inv.index),
+            inv.running.into(),
+        );
         if let Some(raw) = inv.fan_raw {
             p(&format!("inverter/{}/fan", inv.index), (raw == 1).into());
             p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
@@ -331,154 +355,329 @@ pub fn publish_discovery(
             obj,
         ));
     };
-    add("sensor", "grid_net_power", "Grid net power", serde_json::json!({
-        "stat_t": format!("{base}/grid/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
+    add(
+        "sensor",
+        "grid_net_power",
+        "Grid net power",
+        serde_json::json!({
+        "stat_t": format!("{base}/grid/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
+    );
     if !st.policy.mode.is_empty() {
-        add("sensor", "optimizer", "Optimizer", serde_json::json!({
-            "stat_t": format!("{base}/policy/mode"),
-            "val_tpl": UNQUOTE,
-            "json_attributes_topic": format!("{base}/policy/status"),
-            "json_attributes": [
-                "mode",
-                "setpoint_w",
-                "reason",
-                "plan_slots",
-                "plan_now_intent",
-                "plan_now_w",
-                "plan_est_saving_eur",
-                "writes_enabled",
-                "write_count",
-                "last_result",
-                "sleeping"
-            ],
-        }));
-        add("binary_sensor", "inverter_sleep", "Inverter sleep", serde_json::json!({
+        add(
+            "sensor",
+            "optimizer",
+            "Optimizer",
+            serde_json::json!({
+                "stat_t": format!("{base}/policy/mode"),
+                "val_tpl": UNQUOTE,
+                "json_attributes_topic": format!("{base}/policy/status"),
+                "json_attributes": [
+                    "mode",
+                    "setpoint_w",
+                    "reason",
+                    "plan_slots",
+                    "plan_now_intent",
+                    "plan_now_w",
+                    "plan_est_saving_eur",
+                    "writes_enabled",
+                    "write_count",
+                    "last_result",
+                    "sleeping"
+                ],
+            }),
+        );
+        add(
+            "binary_sensor",
+            "inverter_sleep",
+            "Inverter sleep",
+            serde_json::json!({
             "stat_t": format!("{base}/sleep/sleeping"),
             "val_tpl": UNQUOTE, "payload_on": "on", "payload_off": "off",
-            "icon": "mdi:sleep"}));
+            "icon": "mdi:sleep"}),
+        );
     }
     // ---- Controls (HA writes to cmd_t, the bridge dispatches) -------------
     // Each takes the JSON object the command wants, e.g. {"percent": 20} or
     // {"mode": "auto"}; HA sends the templated payload from the dashboard.
-    add("number", "reserve_percent", "Reserve SOC", serde_json::json!({
+    add(
+        "number",
+        "reserve_percent",
+        "Reserve SOC",
+        serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_reserve"),
         "stat_t": format!("{base}/policy/reserve_percent"),
         "unit_of_meas": "%", "min": 0, "max": 100, "step": 1,
-        "mode": "box", "entity_category": "config"}));
-    add("number", "charge_limit", "Max charge power", serde_json::json!({
+        "mode": "box", "entity_category": "config"}),
+    );
+    add(
+        "number",
+        "charge_limit",
+        "Max charge power",
+        serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
-        "mode": "box", "entity_category": "config"}));
-    add("number", "discharge_limit", "Max discharge power", serde_json::json!({
+        "mode": "box", "entity_category": "config"}),
+    );
+    add(
+        "number",
+        "discharge_limit",
+        "Max discharge power",
+        serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
-        "mode": "box", "entity_category": "config"}));
-    add("number", "grid_limit", "Grid limit", serde_json::json!({
+        "mode": "box", "entity_category": "config"}),
+    );
+    add(
+        "number",
+        "grid_limit",
+        "Grid limit",
+        serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_grid_limit"),
         "stat_t": format!("{base}/policy/grid_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 20000, "step": 100,
-        "mode": "box", "entity_category": "config"}));
+        "mode": "box", "entity_category": "config"}),
+    );
     if st.ev.available {
-        add("sensor", "ev", "EV charger", serde_json::json!({
-            "stat_t": format!("{base}/ev/session"),
-            "val_tpl": UNQUOTE,
-            "json_attributes_topic": format!("{base}/ev/state"),
-        }));
-        add("sensor", "ev_power", "EV charging power", serde_json::json!({
+        add(
+            "sensor",
+            "ev",
+            "EV charger",
+            serde_json::json!({
+                "stat_t": format!("{base}/ev/session"),
+                "val_tpl": UNQUOTE,
+                "json_attributes_topic": format!("{base}/ev/state"),
+            }),
+        );
+        add(
+            "sensor",
+            "ev_power",
+            "EV charging power",
+            serde_json::json!({
             "stat_t": format!("{base}/ev/charging_w"),
-            "unit_of_meas": "W", "dev_cla": "power", "state_class": "measurement"}));
-        add("switch", "ev_charging", "EV charging", serde_json::json!({
+            "unit_of_meas": "W", "dev_cla": "power", "state_class": "measurement"}),
+        );
+        add(
+            "switch",
+            "ev_charging",
+            "EV charging",
+            serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_switch"),
             "stat_t": format!("{base}/ev/switch_state"),
             "payload_on": "start", "payload_off": "stop",
             "state_on": "charging", "state_off": "idle",
-            "device_class": "outlet"}));
-        add("number", "ev_current", "EV charging current", serde_json::json!({
+            "device_class": "outlet"}),
+        );
+        add(
+            "number",
+            "ev_current",
+            "EV charging current",
+            serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_set_current"),
             "stat_t": format!("{base}/ev/target_current_a"),
             "unit_of_meas": "A", "min": 6, "max": 16, "step": 1,
-            "mode": "box", "entity_category": "config"}));
-        add("select", "ev_mode", "EV mode", serde_json::json!({
+            "mode": "box", "entity_category": "config"}),
+        );
+        add(
+            "select",
+            "ev_mode",
+            "EV mode",
+            serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_mode"),
             "stat_t": format!("{base}/ev/auto_mode"),
             "options": ["auto", "manual"],
-            "entity_category": "config"}));
+            "entity_category": "config"}),
+        );
     }
-    add("select", "work_mode", "Work mode", serde_json::json!({
+    add(
+        "select",
+        "work_mode",
+        "Work mode",
+        serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
         "val_tpl": UNQUOTE,
         "options": ["auto", "quick", "simple", "patient", "optimal", "idle", "charge", "discharge"],
-        "entity_category": "config"}));
-    add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
-        "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));
-    add("sensor", "battery_power", "Battery power", serde_json::json!({
-        "stat_t": format!("{base}/battery/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
-    add("sensor", "battery_temp", "Battery temperature", serde_json::json!({
-        "stat_t": format!("{base}/battery/temp_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
-    add("sensor", "battery_temp_max", "Battery temperature (hottest pack)", serde_json::json!({
-        "stat_t": format!("{base}/battery/temp_max_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
-    add("sensor", "derate_level", "Battery power limit", serde_json::json!({
-        "stat_t": format!("{base}/derate/level_percent"), "unit_of_meas": "%", "icon": "mdi:battery-alert"}));
-    add("sensor", "derate_limit", "Battery limit reason", serde_json::json!({
-        "stat_t": format!("{base}/derate/limit"), "val_tpl": UNQUOTE, "icon": "mdi:shield-alert-outline"}));
-    add("binary_sensor", "derate_charge_blocked", "Charging blocked (protection)", serde_json::json!({
+        "entity_category": "config"}),
+    );
+    add(
+        "sensor",
+        "battery_soc",
+        "Battery SOC",
+        serde_json::json!({
+        "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}),
+    );
+    add(
+        "sensor",
+        "battery_power",
+        "Battery power",
+        serde_json::json!({
+        "stat_t": format!("{base}/battery/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
+    );
+    add(
+        "sensor",
+        "battery_temp",
+        "Battery temperature",
+        serde_json::json!({
+        "stat_t": format!("{base}/battery/temp_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}),
+    );
+    add(
+        "sensor",
+        "battery_temp_max",
+        "Battery temperature (hottest pack)",
+        serde_json::json!({
+        "stat_t": format!("{base}/battery/temp_max_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}),
+    );
+    add(
+        "sensor",
+        "derate_level",
+        "Battery power limit",
+        serde_json::json!({
+        "stat_t": format!("{base}/derate/level_percent"), "unit_of_meas": "%", "icon": "mdi:battery-alert"}),
+    );
+    add(
+        "sensor",
+        "derate_limit",
+        "Battery limit reason",
+        serde_json::json!({
+        "stat_t": format!("{base}/derate/limit"), "val_tpl": UNQUOTE, "icon": "mdi:shield-alert-outline"}),
+    );
+    add(
+        "binary_sensor",
+        "derate_charge_blocked",
+        "Charging blocked (protection)",
+        serde_json::json!({
         "stat_t": format!("{base}/derate/charge_blocked"), "payload_on": "true", "payload_off": "false",
-        "dev_cla": "problem"}));
-    add("binary_sensor", "derate_discharge_blocked", "Discharging blocked (protection)", serde_json::json!({
+        "dev_cla": "problem"}),
+    );
+    add(
+        "binary_sensor",
+        "derate_discharge_blocked",
+        "Discharging blocked (protection)",
+        serde_json::json!({
         "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": "true", "payload_off": "false",
-        "dev_cla": "problem"}));
-    add("binary_sensor", "current_limiting", "Proactive current limiting", serde_json::json!({
+        "dev_cla": "problem"}),
+    );
+    add(
+        "binary_sensor",
+        "current_limiting",
+        "Proactive current limiting",
+        serde_json::json!({
         "stat_t": format!("{base}/battery/current_limiting"), "payload_on": "true", "payload_off": "false",
-        "icon": "mdi:current-dc"}));
-    add("sensor", "pv_power", "PV power", serde_json::json!({
-        "stat_t": format!("{base}/pv/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
-    add("sensor", "load_net_power", "Load net power", serde_json::json!({
-        "stat_t": format!("{base}/load/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
+        "icon": "mdi:current-dc"}),
+    );
+    add(
+        "sensor",
+        "pv_power",
+        "PV power",
+        serde_json::json!({
+        "stat_t": format!("{base}/pv/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
+    );
+    add(
+        "sensor",
+        "load_net_power",
+        "Load net power",
+        serde_json::json!({
+        "stat_t": format!("{base}/load/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
+    );
     if st.prices.enabled || !st.prices.today.is_empty() {
-        add("sensor", "price_today_mean", "Price today (mean)", serde_json::json!({
+        add(
+            "sensor",
+            "price_today_mean",
+            "Price today (mean)",
+            serde_json::json!({
             "stat_t": format!("{base}/prices/today_mean_eur_kwh"),
             "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
-            "icon": "mdi:currency-eur"}));
-        add("sensor", "price_tomorrow_mean", "Price tomorrow (mean)", serde_json::json!({
+            "icon": "mdi:currency-eur"}),
+        );
+        add(
+            "sensor",
+            "price_tomorrow_mean",
+            "Price tomorrow (mean)",
+            serde_json::json!({
             "stat_t": format!("{base}/prices/tomorrow_mean_eur_kwh"),
             "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
-            "icon": "mdi:currency-eur"}));
-        add("sensor", "price_next", "Spot price (current slot)", serde_json::json!({
+            "icon": "mdi:currency-eur"}),
+        );
+        add(
+            "sensor",
+            "price_next",
+            "Spot price (current slot)",
+            serde_json::json!({
             "stat_t": format!("{base}/prices/next_eur_kwh"),
             "unit_of_meas": "EUR/kWh", "dev_cla": "monetary", "stat_cla": "measurement",
-            "icon": "mdi:flash"}));
+            "icon": "mdi:flash"}),
+        );
     }
     if st.policy.mode == "optimize" {
-        add("sensor", "plan_power", "Optimizer setpoint", serde_json::json!({
+        add(
+            "sensor",
+            "plan_power",
+            "Optimizer setpoint",
+            serde_json::json!({
             "stat_t": format!("{base}/plan/now_power_w"), "unit_of_meas": "W",
-            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:battery-sync"}));
-        add("sensor", "plan_intent", "Optimizer intent", serde_json::json!({
-            "stat_t": format!("{base}/plan/now_intent"), "val_tpl": UNQUOTE, "icon": "mdi:state-machine"}));
-        add("sensor", "plan_est_saving", "Optimizer est. saving", serde_json::json!({
+            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:battery-sync"}),
+        );
+        add(
+            "sensor",
+            "plan_intent",
+            "Optimizer intent",
+            serde_json::json!({
+            "stat_t": format!("{base}/plan/now_intent"), "val_tpl": UNQUOTE, "icon": "mdi:state-machine"}),
+        );
+        add(
+            "sensor",
+            "plan_est_saving",
+            "Optimizer est. saving",
+            serde_json::json!({
             "stat_t": format!("{base}/plan/est_saving_eur"), "unit_of_meas": "EUR",
-            "dev_cla": "monetary", "stat_cla": "measurement", "icon": "mdi:cash-plus"}));
+            "dev_cla": "monetary", "stat_cla": "measurement", "icon": "mdi:cash-plus"}),
+        );
     }
     if st.meter.available {
-        add("sensor", "grid_import_today", "Grid import today", serde_json::json!({
+        add(
+            "sensor",
+            "grid_import_today",
+            "Grid import today",
+            serde_json::json!({
             "stat_t": format!("{base}/grid/import_today_kwh"), "unit_of_meas": "kWh",
-            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-import"}));
-        add("sensor", "grid_export_today", "Grid export today", serde_json::json!({
+            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-import"}),
+        );
+        add(
+            "sensor",
+            "grid_export_today",
+            "Grid export today",
+            serde_json::json!({
             "stat_t": format!("{base}/grid/export_today_kwh"), "unit_of_meas": "kWh",
-            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-export"}));
+            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:transmission-tower-export"}),
+        );
     }
     if st.solar.enabled {
-        add("sensor", "solar_forecast_now", "PV forecast (next hour)", serde_json::json!({
+        add(
+            "sensor",
+            "solar_forecast_now",
+            "PV forecast (next hour)",
+            serde_json::json!({
             "stat_t": format!("{base}/solar/current_w"), "unit_of_meas": "W",
-            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:solar-power"}));
-        add("sensor", "solar_forecast_peak", "PV forecast peak", serde_json::json!({
+            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:solar-power"}),
+        );
+        add(
+            "sensor",
+            "solar_forecast_peak",
+            "PV forecast peak",
+            serde_json::json!({
             "stat_t": format!("{base}/solar/peak_w"), "unit_of_meas": "W",
-            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:solar-power"}));
-        add("sensor", "solar_forecast_today", "PV forecast today", serde_json::json!({
+            "dev_cla": "power", "stat_cla": "measurement", "icon": "mdi:solar-power"}),
+        );
+        add(
+            "sensor",
+            "solar_forecast_today",
+            "PV forecast today",
+            serde_json::json!({
             "stat_t": format!("{base}/solar/today_kwh"), "unit_of_meas": "kWh",
-            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:solar-power"}));
+            "dev_cla": "energy", "stat_cla": "total_increasing", "icon": "mdi:solar-power"}),
+        );
     }
     for inv in &st.inverters {
         add(
@@ -514,10 +713,20 @@ pub fn publish_discovery(
     // hand-written entity already reads are skipped, so nothing appears twice.
     let covered: std::collections::HashSet<String> = ents
         .iter()
-        .filter_map(|(_, obj)| obj.get("stat_t").and_then(|t| t.as_str()).map(str::to_string))
+        .filter_map(|(_, obj)| {
+            obj.get("stat_t")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
         .collect();
     ents.extend(crate::mqtt_snapshot::discovery_entries(
-        st, prefix, device_id, &dev, base, uniq_prefix, &covered,
+        st,
+        prefix,
+        device_id,
+        &dev,
+        base,
+        uniq_prefix,
+        &covered,
     ));
     let mut n = 0usize;
     for (topic, obj) in ents {
@@ -599,7 +808,10 @@ mod tests {
     /// An installation that never runs the policy engine must not gain entities.
     #[test]
     fn no_policy_means_no_optimizer_topics() {
-        assert!(optimizer_values(&State::default()).is_none(), "engine never ticked");
+        assert!(
+            optimizer_values(&State::default()).is_none(),
+            "engine never ticked"
+        );
     }
 
     #[test]
@@ -653,8 +865,16 @@ mod fan_tests {
         st.inverters[0].fan_raw = Some(1);
         let one = discovery_groups(&st);
         assert_ne!(one, before, "re-announce when fans appear");
-        st.inverters.push(crate::telemetry::InverterState { index: 1, fan_raw: Some(0), ..Default::default() });
-        assert_ne!(discovery_groups(&st), one, "and again when another pack appears");
+        st.inverters.push(crate::telemetry::InverterState {
+            index: 1,
+            fan_raw: Some(0),
+            ..Default::default()
+        });
+        assert_ne!(
+            discovery_groups(&st),
+            one,
+            "and again when another pack appears"
+        );
         st.inverters.truncate(1);
         assert_eq!(st.inverters[0].fan_on(), Some(true));
         st.inverters[0].fan_raw = Some(0);

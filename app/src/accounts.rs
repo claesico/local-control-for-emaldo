@@ -47,7 +47,12 @@ impl Account {
     fn new(access: Access, password: &str) -> Account {
         let salt = util::new_salt();
         let hash = util::hash_password(password, &salt);
-        Account { access, salt, hash, iterations: None }
+        Account {
+            access,
+            salt,
+            hash,
+            iterations: None,
+        }
     }
 
     fn verify(&self, password: &str) -> bool {
@@ -56,9 +61,19 @@ impl Account {
                 // Legacy bridge format: the hex salt string itself is the
                 // PBKDF2 salt and the hash is hex-encoded.
                 let mut out = [0u8; 32];
-                pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), self.salt.as_bytes(), iterations, &mut out);
+                pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+                    password.as_bytes(),
+                    self.salt.as_bytes(),
+                    iterations,
+                    &mut out,
+                );
                 let got: String = out.iter().map(|b| format!("{b:02x}")).collect();
-                got.len() == self.hash.len() && got.bytes().zip(self.hash.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+                got.len() == self.hash.len()
+                    && got
+                        .bytes()
+                        .zip(self.hash.bytes())
+                        .fold(0, |d, (a, b)| d | (a ^ b))
+                        == 0
             }
             None => util::hash_password(password, &self.salt) == self.hash,
         }
@@ -144,7 +159,11 @@ impl AccountStore {
         let path = dir.join(FILE_NAME);
         let fresh = !path.exists();
         let accounts = RwLock::new(read_accounts(&path));
-        AccountStore { path, accounts, fresh }
+        AccountStore {
+            path,
+            accounts,
+            fresh,
+        }
     }
 
     /// Import one account from the bridge role's legacy user table. Only a
@@ -173,7 +192,12 @@ impl AccountStore {
             }
             accounts.insert(
                 name,
-                Account { access, salt: salt.to_string(), hash: hash.to_string(), iterations: Some(iterations) },
+                Account {
+                    access,
+                    salt: salt.to_string(),
+                    hash: hash.to_string(),
+                    iterations: Some(iterations),
+                },
             );
             Ok(())
         })
@@ -374,21 +398,33 @@ mod tests {
         let store = AccountStore::load(&dir);
         let salt = "a1b2c3";
         let mut out = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"operator-password", salt.as_bytes(), 100_000, &mut out);
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+            b"operator-password",
+            salt.as_bytes(),
+            100_000,
+            &mut out,
+        );
         let hash: String = out.iter().map(|b| format!("{b:02x}")).collect();
 
         store
             .import_legacy("Operator", Access::Admin, salt, &hash, 100_000)
             .unwrap();
-        assert_eq!(store.verify("operator", "operator-password"), Some(Access::Admin));
+        assert_eq!(
+            store.verify("operator", "operator-password"),
+            Some(Access::Admin)
+        );
         assert_eq!(store.verify("operator", "wrong"), None);
         // The built-in name and a second import are skipped; a store loaded
         // from the written file is no longer fresh and refuses imports.
-        store.import_legacy("admin", Access::Admin, salt, &hash, 100_000).unwrap();
+        store
+            .import_legacy("admin", Access::Admin, salt, &hash, 100_000)
+            .unwrap();
         assert!(store.access_of("admin").is_none());
         let reloaded = AccountStore::load(&dir);
         assert!(!reloaded.fresh);
-        reloaded.import_legacy("newbie", Access::Viewer, salt, &hash, 100_000).unwrap();
+        reloaded
+            .import_legacy("newbie", Access::Viewer, salt, &hash, 100_000)
+            .unwrap();
         assert!(reloaded.access_of("newbie").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

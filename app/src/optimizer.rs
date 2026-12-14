@@ -247,7 +247,10 @@ pub fn plan(inp: &Inputs) -> Plan {
         let c = inp.forced.iter().find(|(s, _)| *s == t)?.1;
         match c {
             1..=100 => Some((true, cap_wh * c as f64 / 100.0)),
-            129..=255 => Some((false, (cap_wh * (256 - c as u32) as f64 / 100.0).max(floor_wh))),
+            129..=255 => Some((
+                false,
+                (cap_wh * (256 - c as u32) as f64 / 100.0).max(floor_wh),
+            )),
             _ => None,
         }
     };
@@ -473,7 +476,11 @@ pub fn plan(inp: &Inputs) -> Plan {
         if let Some(next) = forced_step(proj_wh, slots[k].start) {
             let p = (next - proj_wh) / slot_h;
             if p.abs() > 1.0 {
-                slots[k].intent = if p > 0.0 { Intent::Charge } else { Intent::Discharge };
+                slots[k].intent = if p > 0.0 {
+                    Intent::Charge
+                } else {
+                    Intent::Discharge
+                };
                 slots[k].power_w = p;
             }
             proj_wh = next;
@@ -680,20 +687,34 @@ mod tests {
     fn forced_slots_are_simulated_and_planned_around() {
         let now = 1_000_000;
         let charged = |p: &Plan| -> f64 {
-            p.slots[2..32].iter().filter(|s| s.intent == Intent::Charge).map(|s| s.power_w).sum()
+            p.slots[2..32]
+                .iter()
+                .filter(|s| s.intent == Intent::Charge)
+                .map(|s| s.power_w)
+                .sum()
         };
         let plain = plan(&base(now));
         // Discharge to 20 % in the first two slots; charge to 100 % at slot 40.
-        let forced: &'static [(i64, u8)] = Box::leak(vec![(now, 236), (now + 900, 236), (now + 40 * 900, 100)].into_boxed_slice());
+        let forced: &'static [(i64, u8)] =
+            Box::leak(vec![(now, 236), (now + 900, 236), (now + 40 * 900, 100)].into_boxed_slice());
         let mut inp = base(now);
         inp.forced = forced;
         let p = plan(&inp);
         assert_eq!(p.slots[0].intent, Intent::Discharge, "{}", p.reason);
-        assert!((p.slots[0].power_w + 3000.0).abs() < 1.0, "{}", p.slots[0].power_w);
+        assert!(
+            (p.slots[0].power_w + 3000.0).abs() < 1.0,
+            "{}",
+            p.slots[0].power_w
+        );
         assert_eq!(p.slots[1].intent, Intent::Discharge);
         assert_eq!(p.slots[40].intent, Intent::Charge, "{}", p.reason);
         // The 1.5 kWh discharged up front is bought back in the cheap block.
-        assert!(charged(&p) > charged(&plain) + 1000.0, "{} vs {}", charged(&p), charged(&plain));
+        assert!(
+            charged(&p) > charged(&plain) + 1000.0,
+            "{} vs {}",
+            charged(&p),
+            charged(&plain)
+        );
     }
 
     #[test]

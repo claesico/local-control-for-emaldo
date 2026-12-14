@@ -59,8 +59,7 @@ fn walk_object(map: &Map<String, Value>, path: &str, out: &mut Vec<(String, Valu
 
 /// Short arrays of plain values are indexed; anything else stays one value.
 fn is_splittable(items: &[Value]) -> bool {
-    items.len() <= MAX_INDEXED_ARRAY
-        && items.iter().all(|v| !v.is_object() && !v.is_array())
+    items.len() <= MAX_INDEXED_ARRAY && items.iter().all(|v| !v.is_object() && !v.is_array())
 }
 
 /// Publish the whole snapshot. Every value is sent on every run, even when
@@ -100,7 +99,11 @@ pub fn classify(path: &str) -> Option<Meta> {
         .find(|seg| !seg.is_empty() && !seg.chars().all(|c| c.is_ascii_digit()))?;
     let measured = "measurement";
     let total = "total_increasing";
-    let meta = |unit, device_class, state_class| Meta { unit, device_class, state_class };
+    let meta = |unit, device_class, state_class| Meta {
+        unit,
+        device_class,
+        state_class,
+    };
     // Checked from the most specific suffix, so `_mv` is not read as `_v`.
     Some(if name.ends_with("_eur_kwh") {
         meta("EUR/kWh", "monetary", measured)
@@ -109,7 +112,8 @@ pub fn classify(path: &str) -> Option<Meta> {
     } else if name.ends_with("_kwh") {
         // Import/export counters grow through the day, so they are totals.
         // Forecasts (and other kWh values) go up and down.
-        let counter = name.contains("import") || name.contains("export") || name.contains("lifetime");
+        let counter =
+            name.contains("import") || name.contains("export") || name.contains("lifetime");
         meta("kWh", "energy", if counter { total } else { measured })
     } else if name.ends_with("_wh") {
         meta("Wh", "energy", measured)
@@ -131,7 +135,11 @@ pub fn classify(path: &str) -> Option<Meta> {
         // Battery state of charge gets the battery class; other percentages
         // (health, state of health) only the unit.
         let class = if name.contains("soc") { "battery" } else { "" };
-        Meta { unit: "%", device_class: class, state_class: measured }
+        Meta {
+            unit: "%",
+            device_class: class,
+            state_class: measured,
+        }
     } else {
         return None;
     })
@@ -173,7 +181,14 @@ pub fn discovery_entries(
         let o = config.as_object_mut().expect("object");
         o.insert("name".into(), json!(display_name(&path)));
         o.insert("stat_t".into(), json!(topic));
-        o.insert("uniq_id".into(), json!(crate::discovery::uniq_id(uniq_prefix, device_id, &object_id)));
+        o.insert(
+            "uniq_id".into(),
+            json!(crate::discovery::uniq_id(
+                uniq_prefix,
+                device_id,
+                &object_id
+            )),
+        );
         o.insert("avty_t".into(), json!(format!("{base}/status")));
         o.insert("dev".into(), dev.clone());
         o.insert("entity_category".into(), json!("diagnostic"));
@@ -188,7 +203,13 @@ pub fn discovery_entries(
 /// Entity id part for a path: letters, digits and '_' only.
 fn object_id(path: &str) -> String {
     path.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -222,7 +243,10 @@ mod tests {
     fn short_scalar_arrays_are_indexed_and_object_arrays_kept_whole() {
         let mut state = State::default();
         state.meter.voltage_v = [230.0, 231.0, 229.5];
-        state.inverters.push(crate::telemetry::InverterState { index: 1, ..Default::default() });
+        state.inverters.push(crate::telemetry::InverterState {
+            index: 1,
+            ..Default::default()
+        });
         let leaves = leaves(&state);
         let get = |p: &str| leaves.iter().find(|(k, _)| k == p).map(|(_, v)| v.clone());
         assert_eq!(get("meter/voltage_v/1"), Some(json!(231.0)));
@@ -238,15 +262,49 @@ mod tests {
 
     #[test]
     fn classify_picks_unit_and_class_from_the_name() {
-        assert_eq!(classify("battery/soc_percent"), Some(Meta { unit: "%", device_class: "battery", state_class: "measurement" }));
-        assert_eq!(classify("grid/import_today_kwh"), Some(Meta { unit: "kWh", device_class: "energy", state_class: "total_increasing" }));
-        assert_eq!(classify("solar/today_kwh").unwrap().state_class, "measurement", "forecast is not a counter");
-        assert_eq!(classify("battery/voltage_v").unwrap().device_class, "voltage");
+        assert_eq!(
+            classify("battery/soc_percent"),
+            Some(Meta {
+                unit: "%",
+                device_class: "battery",
+                state_class: "measurement"
+            })
+        );
+        assert_eq!(
+            classify("grid/import_today_kwh"),
+            Some(Meta {
+                unit: "kWh",
+                device_class: "energy",
+                state_class: "total_increasing"
+            })
+        );
+        assert_eq!(
+            classify("solar/today_kwh").unwrap().state_class,
+            "measurement",
+            "forecast is not a counter"
+        );
+        assert_eq!(
+            classify("battery/voltage_v").unwrap().device_class,
+            "voltage"
+        );
         assert_eq!(classify("can/batteries/0/cells_mv/3").unwrap().unit, "mV");
-        assert_eq!(classify("battery/current_a").unwrap().device_class, "current");
-        assert_eq!(classify("battery/temp_c").unwrap().device_class, "temperature");
-        assert_eq!(classify("meter/power_w/0").unwrap().unit, "W", "array index is skipped");
-        assert_eq!(classify("prices/today_mean_eur_kwh").unwrap().unit, "EUR/kWh");
+        assert_eq!(
+            classify("battery/current_a").unwrap().device_class,
+            "current"
+        );
+        assert_eq!(
+            classify("battery/temp_c").unwrap().device_class,
+            "temperature"
+        );
+        assert_eq!(
+            classify("meter/power_w/0").unwrap().unit,
+            "W",
+            "array index is skipped"
+        );
+        assert_eq!(
+            classify("prices/today_mean_eur_kwh").unwrap().unit,
+            "EUR/kWh"
+        );
         assert_eq!(classify("battery/cycle_count"), None);
     }
 
@@ -254,11 +312,27 @@ mod tests {
     fn covered_topics_get_no_generated_entity() {
         let state = State::default();
         let dev = json!({"ids": ["x"]});
-        let covered: HashSet<String> = ["emaldo/t/battery/soc_percent".to_string()].into_iter().collect();
-        let entries = discovery_entries(&state, "homeassistant", "x", &dev, "emaldo/t", "u", &covered);
-        assert!(!entries.iter().any(|(_, c)| c["stat_t"] == "emaldo/t/battery/soc_percent"));
-        assert!(entries.iter().any(|(_, c)| c["stat_t"] == "emaldo/t/grid/net_w"));
-        assert!(entries.iter().all(|(_, c)| c["entity_category"] == "diagnostic"));
+        let covered: HashSet<String> = ["emaldo/t/battery/soc_percent".to_string()]
+            .into_iter()
+            .collect();
+        let entries = discovery_entries(
+            &state,
+            "homeassistant",
+            "x",
+            &dev,
+            "emaldo/t",
+            "u",
+            &covered,
+        );
+        assert!(!entries
+            .iter()
+            .any(|(_, c)| c["stat_t"] == "emaldo/t/battery/soc_percent"));
+        assert!(entries
+            .iter()
+            .any(|(_, c)| c["stat_t"] == "emaldo/t/grid/net_w"));
+        assert!(entries
+            .iter()
+            .all(|(_, c)| c["entity_category"] == "diagnostic"));
     }
 
     #[test]

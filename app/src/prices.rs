@@ -275,7 +275,9 @@ pub fn fetch_url(url: &str) -> Result<String, String> {
 /// Nord Pool's own rate (units of `currency` per EUR) in a day response.
 pub fn parse_rate(body: &str) -> Option<f64> {
     let reply: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    reply["exchangeRate"].as_f64().filter(|r| r.is_finite() && *r > 0.0)
+    reply["exchangeRate"]
+        .as_f64()
+        .filter(|r| r.is_finite() && *r > 0.0)
 }
 
 /// Exchange rate per delivery date, from Nord Pool. A published day keeps its
@@ -315,7 +317,10 @@ pub fn day_rates(
     known
 }
 
-fn store_rates(path: &Path, rates: &std::collections::BTreeMap<String, f64>) -> std::io::Result<()> {
+fn store_rates(
+    path: &Path,
+    rates: &std::collections::BTreeMap<String, f64>,
+) -> std::io::Result<()> {
     let partial = path.with_extension("json.tmp");
     std::fs::write(&partial, serde_json::to_string(rates)?)?;
     std::fs::rename(partial, path)
@@ -400,7 +405,9 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<String, String> {
         .ok_or_else(|| "malformed http response".to_string())?;
     let head = String::from_utf8_lossy(&resp[..sep]);
     let body_bytes = &resp[sep + 4..];
-    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
     let body = if chunked {
         String::from_utf8_lossy(&dechunk(body_bytes)).into_owned()
     } else {
@@ -693,7 +700,9 @@ mod tests {
     use super::*;
 
     fn day_body(start: &str) -> String {
-        format!(r#"{{"multiAreaEntries":[{{"deliveryStart":"{start}","entryPerArea":{{"SE4":100.0}}}}]}}"#)
+        format!(
+            r#"{{"multiAreaEntries":[{{"deliveryStart":"{start}","entryPerArea":{{"SE4":100.0}}}}]}}"#
+        )
     }
 
     #[test]
@@ -755,7 +764,9 @@ mod tests {
             Err("offline".into())
         });
         assert_eq!(calls, HISTORY_DAYS);
-        assert!(range(dir, "SE4", "EUR", 0, (to, to), |_| unreachable!()).0.is_empty());
+        assert!(range(dir, "SE4", "EUR", 0, (to, to), |_| unreachable!())
+            .0
+            .is_empty());
     }
 
     const SAMPLE: &str = r#"{"deliveryDateCET":"2026-11-25","version":3,"deliveryAreas":["SE4"],

@@ -98,7 +98,10 @@ mod tests {
         // Light (per-tick) read skips the static nodes but keeps the switches.
         let light = read_mcu(dir.to_str().unwrap(), false);
         assert_eq!(light.inverter, vec!["1"]);
-        assert!(light.extra.is_empty(), "per-tick read must not touch EXTRA_NODES");
+        assert!(
+            light.extra.is_empty(),
+            "per-tick read must not touch EXTRA_NODES"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }

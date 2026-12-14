@@ -10,10 +10,10 @@
 use crate::config::{self, Store as ConfigStore};
 use crate::telemetry::Store as TelemStore;
 use crate::util;
-mod auth;
-mod price_api;
-mod live_api;
 mod accounts_api;
+mod auth;
+mod live_api;
+mod price_api;
 mod safety_api;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -76,9 +76,13 @@ impl WebServer {
         // shared config document; bring them into users.json (legacy hashes
         // still verify). A users.json that already exists wins.
         for (name, salt, hash, iterations) in cfg.legacy_users() {
-            if let Err(e) =
-                accounts.import_legacy(&name, crate::accounts::Access::Admin, &salt, &hash, iterations)
-            {
+            if let Err(e) = accounts.import_legacy(
+                &name,
+                crate::accounts::Access::Admin,
+                &salt,
+                &hash,
+                iterations,
+            ) {
                 eprintln!("user import: {name}: {e}");
             }
         }
@@ -280,7 +284,11 @@ impl WebServer {
         // One gate for every route; each route still requires a session itself.
         if let Some(user) = self.current_user(&headers) {
             if !auth::permits(user.access, &method, &route) {
-                let _ = respond_json(stream, 403, &serde_json::json!({"error": "your account can only view"}));
+                let _ = respond_json(
+                    stream,
+                    403,
+                    &serde_json::json!({"error": "your account can only view"}),
+                );
                 return;
             }
         }
@@ -293,10 +301,16 @@ impl WebServer {
             // form and charge mode), /settings/solar/ (panels, coordinates,
             // forecast) and /settings/authentication/ (password, accounts);
             // the shell serves all of them, app.js picks the pane from the path.
-            ("GET", "/settings") | ("GET", "/settings/") | ("GET", "/settings/setup")
-            | ("GET", "/settings/setup/") | ("GET", "/settings/solar") | ("GET", "/settings/solar/")
-            | ("GET", "/settings/base") | ("GET", "/settings/base/")
-            | ("GET", "/settings/authentication") | ("GET", "/settings/authentication/") => {
+            ("GET", "/settings")
+            | ("GET", "/settings/")
+            | ("GET", "/settings/setup")
+            | ("GET", "/settings/setup/")
+            | ("GET", "/settings/solar")
+            | ("GET", "/settings/solar/")
+            | ("GET", "/settings/base")
+            | ("GET", "/settings/base/")
+            | ("GET", "/settings/authentication")
+            | ("GET", "/settings/authentication/") => {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
             }
             ("GET", "/app.js") => {
@@ -365,8 +379,13 @@ impl WebServer {
             ("GET", "/api/v1/live") => {
                 // No session needed, see live_api.
                 match live_api::live_json(&self.cfg.get(), &self.telem.current()) {
-                    Some(reply) => { let _ = respond_json(stream, 200, &reply); }
-                    None => { let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#); }
+                    Some(reply) => {
+                        let _ = respond_json(stream, 200, &reply);
+                    }
+                    None => {
+                        let _ =
+                            respond(stream, 404, "application/json", br#"{"error":"not found"}"#);
+                    }
                 }
             }
             ("POST", "/api/v1/setup") => self.handle_setup(stream, &body),
@@ -464,7 +483,11 @@ impl WebServer {
                 cfg.policy.override_slots = if enable { slots.clone() } else { Vec::new() };
                 cfg.policy.override_repeat = repeat;
                 cfg.policy.override_set_by = if enable { "web".into() } else { String::new() };
-                cfg.policy.override_set_at = if enable { crate::telemetry::now_unix() } else { 0 };
+                cfg.policy.override_set_at = if enable {
+                    crate::telemetry::now_unix()
+                } else {
+                    0
+                };
                 cfg.policy.override_until = if !enable || repeat {
                     0
                 } else {
@@ -593,7 +616,11 @@ impl WebServer {
                 }
                 let time_of = |k: &str| query_of(k).and_then(|v| v.parse::<i64>().ok());
                 let (Some(from), Some(to)) = (time_of("from"), time_of("to")) else {
-                    let _ = respond_json(stream, 400, &serde_json::json!({"error": "from and to are required"}));
+                    let _ = respond_json(
+                        stream,
+                        400,
+                        &serde_json::json!({"error": "from and to are required"}),
+                    );
                     return;
                 };
                 // Never ask the market for days it cannot have published.
@@ -794,8 +821,10 @@ impl WebServer {
                 let st = self.telem.current();
                 // Learned inputs, same as the live engine (rebuilt here per
                 // request; the preview is user-initiated, not per tick).
-                let forecast =
-                    crate::loadforecast::from_dir_with(&self.history_dir(), &cfg.policy.optimizer.load_temp);
+                let forecast = crate::loadforecast::from_dir_with(
+                    &self.history_dir(),
+                    &cfg.policy.optimizer.load_temp,
+                );
                 let solar_cal = crate::solarcal::learn_dir(&self.history_dir());
                 let ctx = crate::policy::PlannerContext {
                     history_dir: Some(self.history_dir()),
@@ -918,15 +947,28 @@ impl WebServer {
                 if !self.check_auth(stream, &headers) {
                     return;
                 }
-                static OWNERS: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+                static OWNERS: std::sync::Mutex<Option<(u64, Vec<String>)>> =
+                    std::sync::Mutex::new(None);
                 let now = crate::telemetry::now_unix();
-                let cached = OWNERS.lock().unwrap().clone().filter(|(at, _)| now < at + 86_400);
+                let cached = OWNERS
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|(at, _)| now < at + 86_400);
                 let list = match cached {
                     Some((_, v)) => Ok(v),
                     None => {
-                        if let Err(wait) = self.allow_ext_call("eds_list", Duration::from_secs(60)) {
-                            let _ = respond(stream, 429, "application/json",
-                                format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                        if let Err(wait) = self.allow_ext_call("eds_list", Duration::from_secs(60))
+                        {
+                            let _ = respond(
+                                stream,
+                                429,
+                                "application/json",
+                                format!(
+                                    r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#
+                                )
+                                .as_bytes(),
+                            );
                             return;
                         }
                         let since = crate::timectl::date_string(now as i64 - 730 * 86_400, 0);
@@ -936,10 +978,18 @@ impl WebServer {
                 match list {
                     Ok(v) => {
                         *OWNERS.lock().unwrap() = Some((now, v.clone()));
-                        let _ = respond_json(stream, 200, &serde_json::json!({ "ok": true, "owners": v }));
+                        let _ = respond_json(
+                            stream,
+                            200,
+                            &serde_json::json!({ "ok": true, "owners": v }),
+                        );
                     }
                     Err(e) => {
-                        let _ = respond_json(stream, 502, &serde_json::json!({ "ok": false, "error": e }));
+                        let _ = respond_json(
+                            stream,
+                            502,
+                            &serde_json::json!({ "ok": false, "error": e }),
+                        );
                     }
                 }
             }
@@ -980,7 +1030,10 @@ impl WebServer {
                     );
                     return;
                 }
-                let today = crate::timectl::date_string(crate::telemetry::now_unix() as i64, self.cfg.get().prices.tz_offset_now());
+                let today = crate::timectl::date_string(
+                    crate::telemetry::now_unix() as i64,
+                    self.cfg.get().prices.tz_offset_now(),
+                );
                 match crate::eds::fetch(&owner, &today) {
                     Ok(Some(t)) => {
                         let mut cfg = self.cfg.get();
@@ -1225,7 +1278,9 @@ impl WebServer {
             ("POST", "/api/v1/logout") => self.handle_logout(stream, &headers, secure),
             // Hard limits and software update (both ported from Hannes
             // Westman's fork): every change re-asks for the user's password.
-            (method, path) if path.starts_with("/api/v1/hardlimits") || path.starts_with("/api/v1/update") => {
+            (method, path)
+                if path.starts_with("/api/v1/hardlimits") || path.starts_with("/api/v1/update") =>
+            {
                 if !self.check_auth(stream, &headers) {
                     return;
                 }
@@ -1265,7 +1320,11 @@ impl WebServer {
     fn handle_boost(&self, stream: &mut impl Write, body: &[u8]) {
         let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let Some(minutes) = request["minutes"].as_u64() else {
-            let _ = respond_json(stream, 400, &serde_json::json!({"error": "minutes is required"}));
+            let _ = respond_json(
+                stream,
+                400,
+                &serde_json::json!({"error": "minutes is required"}),
+            );
             return;
         };
         let boost = self.cfg.boost();
@@ -1533,7 +1592,12 @@ impl WebServer {
             let _ = respond(stream, 400, "application/json", error.as_bytes());
             return;
         }
-        if let Some(why) = self.cfg.limits().current().new_violation(&self.cfg.get().policy, &in_cfg.policy) {
+        if let Some(why) = self
+            .cfg
+            .limits()
+            .current()
+            .new_violation(&self.cfg.get().policy, &in_cfg.policy)
+        {
             let _ = respond_json(stream, 400, &serde_json::json!({"error": why}));
             return;
         }

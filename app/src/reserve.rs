@@ -82,8 +82,15 @@ impl ReserveRecharge {
         if depth < cfg.start_percent && self.since.is_none() {
             return None;
         }
-        let limit = if inp.charge_limit_w > 0 { inp.charge_limit_w } else { i32::MAX };
-        let power_w = cfg.power_w.clamp(MIN_POWER_W, crate::config::MAX_BATTERY_POWER_W).min(limit);
+        let limit = if inp.charge_limit_w > 0 {
+            inp.charge_limit_w
+        } else {
+            i32::MAX
+        };
+        let power_w = cfg
+            .power_w
+            .clamp(MIN_POWER_W, crate::config::MAX_BATTERY_POWER_W)
+            .min(limit);
         if self.since.is_none() {
             // Cycle start: pin how many of the cheapest quarter-hours to
             // charge in. Recomputing this from the (quantized, flapping)
@@ -157,7 +164,10 @@ mod tests {
         assert!(d.reason.contains("until the reserve"), "{}", d.reason);
         // Reserve reached: the cycle ends and the latch clears.
         assert!(r.step(&c, &inputs(15.0, &p, NOW + 10)).is_none());
-        assert!(r.step(&c, &inputs(13.5, &p, NOW + 15)).is_none(), "new cycle waits for the cheap slot");
+        assert!(
+            r.step(&c, &inputs(13.5, &p, NOW + 15)).is_none(),
+            "new cycle waits for the cheap slot"
+        );
     }
 
     const NOW: u64 = 36_000; // aligned to a quarter-hour
@@ -168,7 +178,10 @@ mod tests {
 
     /// Eight quarter-hours from NOW with the given prices.
     fn prices(p: [f64; 8]) -> Vec<(u64, f64)> {
-        p.iter().enumerate().map(|(k, v)| (NOW + k as u64 * SLOT_SECS, *v)).collect()
+        p.iter()
+            .enumerate()
+            .map(|(k, v)| (NOW + k as u64 * SLOT_SECS, *v))
+            .collect()
     }
 
     fn inputs(soc: f64, prices: &[(u64, f64)], now: u64) -> Inputs<'_> {
@@ -187,7 +200,11 @@ mod tests {
         let mut r = ReserveRecharge::default();
         let p = prices([0.3; 8]);
         assert_eq!(r.step(&cfg(), &inputs(15.5, &p, NOW)), None);
-        assert_eq!(r.step(&cfg(), &inputs(14.5, &p, NOW)), None, "0.5 below: let it sink");
+        assert_eq!(
+            r.step(&cfg(), &inputs(14.5, &p, NOW)),
+            None,
+            "0.5 below: let it sink"
+        );
     }
 
     #[test]
@@ -195,19 +212,31 @@ mod tests {
         let mut r = ReserveRecharge::default();
         // 1.2 % of 15 kWh = 180 Wh; 500 W x 0.25 h x 0.7 = 87 Wh a slot: 3 slots.
         let p = prices([0.40, 0.39, 0.30, 0.31, 0.32, 0.38, 0.41, 0.42]);
-        assert_eq!(r.step(&cfg(), &inputs(13.8, &p, NOW)), None, "dear now, wait");
+        assert_eq!(
+            r.step(&cfg(), &inputs(13.8, &p, NOW)),
+            None,
+            "dear now, wait"
+        );
         let at = NOW + 2 * SLOT_SECS;
-        let d = r.step(&cfg(), &inputs(13.8, &p, at)).expect("cheapest slot");
+        let d = r
+            .step(&cfg(), &inputs(13.8, &p, at))
+            .expect("cheapest slot");
         assert_eq!(d.power_w, 500);
         let dearer = NOW + SLOT_SECS;
-        assert_eq!(r.step(&cfg(), &inputs(13.8, &p, dearer)), None, "0.39 is not among the cheapest three");
+        assert_eq!(
+            r.step(&cfg(), &inputs(13.8, &p, dearer)),
+            None,
+            "0.39 is not among the cheapest three"
+        );
     }
 
     #[test]
     fn two_below_charges_at_once_whatever_the_price() {
         let mut r = ReserveRecharge::default();
         let p = prices([0.50; 8]);
-        let d = r.step(&cfg(), &inputs(12.9, &p, NOW)).expect("band reached");
+        let d = r
+            .step(&cfg(), &inputs(12.9, &p, NOW))
+            .expect("band reached");
         assert_eq!(d.power_w, 500);
         assert!(d.reason.contains("at once"), "{}", d.reason);
     }
@@ -222,7 +251,9 @@ mod tests {
         // The cheap quarter-hours are ahead: wait. Two hours after the cycle
         // began, with the battery still low, the fallback takes over.
         assert_eq!(r.step(&cfg(), &inputs(13.9, &p, NOW)), None);
-        let d = r.step(&cfg(), &inputs(13.9, &p, NOW + 7200)).expect("deadline");
+        let d = r
+            .step(&cfg(), &inputs(13.9, &p, NOW + 7200))
+            .expect("deadline");
         assert!(d.reason.contains("in time"), "{}", d.reason);
     }
 
@@ -254,7 +285,11 @@ mod tests {
         let p = prices([0.30, 0.28, 0.29, 0.40, 0.41, 0.42, 0.43, 0.44]);
         for (i, soc) in [13.6667_f64, 14.0000].iter().cycle().take(10).enumerate() {
             let d = r.step(&cfg(), &inputs(*soc, &p, NOW + i as u64 * 60));
-            assert!(d.is_some(), "soc {soc} at +{}s: decision must stay stable", i * 60);
+            assert!(
+                d.is_some(),
+                "soc {soc} at +{}s: decision must stay stable",
+                i * 60
+            );
             assert_eq!(d.unwrap().power_w, 500);
         }
     }
@@ -262,8 +297,13 @@ mod tests {
     #[test]
     fn power_follows_the_setting_within_the_limits() {
         let p = prices([0.30; 8]);
-        let low = ReserveRechargeConfig { power_w: 10, ..cfg() };
-        let d = ReserveRecharge::default().step(&low, &inputs(12.0, &p, NOW)).unwrap();
+        let low = ReserveRechargeConfig {
+            power_w: 10,
+            ..cfg()
+        };
+        let d = ReserveRecharge::default()
+            .step(&low, &inputs(12.0, &p, NOW))
+            .unwrap();
         assert_eq!(d.power_w, MIN_POWER_W);
         let mut capped = inputs(12.0, &p, NOW);
         capped.charge_limit_w = 400;
@@ -273,8 +313,14 @@ mod tests {
 
     #[test]
     fn disabled_does_nothing() {
-        let off = ReserveRechargeConfig { enabled: false, ..cfg() };
+        let off = ReserveRechargeConfig {
+            enabled: false,
+            ..cfg()
+        };
         let p = prices([0.30; 8]);
-        assert_eq!(ReserveRecharge::default().step(&off, &inputs(5.0, &p, NOW)), None);
+        assert_eq!(
+            ReserveRecharge::default().step(&off, &inputs(5.0, &p, NOW)),
+            None
+        );
     }
 }

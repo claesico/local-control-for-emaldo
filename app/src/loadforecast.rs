@@ -121,7 +121,12 @@ pub fn local_day_starts(ts: i64) -> (i64, i64, i64) {
 }
 
 /// What the Plan page says about the consumption the plan counts on.
-pub fn summarize(f: &LoadForecast, now: i64, fallback_load_w: f64, scale: f64) -> crate::telemetry::LoadForecastInfo {
+pub fn summarize(
+    f: &LoadForecast,
+    now: i64,
+    fallback_load_w: f64,
+    scale: f64,
+) -> crate::telemetry::LoadForecastInfo {
     let (_, tomorrow, after) = local_day_starts(now);
     let kwh = |from: i64, to: i64| {
         if f.learned {
@@ -300,7 +305,10 @@ mod tests {
     /// Hourly temperatures covering `[from, to)`, from a function of the time.
     fn temps(from: i64, to: i64, f: impl Fn(i64) -> f64) -> crate::outtemp::Series {
         let start = from - from.rem_euclid(3600);
-        let hours: Vec<i64> = (0..).map(|i| start + i * 3600).take_while(|h| *h < to).collect();
+        let hours: Vec<i64> = (0..)
+            .map(|i| start + i * 3600)
+            .take_while(|h| *h < to)
+            .collect();
         crate::outtemp::Series {
             temp_c: hours.iter().map(|h| f(*h)).collect(),
             hours,
@@ -310,7 +318,11 @@ mod tests {
 
     fn term(w_per_degree: f64, below_c: f64, series: crate::outtemp::Series) -> TempTerm {
         TempTerm::new(
-            &crate::config::LoadTempConfig { enabled: true, w_per_degree, below_c },
+            &crate::config::LoadTempConfig {
+                enabled: true,
+                w_per_degree,
+                below_c,
+            },
             series,
         )
     }
@@ -338,9 +350,17 @@ mod tests {
         let f = build_with(&samples, Some(term(200.0, 10.0, series)));
         assert!(f.learned && f.temp.is_some());
         // Base profile has the heating share removed.
-        assert!((f.weekday_quarter[0] - 1000.0).abs() < 1.0, "{}", f.weekday_quarter[0]);
+        assert!(
+            (f.weekday_quarter[0] - 1000.0).abs() < 1.0,
+            "{}",
+            f.weekday_quarter[0]
+        );
         // Cold day: 1000 + 200 × 20; mild day: base only.
-        assert!((f.at(end + 3600) - 5000.0).abs() < 1.0, "{}", f.at(end + 3600));
+        assert!(
+            (f.at(end + 3600) - 5000.0).abs() < 1.0,
+            "{}",
+            f.at(end + 3600)
+        );
         assert!((f.at(end + 86400 + 3600) - 1000.0).abs() < 1.0);
         // Beyond the temperature forecast: the history's mean heating share.
         assert!((f.at(end + 10 * 86400) - 3000.0).abs() < 1.0);
@@ -357,12 +377,18 @@ mod tests {
         // Temperatures only for a period long after the history: nothing can
         // be normalised, so the plain profile is used and no term is added.
         let far = base + 400 * 86400;
-        let f = build_with(&samples, Some(term(200.0, 10.0, temps(far, far + 86400, |_| -20.0))));
+        let f = build_with(
+            &samples,
+            Some(term(200.0, 10.0, temps(far, far + 86400, |_| -20.0))),
+        );
         assert!(f.learned);
         assert!(f.temp.is_none());
         assert!((f.at(far + 3600) - 2000.0).abs() < 1.0);
         // A zero slope is the same as off.
-        let f = build_with(&samples, Some(term(0.0, 10.0, temps(base, base + 86400, |_| 0.0))));
+        let f = build_with(
+            &samples,
+            Some(term(0.0, 10.0, temps(base, base + 86400, |_| 0.0))),
+        );
         assert!(f.temp.is_none());
     }
 
@@ -374,7 +400,10 @@ mod tests {
             .map(|q| sample(base + q as i64 * SECS_PER_QUARTER, 500.0))
             .collect();
         // A slope far too steep for this house: 1000 W/°C × 10 °C > 500 W.
-        let f = build_with(&samples, Some(term(1000.0, 10.0, temps(base, end + 86400, |_| 0.0))));
+        let f = build_with(
+            &samples,
+            Some(term(1000.0, 10.0, temps(base, end + 86400, |_| 0.0))),
+        );
         assert!(f.weekday_quarter.iter().all(|w| *w >= 0.0));
         assert!(f.at(end + 3600) >= 0.0);
     }

@@ -161,9 +161,12 @@ impl ChargeRoom {
 pub fn overloaded(cfg: &FuseGuardConfig, st: &State, now: u64) -> bool {
     cfg.enabled
         && meter_usable(st, now)
-        && st.meter.current_a.iter().zip(st.meter.power_w).any(|(amps, watts)| {
-            watts > 0 && *amps > cfg.limit_a()
-        })
+        && st
+            .meter
+            .current_a
+            .iter()
+            .zip(st.meter.power_w)
+            .any(|(amps, watts)| watts > 0 && *amps > cfg.limit_a())
 }
 
 fn meter_usable(st: &State, now: u64) -> bool {
@@ -202,7 +205,11 @@ mod tests {
     const NOW: u64 = 1_000_000;
 
     fn cfg() -> FuseGuardConfig {
-        FuseGuardConfig { enabled: true, main_fuse_a: 20, limit_percent: 80 }
+        FuseGuardConfig {
+            enabled: true,
+            main_fuse_a: 20,
+            limit_percent: 80,
+        }
     }
 
     /// 230 V on all phases with the given currents, all importing.
@@ -234,7 +241,10 @@ mod tests {
     #[test]
     fn headroom_is_known_while_idle_and_while_charging() {
         // Limit 16 A, fullest phase 10 A: 6 A x 3 x 230 V.
-        assert_eq!(headroom_w(&cfg(), &state([2.0, 10.0, 3.0], NOW), NOW), Some(4140));
+        assert_eq!(
+            headroom_w(&cfg(), &state([2.0, 10.0, 3.0], NOW), NOW),
+            Some(4140)
+        );
         // The battery's own 3 kW is part of the measured current and counts as room.
         let mut charging = state([2.0, 10.0, 3.0], NOW);
         charging.battery.power_w = 3000.0;
@@ -336,7 +346,10 @@ mod tests {
 
     #[test]
     fn disabled_guard_changes_nothing() {
-        let off = FuseGuardConfig { enabled: false, ..cfg() };
+        let off = FuseGuardConfig {
+            enabled: false,
+            ..cfg()
+        };
         let mut guard = FuseGuard::default();
         assert_eq!(guard.limit(&off, &State::default(), 9000, NOW).0, 9000);
     }

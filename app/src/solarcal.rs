@@ -224,7 +224,10 @@ mod tests {
         assert!(first.learned && second.learned);
         let t = base + 3600;
         assert!((first.apply(t, 1000.0) - 600.0).abs() < 120.0, "{first:?}");
-        assert!((second.apply(t, 1000.0) - 1000.0).abs() < 60.0, "{second:?}");
+        assert!(
+            (second.apply(t, 1000.0) - 1000.0).abs() < 60.0,
+            "{second:?}"
+        );
         assert_ne!(first.hourly, second.hourly);
     }
 
@@ -234,8 +237,7 @@ mod tests {
         // the learners for good (frozen learning). learn_dir must not read
         // it: without a forecast the correction is the identity, and with
         // history it is learned from the data, never from the stale file.
-        let dir =
-            std::env::temp_dir().join(format!("lce-solarcal-relearn-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lce-solarcal-relearn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stale = SolarCalibration {

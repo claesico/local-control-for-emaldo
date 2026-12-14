@@ -12,42 +12,42 @@
 // WOULD-WRITEs. The bridge role keeps them off: the vendor app controls.
 // No OTA, no vendor cloud, vendor app and identity files untouched.
 
+mod accounts;
+mod backlight;
+mod backtest;
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
-mod backtest;
-mod backlight;
-mod evtap;
+mod boost;
 mod bridge;
 mod bus;
 mod can;
 mod can_poll;
 mod commands;
-mod accounts;
-mod boost;
-mod hardlimits;
-mod update;
 mod config;
 mod control;
+mod derate;
 mod discovery;
 mod display;
 mod dns;
 mod dp;
-mod derate;
 mod eds;
-mod extpv;
-mod iot_button;
 mod ev;
 mod ev_ctrl;
 mod ev_schedule;
+mod evtap;
+mod extpv;
 mod font;
 mod fuse;
 mod geo;
+mod hardlimits;
 mod hardware;
-mod mcu;
-mod meter;
 mod history;
+mod iot_button;
 mod loadforecast;
+mod logship;
+mod mcu;
 mod mcu_proto;
+mod meter;
 mod metno;
 mod modbus;
 mod mqtt;
@@ -56,28 +56,28 @@ mod optimizer;
 mod outtemp;
 mod panel;
 mod phasebal;
+mod planners;
+mod policy;
 mod poll;
 mod prices;
-mod solar;
-mod solarcal;
-mod timectl;
-mod policy;
-mod planners;
 #[cfg(test)]
 mod ptytest;
 mod regs;
 mod reserve;
 mod rs485;
-mod logship;
-mod serial;
 mod savings;
-mod simple;
+mod serial;
 mod sim;
+mod simple;
 mod sleep;
 mod slotnet;
+mod solar;
+mod solarcal;
 mod tariff;
 mod telemetry;
+mod timectl;
 mod tls;
+mod update;
 mod util;
 mod web;
 
@@ -248,16 +248,38 @@ fn backlight_cli(args: &[String]) -> i32 {
                 0
             }
             Some("off") => match b.set_power(false) {
-                Ok(()) => { println!("backlight off"); 0 }
-                Err(e) => { eprintln!("backlight: {e}"); 1 }
+                Ok(()) => {
+                    println!("backlight off");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("backlight: {e}");
+                    1
+                }
             },
             Some("on") => match b.set_power(true) {
-                Ok(()) => { println!("backlight on at {}%", b.level()); 0 }
-                Err(e) => { eprintln!("backlight: {e}"); 1 }
+                Ok(()) => {
+                    println!("backlight on at {}%", b.level());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("backlight: {e}");
+                    1
+                }
             },
-            Some(s) => match s.parse::<u8>().map_err(|e| e.to_string()).and_then(|v| b.set_level(v).map_err(|e| e.to_string())) {
-                Ok(v) => { println!("backlight set to {v}%"); 0 }
-                Err(e) => { eprintln!("backlight: {e} (use 0-100, off or on)"); 1 }
+            Some(s) => match s
+                .parse::<u8>()
+                .map_err(|e| e.to_string())
+                .and_then(|v| b.set_level(v).map_err(|e| e.to_string()))
+            {
+                Ok(v) => {
+                    println!("backlight set to {v}%");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("backlight: {e} (use 0-100, off or on)");
+                    1
+                }
             },
         },
         Err(e) => {
@@ -274,15 +296,22 @@ fn cmd_cli(args: &[String]) -> i32 {
         eprintln!("usage: lce cmd <name> [json-args]");
         return 2;
     };
-    let cfg_path = std::env::var("LCE_CONFIG").unwrap_or_else(|_| "/root/emaldo-local/config.json".into());
+    let cfg_path =
+        std::env::var("LCE_CONFIG").unwrap_or_else(|_| "/root/emaldo-local/config.json".into());
     let store = match config::Store::load(std::path::Path::new(&cfg_path)) {
         Ok(s) => s,
-        Err(e) => { eprintln!("config {cfg_path}: {e}"); return 1; }
+        Err(e) => {
+            eprintln!("config {cfg_path}: {e}");
+            return 1;
+        }
     };
     let arg = match args.get(1) {
         Some(j) => match serde_json::from_str::<serde_json::Value>(j) {
             Ok(v) => v,
-            Err(e) => { eprintln!("args: {e}"); return 2; }
+            Err(e) => {
+                eprintln!("args: {e}");
+                return 2;
+            }
         },
         // A bare scalar as well: `lce cmd set_mode charge`
         None => serde_json::Value::Null,
@@ -290,7 +319,12 @@ fn cmd_cli(args: &[String]) -> i32 {
     let telem = telemetry::Store::new();
     let bus = bus::Bus::new();
     let state_dir = store.get().paths.state_dir.clone();
-    let ctrl = control::Controller::new(store.clone(), telem.clone(), bus, std::path::PathBuf::from(state_dir));
+    let ctrl = control::Controller::new(
+        store.clone(),
+        telem.clone(),
+        bus,
+        std::path::PathBuf::from(state_dir),
+    );
     let ctx = commands::CmdCtx {
         cfg: store.clone(),
         telem: telem.clone(),
@@ -300,8 +334,15 @@ fn cmd_cli(args: &[String]) -> i32 {
         walk: None,
     };
     match commands::dispatch(cmd, &arg, &ctx) {
-        Ok(m) => { println!("{m}"); save_and_report(&store); 0 }
-        Err(e) => { eprintln!("{e}"); 1 }
+        Ok(m) => {
+            println!("{m}");
+            save_and_report(&store);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }
 
@@ -346,7 +387,11 @@ fn main() {
     };
     if let Role::Bridge = role {
         let code = bridge::run::cli(bridge_args(&argv));
-        std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 });
+        std::process::exit(if code == std::process::ExitCode::SUCCESS {
+            0
+        } else {
+            1
+        });
     }
 
     tls::init();
@@ -391,7 +436,11 @@ fn main() {
     //   lce ev start|stop|set-current A|ac-enable|probe
     let args = normalize_args(raw_args);
     // `lce driver …` is equivalent to the bare driver invocation.
-    let mut i = if args.get(1).map(String::as_str) == Some("driver") { 2 } else { 1 };
+    let mut i = if args.get(1).map(String::as_str) == Some("driver") {
+        2
+    } else {
+        1
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--config" => {
@@ -425,7 +474,11 @@ fn main() {
             }
             "--mcu-raw-dump" => {
                 mcu_raw_dump = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(5));
-                if args.get(i + 1).and_then(|v| v.parse::<u64>().ok()).is_some() {
+                if args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some()
+                {
                     i += 1;
                 }
             }
@@ -491,7 +544,11 @@ fn main() {
             "--switches-probe" => switches_probe = true,
             "--write-probe" => {
                 write_probe = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(300));
-                if args.get(i + 1).and_then(|v| v.parse::<i32>().ok()).is_some() {
+                if args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .is_some()
+                {
                     i += 1;
                 }
             }
@@ -499,7 +556,11 @@ fn main() {
             "--reset-web-password" => reset_web_password = true,
             "--plan-probe" => {
                 plan_probe_soc = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(50.0));
-                if args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).is_some() {
+                if args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some()
+                {
                     i += 1;
                 }
             }
@@ -621,16 +682,31 @@ fn main() {
                     // follows another request (live observation): retry.
                     let mut blk: Option<Vec<u16>> = None;
                     for _ in 0..3 {
-                        if let Ok(d) = modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+                        if let Ok(d) = modbus::read_registers(
+                            &mut p,
+                            modbus::FC_READ_HOLDING,
+                            slave,
+                            base,
+                            6,
+                            to,
+                        ) {
                             if d.len() >= 12 {
-                                blk = Some(d.as_chunks::<2>().0.iter().map(|x| u16::from_be_bytes([x[0], x[1]])).collect());
+                                blk = Some(
+                                    d.as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|x| u16::from_be_bytes([x[0], x[1]]))
+                                        .collect(),
+                                );
                                 break;
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     match blk {
-                        None => println!("zero-setpoint {port}: setpoint block unreadable, skipping"),
+                        None => {
+                            println!("zero-setpoint {port}: setpoint block unreadable, skipping")
+                        }
                         Some(mut b) => {
                             if b[0] == 0 {
                                 println!("zero-setpoint {port}: already 0");
@@ -646,13 +722,25 @@ fn main() {
                                     if attempt > 0 {
                                         std::thread::sleep(std::time::Duration::from_millis(400));
                                     }
-                                    last = match modbus::write_multiple_registers(&mut p, slave, base, &b, to) {
+                                    last = match modbus::write_multiple_registers(
+                                        &mut p, slave, base, &b, to,
+                                    ) {
                                         Err(e) => format!("write failed: {e}"),
                                         Ok(()) => {
-                                            std::thread::sleep(std::time::Duration::from_millis(400));
-                                            match modbus::read_registers(&mut p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                400,
+                                            ));
+                                            match modbus::read_registers(
+                                                &mut p,
+                                                modbus::FC_READ_HOLDING,
+                                                slave,
+                                                base,
+                                                6,
+                                                to,
+                                            ) {
                                                 Ok(d) if d.len() >= 2 => {
-                                                    let got = u16::from_be_bytes([d[0], d[1]]) as i16;
+                                                    let got =
+                                                        u16::from_be_bytes([d[0], d[1]]) as i16;
                                                     if got == 0 {
                                                         done = true;
                                                         "written, verified 0".into()
@@ -661,7 +749,9 @@ fn main() {
                                                     }
                                                 }
                                                 Ok(_) => "written, short verify read".into(),
-                                                Err(e) => format!("written, verify read failed: {e}"),
+                                                Err(e) => {
+                                                    format!("written, verify read failed: {e}")
+                                                }
                                             }
                                         }
                                     };
@@ -674,7 +764,9 @@ fn main() {
                         }
                     }
                 }
-                Err(e) => println!("zero-setpoint {port}: open failed: {e} (busy or another owner)"),
+                Err(e) => {
+                    println!("zero-setpoint {port}: open failed: {e} (busy or another owner)")
+                }
             }
         }
         return;
@@ -720,8 +812,14 @@ fn main() {
         // timeline so the effect can be cross-checked against CAN current.
         let c = store.get();
         let port = std::env::var("WRITE_PORT").unwrap_or_else(|_| "/dev/ttyCH9344USB3".into());
-        let slave: u8 = std::env::var("WRITE_SLAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let hold = std::env::var("WRITE_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(8u64);
+        let slave: u8 = std::env::var("WRITE_SLAVE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let hold = std::env::var("WRITE_HOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8u64);
         let reg: u16 = std::env::var("WRITE_REG")
             .ok()
             .and_then(|v| {
@@ -759,7 +857,10 @@ fn main() {
         // left the UART (the slave cannot answer earlier). 1500 ms covers a
         // slow inverter; the old 800 ms bounded TX+RX together.
         let to = std::time::Duration::from_millis(
-            std::env::var("WRITE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500u64),
+            std::env::var("WRITE_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1500u64),
         );
         // One-register FC03 is refused (a 7-byte request is framed as 8 by
         // the inverter); the probe reads its block and takes the register.
@@ -768,11 +869,11 @@ fn main() {
         // picks the register out of it. Register addresses step by 1, byte
         // offsets by 2.
         let rb = |p: &mut serial::SerialPort| -> String {
-            let base = reg & !0x0007u16;              // 8-register aligned
-            let count = (reg - base) + 1;             // include `reg`
+            let base = reg & !0x0007u16; // 8-register aligned
+            let count = (reg - base) + 1; // include `reg`
             match modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, base, count, to) {
                 Ok(d) => {
-                    let idx = (reg - base) as usize;  // register index in block
+                    let idx = (reg - base) as usize; // register index in block
                     let o = idx * 2;
                     if d.len() >= o + 2 {
                         format!("{}", u16::from_be_bytes([d[o], d[o + 1]]) as i16)
@@ -790,9 +891,17 @@ fn main() {
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
-                if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, 0x0FD8, 16, to) {
+                if let Ok(d) =
+                    modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, 0x0FD8, 16, to)
+                {
                     if d.len() >= 32 {
-                        return Some(d.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect());
+                        return Some(
+                            d.as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                                .collect(),
+                        );
                     }
                 }
             }
@@ -800,7 +909,9 @@ fn main() {
         };
         let before = rb(&mut p);
         println!("{{\"step\":\"read_before\",\"reg\":{reg},\"value\":\"{before}\"}}");
-        let use_fc16 = std::env::var("WRITE_FC").map(|v| v == "16").unwrap_or(false);
+        let use_fc16 = std::env::var("WRITE_FC")
+            .map(|v| v == "16")
+            .unwrap_or(false);
         let enc = watts as i16 as u16;
         // Written in block mode: the full pre-test span, restored verbatim
         // at the end of the hold.
@@ -814,12 +925,18 @@ fn main() {
             let mut blk = match rb16(&mut p) {
                 Some(b) => b,
                 None => {
-                    eprintln!("write probe: WRITE_FC=16 needs the {base:#06x}..{:06x} block readable", base + 15);
+                    eprintln!(
+                        "write probe: WRITE_FC=16 needs the {base:#06x}..{:06x} block readable",
+                        base + 15
+                    );
                     std::process::exit(1);
                 }
             };
             if reg < base || reg > base + 15 {
-                eprintln!("write probe: WRITE_REG in {base:#06x}..{:06x} required with WRITE_FC=16", base + 15);
+                eprintln!(
+                    "write probe: WRITE_REG in {base:#06x}..{:06x} required with WRITE_FC=16",
+                    base + 15
+                );
                 std::process::exit(1);
             }
             if !write_block.is_empty() {
@@ -828,14 +945,20 @@ fn main() {
             blk[(reg - base) as usize] = enc;
             for (a, v) in &write_block {
                 if *a < base || *a > base + 15 {
-                    eprintln!("write probe: WRITE_BLOCK reg {a:#06x} outside {base:#06x}..{:06x}", base + 15);
+                    eprintln!(
+                        "write probe: WRITE_BLOCK reg {a:#06x} outside {base:#06x}..{:06x}",
+                        base + 15
+                    );
                     std::process::exit(1);
                 }
                 blk[(*a - base) as usize] = *v as i16 as u16;
             }
             match modbus::write_multiple_registers(&mut p, slave, base, &blk, to) {
                 Ok(()) => {
-                    println!("{{\"step\":\"write16\",\"block\":{:?},\"set_reg\":\"{reg:#06x}\"}}", blk);
+                    println!(
+                        "{{\"step\":\"write16\",\"block\":{:?},\"set_reg\":\"{reg:#06x}\"}}",
+                        blk
+                    );
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -866,7 +989,10 @@ fn main() {
             // every touched register lands on its original value.
             let _ = modbus::write_multiple_registers(&mut p, slave, base, &pre_blk, to);
             std::thread::sleep(std::time::Duration::from_millis(250));
-            println!("{{\"step\":\"restore_block\",\"span\":{base:#06x},\"regs\":{:?}}}", pre_blk);
+            println!(
+                "{{\"step\":\"restore_block\",\"span\":{base:#06x},\"regs\":{:?}}}",
+                pre_blk
+            );
             return;
         }
         let restore_w: i32 = std::env::var("WRITE_RESTORE")
@@ -874,7 +1000,8 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .or_else(|| before.parse::<i16>().ok().map(|v| v as i32))
             .unwrap_or(0);
-        let mut blk = rb16(&mut p).unwrap_or_else(|| vec![0, 3600, 560, 3600, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut blk = rb16(&mut p)
+            .unwrap_or_else(|| vec![0, 3600, 560, 3600, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         if (base..=base + 15).contains(&reg) {
             blk[(reg - base) as usize] = restore_w as i16 as u16;
             let _ = modbus::write_multiple_registers(&mut p, slave, base, &blk, to);
@@ -882,7 +1009,10 @@ fn main() {
             let _ = modbus::write_single_register(&mut p, slave, reg, restore_w as i16 as u16, to);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
-        println!("{{\"step\":\"restore\",\"to\":{restore_w},\"read\":\"{}\"}}", rb(&mut p));
+        println!(
+            "{{\"step\":\"restore\",\"to\":{restore_w},\"read\":\"{}\"}}",
+            rb(&mut p)
+        );
         return;
     }
 
@@ -892,8 +1022,17 @@ fn main() {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let pr = prices::refresh_live(&dir, &c.prices.area, &c.prices.currency, c.prices.tz_offset_now());
-        let so = if c.solar.enabled { solar::refresh(&dir, &c.solar).ok() } else { None };
+        let pr = prices::refresh_live(
+            &dir,
+            &c.prices.area,
+            &c.prices.currency,
+            c.prices.tz_offset_now(),
+        );
+        let so = if c.solar.enabled {
+            solar::refresh(&dir, &c.solar).ok()
+        } else {
+            None
+        };
         let (price_slots, pv_slots) = match pr {
             Ok(p) => {
                 let now = timectl::now_unix();
@@ -905,7 +1044,13 @@ fn main() {
                     .collect();
                 let vs: Vec<(i64, f64)> = so
                     .as_ref()
-                    .map(|f| f.hours.iter().copied().zip(f.power_w.iter().copied()).collect())
+                    .map(|f| {
+                        f.hours
+                            .iter()
+                            .copied()
+                            .zip(f.power_w.iter().copied())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 (ps, vs)
             }
@@ -921,7 +1066,11 @@ fn main() {
             load: &[],
             load_w: 800.0,
             soc,
-            capacity_wh: if o.capacity_wh > 0.0 { o.capacity_wh } else { 15000.0 },
+            capacity_wh: if o.capacity_wh > 0.0 {
+                o.capacity_wh
+            } else {
+                15000.0
+            },
             reserve_percent: c.policy.reserve_percent,
             reserve_margin_percent: o.reserve_margin_percent,
             max_soc_percent: o.max_soc_percent,
@@ -933,7 +1082,11 @@ fn main() {
             forced_idle: &[],
             forced: &[],
             estimated_from: None,
-            sleep_min_slots: if c.policy.sleep.enabled { c.policy.sleep.min_slots } else { 0 },
+            sleep_min_slots: if c.policy.sleep.enabled {
+                c.policy.sleep.min_slots
+            } else {
+                0
+            },
             sell_from_battery: o.sell_from_battery,
             now: timectl::now_unix(),
             slot_secs: 900,
@@ -963,7 +1116,10 @@ fn main() {
                     .collect();
                 println!(
                     "kwp={:.2} peak={:.0}W today={:.1}kWh next: {}",
-                    f.kwp, f.peak_w, f.day_kwh, next.join(" ")
+                    f.kwp,
+                    f.peak_w,
+                    f.day_kwh,
+                    next.join(" ")
                 );
                 return;
             }
@@ -1000,15 +1156,30 @@ fn main() {
     if !rs485_reads.is_empty() {
         let ports: Vec<String> = rs485_ports
             .as_deref()
-            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-            .unwrap_or_else(|| vec![
-                "/dev/ttyCH9344USB0".into(),
-                "/dev/ttyCH9344USB2".into(),
-                "/dev/ttyCH9344USB3".into(),
-            ]);
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    "/dev/ttyCH9344USB0".into(),
+                    "/dev/ttyCH9344USB2".into(),
+                    "/dev/ttyCH9344USB3".into(),
+                ]
+            });
         let slaves: Vec<u8> = rs485_slaves
             .as_deref()
-            .map(|s| s.split(',').filter_map(|x| u8::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok().or_else(|| x.trim().parse().ok())).collect())
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|x| {
+                        u8::from_str_radix(x.trim().trim_start_matches("0x"), 16)
+                            .ok()
+                            .or_else(|| x.trim().parse().ok())
+                    })
+                    .collect()
+            })
             .unwrap_or_else(|| vec![1]);
         let mut obs: Vec<rs485::Observation> = Vec::new();
         for port in &ports {
@@ -1031,17 +1202,28 @@ fn main() {
     if rs485_probe {
         let ports: Vec<String> = rs485_ports
             .as_deref()
-            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-            .unwrap_or_else(|| {
-                (0..5).map(|i| format!("/dev/ttyCH9344USB{i}")).collect()
-            });
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| (0..5).map(|i| format!("/dev/ttyCH9344USB{i}")).collect());
         let bauds: Vec<u32> = rs485_bauds
             .as_deref()
             .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![9600, 19200, 115200]);
         let slaves: Vec<u8> = rs485_slaves
             .as_deref()
-            .map(|s| s.split(',').filter_map(|x| u8::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok().or_else(|| x.trim().parse().ok())).collect())
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|x| {
+                        u8::from_str_radix(x.trim().trim_start_matches("0x"), 16)
+                            .ok()
+                            .or_else(|| x.trim().parse().ok())
+                    })
+                    .collect()
+            })
             .unwrap_or_else(|| vec![1, 2, 3, 0x10, 0xF8, 0xFE, 0xFF]);
         let report = rs485::run(&ports, &bauds, &slaves, rs485_sniff, 300);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1052,12 +1234,17 @@ fn main() {
     if let Some((cmd, data)) = mcu_send.as_ref() {
         let cfg = store.get();
         let timeout = std::time::Duration::from_millis(
-            mcu_timeout_ms.unwrap_or(cfg.hardware.mcu_timeout_ms).max(100),
+            mcu_timeout_ms
+                .unwrap_or(cfg.hardware.mcu_timeout_ms)
+                .max(100),
         );
         let port = mcu_port.as_deref().unwrap_or(&cfg.hardware.mcu_port);
         match mcu_proto::Client::open(port, cfg.hardware.mcu_baud, timeout) {
             Ok(mut c) => {
-                println!("mcu send: {cmd:#06x} data={} via {port}", mcu_proto::hex(data));
+                println!(
+                    "mcu send: {cmd:#06x} data={} via {port}",
+                    mcu_proto::hex(data)
+                );
                 match c.request(*cmd, data) {
                     Ok(reply) => println!("  reply ({}B): {}", reply.len(), mcu_proto::hex(&reply)),
                     Err(e) => {
@@ -1077,9 +1264,16 @@ fn main() {
     if mcu_probe {
         let cfg = store.get();
         let timeout = std::time::Duration::from_millis(
-            mcu_timeout_ms.unwrap_or(cfg.hardware.mcu_timeout_ms).max(100),
+            mcu_timeout_ms
+                .unwrap_or(cfg.hardware.mcu_timeout_ms)
+                .max(100),
         );
-        match mcu_proto::probe(&cfg.hardware.mcu_port, cfg.hardware.mcu_baud, timeout, !no_mcu_registers) {
+        match mcu_proto::probe(
+            &cfg.hardware.mcu_port,
+            cfg.hardware.mcu_baud,
+            timeout,
+            !no_mcu_registers,
+        ) {
             Ok(snap) => {
                 let errors = snap.errors.clone();
                 let out = serde_json::json!({ "snapshot": snap, "errors": errors });
@@ -1126,7 +1320,10 @@ fn main() {
                 Err(e) => eprintln!("open {port}: {e}"),
             }
         }
-        println!("ev-ac-enable: {ok}/{} inverters", cfg.hardware.inverter_ports.len());
+        println!(
+            "ev-ac-enable: {ok}/{} inverters",
+            cfg.hardware.inverter_ports.len()
+        );
         return;
     }
 
@@ -1345,13 +1542,18 @@ fn main() {
     // Remote log shipping (OTLP); idle while logging.otlp_url is empty.
     {
         let c = store.get();
-        let name = if c.device.name.is_empty() { dev_id.clone() } else { c.device.name.clone() };
+        let name = if c.device.name.is_empty() {
+            dev_id.clone()
+        } else {
+            c.device.name.clone()
+        };
         logship::start(store.clone(), name, VERSION);
     }
     let bus = bus::Bus::new();
     // Single write controller for the whole process (its worker thread
     // serializes every bus write).
-    let ctrl = control::Controller::new(store.clone(), telem.clone(), bus.clone(), state_dir.clone());
+    let ctrl =
+        control::Controller::new(store.clone(), telem.clone(), bus.clone(), state_dir.clone());
 
     // --read-only: same run, writes journaled as WOULD-WRITE. Applied to the
     // in-memory config only, so the file keeps what the operator chose.
@@ -1458,10 +1660,9 @@ fn main() {
                         // its "token" field or it is refused (and logged)
                         // without reaching the command handlers.
                         let token = store.get().mqtt.command_token.clone();
-                        let mut reply =
-                            match commands::authorize_mqtt_command(&args, &token)
-                                .and_then(|_| commands::dispatch(cmd, &args, &ctx))
-                            {
+                        let mut reply = match commands::authorize_mqtt_command(&args, &token)
+                            .and_then(|_| commands::dispatch(cmd, &args, &ctx))
+                        {
                             Ok(msg) => {
                                 telem.add_event("info", "mqtt", format!("cmd {cmd}: {msg}"));
                                 serde_json::json!({"ok": true, "result": msg})
@@ -1518,11 +1719,18 @@ fn main() {
                     discovery::publish_availability(&c, &base, "driver");
                     if discover {
                         let st = telem3.current();
-                        groups.store(discovery::discovery_groups(&st), std::sync::atomic::Ordering::Relaxed);
+                        groups.store(
+                            discovery::discovery_groups(&st),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         let n = discovery::publish_discovery(
                             &c, &dpfx, &dev2, &name, &st, &base, &uniq,
                         );
-                        telem3.add_event("info", "mqtt", format!("published {n} discovery configs"));
+                        telem3.add_event(
+                            "info",
+                            "mqtt",
+                            format!("published {n} discovery configs"),
+                        );
                     }
                 }));
             }
@@ -1571,7 +1779,8 @@ fn main() {
                         if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
                             let groups = discovery::discovery_groups(&st);
                             if cfg.mqtt.ha_discovery
-                                && pub_groups.swap(groups, std::sync::atomic::Ordering::Relaxed) != groups
+                                && pub_groups.swap(groups, std::sync::atomic::Ordering::Relaxed)
+                                    != groups
                             {
                                 let name = if cfg.device.name.is_empty() {
                                     "Emaldo Power Core".to_string()
@@ -1587,7 +1796,11 @@ fn main() {
                                     &cfg.mqtt.topic_prefix,
                                     &cfg.mqtt.unique_prefix,
                                 );
-                                pub_telem.add_event("info", "mqtt", format!("published {n} discovery configs (entities changed)"));
+                                pub_telem.add_event(
+                                    "info",
+                                    "mqtt",
+                                    format!("published {n} discovery configs (entities changed)"),
+                                );
                             }
                             discovery::publish_state(mc, &cfg.mqtt.topic_prefix, &st, &cfg.policy);
                         }
@@ -1627,7 +1840,11 @@ fn main() {
             "can poll: {} (active BMS polling; discovery + BAK tunnel)",
             cfg0.hardware.can_iface
         );
-        can_poll::start(cfg0.hardware.can_iface.clone(), telem.clone(), store.clone());
+        can_poll::start(
+            cfg0.hardware.can_iface.clone(),
+            telem.clone(),
+            store.clone(),
+        );
     } else if cfg0.hardware.can_listen {
         eprintln!(
             "can listener: {} (read-only DIN/BMS; no transmit)",
@@ -1638,7 +1855,9 @@ fn main() {
     if cfg0.prices.enabled {
         eprintln!(
             "prices: Nordpool {} {} (refresh {}s, cache {})",
-            cfg0.prices.area, cfg0.prices.currency, cfg0.prices.refresh_secs,
+            cfg0.prices.area,
+            cfg0.prices.currency,
+            cfg0.prices.refresh_secs,
             state_dir.display()
         );
         prices::start(
@@ -1661,7 +1880,11 @@ fn main() {
         history::start(state_dir.clone(), telem.clone(), move || {
             let h = store.get().history;
             history::Retention {
-                raw_days: if h.raw_days == 0 { history::DEFAULT_RAW_DAYS } else { h.raw_days },
+                raw_days: if h.raw_days == 0 {
+                    history::DEFAULT_RAW_DAYS
+                } else {
+                    h.raw_days
+                },
                 rollup_days: h.rollup_days,
             }
         });
@@ -1700,7 +1923,13 @@ fn main() {
         }
         // Runs even with the charger off: it idles until "EV charger present"
         // is ticked, which then takes effect without a restart.
-        ev_ctrl::start(store.clone(), telem.clone(), state_dir.clone(), Some(bus.clone()), ev_rx);
+        ev_ctrl::start(
+            store.clone(),
+            telem.clone(),
+            state_dir.clone(),
+            Some(bus.clone()),
+            ev_rx,
+        );
     }
     if cfg0.solar.enabled {
         eprintln!(
@@ -1710,12 +1939,7 @@ fn main() {
             cfg0.solar.latitude,
             cfg0.solar.longitude
         );
-        solar::start(
-            state_dir.clone(),
-            cfg0.solar.clone(),
-            3600,
-            telem.clone(),
-        );
+        solar::start(state_dir.clone(), cfg0.solar.clone(), 3600, telem.clone());
     }
     // Outdoor temperature for the load forecast, kept next to the history it
     // is matched against; idle until `policy.optimizer.load_temp` is on.
@@ -1815,7 +2039,10 @@ fn main() {
         if let Err(e) = server.start_http(&cfg0.web.http_listen_addr) {
             eprintln!("web http: {e}");
         } else {
-            eprintln!("web: plain HTTP (LAN only) on {}", cfg0.web.http_listen_addr);
+            eprintln!(
+                "web: plain HTTP (LAN only) on {}",
+                cfg0.web.http_listen_addr
+            );
         }
     }
 
@@ -1829,7 +2056,11 @@ fn main() {
         eprintln!("hard limits: {fault} — charging and discharging are blocked until the file is repaired");
     }
     server.updater.report_healthy_later(telem.clone());
-    telem.add_event("info", "main", format!("local-control-for-emaldo {VERSION} up"));
+    telem.add_event(
+        "info",
+        "main",
+        format!("local-control-for-emaldo {VERSION} up"),
+    );
     eprintln!(
         "local-control-for-emaldo {VERSION} up: web {} (TLS), device id {}, bus {}, writes {}",
         cfg0.web.listen_addr,
@@ -1843,7 +2074,11 @@ fn main() {
         } else {
             "disabled (MCU sysfs only)"
         },
-        if cfg0.control.writes_enabled { "ENABLED" } else { "dry-run (off)" }
+        if cfg0.control.writes_enabled {
+            "ENABLED"
+        } else {
+            "dry-run (off)"
+        }
     );
 
     // Park forever; threads do the work. SIGTERM kills us — systemd
@@ -1870,13 +2105,12 @@ mod role_tests {
             Role::Bridge
         ));
         assert!(matches!(
-            role_of(&a("--state-dir /root/emaldo-local/state --config /c.json version")),
+            role_of(&a(
+                "--state-dir /root/emaldo-local/state --config /c.json version"
+            )),
             Role::Bridge
         ));
-        assert!(matches!(
-            role_of(&a("bridge mode vendor")),
-            Role::Bridge
-        ));
+        assert!(matches!(role_of(&a("bridge mode vendor")), Role::Bridge));
         // A driver switch alone leaves the role open: Auto decides at start-up.
         assert!(matches!(role_of(&a("--mcu-probe")), Role::Auto));
         assert!(matches!(role_of(&a("driver --config x")), Role::Driver));
@@ -1892,6 +2126,9 @@ mod role_tests {
             bridge_args(&a("--config /c.json mode status")).join(" "),
             "--config /c.json mode status"
         );
-        assert_eq!(bridge_args(&a("bridge run --config /c.json")).join(" "), "run --config /c.json");
+        assert_eq!(
+            bridge_args(&a("bridge run --config /c.json")).join(" "),
+            "run --config /c.json"
+        );
     }
 }

@@ -693,7 +693,11 @@ impl Poller {
     /// driver started while the unit sleeps may find only some of the ports;
     /// without this the missing inverters stayed off the bus until the next
     /// restart and every setpoint reached only the ones found at start.
-    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>, mut silent: Vec<String>) -> Result<(), String> {
+    fn poll_loop(
+        &self,
+        rx: &std::sync::mpsc::Receiver<Cmd>,
+        mut silent: Vec<String>,
+    ) -> Result<(), String> {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
         let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
         loop {
@@ -752,8 +756,11 @@ impl Poller {
             Some(f) => f,
             None => match self.probe_family() {
                 Some(f) => {
-                    self.telem.add_event("info", "hermes", format!(
-                        "inverter family detected: {f} (auto-probe)"));
+                    self.telem.add_event(
+                        "info",
+                        "hermes",
+                        format!("inverter family detected: {f} (auto-probe)"),
+                    );
                     self.telem.update(|s| s.inverter_family = f.to_string());
                     *self.family.lock().unwrap() = Some(f);
                     f
@@ -894,8 +901,7 @@ impl Poller {
             return Err(format!("bst block: {e}"));
         }
         self.telem.update(|s| {
-            s.raw
-                .retain(|k, _| !k.starts_with("0xfe06"));
+            s.raw.retain(|k, _| !k.starts_with("0xfe06"));
             for (i, (block_hex, _)) in reads.iter().enumerate() {
                 let tag = if reads.len() > 1 {
                     format!(":inv{i}")
@@ -1067,8 +1073,7 @@ mod tests {
     /// A Poller wired to a temp-dir config, without spawning the poll
     /// thread (only the probe path is exercised, on a PTY, no hardware).
     fn probe_poller(tag: &str) -> (Arc<ConfigStore>, Poller) {
-        let dir =
-            std::env::temp_dir().join(format!("emaldo-probe-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("emaldo-probe-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
@@ -1104,7 +1109,11 @@ mod tests {
             let mut m = master;
             let mut req = [0u8; 8];
             m.read_exact(&mut req).expect("probe request");
-            assert_eq!(crate::modbus::crc16(&req[..6]), [req[6], req[7]], "request crc");
+            assert_eq!(
+                crate::modbus::crc16(&req[..6]),
+                [req[6], req[7]],
+                "request crc"
+            );
             assert_eq!(req[0], slave_id);
             // Read-only: the probe must never write to a possibly foreign
             // slave — only the read-holding window the controller itself

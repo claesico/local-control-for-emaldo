@@ -71,9 +71,23 @@ mod tests {
         let reply = live_json(&signed_up(), &State::default()).unwrap();
         let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["battery_w", "ev_enabled", "ev_w", "grid_phase_a", "grid_phase_w",
-            "grid_w", "load_w", "price_currency", "price_eur_kwh", "pv_w",
-            "soc_percent", "updated_at"]);
+        assert_eq!(
+            keys,
+            [
+                "battery_w",
+                "ev_enabled",
+                "ev_w",
+                "grid_phase_a",
+                "grid_phase_w",
+                "grid_w",
+                "load_w",
+                "price_currency",
+                "price_eur_kwh",
+                "pv_w",
+                "soc_percent",
+                "updated_at"
+            ]
+        );
     }
 
     #[test]
@@ -102,8 +116,18 @@ mod tests {
     #[test]
     fn gives_the_price_of_the_current_quarter() {
         let slots = vec![
-            crate::telemetry::PriceSlot { start: 0, local_hhmm: String::new(), eur_kwh: 0.10, estimated: false },
-            crate::telemetry::PriceSlot { start: 900, local_hhmm: String::new(), eur_kwh: 0.20, estimated: false },
+            crate::telemetry::PriceSlot {
+                start: 0,
+                local_hhmm: String::new(),
+                eur_kwh: 0.10,
+                estimated: false,
+            },
+            crate::telemetry::PriceSlot {
+                start: 900,
+                local_hhmm: String::new(),
+                eur_kwh: 0.20,
+                estimated: false,
+            },
         ];
         let price_at = |now: u64| {
             let st = crate::telemetry::State {

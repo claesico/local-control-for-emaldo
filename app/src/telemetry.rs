@@ -668,7 +668,6 @@ impl Store {
     }
 }
 
-
 #[cfg(test)]
 mod derive_load_tests {
     use super::*;
@@ -680,11 +679,15 @@ mod derive_load_tests {
         st.grid.net_w = 579.0;
         derive_load(&mut st);
         assert_eq!(st.load.net_w, 579.0); // grid only, so far
-        // Battery arrives later (discharging -163.65 W). Derived load must
-        // RECOMPUTE (this was the bug: it stayed 579).
+                                          // Battery arrives later (discharging -163.65 W). Derived load must
+                                          // RECOMPUTE (this was the bug: it stayed 579).
         st.battery.power_w = -163.65;
         derive_load(&mut st);
-        assert!((st.load.net_w - (579.0 + 163.65)).abs() < 0.01, "load {}", st.load.net_w);
+        assert!(
+            (st.load.net_w - (579.0 + 163.65)).abs() < 0.01,
+            "load {}",
+            st.load.net_w
+        );
     }
 
     #[test]
@@ -714,7 +717,11 @@ mod derive_load_tests {
         let mut st = State::default();
         st.grid.net_w = 2021.0;
         st.battery.power_w = 1222.0;
-        assert!((addition_w(&st) - 799.0).abs() < 0.01, "{}", addition_w(&st));
+        assert!(
+            (addition_w(&st) - 799.0).abs() < 0.01,
+            "{}",
+            addition_w(&st)
+        );
         // Keep-on and vehicle sinks subtract out.
         st.keepon_w = 150.0;
         st.vehicle_w = 3600.0;
@@ -740,7 +747,9 @@ mod derive_load_tests {
     #[test]
     fn signal_filter_reacts_to_a_sustained_step() {
         let mut f = SignalFilter::default();
-        f.push(1000.0); f.push(1000.0); f.push(1000.0);
+        f.push(1000.0);
+        f.push(1000.0);
+        f.push(1000.0);
         // two big samples in a row -> real step, window resets, output follows
         f.push(5000.0);
         let out = f.push(5000.0);

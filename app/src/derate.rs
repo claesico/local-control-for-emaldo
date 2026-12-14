@@ -432,6 +432,48 @@ mod tests {
     }
 
     #[test]
+    fn loaded_cell_voltage_of_a_full_pack_does_not_derate() {
+        // Seen live: 3.25 V lowest cell at 92 % SoC under 4 kW cut the
+        // discharge to 88 % with the old 3300 mV start.
+        let c = cfg();
+        let v = apply(
+            &c,
+            -4234,
+            92.0,
+            13.0,
+            18.0,
+            3250,
+            false,
+            &DerateSource::Policy,
+        );
+        assert_eq!(v.watts, -4234, "{:?}", v.reasons);
+        // The knee near empty is still protected: half power at 3.00 V,
+        // nothing at 2.90 V.
+        let v = apply(
+            &c,
+            -4000,
+            50.0,
+            13.0,
+            18.0,
+            3000,
+            false,
+            &DerateSource::Policy,
+        );
+        assert_eq!(v.watts, -2000);
+        let v = apply(
+            &c,
+            -4000,
+            50.0,
+            13.0,
+            18.0,
+            2900,
+            false,
+            &DerateSource::Policy,
+        );
+        assert_eq!(v.watts, 0);
+    }
+
+    #[test]
     fn current_caps_hold_bank_and_busiest_pack() {
         let mut c = cfg();
         // Off by default: nothing changes.
@@ -625,7 +667,7 @@ mod tests {
             50.0,
             20.0,
             25.0,
-            3100,
+            3000,
             false,
             &DerateSource::Policy,
         );

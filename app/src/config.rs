@@ -762,7 +762,11 @@ impl Default for DerateConfig {
             soc_hard_stop_percent: 99.5,
             soc_taper_discharge_start_percent: 10.0,
             soc_empty_percent: 3.0,
-            cell_derate_high_mv: 3300,
+            // LFP cells sit at 3.20-3.25 V under a few kW of load even
+            // when nearly full, so a 3300 mV start cut every discharge
+            // (seen live: 88 % at 92 % SoC). Below 3.10 V the cell is on
+            // the knee near empty, which is what this protects.
+            cell_derate_high_mv: 3100,
             cell_empty_mv: 2900,
             // Three inverters at 3.6 kW each: the whole-bank ceiling.
             max_charge_w: 10800,

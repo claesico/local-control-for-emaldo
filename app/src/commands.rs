@@ -30,13 +30,14 @@ fn mode_and_planner(mode: &str) -> Result<(&'static str, Option<&'static str>), 
         "quick" => Ok(("optimize", Some("greedy"))),
         "optimal" => Ok(("optimize", Some("dp"))),
         "simple" => Ok(("optimize", Some("simple"))),
+        "patient" => Ok(("optimize", Some("patient"))),
         "auto" => Ok(("auto", None)),
         "idle" => Ok(("idle", None)),
         "charge" => Ok(("charge", None)),
         "discharge" => Ok(("discharge", None)),
         "optimize" => Ok(("optimize", None)),
         other => Err(format!(
-            "invalid mode {other:?} (auto|quick|simple|optimal|idle|charge|discharge|optimize)"
+            "invalid mode {other:?} (auto|quick|simple|patient|optimal|idle|charge|discharge|optimize)"
         )),
     }
 }
@@ -134,8 +135,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                     planner = match p {
                         "greedy" | "quick" => Some("greedy"),
                         "simple" => Some("simple"),
+                        "patient" => Some("patient"),
                         "dp" | "optimal" => Some("dp"),
-                        other => return Err(format!("invalid planner {other:?} (greedy|simple|dp)")),
+                        other => return Err(format!("invalid planner {other:?} (greedy|simple|patient|dp)")),
                     };
                 }
             }
@@ -148,6 +150,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             let label = match planner {
                 Some("dp") => "optimal",
                 Some("simple") => "simple",
+                Some("patient") => "patient",
                 Some(_) => "quick",
                 None => mode,
             };
@@ -483,6 +486,14 @@ mod mode_mapping {
     fn quick_and_optimal_select_the_planner() {
         assert_eq!(mode_and_planner("quick"), Ok(("optimize", Some("greedy"))));
         assert_eq!(mode_and_planner("optimal"), Ok(("optimize", Some("dp"))));
+    }
+
+    #[test]
+    fn simple_and_patient_select_the_simple_family() {
+        // The HA "Work mode" select sends these bare labels to cmd/set_mode;
+        // both map to mode=optimize with the matching planner.
+        assert_eq!(mode_and_planner("simple"), Ok(("optimize", Some("simple"))));
+        assert_eq!(mode_and_planner("patient"), Ok(("optimize", Some("patient"))));
     }
 
     #[test]

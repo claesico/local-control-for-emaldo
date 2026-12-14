@@ -1091,6 +1091,7 @@ const PLAN_OPTIONS_BASIC = [
   ["optimize:greedy", "Quick"],
   ["optimize:dp", "Optimal"],
   ["optimize:simple", "Simple"],
+  ["optimize:patient", "Patient"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
   ["idle", "Idle"],
@@ -1927,6 +1928,7 @@ function onPolicyApplied() {
 function planLabel(planner) {
   if (planner === "dp") return "Optimal plan";
   if (planner === "simple") return "Simple plan";
+  if (planner === "patient") return "Patient plan";
   const plugin = planner !== "greedy" && PLANNERS.find((p) => p.id === planner);
   if (plugin) return plugin.label;
   return "Quick plan";

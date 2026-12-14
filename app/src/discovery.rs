@@ -11,7 +11,8 @@ use crate::telemetry::State;
 
 /// The externally meaningful mode: distinguishes the Cost-optimizer
 /// planners ("quick" = greedy, "optimal" = DP, "simple" = the simple
-/// planner) from the plain modes, so a controller can tell which model is
+/// planner, "patient" = the Simple variant that holds a sale for a later peak)
+/// from the plain modes, so a controller can tell which model is
 /// planning and keep its hands off. `auto` and the manual modes pass
 /// through unchanged.
 pub fn mode_label(st: &State) -> String {
@@ -409,7 +410,7 @@ pub fn publish_discovery(
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
         "val_tpl": UNQUOTE,
-        "options": ["auto", "quick", "simple", "optimal", "idle", "charge", "discharge"],
+        "options": ["auto", "quick", "simple", "patient", "optimal", "idle", "charge", "discharge"],
         "entity_category": "config"}));
     add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
         "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));
@@ -551,6 +552,8 @@ mod tests {
         assert_eq!(mode_label(&st), "quick");
         st.policy.planner = "simple".into();
         assert_eq!(mode_label(&st), "simple");
+        st.policy.planner = "patient".into();
+        assert_eq!(mode_label(&st), "patient");
         st.policy.planner = "dp".into();
         assert_eq!(mode_label(&st), "optimal");
         st.policy.mode = "idle".into();

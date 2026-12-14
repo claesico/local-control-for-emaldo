@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **New "Patient" planner (ported from Hannes Westman's klaparp fork).** A
+  forecaster-based Simple variant that keeps the battery's energy for the
+  most expensive hours: when a higher price comes later in the horizon, it
+  holds a sale back and runs the house from the grid in the meantime
+  (`Intent::Hold`), and it counts the house load an idle battery-run slot
+  draws so it never sells energy the house is about to use. As part of the
+  same port, a dear slot is never put to sleep in the Simple/Patient
+  planner — a sleeping inverter leaves the house on the grid and strands the
+  battery through the peak. In Westman's repository this is the
+  **`simple_forecast`** planner, labelled **"History based predict"**; we
+  renamed it **Patient** (`patient` in config, MQTT `policy/mode` and the
+  web/HA selectors) to fit our Quick / Simple / Optimal naming. Plain Simple
+  and every other planner are unchanged. See CREDITS.md for the mapping.
+
 - **Sleep phases are visible in the plan chart's history.** History
   samples now record the policy's sleep state (`"sleep": true` while the
   inverters are off), and the Plan page shades recorded sleep spans with

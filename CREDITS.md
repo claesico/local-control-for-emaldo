@@ -55,9 +55,15 @@ disappears.
   watchdog (`net-helper.service`) and the MQTT credential fields in the web
   UI. Today's ports from his fork: the full-state MQTT snapshot published
   once a minute with auto-generated diagnostic entities, the dark/light
-  theme system with its light palette, and the grouped navigation with
-  icons and clickable flow-node detail popups (adapted from his fork's web
-  UI).
+  theme system with its light palette, and the grouped navigation with icons
+  and clickable flow-node detail popups (adapted from his fork's web
+  UI). We also ported his forecaster-based Simple variant — he calls it the
+  **`simple_forecast`** planner, shown as **"History based predict"**;
+  in our UI it is the **Patient** planner (`patient`, built on the same
+  `simple.rs`). It holds a sale back while a higher price comes later, and
+  never sleeps an inverter through a dear slot. Keep this name mapping in
+  mind when pulling his future updates for it.
+
 
 - **[Joel Agrell](https://github.com/joelagrell)** — EV charging. His fork's
   built-in EV-charger driver revealed that the gun board is powered from the

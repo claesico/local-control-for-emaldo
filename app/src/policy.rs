@@ -74,6 +74,10 @@ pub trait PolicySource: Send + Sync {
 pub struct PlannerContext {
     pub history_dir: Option<std::path::PathBuf>,
     pub site: Option<lce_planner_api::Site>,
+    /// Setpoint the current slot already runs on (the previous plan of the
+    /// same slot), so a replan inside the slot does not flip it on a near
+    /// tie (dp::Inputs::running_w). None for previews.
+    pub running_w: Option<i32>,
 }
 
 /// Site for external planners, from the solar section (None while PV is off).
@@ -164,7 +168,9 @@ impl Engine {
         let mut ticks_since_send: u32 = u32::MAX;
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
-        let mut bleed_ema: f64 = 0.0;
+        let mut bleed = BleedEstimator::default();
+        // Damped house-following for the slots that aim the grid at zero.
+        let mut follower = HouseFollower::default();
         // Main fuse guard: last word on any positive setpoint (fuse.rs;
         // ported from Hannes Westman's fork).
         let mut fuse_guard = crate::fuse::FuseGuard::default();
@@ -322,25 +328,16 @@ impl Engine {
             //     is undersized (low-power conversion losses make the true
             //     zero-crossing higher than the setpoint-0 bleed).
             // Upward corrections weigh more so an undersized hold heals fast.
+            // A sample also waits until the battery has settled after a
+            // wake-up or a setpoint change (BleedEstimator).
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            if !sleeping && st.battery.modules > 0 {
-                let sample = match last_sent {
-                    Some(0) => Some(-st.battery.power_w),
-                    Some(h) if h > 0 && h <= 600 => Some(h as f64 - st.battery.power_w),
-                    _ => None,
-                };
-                if let Some(bleed) = sample {
-                    if (0.0..1500.0).contains(&bleed) {
-                        bleed_ema = if bleed_ema <= 0.0 {
-                            bleed
-                        } else if bleed > bleed_ema {
-                            bleed_ema * 0.7 + bleed * 0.3
-                        } else {
-                            bleed_ema * 0.95 + bleed * 0.05
-                        };
-                    }
-                }
-            }
+            bleed.tick(
+                now as i64,
+                sleeping || st.battery.modules == 0,
+                last_sent,
+                st.battery.power_w,
+            );
+            let bleed_ema = bleed.ema;
 
             let setpoint_w;
             let reason;
@@ -372,6 +369,11 @@ impl Engine {
                     continue;
                 }
                 let key = PlanKey::new(&cfg, &st, now);
+                // What the slot runs on now, when this is a replan inside it.
+                let running_w = plan_cache
+                    .as_ref()
+                    .filter(|(k, _)| k.slot == key.slot)
+                    .map(|(_, p)| p.now_power_w);
                 let plan = match &plan_cache {
                     Some((k, p)) if *k == key => p.clone(),
                     _ => {
@@ -397,6 +399,7 @@ impl Engine {
                         let ctx = PlannerContext {
                             history_dir: self.src.history_dir(),
                             site: self.src.site(),
+                            running_w,
                         };
                         let (_, _, p) = compute_optimized_with_load(
                             &cfg,
@@ -409,7 +412,7 @@ impl Engine {
                         p
                     }
                 };
-                let (w, r, b) = current_action(&plan, &cfg, &st);
+                let (w, r, b) = current_action(&plan, &cfg, &st, &mut follower);
                 balance = b;
                 let now_i = now as i64;
                 opt_now = plan
@@ -479,6 +482,12 @@ impl Engine {
                 });
                 setpoint_w = w;
                 reason = r;
+                // Sell or keep: taken from the quarter's first plan and
+                // held until the next quarter.
+                if st.policy.sell.slot != key.slot * 900 {
+                    let advice = sell_advice(key.slot * 900, &plan);
+                    self.telem.update(|s| s.policy.sell = advice);
+                }
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
                 plan_cache = None;
@@ -754,6 +763,69 @@ impl Engine {
 /// change the plan has moved. SOC is bucketed to 2 % so normal drift inside
 /// a slot does not churn the setpoint; the per-tick reserve clamp in
 /// `current_action` still protects the floor between replans.
+/// Seconds the battery power is left out of the bleed estimate after the
+/// inverters wake up: their own start-up draw reads as a 150-300 W loss for
+/// the first ~10 s of telemetry (seen live), which is not the standing bleed.
+const BLEED_SETTLE_WAKE_SECS: i64 = 60;
+/// Seconds left out after the setpoint changes: the battery is still ramping
+/// to the new setpoint, so its power is not the loss at that setpoint.
+const BLEED_SETTLE_SETPOINT_SECS: i64 = 30;
+
+/// Measured housekeeping bleed: an EMA of what the battery loses while the
+/// inverters are awake at setpoint 0 or at a small hold. Upward corrections
+/// weigh more so an undersized hold heals fast.
+#[derive(Default)]
+struct BleedEstimator {
+    ema: f64,
+    /// No sample is taken before this time (settling).
+    settle_until: i64,
+    /// Last tick's state, to see a wake-up or a setpoint change. `None` on
+    /// the first tick, which counts as a wake-up.
+    prev: Option<(bool, Option<i32>)>,
+}
+
+impl BleedEstimator {
+    /// One policy tick. `off` = no usable battery reading (inverters asleep
+    /// or no modules): a powered-down inverter loses nothing, and 0-samples
+    /// would drag the EMA toward zero.
+    fn tick(&mut self, now: i64, off: bool, last_sent: Option<i32>, battery_w: f64) {
+        let prev = self.prev.replace((off, last_sent));
+        let woke = !off && prev.is_none_or(|(was_off, _)| was_off);
+        if woke {
+            self.settle_until = self.settle_until.max(now + BLEED_SETTLE_WAKE_SECS);
+        }
+        // A hold follows the EMA by a few watts per sample; only a real
+        // step counts.
+        let stepped = |a: Option<i32>, b: Option<i32>| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() > 100,
+            (None, None) => false,
+            _ => true,
+        };
+        if prev.is_some_and(|(_, sent)| stepped(sent, last_sent)) {
+            self.settle_until = self.settle_until.max(now + BLEED_SETTLE_SETPOINT_SECS);
+        }
+        if off || now < self.settle_until {
+            return;
+        }
+        // setpoint 0: whatever the battery loses is the bleed; a hold
+        // (0 < h <= 600 W): the setpoint that would zero the battery.
+        let sample = match last_sent {
+            Some(0) => -battery_w,
+            Some(h) if h > 0 && h <= 600 => h as f64 - battery_w,
+            _ => return,
+        };
+        if (0.0..1500.0).contains(&sample) {
+            self.ema = if self.ema <= 0.0 {
+                sample
+            } else if sample > self.ema {
+                self.ema * 0.7 + sample * 0.3
+            } else {
+                self.ema * 0.95 + sample * 0.05
+            };
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct PlanKey {
     slot: i64,
@@ -1187,18 +1259,24 @@ fn current_action(
     plan: &crate::optimizer::Plan,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
+    follower: &mut HouseFollower,
 ) -> (i32, String, Balance) {
     let now = crate::telemetry::now_unix() as i64;
     let cur = plan
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let (w, intent) = match cur {
-        Some(s) => (s.power_w as i32, s.intent),
-        None => (plan.now_power_w, plan.now_intent),
+    let (w, intent, sell_w) = match cur {
+        Some(s) => (s.power_w as i32, s.intent, s.sell_w),
+        None => (plan.now_power_w, plan.now_intent, None),
     };
-    let range = zero_aim_range(intent, w, policy, st);
-    let mut w = follow_house(intent, w, policy, st);
+    let range = zero_aim_range(intent, w, sell_w, policy, st);
+    let mut w = follow_house(intent, w, sell_w, policy, st);
+    // Where the slot follows the house, approach it in damped steps.
+    match range {
+        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w, lo, hi),
+        None => follower.reset(),
+    }
     // Within-slot balancing, only where the slot follows the house.
     let mut balance = Balance::default();
     if let Some((lo, hi)) = range {
@@ -1263,13 +1341,14 @@ fn slot_balance_w(
 fn zero_aim_range(
     intent: crate::optimizer::Intent,
     w: i32,
+    sell_w: Option<f64>,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> Option<(i32, i32)> {
     use crate::optimizer::Intent;
     match intent {
         // Covering the house: more or less discharge, never charging.
-        Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
+        Intent::Discharge if w < 0 && covers_house(sell_w, policy) => {
             if st.battery.soc_percent <= discharge_floor(policy) {
                 return None;
             }
@@ -1285,6 +1364,50 @@ fn zero_aim_range(
         }
         _ => None,
     }
+}
+
+/// The sell-or-keep comparison of a plan's current slot, for display.
+fn sell_advice(slot: i64, plan: &crate::optimizer::Plan) -> crate::telemetry::SellAdvice {
+    let (sell, keep) = (plan.sell_eur_kwh, plan.keep_eur_kwh);
+    if keep <= 0.0 {
+        // The planner gave no figures (not the DP planner).
+        return crate::telemetry::SellAdvice {
+            slot,
+            ..Default::default()
+        };
+    }
+    let good = sell > keep;
+    let text = if good {
+        format!(
+            "Selling pays this quarter: a kWh sold earns {:.1} c, kept it is worth {:.1} c.",
+            sell * 100.0,
+            keep * 100.0
+        )
+    } else {
+        format!(
+            "Keeping pays this quarter: a kWh sold earns {:.1} c, kept it is worth {:.1} c.",
+            sell * 100.0,
+            keep * 100.0
+        )
+    };
+    crate::telemetry::SellAdvice {
+        slot,
+        sell_eur_kwh: sell,
+        keep_eur_kwh: keep,
+        good,
+        text,
+    }
+}
+
+/// A planned discharge covers the house (and so follows the measured house
+/// load) when selling is off, or when the planner marked the slot as sized
+/// to the house (`PlanSlot::sell_w` = Some(0)). With selling on, only a slot
+/// the planner marked as a sale keeps its planned power: a house-sized slot
+/// held at the forecast power exported whatever the house did not use
+/// (seen live: 1.6-2.3 kW sold at spot in quarters planned to cover the
+/// house). A planner that does not mark its slots keeps the old rule.
+fn covers_house(sell_w: Option<f64>, policy: &crate::config::PolicyConfig) -> bool {
+    !policy.optimizer.sell_from_battery || sell_w.is_some_and(|w| w <= 0.0)
 }
 
 /// Execute the current slot against what the house does now, not only the
@@ -1307,13 +1430,14 @@ fn zero_aim_range(
 fn follow_house(
     intent: crate::optimizer::Intent,
     w: i32,
+    sell_w: Option<f64>,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> i32 {
     use crate::optimizer::Intent;
     let house = st.grid.net_w - st.battery.power_w;
     match intent {
-        Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
+        Intent::Discharge if w < 0 && covers_house(sell_w, policy) => {
             -((house.max(0.0).round() as i32).min(policy.discharge_limit()))
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
@@ -1325,6 +1449,65 @@ fn follow_house(
             surplus.min(policy.charge_limit())
         }
         _ => w,
+    }
+}
+
+/// Share of the measured grid power a following slot corrects per tick.
+/// Below 1 on purpose: the setpoint takes one or more ticks to show in the
+/// meter (inverter ramp, write interval, reading age), and a full correction
+/// on every tick then overshoots both ways. 0.3 stays stable with up to four
+/// ticks of delay (an integrator with n ticks of delay is stable below
+/// 2*sin(pi / (2*(2n+1))): 0.35 at n = 4).
+const FOLLOW_GAIN: f64 = 0.3;
+/// A following slot that has not stepped for this long starts over from the
+/// direct estimate (the slot before was not a following one).
+const FOLLOW_STALE_SECS: i64 = 20;
+
+/// Damped house-following. `follow_house` gives the direct estimate
+/// (house = grid - battery reading), which is exact only when both readings
+/// are of the same moment and the battery reading is AC power. Neither holds
+/// on the unit: the battery reading is DC and trails the meter, so setting
+/// the estimate outright on every tick swung the grid between 1.7 kW import
+/// and 3.7 kW export (seen live). The estimate is used once, as the starting
+/// point; after that each tick moves the last setpoint by a share of what
+/// the meter still shows, which also ends at zero grid instead of the
+/// estimate's DC/AC offset.
+#[derive(Default)]
+struct HouseFollower {
+    /// Last setpoint this follower asked for, W (+ = charge).
+    cmd: Option<f64>,
+    at: i64,
+}
+
+impl HouseFollower {
+    fn reset(&mut self) {
+        self.cmd = None;
+    }
+
+    /// One tick: `estimate` = the direct `follow_house` setpoint, `grid_w` =
+    /// measured net grid power (+ = import), `lo..=hi` = the slot's range.
+    fn step(&mut self, now: i64, estimate: i32, grid_w: f64, lo: i32, hi: i32) -> i32 {
+        self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi)
+    }
+
+    fn step_with(
+        &mut self,
+        gain: f64,
+        now: i64,
+        estimate: i32,
+        grid_w: f64,
+        lo: i32,
+        hi: i32,
+    ) -> i32 {
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let next = match self.cmd {
+            Some(cmd) if now - self.at <= FOLLOW_STALE_SECS => cmd - gain * grid_w,
+            _ => f64::from(estimate),
+        }
+        .clamp(lo, hi);
+        self.cmd = Some(next);
+        self.at = now;
+        next.round() as i32
     }
 }
 
@@ -1896,6 +2079,7 @@ fn compute_plan(
                 0
             },
             idle_cost_w: policy.sleep.doze_pv_w,
+            running_w: ctx.running_w,
         };
         if let Some(plan) = crate::dp::plan(&dp_in) {
             let mut w = plan.now_power_w;
@@ -2928,21 +3112,30 @@ mod tests {
         c.charge_limit_w = 2000;
         let s = state_with_battery(50.0);
         assert_eq!(
-            zero_aim_range(Intent::Discharge, -1200, &c, &s),
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &s),
             Some((-3000, 0))
         );
-        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &c, &s), Some((0, 2000)));
-        assert_eq!(zero_aim_range(Intent::Charge, 2000, &c, &s), None);
-        assert_eq!(zero_aim_range(Intent::Idle, 0, &c, &s), None);
+        assert_eq!(
+            zero_aim_range(Intent::SelfUse, 0, None, &c, &s),
+            Some((0, 2000))
+        );
+        assert_eq!(zero_aim_range(Intent::Charge, 2000, None, &c, &s), None);
+        assert_eq!(zero_aim_range(Intent::Idle, 0, None, &c, &s), None);
         // Selling keeps the planned power; at the floor nothing discharges.
         let mut sell = c.clone();
         sell.optimizer.sell_from_battery = true;
-        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &sell, &s), None);
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &sell, &s),
+            None
+        );
         let low = state_with_battery(discharge_floor(&c));
-        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &low), None);
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &low),
+            None
+        );
         let mut routing = c.clone();
         routing.optimizer.pv_routing = true;
-        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &routing, &s), None);
+        assert_eq!(zero_aim_range(Intent::SelfUse, 0, None, &routing, &s), None);
     }
 
     #[test]
@@ -2980,25 +3173,148 @@ mod tests {
         let mut s = state_with_soc(60.0);
         // Planned -1200 W, the house draws 400 W (battery idle): cover 400.
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
         // Already discharging 400 W, grid at 0: stays at -400 (no feedback).
         s.grid.net_w = 0.0;
         s.battery.power_w = -400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
         // The house draws more than planned: covered, up to the limit (1500).
         s.grid.net_w = 1400.0;
         s.battery.power_w = 0.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -1400);
         s.grid.net_w = 2500.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1500);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -1500);
         // PV covers the house: nothing to discharge.
         s.grid.net_w = -300.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), 0);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), 0);
         // Selling on: the planned setpoint stands.
         let mut sell = cfg_with("optimize");
         sell.optimizer.sell_from_battery = true;
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &sell, &s), -1200);
+        assert_eq!(
+            follow_house(Intent::Discharge, -1200, None, &sell, &s),
+            -1200
+        );
+    }
+
+    #[test]
+    fn bleed_estimate_ignores_the_wake_up_and_setpoint_ramps() {
+        // Seen live: 78 W estimate, inverters wake, the battery reads -311,
+        // -215, -160 W for a few seconds and the estimate went to 150 W.
+        let mut b = BleedEstimator::default();
+        let mut t = 1_000_000;
+        // Awake and settled at setpoint 0, losing 80 W.
+        for _ in 0..40 {
+            b.tick(t, false, Some(0), -80.0);
+            t += 5;
+        }
+        assert!((b.ema - 80.0).abs() < 1.0, "{}", b.ema);
+        // Asleep: nothing is sampled, the estimate stays.
+        for _ in 0..100 {
+            b.tick(t, true, Some(0), 0.0);
+            t += 5;
+        }
+        assert!((b.ema - 80.0).abs() < 1.0);
+        // Wake-up transient.
+        for w in [-311.0, -215.0, -160.0, -120.0] {
+            b.tick(t, false, Some(0), w);
+            t += 5;
+        }
+        assert!(
+            (b.ema - 80.0).abs() < 1.0,
+            "wake transient ignored: {}",
+            b.ema
+        );
+        // After the settle time the samples count again.
+        t += BLEED_SETTLE_WAKE_SECS;
+        for _ in 0..40 {
+            b.tick(t, false, Some(0), -120.0);
+            t += 5;
+        }
+        assert!(b.ema > 110.0, "{}", b.ema);
+
+        // A discharge ends: the battery ramps down through the sample range
+        // while the setpoint is already 0.
+        let before = b.ema;
+        b.tick(t, false, Some(-4000), -4000.0);
+        t += 5;
+        for w in [-1400.0, -900.0, -400.0] {
+            b.tick(t, false, Some(0), w);
+            t += 5;
+        }
+        assert_eq!(b.ema, before, "ramp ignored");
+
+        // A hold that follows the estimate by a few watts keeps sampling.
+        let mut b = BleedEstimator::default();
+        let mut t = 2_000_000;
+        b.tick(t, false, Some(150), 0.0);
+        t += BLEED_SETTLE_WAKE_SECS;
+        for h in [150, 152, 155, 157, 160] {
+            b.tick(t, false, Some(h), -40.0);
+            t += 5;
+        }
+        assert!(b.ema > 150.0, "hold samples taken: {}", b.ema);
+    }
+
+    #[test]
+    fn with_selling_on_only_a_planned_sale_keeps_its_power() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        c.optimizer.sell_from_battery = true;
+        let mut s = state_with_soc(60.0);
+        // The house draws 1.5 kW; the slot was planned at 4.2 kW on forecast.
+        s.grid.net_w = 1500.0;
+        s.battery.power_w = 0.0;
+        // Sized to the house by the planner: follow the house, do not
+        // export the other 2.7 kW.
+        assert_eq!(
+            follow_house(Intent::Discharge, -4200, Some(0.0), &c, &s),
+            -1500
+        );
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -4200, Some(0.0), &c, &s),
+            Some((-10000, 0))
+        );
+        // A planned sale: the planned power stands.
+        assert_eq!(
+            follow_house(Intent::Discharge, -10000, Some(5800.0), &c, &s),
+            -10000
+        );
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -10000, Some(5800.0), &c, &s),
+            None
+        );
+        // A planner that does not mark its slots: as before.
+        assert_eq!(follow_house(Intent::Discharge, -4200, None, &c, &s), -4200);
+        // Selling off: always the house.
+        c.optimizer.sell_from_battery = false;
+        assert_eq!(follow_house(Intent::Discharge, -4200, None, &c, &s), -1500);
+        assert_eq!(
+            follow_house(Intent::Discharge, -4200, Some(5800.0), &c, &s),
+            -1500
+        );
+    }
+
+    #[test]
+    fn sell_advice_states_the_comparison() {
+        let mut p = crate::optimizer::Plan {
+            sell_eur_kwh: 0.36,
+            keep_eur_kwh: 0.45,
+            ..Default::default()
+        };
+        let a = sell_advice(900, &p);
+        assert!(!a.good && a.slot == 900);
+        assert_eq!(
+            a.text,
+            "Keeping pays this quarter: a kWh sold earns 36.0 c, kept it is worth 45.0 c."
+        );
+        p.keep_eur_kwh = 0.22;
+        assert!(sell_advice(900, &p).good);
+        // No figures from the planner: no advice, no claim.
+        p.keep_eur_kwh = 0.0;
+        let a = sell_advice(900, &p);
+        assert!(!a.good && a.text.is_empty());
     }
 
     #[test]
@@ -3017,17 +3333,20 @@ mod tests {
         let mut s = state_with_soc(60.0);
         // Discharge slot: the house is covered, up to the hardware maximum.
         s.grid.net_w = 2500.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -2500);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -2500);
         s.grid.net_w = 25_000.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -max);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -max);
         assert_eq!(
-            zero_aim_range(Intent::Discharge, -1200, &c, &s),
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &s),
             Some((-max, 0))
         );
         // SelfUse slot: the surplus is stored.
         s.grid.net_w = -1800.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 1800);
-        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &c, &s), Some((0, max)));
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 1800);
+        assert_eq!(
+            zero_aim_range(Intent::SelfUse, 0, None, &c, &s),
+            Some((0, max))
+        );
         // The planner plans with the same figure.
         assert_eq!(planning_charge_limit_w(&c, &s), max);
         // A set limit is used as it is.
@@ -3401,6 +3720,363 @@ mod tests {
         assert_eq!(wake_setpoint(&c, &full), 0);
     }
 
+    /// A small model of the unit around a following slot, one step per 5 s
+    /// policy tick: the inverters ramp toward the setpoint, the meter and the
+    /// battery reading arrive late, and the battery reading is DC power
+    /// (about 10 % above the AC output when discharging).
+    struct FollowSim {
+        /// AC battery output now, W (+ = charge).
+        ac_w: f64,
+        /// Inverter ramp, W per tick.
+        ramp_w: f64,
+        /// Age of the meter / battery readings, in ticks.
+        meter_lag: usize,
+        battery_lag: usize,
+        grid_hist: Vec<f64>,
+        batt_hist: Vec<f64>,
+    }
+
+    impl FollowSim {
+        fn new(ramp_w: f64, meter_lag: usize, battery_lag: usize) -> Self {
+            FollowSim {
+                ac_w: 0.0,
+                ramp_w,
+                meter_lag,
+                battery_lag,
+                grid_hist: vec![],
+                batt_hist: vec![],
+            }
+        }
+
+        /// Apply `setpoint` for one tick against `house` W; returns the true
+        /// grid power at the end of it.
+        fn tick(&mut self, setpoint: i32, house: f64) -> f64 {
+            let d = (f64::from(setpoint) - self.ac_w).clamp(-self.ramp_w, self.ramp_w);
+            self.ac_w += d;
+            let grid = house + self.ac_w;
+            self.grid_hist.push(grid);
+            self.batt_hist.push(if self.ac_w < 0.0 {
+                self.ac_w / 0.9
+            } else {
+                self.ac_w * 0.9
+            });
+            grid
+        }
+
+        /// What the driver reads: (grid, battery), each as old as its lag.
+        fn readings(&self) -> (f64, f64) {
+            let old = |h: &Vec<f64>, lag: usize| {
+                if h.len() > lag {
+                    h[h.len() - 1 - lag]
+                } else {
+                    h.first().copied().unwrap_or(0.0)
+                }
+            };
+            (
+                old(&self.grid_hist, self.meter_lag),
+                old(&self.batt_hist, self.battery_lag),
+            )
+        }
+    }
+
+    /// Run a following Discharge slot for `ticks` on a house load that steps
+    /// 1.5 kW -> 4 kW -> 800 W. `damped` = with the HouseFollower, else the
+    /// direct estimate on every tick (the old behaviour). Returns the true
+    /// grid power per tick.
+    fn run_follow(sim: &mut FollowSim, damped: bool, ticks: usize) -> Vec<f64> {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        let mut st = state_with_soc(60.0);
+        let mut f = HouseFollower::default();
+        let mut out = Vec::new();
+        for n in 0..ticks {
+            let house = match n {
+                0..=39 => 1500.0,
+                40..=79 => 4000.0,
+                _ => 800.0,
+            };
+            let (grid, batt) = if n == 0 { (house, 0.0) } else { sim.readings() };
+            st.grid.net_w = grid;
+            st.battery.power_w = batt;
+            let est = follow_house(Intent::Discharge, -1000, None, &c, &st);
+            let w = if damped {
+                f.step(n as i64 * 5, est, grid, -10000, 0)
+            } else {
+                est
+            };
+            out.push(sim.tick(w, house));
+        }
+        out
+    }
+
+    /// Three-phase model of the unit for a following Discharge slot: one
+    /// inverter per phase (3.6 kW each, ramping), the real phase balancer
+    /// sharing the follower's total, a meter that reads each phase. `house`
+    /// gives the load per phase for a tick. Returns the true grid power per
+    /// phase for every tick.
+    fn run_phases(
+        gain: f64,
+        ramp_w: f64,
+        meter_lag: usize,
+        ticks: usize,
+        house: &dyn Fn(usize) -> [f64; 3],
+    ) -> Vec<[f64; 3]> {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        let pb_cfg = crate::config::PhaseBalanceConfig {
+            enabled: true,
+            inverter_phases: [0, 1, 2],
+            gain: 0.7,
+        };
+        let mut pb = crate::phasebal::PhaseBalancer::default();
+        let mut st = state_with_soc(60.0);
+        let mut f = HouseFollower::default();
+        let mut ac = [0.0_f64; 3];
+        let mut batt_hist: Vec<f64> = vec![0.0];
+        let mut grid = house(0);
+        let mut out: Vec<[f64; 3]> = Vec::new();
+        for n in 0..ticks {
+            let now = 1_000_000 + n as u64 * 5;
+            // Readings: the meter is a second old plus `meter_lag` ticks,
+            // the battery reading is a tick old and is DC power.
+            let seen = if out.len() > meter_lag {
+                out[out.len() - 1 - meter_lag]
+            } else {
+                house(0)
+            };
+            st.grid.net_w = seen.iter().sum();
+            st.meter.available = true;
+            st.meter.updated_at = now - 1 - 5 * meter_lag as u64;
+            st.meter.power_w = [seen[0] as i32, seen[1] as i32, seen[2] as i32];
+            st.battery.power_w = batt_hist[batt_hist.len().saturating_sub(2)];
+            let est = follow_house(Intent::Discharge, -1000, None, &c, &st);
+            let total = f.step_with(gain, now as i64, est, st.grid.net_w, -10000, 0);
+            let offsets = pb.step(&pb_cfg, &st.meter, total, now).unwrap_or([0; 3]);
+            pb.wrote(now);
+            let h = house(n);
+            for i in 0..3 {
+                let sp = f64::from(total / 3 + offsets[i]).clamp(-3600.0, 0.0);
+                ac[i] += (sp - ac[i]).clamp(-ramp_w, ramp_w);
+                grid[i] = h[i] + ac[i];
+            }
+            batt_hist.push(ac.iter().sum::<f64>() / 0.9);
+            out.push(grid);
+        }
+        out
+    }
+
+    /// Energy bought and sold over a run, Wh, summed per phase (what a
+    /// meter that counts each phase by itself would bill).
+    fn exchanged_wh(grid: &[[f64; 3]]) -> (f64, f64) {
+        let mut imp = 0.0;
+        let mut exp = 0.0;
+        for g in grid {
+            for v in g {
+                if *v > 0.0 {
+                    imp += v * 5.0 / 3600.0;
+                } else {
+                    exp += -v * 5.0 / 3600.0;
+                }
+            }
+        }
+        (imp, exp)
+    }
+
+    fn car(n: usize) -> [f64; 3] {
+        // 3 x 3 A, then +1 A per phase every 5 s up to 3 x 16 A, on the
+        // same base; back to nothing at tick 60.
+        let amps = if !(12..60).contains(&n) {
+            0.0
+        } else {
+            (3.0 + (n - 12) as f64).min(16.0)
+        };
+        [
+            500.0 + amps * 230.0,
+            400.0 + amps * 230.0,
+            300.0 + amps * 230.0,
+        ]
+    }
+
+    /// 3 kW on L1 switching every `half` ticks, on a 1.2 kW base.
+    fn cycling(half: usize) -> impl Fn(usize) -> [f64; 3] {
+        move |n| {
+            let on = n >= 12 && ((n - 12) / half).is_multiple_of(2);
+            [500.0 + if on { 3000.0 } else { 0.0 }, 400.0, 300.0]
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn report_follow_gains() {
+        for gain in [0.3, 0.4, 0.5, 0.7, 1.0] {
+            for lag in 0..=2 {
+                let mut line = format!("gain {gain} meter lag {lag}:");
+                for half in [1, 2, 3, 6, 12, 24] {
+                    let g = run_phases(gain, 1500.0, lag, 156, &cycling(half));
+                    let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                    let early = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                    let late = tot[108..156].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                    line += &format!("  half {half}: {early:.0}/{late:.0}");
+                }
+                let g = run_phases(gain, 1500.0, lag, 96, &car);
+                let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                let ramp = tot[12..26].iter().fold(0.0_f64, |m, v| m.max(*v));
+                let over = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(-*v));
+                let after = tot[72..96].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let (imp, exp) = exchanged_wh(&g);
+                println!("{line}  | car ramp import {ramp:.0} W, export while on {over:.0} W, 60 s after stop {after:.0} W, {imp:.0}/{exp:.0} Wh");
+            }
+        }
+    }
+
+    #[test]
+    fn house_following_does_not_resonate_with_a_cycling_load() {
+        // A 3 kW element on one phase switching on and off (toaster, oven
+        // thermostat), at every period from 5 s to 2 min, with the meter up
+        // to two ticks late. The follower lags a fast load, which is fine;
+        // what it must not do is add to it or build up.
+        for lag in 0..=2 {
+            for half in [1, 2, 3, 6, 12, 24] {
+                let g = run_phases(FOLLOW_GAIN, 1500.0, lag, 156, &cycling(half));
+                let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                let early = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let late = tot[108..156].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let what = format!("meter lag {lag}, switching every {} s", half * 5);
+                assert!(
+                    late <= early + 50.0,
+                    "{what}: builds up, {early:.0} -> {late:.0} W"
+                );
+                // Never more on the grid than the load step itself; with
+                // a 10 s old meter the worst period adds a third.
+                let bound = if lag < 2 { 3000.0 * 1.05 } else { 3000.0 * 1.4 };
+                assert!(
+                    early.max(late) <= bound,
+                    "{what}: {:.0} W on the grid",
+                    early.max(late)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn house_following_tracks_a_car_ramp_without_overshoot() {
+        // A car on the house side: 3 x 3 A, +1 A per phase every 5 s up to
+        // 3 x 16 A (11 kW, more than the 10 kW the battery gives), then off.
+        for lag in 0..=2 {
+            let g = run_phases(FOLLOW_GAIN, 1500.0, lag, 96, &car);
+            let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+            let what = format!("meter lag {lag}");
+            // Behind the ramp, never ahead of it: no export while the car
+            // is on, and the import stays bounded.
+            let export_on = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(-*v));
+            assert!(
+                export_on < 50.0,
+                "{what}: exports {export_on:.0} W into the ramp"
+            );
+            let import_ramp = tot[12..26].iter().fold(0.0_f64, |m, v| m.max(*v));
+            assert!(
+                import_ramp < 3600.0,
+                "{what}: {import_ramp:.0} W behind the ramp"
+            );
+            // At 16 A the battery is at its limit and the rest is bought.
+            assert!(
+                (tot[55] - 2240.0).abs() < 100.0,
+                "{what}: {:.0} W at full charge",
+                tot[55]
+            );
+            // The car stops: back at zero grid within a minute.
+            let after = tot[72..96].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(
+                after < 350.0,
+                "{what}: {after:.0} W a minute after the car stopped"
+            );
+        }
+    }
+
+    #[test]
+    fn house_following_settles_with_late_readings_and_slow_inverters() {
+        // Seen live with selling off: setpoints -2651, 0, -3626, 0, -3880 W on
+        // successive ticks, the grid swinging between import and export.
+        for ramp in [20_000.0, 5_000.0, 1_500.0] {
+            for meter_lag in 0..=2 {
+                for battery_lag in 0..=3 {
+                    let mut sim = FollowSim::new(ramp, meter_lag, battery_lag);
+                    let grid = run_follow(&mut sim, true, 120);
+                    let what = format!(
+                        "ramp {ramp} W/tick, meter lag {meter_lag}, battery lag {battery_lag}"
+                    );
+                    // Each load level lasts 40 ticks (200 s): the last 10 of
+                    // each are at zero grid, within 60 W.
+                    for end in [40, 80, 120] {
+                        let worst = grid[end - 10..end]
+                            .iter()
+                            .fold(0.0_f64, |m, g| m.max(g.abs()));
+                        assert!(
+                            worst < 60.0,
+                            "{what}: not settled before tick {end}: {worst:.0} W"
+                        );
+                    }
+                    // And it gets there without swinging: after a load step
+                    // the grid error changes sign at most twice by more than
+                    // 300 W.
+                    for start in [0, 40, 80] {
+                        let seg: Vec<f64> = grid[start..start + 40]
+                            .iter()
+                            .copied()
+                            .filter(|g| g.abs() > 300.0)
+                            .collect();
+                        let flips = seg
+                            .windows(2)
+                            .filter(|w| w[0].signum() != w[1].signum())
+                            .count();
+                        assert!(
+                            flips <= 2,
+                            "{what}: {flips} swings after tick {start}: {:?}",
+                            &grid[start..start + 12]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_direct_estimate_swings_in_the_same_model() {
+        // The model reproduces the live fault: with the battery reading one
+        // tick behind the meter, setting the direct estimate on every tick
+        // never settles after a load step.
+        let mut sim = FollowSim::new(20_000.0, 0, 1);
+        let grid = run_follow(&mut sim, false, 120);
+        let swing = grid[60..80].iter().fold(0.0_f64, |m, g| m.max(g.abs()));
+        assert!(
+            swing > 500.0,
+            "expected a standing swing, got {swing:.0} W: {:?}",
+            &grid[60..80]
+        );
+        // With same-moment readings it only keeps the DC/AC offset: a steady
+        // export of about a tenth of the load.
+        let mut sim = FollowSim::new(20_000.0, 0, 0);
+        let grid = run_follow(&mut sim, false, 120);
+        assert!(grid[75] < -300.0 && grid[75] > -700.0, "{}", grid[75]);
+    }
+
+    #[test]
+    fn house_follower_starts_over_after_a_gap_and_respects_the_range() {
+        let mut f = HouseFollower::default();
+        // First tick: the direct estimate.
+        assert_eq!(f.step(1000, -2000, 2000.0, -10000, 0), -2000);
+        // Importing 1000 W: a share of it more.
+        assert_eq!(f.step(1005, -3000, 1000.0, -10000, 0), -2300);
+        // Exporting: less, never past the range (no charging in a discharge).
+        assert_eq!(f.step(1010, 0, -9000.0, -10000, 0), 0);
+        // A gap (another kind of slot ran): start from the estimate again.
+        assert_eq!(f.step(1100, -1500, 0.0, -10000, 0), -1500);
+        f.reset();
+        assert_eq!(f.step(1105, -700, 5000.0, -10000, 0), -700);
+    }
+
     #[test]
     fn follow_house_selfuse_stores_the_measured_surplus() {
         use crate::optimizer::Intent;
@@ -3408,28 +4084,28 @@ mod tests {
         let mut s = state_with_soc(60.0);
         // Exporting 900 W with the battery idle: store it, even at 0 W planned.
         s.grid.net_w = -900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 900);
         // Already storing 900 W, grid at 0: stays (no feedback).
         s.grid.net_w = 0.0;
         s.battery.power_w = 900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 900);
         // Less sun than planned: store what there is, never import the rest.
-        assert_eq!(follow_house(Intent::SelfUse, 1500, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 1500, None, &c, &s), 900);
         // More sun than the charge limit: capped.
         s.grid.net_w = -3000.0;
         s.battery.power_w = 0.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 2000);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 2000);
         // Importing: SelfUse never discharges.
         s.grid.net_w = 700.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 0);
         // At the SOC cap: nothing.
         let mut full = state_with_soc(c.optimizer.max_soc_percent);
         full.grid.net_w = -900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &full), 0);
-        assert_eq!(follow_house(Intent::SelfUse, 800, &c, &full), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &full), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 800, None, &c, &full), 0);
         // Other intents are untouched.
-        assert_eq!(follow_house(Intent::Charge, 2000, &c, &s), 2000);
-        assert_eq!(follow_house(Intent::Idle, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::Charge, 2000, None, &c, &s), 2000);
+        assert_eq!(follow_house(Intent::Idle, 0, None, &c, &s), 0);
     }
 
     #[test]
@@ -3440,12 +4116,12 @@ mod tests {
         let mut s = state_with_soc(60.0);
         s.grid.net_w = -900.0;
         // Planned 0 W: the plan keeps the room for later PV; export now.
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 0);
         // Planned to store: follow the measured surplus as before.
-        assert_eq!(follow_house(Intent::SelfUse, 500, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 500, None, &c, &s), 900);
         // Discharge still covers the house.
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
     }
 
     #[test]
@@ -3638,6 +4314,7 @@ Connection: close
         let ctx = PlannerContext {
             history_dir: Some(dir.clone()),
             site: Some(site.clone()),
+            running_w: None,
         };
         let plan = preview_plan_with_inputs(&cfg_opt(), &s, &url, None, None, &ctx);
         assert!(plan.is_some(), "the greedy fallback still plans");

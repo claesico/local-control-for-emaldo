@@ -1,3 +1,45 @@
+## Unreleased
+
+- **With selling on, a discharge sized to the house follows the house.**
+  The DP planner now marks each discharge slot as house-sized or as a sale
+  (`sell_w` in the plan). Only a planned sale keeps its planned power; a
+  house-sized slot follows the measured house load, as it does with selling
+  off. Before, every discharge slot held the forecast power with selling on
+  and exported what the house did not use (seen live: 1.6-2.3 kW sold at
+  spot in quarters planned to cover the house). Planners that do not mark
+  their slots behave as before.
+- **Sell or keep, per quarter.** The DP plan carries what a kWh sold now
+  earns (`sell_eur_kwh`) and the export price a sale has to beat
+  (`keep_eur_kwh`: what the plan otherwise gets out of that kWh later, plus
+  wear). `policy.sell` in the state holds the comparison and a sentence for
+  the running quarter, fixed at the quarter's first plan.
+- **House-following is damped.** A slot that covers the house (Discharge
+  with selling off, SelfUse) set "grid minus battery reading" outright on
+  every tick. The battery reading is DC power and trails the meter, so each
+  correction overshot: live, successive setpoints of -2651, 0, -3626, 0,
+  -3880 W and the grid swinging between 1.7 kW import and 3.7 kW export.
+  The estimate is now only the starting point; after that each tick moves
+  the last setpoint by 30 % of what the meter still shows. Tested against a
+  model of the unit with late readings and slow inverters.
+- **A running quarter is not flipped by a near tie.** Late in a peak the
+  pack cannot cover, which quarter to skip is close to a tie, and a replan
+  inside the 15:30 quarter stopped a discharge after one minute and the next
+  replan restarted it five minutes later. The DP planner now gets the
+  setpoint the slot already runs on and keeps that kind of action (charge,
+  discharge, rest) unless another is better by more than 0.05 EUR over the
+  plan. A replan at a slot boundary is unaffected.
+- **The bleed estimate waits for the battery to settle.** The inverters'
+  start-up draw (150-300 W for the first seconds after a wake-up) and the
+  ramp after a setpoint change were sampled as standing bleed: the estimate
+  went from 78 W to 150 W in one wake-up, which is what tipped the plan
+  above (and the 160 W of 12 Dec). Samples are now skipped for 60 s after a
+  wake-up and 30 s after a setpoint step.
+- **Low-cell discharge derating starts at 3100 mV, not 3300 mV** (new
+  default; a stored `derate.cell_derate_high_mv` is kept). LFP cells read
+  3.20-3.25 V under a few kW of load even when nearly full, so every
+  discharge was cut (seen live: to 88 % at 92 % SoC). The taper to zero at
+  `cell_empty_mv` (2900 mV) is unchanged.
+
 ## v0.27.0 — 2026-12-14
 
 - **BST (Power Store) driver now reads and steers the inverters.** On a Store

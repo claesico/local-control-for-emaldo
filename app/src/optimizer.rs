@@ -69,6 +69,13 @@ pub struct PlanSlot {
     /// published day-ahead price.
     #[serde(default)]
     pub estimated: bool,
+    /// Part of a planned discharge that is export beyond the house load, W.
+    /// Some(0) = the discharge is sized to the house, so the host follows the
+    /// measured house load; Some(x > 0) = a planned sale at the planned
+    /// power. None = the planner does not say (the host then follows the
+    /// house only with `sell_from_battery` off, as before).
+    #[serde(default)]
+    pub sell_w: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -80,6 +87,14 @@ pub struct Plan {
     pub reason: String,
     /// Expected EUR saved vs. doing nothing (rough).
     pub est_saving_eur: f64,
+    /// What a kWh sold from the battery earns in the current slot (the
+    /// export price), EUR/kWh. 0 when the planner does not compute it.
+    pub sell_eur_kwh: f64,
+    /// The export price above which selling a kWh now beats keeping it:
+    /// what the plan would otherwise get out of that kWh later (avoided
+    /// import or a later sale, after the discharge loss), plus wear. 0 when
+    /// the planner does not compute it.
+    pub keep_eur_kwh: f64,
 }
 
 pub struct Inputs<'a> {
@@ -218,6 +233,7 @@ pub fn plan(inp: &Inputs) -> Plan {
             intent: Intent::Idle,
             power_w: 0.0,
             estimated: inp.estimated_from.is_some_and(|f| *s >= f),
+            sell_w: None,
         })
         .collect();
 
@@ -629,6 +645,8 @@ pub fn plan(inp: &Inputs) -> Plan {
         now_intent,
         reason,
         est_saving_eur: saving,
+        sell_eur_kwh: 0.0,
+        keep_eur_kwh: 0.0,
     }
 }
 

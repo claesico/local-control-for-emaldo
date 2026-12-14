@@ -202,6 +202,7 @@ impl api::Planner for DpPlanner {
             slot_secs: input.slot_secs,
             sleep_min_slots: input.sleep_min_slots,
             idle_cost_w: input.idle_cost_w,
+            running_w: None,
         };
         match crate::dp::plan(&inp) {
             Some(p) => Ok(to_api_plan(p)),
@@ -370,12 +371,15 @@ fn from_api_plan(p: api::Plan) -> crate::optimizer::Plan {
                 intent: from_api_intent(s.intent),
                 power_w: s.power_w,
                 estimated: s.estimated,
+                sell_w: None,
             })
             .collect(),
         now_power_w: p.now_power_w,
         now_intent: from_api_intent(p.now_intent),
         reason: p.reason,
         est_saving_eur: p.est_saving_eur,
+        sell_eur_kwh: 0.0,
+        keep_eur_kwh: 0.0,
     }
 }
 

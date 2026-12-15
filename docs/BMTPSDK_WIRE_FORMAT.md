@@ -372,6 +372,41 @@ Note `InverterFcr` and `WriteM2p2ChargePower` are **`0x0016`/`0x0015`** — cont
 `0x10xx`. The read poll set our driver uses (`0x1000/0x1003/0x1004/0x1005/0x100A/0x100E`) is
 correct.
 
+## 8b. Module reset (`ResetModule`, 0x000b) — the vendor's stuck-battery remedy
+
+A battery pack that is **present on the bus but stops reporting** (enumerated by
+the cabinet, no basic data) is handled by the vendor app with a per-module soft
+reset, exposed up the stack as the `battery-restart` command verb
+(`bmtpsdk.ResetModule` → `hermes.ResetModule` → `psyche.ResetModule`, with
+`maybeResetModule` as the automatic trigger and `RequestReset` for a
+module-initiated one). This is an **MCU (bmtp) write**, not a CAN frame — the
+MCU is the battery authority; the cabinet/BAK tunnel only carries the per-seat
+data reads.
+
+Confirmed in the v2.36.8 emulator (vendor app + real `cabinet`/canapp + fake
+MCU/BMS): the app issues the read set `0x10xx` plus `0x0006`/`0x0008`/`0xff11`
+continuously, but **never emits `0x000b` on its own** — a module reset is only
+sent when commanded (the cloud `battery-restart`). A `ResetModuleReq` built in
+our recovered format parses cleanly, e.g. (id `0x1234`, empty payload):
+
+```
+00 00 01 06 00 34 12 0b 00 00 00 2b
+              └id┘ └cmd┘     └xorsum
+```
+
+The selector is a **module type**, not a raw battery index: the cloud DTO is
+`cloudr.ResetModuleReq{ ModuleType \`json:"type"\` … }` and the bmtp enum type
+`bmtp.ResetModuleModule` enumerates the resettable classes. `[INFERENCE]` a
+one-byte type selects which subsystem to reset; the exact value for a **battery
+pack** is not yet pinned (the enum constants are not inline immediates). Close
+that gap by capturing a real vendor `battery-restart` — the app-side payload
+lands in the MCU log (our bench `fake_mcu.py` now logs a `0x000b` payload).
+
+Related commands in the same control class: `0x0010 ResetInverter`,
+`0x0002 BatteryShipControl`. Battery firmware is pushed per-index by
+`hermes.UpgradeBatteries(version, []index)` — there is no `bms` entry in the
+cloud OTA catalogue, so module images are not delivered through that path.
+
 ## 9. Discrepancies: our code vs. the binary
 
 Frame-relevant:

@@ -263,6 +263,11 @@ pub struct CanState {
     pub frames: u64,
     pub messages: u64,
     pub batteries: Vec<CanBattery>,
+    /// Seats discovery enumerated (present on the bus) but which have reported
+    /// no basic data for several consecutive cycles — the "addressable but
+    /// stuck" state the vendor treats with a module reset (`battery-restart`).
+    #[serde(default)]
+    pub stuck: Vec<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -235,6 +235,11 @@ def resp_input_power():
     ])
 
 
+def resp_reset_module(data):
+    say("ResetModule (0x000b) payload=%s len=%d" % (bytes(data).hex(), len(data)))
+    return b"\x00"
+
+
 HANDLERS = {
     0x1000: lambda d: resp_global_err(),
     0x1001: lambda d: resp_output_power(),
@@ -256,6 +261,11 @@ HANDLERS = {
     0x1011: lambda d: bytes([3]) + b"2.0",
     0x1012: lambda d: resp_inverter_register(d),
     0x1014: lambda d: resp_ev_data(),
+    # ResetModule (bmtp 0x000b) is the vendor's "battery-restart": the per-module
+    # soft reset it uses for a present-but-stuck pack. Logging the request payload
+    # is what pins down the frame lce must emit. 0x0010 = ResetInverter.
+    0x000B: lambda d: resp_reset_module(d),
+    0x0010: lambda d: b"\x00",
 }
 
 

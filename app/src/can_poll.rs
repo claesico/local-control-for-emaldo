@@ -297,6 +297,40 @@ fn collect(f: DinFrame, asm: &mut Assembler, out: &mut Vec<CanBattery>) {
     }
 }
 
+/// Seats that discovery enumerated on the bus (present) but that produced no
+/// basic-data report in a poll cycle. Returns those silent for `at_least`
+/// consecutive cycles — the "addressable but stuck" state (present on the bus
+/// and answering discovery, yet reporting no pack data), which the vendor treats
+/// as a stuck module (battery-restart / ResetModule). `silent` is a persistent
+/// per-seat counter kept across cycles; it is cleared when a seat reports or
+/// when a seat drops off discovery.
+pub fn stuck_seats(
+    present: &[(u8, u8)],
+    reported: &[(u8, u8)],
+    silent: &mut std::collections::HashMap<(u8, u8), u32>,
+    at_least: u32,
+) -> Vec<(u8, u8)> {
+    for p in present {
+        if reported.contains(p) {
+            silent.remove(p);
+        } else {
+            *silent.entry(*p).or_insert(0) += 1;
+        }
+    }
+    silent.retain(|k, _| present.contains(k));
+    let mut out: Vec<(u8, u8)> = present
+        .iter()
+        .copied()
+        .filter(|p| silent.get(p).copied().unwrap_or(0) >= at_least)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Consecutive poll cycles a discovered seat must stay silent before we call it
+/// stuck. At ~2.5 s/cycle this is a comfortable margin over transient misses.
+const STUCK_AFTER_CYCLES: u32 = 5;
+
 /// Discover cabinets via type-5 broadcast; returns (cab, seat) pairs. The
 /// reply mask has bit 7 = seat 1.
 pub fn discover(sock: &CanSocket, timeout: Duration) -> Vec<(u8, u8)> {
@@ -490,6 +524,12 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     if packs.is_empty() {
         packs = vec![(1, 1), (1, 2), (1, 3)];
     }
+    // When discovery returns nothing we fall back to assumed seats; those must
+    // not be reported as stuck (they were never confirmed present on the bus).
+    let mut assumed = packs.len() == 3 && {
+        let want = [(1u8, 1u8), (1, 2), (1, 3)];
+        packs == want
+    };
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
@@ -497,6 +537,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> =
         std::collections::HashMap::new();
     let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
+    let mut stuck_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
+    let mut silent: std::collections::HashMap<(u8, u8), u32> = std::collections::HashMap::new();
     let mut spread_alarmed = false;
     let mut climit = CurrentLimit::new();
     let mut climit_prev = false;
@@ -505,11 +547,42 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             let p = discover(&sock, Duration::from_secs(2));
             if !p.is_empty() {
                 packs = p;
+                assumed = false;
             }
             last_disc = Instant::now();
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
+        // Present-but-silent seats: discovered on the bus yet not reporting.
+        let reported: Vec<(u8, u8)> = got.iter().map(|b| (b.cabinet, b.position)).collect();
+        let stuck = if assumed {
+            silent.clear();
+            Vec::new()
+        } else {
+            stuck_seats(&packs, &reported, &mut silent, STUCK_AFTER_CYCLES)
+        };
+        for s in &stuck {
+            if stuck_alarmed.insert(*s) {
+                telem.add_event(
+                    "error",
+                    "can",
+                    format!(
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; the vendor remedy is a module reset (battery-restart / bmtp 0x000b)",
+                        s.0, s.1, s.0, s.1
+                    ),
+                );
+            }
+        }
+        for s in stuck_alarmed.iter().copied().collect::<Vec<_>>() {
+            if !stuck.contains(&s) {
+                stuck_alarmed.remove(&s);
+                telem.add_event(
+                    "info",
+                    "can",
+                    format!("battery {}-{}: reporting again", s.0, s.1),
+                );
+            }
+        }
         if got.is_empty() {
             climit.below_release_since = None;
         } else {
@@ -575,6 +648,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 s.can.frames += 4 * packs.len() as u64;
                 s.can.messages += list.len() as u64;
+                s.can.stuck = stuck;
                 // Aggregate over every pack heard recently, not just the
                 // ones that answered this cycle.
                 let now = crate::telemetry::now_unix();

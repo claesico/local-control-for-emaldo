@@ -206,6 +206,16 @@ fn normalize_args(mut a: Vec<String>) -> Vec<String> {
                 Some("prices") => out.push("--prices-probe".into()),
                 Some("solar") => out.push("--solar-probe".into()),
                 Some("switches") => out.push("--switches-probe".into()),
+                Some("dump") => out.push("--probe-dump".into()),
+                Some("can-poke") => {
+                    out.push("--can-poke".into());
+                    if let Some(c) = rest.next() {
+                        out.push(c);
+                    }
+                    if let Some(s) = rest.next() {
+                        out.push(s);
+                    }
+                }
                 Some("ev") => out.push("--ev-probe".into()),
                 Some("state") => out.push("--state-dump".into()),
                 other => out.push(format!("--unknown-probe={}", other.unwrap_or(""))),
@@ -236,6 +246,107 @@ fn parse_num(s: &str) -> Option<i64> {
     } else {
         s.parse().ok()
     }
+}
+
+/// Zero the HiSolar setpoint block (0x0FD8) on one port with an FC16
+/// read-modify-write, verified by read-back. Retries because the FC16 echo can
+/// be late while the bus settles; the write itself lands. Returns a status line.
+fn zero_hisolar_setpoint(p: &mut serial::SerialPort, slave: u8, to: std::time::Duration) -> String {
+    let base = 0x0FD8u16;
+    // The setpoint block read can time out once when it follows another
+    // request (live observation): retry.
+    let mut blk: Option<Vec<u16>> = None;
+    for _ in 0..3 {
+        if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+            if d.len() >= 12 {
+                blk = Some(
+                    d.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|x| u16::from_be_bytes([x[0], x[1]]))
+                        .collect(),
+                );
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let mut b = match blk {
+        Some(b) => b,
+        None => return "setpoint block unreadable, skipping".into(),
+    };
+    if b[0] == 0 {
+        return "already 0".into();
+    }
+    b[0] = 0;
+    let mut last = String::from("never attempted");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        last = match modbus::write_multiple_registers(p, slave, base, &b, to) {
+            Err(e) => format!("write failed: {e}"),
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                match modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, base, 6, to) {
+                    Ok(d) if d.len() >= 2 => {
+                        let got = u16::from_be_bytes([d[0], d[1]]) as i16;
+                        if got == 0 {
+                            return "written, verified 0".into();
+                        }
+                        format!("written, read {got}")
+                    }
+                    Ok(_) => "written, short verify read".into(),
+                    Err(e) => format!("written, verify read failed: {e}"),
+                }
+            }
+        };
+    }
+    last
+}
+
+/// Zero the BST setpoint register (0xFE1D) on one port with an FC06 single
+/// write, verified by read-back. A latched 0xFE1D survives a stopped driver
+/// (live Store, 2026-12-14), so the ExecStopPost fail-safe must clear it too.
+/// Raw 0 is the no-command value in both sign conventions. Returns a status.
+fn zero_bst_setpoint(p: &mut serial::SerialPort, slave: u8, to: std::time::Duration) -> String {
+    let reg = crate::regs::bst_control::MAX_POWER;
+    let read_echo = |p: &mut serial::SerialPort| -> Option<u16> {
+        for _ in 0..3 {
+            if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, reg, 1, to) {
+                if d.len() >= 2 {
+                    return Some(u16::from_be_bytes([d[0], d[1]]));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        None
+    };
+    let cur = match read_echo(p) {
+        Some(v) => v,
+        None => return "setpoint unreadable, skipping".into(),
+    };
+    if cur == 0 {
+        return "already 0".into();
+    }
+    let mut last = String::from("never attempted");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        last = match modbus::write_single_register(p, slave, reg, 0, to) {
+            Err(e) => format!("write failed: {e}"),
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                match read_echo(p) {
+                    Some(0) => return "written, verified 0".into(),
+                    Some(v) => format!("written, read {v}"),
+                    None => "written, verify read failed".into(),
+                }
+            }
+        };
+    }
+    last
 }
 
 /// `lce backlight` prints the current level/power; `lce backlight N` sets the
@@ -406,6 +517,10 @@ fn main() {
     let mut no_mcu_registers = false;
     let mut mcu_send: Option<(u16, Vec<u8>)> = None;
     let mut can_probe = false;
+    let mut probe_dump = false;
+    let mut can_poke = false;
+    let mut poke_cab: Option<u8> = None;
+    let mut poke_seat: Option<u8> = None;
     let mut mcu_raw_dump: Option<u64> = None;
     let mut can_iface: Option<String> = None;
     let mut can_seconds = 5u64;
@@ -496,6 +611,18 @@ fn main() {
             }
             "--no-mcu-registers" => no_mcu_registers = true,
             "--can-probe" => can_probe = true,
+            "--probe-dump" => probe_dump = true,
+            "--can-poke" => {
+                can_poke = true;
+                if let Some(c) = args.get(i + 1).and_then(|v| parse_num(v)) {
+                    poke_cab = Some(c as u8);
+                    i += 1;
+                    if let Some(s) = args.get(i + 1).and_then(|v| parse_num(v)) {
+                        poke_seat = Some(s as u8);
+                        i += 1;
+                    }
+                }
+            }
             "--can-poll" => can_poll = true,
             "--rs485-probe" => rs485_probe = true,
             "--rs485-ports" => {
@@ -592,7 +719,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|can|rs485|prices|solar|switches|state|ev\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
+                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
             }
@@ -654,9 +781,16 @@ fn main() {
             return;
         }
         let c = store.get();
-        let slave = c.hardware.inverter_slave_id;
+        // Family-aware, like the controller: HiSolar zeroes the 0x0FD8 block
+        // (FC16), BST zeroes the single 0xFE1D setpoint (FC06). With family
+        // "auto" (no poller ran in ExecStopPost) try both; the dialect that is
+        // not there just reads as unreadable and is skipped, so no stray write.
+        let plans: Vec<&str> = match c.hardware.inverter_family.as_str() {
+            "bst" => vec!["bst"],
+            "hisolar" => vec!["hisolar"],
+            _ => vec!["bst", "hisolar"],
+        };
         let to = std::time::Duration::from_millis(c.control.inverter_timeout_ms.clamp(200, 10_000));
-        let base = 0x0FD8u16;
         // The configured ports are the primary target, but the CH9344
         // renumbers across replugs (USB0-3 <-> USB4-7) and the port we just
         // released may now carry a different number. Also try the
@@ -672,95 +806,28 @@ fn main() {
                 ports.push(p.clone());
             }
         }
+        let slave_for = |fam: &str| -> u8 {
+            if fam == "bst" && c.hardware.inverter_slave_id == crate::regs::DEFAULT_INVERTER_SLAVE {
+                0xFF
+            } else {
+                c.hardware.inverter_slave_id
+            }
+        };
         for port in &ports {
             match serial::SerialPort::open(port, 9600) {
                 Ok(mut p) => {
                     // The port was just released by the driver; give the
                     // adapter a moment before the first request.
                     std::thread::sleep(std::time::Duration::from_millis(400));
-                    // The setpoint block read can time out once when it
-                    // follows another request (live observation): retry.
-                    let mut blk: Option<Vec<u16>> = None;
-                    for _ in 0..3 {
-                        if let Ok(d) = modbus::read_registers(
-                            &mut p,
-                            modbus::FC_READ_HOLDING,
-                            slave,
-                            base,
-                            6,
-                            to,
-                        ) {
-                            if d.len() >= 12 {
-                                blk = Some(
-                                    d.as_chunks::<2>()
-                                        .0
-                                        .iter()
-                                        .map(|x| u16::from_be_bytes([x[0], x[1]]))
-                                        .collect(),
-                                );
-                                break;
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                    match blk {
-                        None => {
-                            println!("zero-setpoint {port}: setpoint block unreadable, skipping")
-                        }
-                        Some(mut b) => {
-                            if b[0] == 0 {
-                                println!("zero-setpoint {port}: already 0");
-                            } else {
-                                // Retry until the zero is confirmed by a
-                                // read-back: the FC16 echo can be late or
-                                // lost while the bus is settling (observed
-                                // live), but the write itself lands.
-                                b[0] = 0;
-                                let mut last = String::from("never attempted");
-                                let mut done = false;
-                                for attempt in 0..3 {
-                                    if attempt > 0 {
-                                        std::thread::sleep(std::time::Duration::from_millis(400));
-                                    }
-                                    last = match modbus::write_multiple_registers(
-                                        &mut p, slave, base, &b, to,
-                                    ) {
-                                        Err(e) => format!("write failed: {e}"),
-                                        Ok(()) => {
-                                            std::thread::sleep(std::time::Duration::from_millis(
-                                                400,
-                                            ));
-                                            match modbus::read_registers(
-                                                &mut p,
-                                                modbus::FC_READ_HOLDING,
-                                                slave,
-                                                base,
-                                                6,
-                                                to,
-                                            ) {
-                                                Ok(d) if d.len() >= 2 => {
-                                                    let got =
-                                                        u16::from_be_bytes([d[0], d[1]]) as i16;
-                                                    if got == 0 {
-                                                        done = true;
-                                                        "written, verified 0".into()
-                                                    } else {
-                                                        format!("written, read {got}")
-                                                    }
-                                                }
-                                                Ok(_) => "written, short verify read".into(),
-                                                Err(e) => {
-                                                    format!("written, verify read failed: {e}")
-                                                }
-                                            }
-                                        }
-                                    };
-                                    if done {
-                                        break;
-                                    }
-                                }
-                                println!("zero-setpoint {port}: {last}");
-                            }
+                    for fam in &plans {
+                        let status = if *fam == "bst" {
+                            zero_bst_setpoint(&mut p, slave_for(fam), to)
+                        } else {
+                            zero_hisolar_setpoint(&mut p, slave_for(fam), to)
+                        };
+                        println!("zero-setpoint {port} [{fam}]: {status}");
+                        if plans.len() > 1 {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
                         }
                     }
                 }
@@ -1430,6 +1497,134 @@ fn main() {
         }
     }
 
+    if probe_dump {
+        // Model-agnostic register + CAN snapshot for reproducible community
+        // contributions (docs/REGISTERS.md). Auto-probes each port's family and
+        // slave, reads that family's standard catalog, reads the grid meter, and
+        // captures CAN in parallel so pack current is logged alongside the
+        // registers (measured-vs-commanded, and which BMS modules enumerate).
+        // Read-only; like --rs485-read, the driver/app must be stopped.
+        let c = store.get();
+        let baud = c.hardware.serial_baud;
+        let ports: Vec<String> = rs485_ports
+            .as_deref()
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| c.hardware.inverter_ports.clone());
+        let to = std::time::Duration::from_millis(1500);
+        // CAN runs concurrently so the bus activity spans the register reads.
+        let iface = c.hardware.can_iface.clone();
+        let can_secs = can_seconds.max(1);
+        let can_join = std::thread::spawn(move || {
+            can::probe(&iface, std::time::Duration::from_secs(can_secs))
+        });
+
+        // One discovery read set, from the same probe table the poller uses.
+        let table = crate::regs::probe_table(c.hardware.inverter_slave_id);
+        let mut disc_reads: Vec<(u8, u16, u16)> = Vec::new();
+        let mut slaves: Vec<u8> = Vec::new();
+        for &(sl, fc, a, cc) in &table {
+            let r = (fc, a, cc);
+            if !disc_reads.contains(&r) {
+                disc_reads.push(r);
+            }
+            if !slaves.contains(&sl) {
+                slaves.push(sl);
+            }
+        }
+        let mut port_docs: Vec<serde_json::Value> = Vec::new();
+        for port in &ports {
+            if !port.starts_with(rs485::ALLOWED_PREFIX) {
+                port_docs.push(serde_json::json!({"port": port, "error": "refused: not an allowed RS485 port"}));
+                continue;
+            }
+            let disc = rs485::probe_custom(port, baud, &slaves, &disc_reads, to);
+            let probed: Vec<(u8, u16, bool)> = disc
+                .iter()
+                .map(|o| (o.slave, o.addr, o.error.is_none()))
+                .collect();
+            let (family, slave) = match crate::regs::pick_family(&probed) {
+                Some(fs) => fs,
+                None => {
+                    port_docs.push(serde_json::json!({"port": port, "error": "silent: neither hisolar (0x0FD8) nor bst (0xFE06) answered"}));
+                    continue;
+                }
+            };
+            let mut reads = crate::regs::inverter_catalog(family);
+            reads.extend(rs485_reads.iter().copied());
+            let blocks = rs485::probe_custom(port, baud, &[slave], &reads, to);
+            port_docs.push(serde_json::json!({"port": port, "family": family, "slave": slave, "blocks": blocks}));
+        }
+        let meter_doc = if std::path::Path::new(&c.hardware.meter_port).exists() {
+            let blocks = rs485::probe_custom(
+                &c.hardware.meter_port,
+                c.hardware.meter_baud,
+                &[c.hardware.meter_slave],
+                &crate::regs::meter_catalog(),
+                to,
+            );
+            Some(
+                serde_json::json!({"port": c.hardware.meter_port, "slave": c.hardware.meter_slave, "blocks": blocks}),
+            )
+        } else {
+            None
+        };
+        let can = match can_join.join() {
+            Ok(Ok(s)) => serde_json::to_value(&s).unwrap(),
+            Ok(Err(e)) => serde_json::json!({"error": e}),
+            Err(_) => serde_json::json!({"error": "can capture failed"}),
+        };
+        let doc = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ts_unix": crate::telemetry::now_unix(),
+            "model": {
+                "profile": c.hardware.profile,
+                "family_config": c.hardware.inverter_family,
+                "can_iface": c.hardware.can_iface,
+            },
+            "ports": port_docs,
+            "meter": meter_doc,
+            "can": can,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        return;
+    }
+
+    if can_poke {
+        // Read-only diagnostic: discovery broadcast + a `7C 01` read aimed at one
+        // cabinet/seat, to check whether a dropped module is addressable on the
+        // CAN bus at all. No control frames. Driver/app must be stopped.
+        let c = store.get();
+        let iface = can_iface
+            .clone()
+            .unwrap_or_else(|| c.hardware.can_iface.clone());
+        let cab = poke_cab.unwrap_or(1);
+        let seat = poke_seat.unwrap_or(2);
+        match can_poll::poke(&iface, cab, seat, can_seconds.max(2)) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if rep.answered {
+                    eprintln!("can-poke {cab}:{seat}: ANSWERED");
+                } else {
+                    eprintln!(
+                        "can-poke {cab}:{seat}: no reply from addr {:#04x}",
+                        rep.target_addr
+                    );
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("can-poke: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if can_probe {
         let cfg = store.get();
         match can::probe(
@@ -1969,6 +2164,32 @@ fn main() {
             "info",
             "hermes",
             "service mode: MCU/Bmtp telemetry polled once per bus tick alongside the inverters",
+        );
+    }
+
+    // An unbounded power limit (0) resolves to the hardware ceiling, 10 kW
+    // system-wide. On a small bank that is near a full-C rate, so flag it at
+    // startup when writes are live — a Store owner testing with a default
+    // config would otherwise push full power without meaning to.
+    if cfg0.control.writes_enabled
+        && !cfg0.hardware.simulate
+        && (cfg0.policy.charge_limit_w == 0 || cfg0.policy.discharge_limit_w == 0)
+    {
+        let which = match (
+            cfg0.policy.charge_limit_w == 0,
+            cfg0.policy.discharge_limit_w == 0,
+        ) {
+            (true, true) => "charge and discharge",
+            (true, false) => "charge",
+            _ => "discharge",
+        };
+        telem.add_event(
+            "warn",
+            "policy",
+            format!(
+                "{which} power limit is unbounded (0): effective cap is {} W system-wide, near a full-C rate on a small bank — set a limit to bound it",
+                config::MAX_BATTERY_POWER_W
+            ),
         );
     }
 

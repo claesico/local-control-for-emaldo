@@ -86,10 +86,11 @@ pub mod bst_field {
     pub const V_PHASE: usize = 11; // 0xFE11
     /// Grid frequency, x0.01 Hz (4994 -> 49.94 Hz).
     pub const GRID_FREQ: usize = 13; // 0xFE13
-    /// Battery power/current, s16, + = discharge. Reached ~+999 at a +1000
-    /// W/phase setpoint, so on the discharge side this reads close to the
-    /// COMMAND, not the ~415 W the pack actually moved — measured vs target
-    /// is not settled. Do not treat as measured battery W yet.
+    /// Battery power/current, s16, + = discharge. On discharge this tracked
+    /// the COMMAND, not the measured pack: ~+999 register while the pack
+    /// actually moved ~-7.98 A (~415 W) on CAN (live Store, 2026-12-14).
+    /// Treat as a commanded/target value, NOT measured battery W — pack
+    /// truth is the CAN BMS current. Not decoded into `power_w`.
     pub const BAT_POWER_DIS: usize = 14; // 0xFE14
     /// Same quantity, opposite sign (+ = charge). See BAT_POWER_DIS note.
     pub const BAT_POWER_CHG: usize = 15; // 0xFE15
@@ -152,6 +153,120 @@ pub const SECONDARY_COUNT: u16 = 28;
 pub const DEFAULT_INVERTER_SLAVE: u8 = 1;
 #[allow(dead_code)]
 pub const DEFAULT_BMS_SLAVE: u8 = 247;
+
+/// b-sensor grid meter (the live grid CT on the meter port). Block and slave
+/// confirmed on a live Store (2026-12-14: USB1 slave 1, per-phase power). Read
+/// FC03. Used by the general dump mode and the meter poll.
+#[allow(dead_code)] // consumed by dump mode / meter path
+pub const METER_BLOCK_ADDR: u16 = 0x0061;
+#[allow(dead_code)]
+pub const METER_BLOCK_COUNT: u16 = 23;
+
+/// Model-agnostic family probe: the requests that distinguish a HiSolar (Core)
+/// phase inverter from a BST (Store) one, on a configured slave. Mirrors
+/// poll::probe_port so discovery and the running poller agree. Returns
+/// (slave, fc, addr, count); the first reply selects the family + slave.
+pub fn probe_table(cfg_slave: u8) -> Vec<(u8, u8, u16, u16)> {
+    vec![
+        (cfg_slave, 0x03, hs_control::MAX_POWER, 6), // hisolar answers here
+        (cfg_slave, 0x03, BST_BLOCK_ADDR, 2),        // bst on the configured slave
+        (0xFF, 0x03, BST_BLOCK_ADDR, 2),             // bst broadcast slave (default)
+    ]
+}
+
+/// The standard read catalog for a family: enough to reconstruct telemetry and
+/// the setpoint echo, identical for every unit of that family so owner dumps
+/// line up. Unknown/auto reads both dialects so the answers reveal the family.
+/// Each entry is (fc, addr, count).
+pub fn inverter_catalog(family: &str) -> Vec<(u8, u16, u16)> {
+    match family {
+        "hisolar" => vec![
+            (0x03, HS_BLOCK_ADDR, HS_BLOCK_COUNT),
+            (0x03, HS_FAST_ADDR, HS_FAST_COUNT),
+            (0x03, hs_control::MAX_POWER, 6),
+        ],
+        "bst" => vec![(0x03, BST_BLOCK_ADDR, BST_BLOCK_COUNT)],
+        _ => vec![
+            (0x03, HS_BLOCK_ADDR, HS_BLOCK_COUNT),
+            (0x03, HS_FAST_ADDR, HS_FAST_COUNT),
+            (0x03, hs_control::MAX_POWER, 6),
+            (0x03, BST_BLOCK_ADDR, BST_BLOCK_COUNT),
+        ],
+    }
+}
+
+/// The grid-meter read catalog (one block; family-independent).
+pub fn meter_catalog() -> Vec<(u8, u16, u16)> {
+    vec![(0x03, METER_BLOCK_ADDR, METER_BLOCK_COUNT)]
+}
+
+/// Given the probe-table replies for one port, pick the family and the slave
+/// that answered. HiSolar is decided by a reply on the setpoint block; BST by a
+/// reply on its telemetry block. Returns None when the port is silent.
+pub fn pick_family(probed: &[(u8, u16, bool)]) -> Option<(&'static str, u8)> {
+    // probed: (slave, addr, ok). First hisolar-style answer wins, then BST.
+    if let Some((slave, _, _)) = probed
+        .iter()
+        .find(|(_, addr, ok)| *ok && *addr == hs_control::MAX_POWER)
+    {
+        return Some(("hisolar", *slave));
+    }
+    if let Some((slave, _, _)) = probed
+        .iter()
+        .find(|(_, addr, ok)| *ok && *addr == BST_BLOCK_ADDR)
+    {
+        return Some(("bst", *slave));
+    }
+    None
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn probe_table_covers_both_families_on_cfg_and_broadcast_slave() {
+        let t = probe_table(7);
+        assert_eq!(t[0], (7, 0x03, hs_control::MAX_POWER, 6));
+        assert_eq!(t[1], (7, 0x03, BST_BLOCK_ADDR, 2));
+        assert_eq!(t[2], (0xFF, 0x03, BST_BLOCK_ADDR, 2));
+    }
+
+    #[test]
+    fn family_catalogs_are_stable_and_known() {
+        assert_eq!(
+            inverter_catalog("bst"),
+            vec![(0x03, BST_BLOCK_ADDR, BST_BLOCK_COUNT)]
+        );
+        assert_eq!(inverter_catalog("hisolar").len(), 3);
+        // unknown/auto is the union so the reply identifies the family.
+        assert!(inverter_catalog("auto").len() >= 4);
+        assert_eq!(
+            meter_catalog(),
+            vec![(0x03, METER_BLOCK_ADDR, METER_BLOCK_COUNT)]
+        );
+    }
+
+    #[test]
+    fn pick_family_reads_the_answering_slave() {
+        // A Store on the broadcast slave.
+        let p = [
+            (7, hs_control::MAX_POWER, false),
+            (7, BST_BLOCK_ADDR, false),
+            (0xFF, BST_BLOCK_ADDR, true),
+        ];
+        assert_eq!(pick_family(&p), Some(("bst", 0xFF)));
+        // A Core on the configured slave.
+        let p = [(1, hs_control::MAX_POWER, true)];
+        assert_eq!(pick_family(&p), Some(("hisolar", 1)));
+        // Silent port: no family.
+        let p = [
+            (1, hs_control::MAX_POWER, false),
+            (0xFF, BST_BLOCK_ADDR, false),
+        ];
+        assert_eq!(pick_family(&p), None);
+    }
+}
 
 #[cfg(test)]
 mod bst_tests {

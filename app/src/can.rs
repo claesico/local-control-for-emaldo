@@ -509,6 +509,10 @@ pub struct Summary {
     pub messages: u64,
     /// type:source -> reassembled messages
     pub by_type: BTreeMap<String, u64>,
+    /// Every raw 29-bit id seen (hex -> frame count), independent of whether it
+    /// reassembled. Lets a silent node (a module that dropped off the bus) be
+    /// told apart from one that is present but not sending cell reports.
+    pub by_id: BTreeMap<String, u64>,
     pub batteries: Vec<CanBattery>,
     /// Hex of the first reassembled battery report (for the docs/bench).
     pub sample: String,
@@ -529,6 +533,7 @@ pub fn probe(iface: &str, duration: Duration) -> Result<Summary, String> {
         match sock.recv(Duration::from_millis(200)) {
             Ok(Some((id, data))) => {
                 s.frames += 1;
+                *s.by_id.entry(format!("{id:08x}")).or_insert(0) += 1;
                 if let Some(f) = parse_din(id, &data) {
                     if let Some(m) = asm.push(f) {
                         s.messages += 1;

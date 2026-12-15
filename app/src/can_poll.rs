@@ -368,6 +368,71 @@ pub fn probe(iface: &str, seconds: u64) -> Result<Vec<CanBattery>, String> {
     Ok(best)
 }
 
+/// Report from an active seat poke (diagnostic only).
+#[derive(Default, serde::Serialize)]
+pub struct PokeReport {
+    pub iface: String,
+    pub target: (u8, u8),
+    /// Tunnel address of the target: `(cabinet << 4) | seat`.
+    pub target_addr: u8,
+    /// Seats the type-5 discovery broadcast enumerated.
+    pub discovered: Vec<(u8, u8)>,
+    /// True if any frame arrived from the target's source address.
+    pub answered: bool,
+    /// Decoded pack for the target, if it reported basic data.
+    pub battery: Option<CanBattery>,
+    /// Every distinct source address that answered, with a frame count — lets a
+    /// silent seat be told apart from one answering under a different address.
+    pub addrs_seen: std::collections::BTreeMap<u8, u64>,
+}
+
+/// Active, **read-only** poke of one cabinet/seat (diagnostic only; the driver
+/// and vendor app must be stopped). Sends the type-5 discovery broadcast, then
+/// a `7C 01` basic-data request (`bak_basic_request`) to the seat's tunnel
+/// address, and reports whether that seat answers. Sends no control frames —
+/// no charge-MOS (`7E D3 01 05`) and no current-limit commands — so it cannot
+/// change battery state. Used to answer "is the dropped module addressable on
+/// the bus at all, or silent?".
+pub fn poke(iface: &str, cab: u8, seat: u8, seconds: u64) -> Result<PokeReport, String> {
+    let sock = CanSocket::open(iface)?;
+    let target_addr = (cab << 4) | (seat & 0x0F);
+    let mut rep = PokeReport {
+        iface: iface.to_string(),
+        target: (cab, seat),
+        target_addr,
+        discovered: discover(&sock, Duration::from_secs(3)),
+        ..Default::default()
+    };
+    let req = bak_basic_request();
+    let mut asm = Assembler::new();
+    let mut got: Vec<CanBattery> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(seconds.max(2));
+    let mut next_req = Instant::now();
+    while Instant::now() < deadline {
+        if Instant::now() >= next_req {
+            let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, target_addr, &req);
+            next_req = Instant::now() + Duration::from_millis(400);
+        }
+        match sock.recv(Duration::from_millis(100)) {
+            Ok(Some((id, data))) => {
+                if let Some(f) = crate::can::parse_din(id, &data) {
+                    *rep.addrs_seen.entry(f.src).or_insert(0) += 1;
+                    if f.src == target_addr {
+                        rep.answered = true;
+                    }
+                    collect(f, &mut asm, &mut got);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    rep.battery = got
+        .into_iter()
+        .find(|b| b.cabinet == cab && b.position == seat);
+    Ok(rep)
+}
+
 /// Continuous active poller for the service (when the vendor app is retired).
 /// `cfg` gates the charge-MOS re-assert behind `control.writes_enabled`.
 pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Store>) {

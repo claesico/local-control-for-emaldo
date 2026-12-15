@@ -479,6 +479,13 @@ decode this live. Modbus RTU carries the polled inverter registers above.
 
 ## BST (Power Store PS1-BAK10-HS10) — recovered 2026-12-13
 
+Model-string note: the `BAK15` / `BAK10` / `BAK5` number is the **nominal
+energy of the product line** (Core 15 / Store 10 / Pulse 5 kWh ≈ 3 / 2 / 1
+modules of ~5 kWh), not this unit's serial capacity; `HS10` is common to all
+three. A Store cabinet hosts 3 slots, so a 3-module Store reads ~15 kWh while
+still reporting the `BAK10` line string (owner, 2026-12-14). Do not infer the
+module count from the string — read it from the CAN bank (`Modules N`).
+
 The Store runs the vendor's third inverter driver (`inverters/bst`), on the
 same CH9344 ports as the Core (inverters 0/2/3, EV gun 4), at 9600 8N1, but
 with its own register space and slave id. Reported live from a Store (iot
@@ -518,20 +525,43 @@ Expert → Inverter register family; default **"auto"** probes both dialects
 once at startup — 0x0FA0 on slave 1 vs 0xFE06 on slave 255 — and sticks to
 the one that answers, so a Store needs no config edit), 
 `hardware.inverter_slave_id = 255` (auto-detected: an explicit value wins).
+Easiest is the **`powerstore` hardware profile** (`hardware.profile = "powerstore"`,
+UI: Hardware profile → "Power Store (BST)"), which pins family `bst`, slave
+0xFF, ports USB0/USB2/USB3, the b-sensor grid meter on, and CAN_BMS polling on
+(the Store's battery truth is the CAN bus). Every field is still overridable.
 The driver then polls the raw `0xFE06` block, steers via FC06 `0xFE1D`
 (sign inversion handled by `regs::bst_encode/decode_setpoint`), zeroes it
-at startup/dead-man and verifies by decoded read-back; writes wait until
+at startup/dead-man **and on process exit** (`--zero-setpoint` is family-aware:
+HiSolar FC16 `0x0FD8`, BST FC06 `0xFE1D` — needed because a latched `0xFE1D`
+survives a stopped driver) and verifies by decoded read-back; writes wait until
 the family is detected, and the pre-write snapshot/rollback cover 0xFE1D.
 The 24-register field decode is now partly mapped against live Store
 captures (2026-12-14, idle + a latched ±1000 W/phase setpoint): `0xFE11`
 phase voltage x0.1, `0xFE13` grid frequency x0.01, `0xFE1D` the setpoint
 echo (confirmed). The power-like fields `0xFE14`/`0xFE15` (opposite signs)
 and `0xFE1A`/`0xFE1B` move with power, but on the discharge side `0xFE14`
-read ~+999 for a +1000 W/phase setpoint while the pack only moved ~415 W —
-so they read close to the *commanded* value, not measured battery power.
+read ~+999 for a +1000 W/phase setpoint while the pack only moved ~-7.98 A
+(~415 W) on CAN — **confirmed as the commanded/target value, not measured
+battery power** (owner re-test 2026-12-14).
 `poll::read_once_bst` therefore decodes only frequency + phase voltage into
 named fields and leaves per-inverter power at 0 until a measured register is
-confirmed with the pack charge-MOS closed; the pack truth is the CAN BMS.
+confirmed with the pack charge-MOS closed; the pack truth is the CAN BMS, and
+the grid-side truth is the b-sensor meter (`0x0061` on the meter port, slave 1).
+
+### Contributor register dumps
+
+`lce probe dump` (app must be stopped) is a model-agnostic, read-only snapshot
+for mapping registers on models we do not own yet. It auto-probes each RS485
+port's family and slave (HiSolar vs BST), reads that family's standard catalog
+(HiSolar `0x0FA0`/`0x0FAF`/`0x0FD8`; BST `0xFE06` x24), reads the grid meter
+(`0x0061`), and captures SocketCAN **in parallel** so pack current is logged
+alongside the register windows — which is how measured-vs-commanded is settled
+and which BMS modules actually enumerate on the bus. Optional `--rs485-read
+"fc:addr:count,..."` appends extra regions (e.g. the AC unit `0xDF52` x16 on
+slave 0x10) and `--can-seconds N` sets the CAN window. Output is one JSON
+document (version, timestamp, per-port family/slave/blocks, meter, CAN summary).
+The catalog is defined in `regs::{probe_table,inverter_catalog,meter_catalog}`,
+so adding a model is one catalog entry.
 
 ## INVT inverter — holding registers 0x3600–0x366B (FC03, slave 1)
 

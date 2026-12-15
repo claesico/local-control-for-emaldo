@@ -11,11 +11,42 @@
   listed positionally (port i drives phase i), matching the Core convention; the
   Store's physical phase wiring is not yet confirmed on a live unit, so a phase
   mismatch is corrected with `policy.phase_balance.inverter_phases`.
+- **`--zero-setpoint` is now family-aware.** The systemd `ExecStopPost`/
+  `ExecStartPre` fail-safe only ever wrote the HiSolar `0x0FD8` block, so on a
+  Store a stopped or crashed driver left a latched `0xFE1D` steering the
+  inverters — a BST `0xFE1D` holds its value across a driver restart (confirmed
+  on a live Store). The fail-safe now zeroes the correct register per family
+  (HiSolar FC16 `0x0FD8`, BST FC06 `0xFE1D`), matching the in-process dead-man
+  and the startup zero-verify, which were already family-aware.
+- **`lce probe dump`: a model-agnostic register + CAN snapshot.** Auto-probes
+  each port's family/slave, reads that family's standard register catalog, reads
+  the grid meter, and captures SocketCAN in parallel so pack current is logged
+  alongside the register windows. Replaces the per-owner `--rs485-read` recipe
+  with one reproducible artifact (JSON) for mapping registers on models we do
+  not own, and surfaces which BMS modules actually enumerate on the bus. The
+  catalog lives in `regs::{probe_table,inverter_catalog,meter_catalog}`; a new
+  model is one entry. The CAN capture now also reports every raw CAN id seen
+  (`can::Summary.by_id`), not just reassembled DIN messages — so a module that
+  has dropped off the bus entirely is distinguishable from one that is present
+  but not sending cell reports.
+- **Unbounded power limit is flagged at startup.** With `charge_limit_w`/
+  `discharge_limit_w` at 0 (no limit) the effective cap is the 10 kW hardware
+  ceiling, which is near a full-C rate on a small Store; a default-config test
+  would otherwise push full power silently. The driver now logs a warning when
+  writes are live and a limit is unbounded. Semantics are unchanged (0 is still
+  a legitimate "no limit" for a large bank).
+- **`lce probe can-poke CAB SEAT`: active, read-only BMS seat probe.** Sends the
+  type-5 discovery broadcast and a `7C 01` basic-data request aimed at one
+  cabinet/seat (tunnel address `(cab<<4)|seat`), then reports whether that seat
+  answers and which source addresses did. Diagnoses a dropped module — addressable
+  on the bus vs fully silent — without a power cycle. Sends no control frames (no
+  charge-MOS, no current-limit), so it cannot change battery state. Diagnostic
+  only; driver/app must be stopped.
 
 ## v0.27.0 — 2026-12-14
 
 - **BST (Power Store) driver now reads and steers the inverters.** On a Store
-  the port-attach probe still only tried the HiSolar setpoint block `0x0FDD`,
+  the port-attach probe still only tried the HiSolar setpoint block `0x0FD8`,
   which a BST unit never answers — so no inverter port attached, the family
   auto-probe and the BST write path had nothing to fan out to, and a policy
   charge wrote nowhere (the technical panel showed "inverters: –"). The

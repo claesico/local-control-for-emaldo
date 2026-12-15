@@ -131,7 +131,7 @@ fn current_limit_off_frame() -> Vec<u8> {
 struct CurrentLimit {
     on: bool,
     last_toggle: Instant,
-    last_off: Instant,
+    below_release_since: Option<Instant>,
     fires: u64,
 }
 
@@ -140,9 +140,28 @@ impl CurrentLimit {
         CurrentLimit {
             on: false,
             last_toggle: Instant::now(),
-            last_off: Instant::now(),
+            below_release_since: None,
             fires: 0,
         }
+    }
+
+    fn desired(
+        &mut self,
+        amps: f64,
+        complete: bool,
+        d: &crate::config::DerateConfig,
+        now: Instant,
+    ) -> bool {
+        if !self.on {
+            self.below_release_since = None;
+            return amps > d.current_limit_trip_a;
+        }
+        if complete && amps < d.current_limit_release_a {
+            let since = self.below_release_since.get_or_insert(now);
+            return now.duration_since(*since) < Duration::from_secs(d.current_limit_holdoff_s);
+        }
+        self.below_release_since = None;
+        true
     }
 
     fn drive(
@@ -150,17 +169,11 @@ impl CurrentLimit {
         sock: &CanSocket,
         packs: &[(u8, u8)],
         amps: f64,
+        complete: bool,
         d: &crate::config::DerateConfig,
         writes: bool,
     ) -> bool {
-        let want = if self.on {
-            // Release once the current has fallen below the release level for
-            // the hold-off (or immediately on a big drop).
-            amps < d.current_limit_release_a
-                && self.last_off.elapsed() >= Duration::from_secs(d.current_limit_holdoff_s)
-        } else {
-            amps > d.current_limit_trip_a
-        };
+        let want = self.desired(amps, complete, d, Instant::now());
         if want != self.on && self.last_toggle.elapsed() >= Duration::from_secs(5) {
             if want && !writes {
                 // Dry-run: note the intent once, do not send.
@@ -182,13 +195,8 @@ impl CurrentLimit {
             if sent > 0 {
                 self.on = want;
                 self.last_toggle = Instant::now();
-                if !want {
-                    self.last_off = Instant::now();
-                }
                 self.fires += 1;
             }
-        } else if !want {
-            self.last_off = Instant::now();
         }
         self.on
     }
@@ -486,7 +494,9 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
-        if !got.is_empty() {
+        if got.is_empty() {
+            climit.below_release_since = None;
+        } else {
             // Charge-MOS watch: a pack with an open charge path accepts no
             // charge current at all (setpoints verify, 0 W flows). The
             // vendor canapp closes it with D3 05; do the same, rate-limited,
@@ -574,14 +584,19 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 let d = &cfg0.policy.derate;
                 let st = telem.current();
                 let on = if d.enabled && d.proactive_current_limit {
+                    let complete = packs.iter().all(|&(cab, seat)| {
+                        list.iter().any(|b| b.cabinet == cab && b.position == seat)
+                    });
                     climit.drive(
                         &sock,
                         &packs,
                         st.battery.current_a.abs(),
+                        complete,
                         d,
                         cfg0.control.writes_enabled,
                     )
                 } else {
+                    climit.below_release_since = None;
                     false
                 };
                 if on != climit_prev {
@@ -628,6 +643,26 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_limit_requires_continuous_low_bank_current_to_release() {
+        let d = crate::config::DerateConfig::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut limit = CurrentLimit::new();
+        assert!(!limit.desired(45.0, true, &d, at(0)));
+        assert!(limit.desired(63.0, true, &d, at(0)));
+        limit.on = true;
+        assert!(limit.desired(63.0, true, &d, at(5)));
+        assert!(limit.desired(24.0, true, &d, at(10)));
+        assert!(limit.desired(24.0, true, &d, at(69)));
+        assert!(limit.desired(25.0, true, &d, at(70)));
+        assert!(limit.desired(24.0, true, &d, at(75)));
+        assert!(limit.desired(10.0, false, &d, at(130)));
+        assert!(limit.desired(24.0, true, &d, at(135)));
+        assert!(limit.desired(24.0, true, &d, at(194)));
+        assert!(!limit.desired(24.0, true, &d, at(195)));
+    }
 
     #[test]
     fn bak_request_shape() {

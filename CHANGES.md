@@ -1,3 +1,16 @@
+## v0.28.1 — 2026-12-15
+
+Patch: raw CAN frame capture in the diagnostics, so an addressable-but-silent
+battery module can be told apart as alive-but-stuck versus genuinely dead.
+
+- **Raw CAN frame capture in `probe dump` and `probe can-poke`.** A seat that
+  only answers addressing/discovery (a module stuck in a bootloader, or one the
+  cabinet bridge answers for) looks identical to a live one in the summary —
+  both can report `answered: true` yet `battery: null`. `can-poke` now returns a
+  bounded sample of raw frames (`id:payload` hex) so a non-reporting module's
+  payload decides whether it is alive-but-stuck or genuinely dead, and
+  `probe dump --section can` now buckets up to six raw frames per source.
+
 ## v0.28.0 — 2026-12-15
 
 Minor release: Store diagnostics and safety (a `powerstore` profile, a

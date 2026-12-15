@@ -516,8 +516,14 @@ pub struct Summary {
     pub batteries: Vec<CanBattery>,
     /// Hex of the first reassembled battery report (for the docs/bench).
     pub sample: String,
+    /// A bounded per-source sample of raw frames (`"<id8hex>:<data hex>"`, up to
+    /// 6 each). Payload bytes separate an alive-but-stuck module (app/bootloader
+    /// payloads) from one that only the cabinet bridge answers for (no real data).
+    pub raw: BTreeMap<String, Vec<String>>,
     pub errors: Vec<String>,
 }
+
+const RAW_PER_SRC: usize = 6;
 
 /// Passive one-shot capture, used by `--can-probe` and the emulator bench.
 pub fn probe(iface: &str, duration: Duration) -> Result<Summary, String> {
@@ -534,6 +540,14 @@ pub fn probe(iface: &str, duration: Duration) -> Result<Summary, String> {
             Ok(Some((id, data))) => {
                 s.frames += 1;
                 *s.by_id.entry(format!("{id:08x}")).or_insert(0) += 1;
+                if id & CAN_EFF_FLAG != 0 {
+                    let src = ((id & 0x1FFF_FFFF) >> 8) & 0xFF;
+                    let bucket = s.raw.entry(format!("{src:02x}")).or_default();
+                    if bucket.len() < RAW_PER_SRC {
+                        let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                        bucket.push(format!("{id:08x}:{hex}"));
+                    }
+                }
                 if let Some(f) = parse_din(id, &data) {
                     if let Some(m) = asm.push(f) {
                         s.messages += 1;

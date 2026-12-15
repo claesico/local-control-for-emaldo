@@ -392,7 +392,16 @@ pub struct PokeReport {
     /// Every distinct source address that answered, with a frame count — lets a
     /// silent seat be told apart from one answering under a different address.
     pub addrs_seen: std::collections::BTreeMap<u8, u64>,
+    /// Bounded raw frames from the target's source address as `"<id8hex>:<data hex>"`.
+    /// A seat that answers only discovery/ACK (bootloader or cabinet-fronted) looks
+    /// different from one emitting BMS app payloads, so the hex decides whether a
+    /// non-reporting module is alive-but-stuck or genuinely dead.
+    pub frames: Vec<String>,
 }
+
+/// Frames captured per poked seat, enough to decode the payload offline without
+/// ballooning the JSON.
+const POKE_FRAME_CAP: usize = 48;
 
 /// Active, **read-only** poke of one cabinet/seat (diagnostic only; the driver
 /// and vendor app must be stopped). Sends the type-5 discovery broadcast, then
@@ -423,6 +432,13 @@ pub fn poke(iface: &str, cab: u8, seat: u8, seconds: u64) -> Result<PokeReport, 
         }
         match sock.recv(Duration::from_millis(100)) {
             Ok(Some((id, data))) => {
+                // Capture every raw frame on the wire (not only DIN-parseable ones):
+                // a module stuck in a bootloader may emit standard-id or non-DIN
+                // traffic that parse_din drops, and that is exactly what we want to see.
+                if rep.frames.len() < POKE_FRAME_CAP {
+                    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                    rep.frames.push(format!("{id:08x}:{hex}"));
+                }
                 if let Some(f) = crate::can::parse_din(id, &data) {
                     *rep.addrs_seen.entry(f.src).or_insert(0) += 1;
                     if f.src == target_addr {

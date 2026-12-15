@@ -829,6 +829,7 @@ impl WebServer {
                 let ctx = crate::policy::PlannerContext {
                     history_dir: Some(self.history_dir()),
                     site: crate::policy::site_of(&cfg.solar),
+                    running_w: None,
                 };
                 match crate::policy::preview_plan_with_inputs(
                     &cfg.policy,

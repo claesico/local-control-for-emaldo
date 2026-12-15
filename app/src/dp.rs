@@ -82,7 +82,19 @@ pub struct Inputs<'a> {
     /// doze threshold (`sleep.doze_pv_w`), which is exactly the PV level at
     /// which running the inverters stops paying for itself.
     pub idle_cost_w: f64,
+    /// The setpoint (W) the current slot is already running on, from the
+    /// previous plan of the same slot; None at a slot boundary or on the
+    /// first plan. A replan inside the slot keeps that kind of action
+    /// (charge, discharge or rest) unless another is better by more than
+    /// `KEEP_MARGIN_EUR`: late in the day's peak the choice of which quarter
+    /// to skip is close to a tie, and a tie flipped the running quarter to
+    /// idle and back within five minutes.
+    pub running_w: Option<i32>,
 }
+
+/// What a different action in the running slot must gain over the whole plan
+/// before a replan inside the slot switches to it.
+pub const KEEP_MARGIN_EUR: f64 = 0.05;
 
 /// Value of the sample covering `t`: the latest one starting at or before `t`
 /// within the hour, so hourly and 15-min series both line up; failing that,
@@ -233,7 +245,12 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     let mut value_next: Vec<f64> = (0..=steps).map(terminal).collect();
     let mut arg: Vec<Vec<(u16, i32)>> = vec![vec![(0, 0); steps + 1]; n];
 
+    // Cost-to-go from the start of slot 1, kept for the sell/keep prices.
+    let mut value_after_now: Vec<f64> = value_next.clone();
     for k in (0..n).rev() {
+        if k == 0 {
+            value_after_now.clone_from(&value_next);
+        }
         let imp = import[k];
         let exp = export[k];
         // House net demand (W, + = import needed). This is served from the
@@ -315,6 +332,17 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             let mut best = value_next[j_rest] + if can_sleep[k] { 0.0 } else { awake_eur(k) };
             let mut best_to = j_rest as u16;
             let mut best_w = 0i32;
+            // In the running slot the action already under way wins unless
+            // another is clearly better (see `running_w`). Only the choice is
+            // biased; the values stay the true costs.
+            let keep = |w: i32| -> f64 {
+                if k == 0 && inp.running_w.is_some_and(|r| r.signum() == w.signum()) {
+                    KEEP_MARGIN_EUR
+                } else {
+                    0.0
+                }
+            };
+            let mut best_cmp = best - keep(0);
             let mut consider = |target_j: usize, net_w: f64| {
                 // Discharge serves the house first; export beyond it only
                 // when selling is enabled (step_cost returns None otherwise).
@@ -322,7 +350,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     return;
                 };
                 let c = cost + awake_eur(k) + value_next[target_j];
-                if c < best {
+                let cmp = c - keep(net_w as i32);
+                if cmp < best_cmp {
+                    best_cmp = cmp;
                     best = c;
                     best_to = target_j as u16;
                     best_w = net_w as i32;
@@ -414,6 +444,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         } else {
             Intent::Idle
         };
+        // A discharge beyond the house's own demand is a planned sale.
+        // House-sized targets are rounded so they never exceed it.
+        let beyond = -f64::from(w) - (load_k - pv_k).max(0.0);
         slots.push(PlanSlot {
             start: starts[k],
             price: import[k],
@@ -421,9 +454,27 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             intent,
             power_w: w as f64,
             estimated: inp.estimated_from.is_some_and(|f| starts[k] >= f),
+            sell_w: Some(if w < 0 && beyond > 50.0 { beyond } else { 0.0 }),
         });
         j = to;
     }
+    // Sell or keep, for the current slot: what a stored kWh is worth to the
+    // rest of the plan (the slope of the cost-to-go over 1 kWh either side
+    // of where slot 0 leaves the pack), turned into the export price a sale
+    // now has to beat.
+    let keep_eur_kwh = {
+        let j1 = arg[0][start_idx].0 as usize;
+        let m = (1000.0 / band).round().max(1.0) as usize;
+        let (lo, hi) = (j1.saturating_sub(m), (j1 + m).min(steps));
+        if hi > lo && eta > 0.0 {
+            let per_stored_kwh =
+                (value_after_now[lo] - value_after_now[hi]) / ((hi - lo) as f64 * band / 1000.0);
+            (per_stored_kwh / eta + wear).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let sell_eur_kwh = export[0];
     // Reported cost: the slots only, without the end-of-horizon credit.
     let plan_cost = value_next[start_idx] - terminal(j);
 
@@ -490,6 +541,8 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         now_intent,
         reason,
         est_saving_eur: -plan_cost.max(0.0),
+        sell_eur_kwh,
+        keep_eur_kwh,
     })
 }
 
@@ -538,6 +591,7 @@ mod tests {
             slot_secs: 900,
             sleep_min_slots: 0,
             idle_cost_w: 0.0,
+            running_w: None,
         }
     }
 
@@ -754,6 +808,160 @@ mod tests {
             .map(|s| -s.power_w * 0.25)
             .sum::<f64>()
             / 1000.0
+    }
+
+    /// A peak longer than the pack lasts, the running quarter a hair cheaper
+    /// than the rest: which quarter to skip is a near tie.
+    fn near_tie_peak(now: i64, first: f64) -> Vec<(i64, f64, f64)> {
+        (0..48)
+            .map(|i| {
+                let p = if i == 0 {
+                    first
+                } else if i < 40 {
+                    0.351
+                } else {
+                    0.10
+                };
+                (now + i * 900, p, 0.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dpp_replan_inside_a_slot_keeps_the_running_action_on_a_near_tie() {
+        // Seen live: the 15:30 quarter discharged for a minute, a replan
+        // flipped it to idle, five minutes later the next flipped it back.
+        let now = 1_800_000_000;
+        let prices = near_tie_peak(now, 0.350);
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 4000.0;
+        i.soc = 95.0;
+        i.discharge_limit_w = 10000.0;
+        let free = plan(&i).unwrap();
+        assert_eq!(free.now_power_w, 0, "{}", free.reason);
+
+        i.running_w = Some(-4000);
+        let kept = plan(&i).unwrap();
+        assert!(
+            kept.now_power_w < -3000,
+            "running discharge kept: {} W, {}",
+            kept.now_power_w,
+            kept.reason
+        );
+
+        // The reverse: a slot running at rest is not flipped to a discharge
+        // that is only a hair better.
+        let prices = near_tie_peak(now, 0.352);
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 4000.0;
+        i.soc = 95.0;
+        i.discharge_limit_w = 10000.0;
+        assert!(plan(&i).unwrap().now_power_w < -3000);
+        i.running_w = Some(0);
+        assert_eq!(plan(&i).unwrap().now_power_w, 0);
+    }
+
+    #[test]
+    fn dpp_replan_inside_a_slot_still_switches_when_clearly_better() {
+        // The running quarter turns out cheap (0.10 against a 0.351 peak the
+        // pack cannot cover): a running discharge stops (here the plan even
+        // tops the pack up in it).
+        let now = 1_800_000_000;
+        let prices = near_tie_peak(now, 0.10);
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 4000.0;
+        i.soc = 95.0;
+        i.discharge_limit_w = 10000.0;
+        i.running_w = Some(-4000);
+        let p = plan(&i).unwrap();
+        assert!(p.now_power_w >= 0, "{} W, {}", p.now_power_w, p.reason);
+        // And the keep rule never changes what the plan reports as its cost
+        // by more than the margin.
+        let cost = |p: &Plan| -> f64 {
+            p.reason
+                .rsplit("cost ")
+                .next()
+                .unwrap()
+                .trim_end_matches(" EUR")
+                .parse()
+                .unwrap()
+        };
+        let prices = near_tie_peak(now, 0.350);
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 4000.0;
+        i.soc = 95.0;
+        i.discharge_limit_w = 10000.0;
+        let free = cost(&plan(&i).unwrap());
+        i.running_w = Some(-4000);
+        let kept = cost(&plan(&i).unwrap());
+        assert!(
+            kept >= free - 1e-9 && kept - free <= KEEP_MARGIN_EUR,
+            "free {free}, kept {kept}"
+        );
+    }
+
+    #[test]
+    fn dpp_marks_house_sized_and_selling_discharges_and_prices_the_choice() {
+        // An evening the pack cannot cover (seen live: 9 kWh left, the house
+        // at 4 kW, spot 36 c, import 45 c): every discharge is sized to the
+        // house, and keeping a kWh is worth more than selling it.
+        let now = 1_800_000_000;
+        let evening: Vec<(i64, f64, f64)> = (0..48)
+            .map(|i| {
+                if i < 20 {
+                    (now + i * 900, 0.45, 0.36)
+                } else {
+                    (now + i * 900, 0.15, 0.10)
+                }
+            })
+            .collect();
+        let mut i = inp(now, &evening, &[]);
+        i.sell_from_battery = true;
+        i.load_w = 4000.0;
+        i.soc = 66.0;
+        i.discharge_limit_w = 10000.0;
+        let p = plan(&i).unwrap();
+        let out: Vec<&PlanSlot> = p.slots.iter().filter(|s| s.power_w < 0.0).collect();
+        assert!(!out.is_empty(), "{}", p.reason);
+        assert!(
+            out.iter().all(|s| s.sell_w == Some(0.0)),
+            "house-sized only: {:?}",
+            out
+        );
+        assert!((p.sell_eur_kwh - 0.36).abs() < 1e-9);
+        assert!(
+            p.keep_eur_kwh > 0.40,
+            "a kept kWh avoids a 45 c import: {}",
+            p.keep_eur_kwh
+        );
+
+        // The same pack with a house that barely uses anything, and the
+        // best export price right now: the surplus is sold in this slot.
+        let mut rich = evening.clone();
+        rich[0].2 = 0.40;
+        let mut i = inp(now, &rich, &[]);
+        i.sell_from_battery = true;
+        i.load_w = 300.0;
+        i.soc = 66.0;
+        i.discharge_limit_w = 10000.0;
+        let p = plan(&i).unwrap();
+        assert!(
+            p.slots[0].sell_w.is_some_and(|w| w > 1000.0),
+            "{:?} {}",
+            p.slots[0],
+            p.reason
+        );
+        assert!(
+            p.sell_eur_kwh > p.keep_eur_kwh,
+            "sell {} keep {}",
+            p.sell_eur_kwh,
+            p.keep_eur_kwh
+        );
+
+        // Selling off: nothing is ever marked as a sale.
+        i.sell_from_battery = false;
+        let p = plan(&i).unwrap();
+        assert!(p.slots.iter().all(|s| s.sell_w == Some(0.0)));
     }
 
     #[test]

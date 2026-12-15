@@ -147,9 +147,29 @@ pub struct LoadForecastInfo {
     pub below_c: f64,
 }
 
+/// Sell or keep, for the running quarter: fixed when the quarter's first
+/// plan is made, so it does not flicker with every replan.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SellAdvice {
+    /// Start of the quarter the figures are for (UNIX s); 0 = none yet.
+    pub slot: i64,
+    /// What a kWh sold from the battery earns in this quarter, EUR/kWh.
+    pub sell_eur_kwh: f64,
+    /// The export price above which selling beats keeping: what the plan
+    /// otherwise gets out of that kWh later, plus wear, EUR/kWh.
+    pub keep_eur_kwh: f64,
+    /// Selling a kWh now earns more than keeping it.
+    pub good: bool,
+    /// The same in a sentence.
+    pub text: String,
+}
+
 /// Phase-2 policy engine state (updated each policy tick).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PolicyInfo {
+    /// Sell-or-keep comparison of the running quarter (DP planner).
+    #[serde(default)]
+    pub sell: SellAdvice,
     /// House consumption the plan counts on (optimize mode).
     #[serde(default)]
     pub load_forecast: LoadForecastInfo,

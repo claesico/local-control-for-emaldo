@@ -3236,7 +3236,7 @@ function fillSettingsFields(CFG) {
   dnum("cfg_d_soc_full", dr.soc_hard_stop_percent, 99.5);
   dnum("cfg_d_soc_dlo", dr.soc_taper_discharge_start_percent, 10);
   dnum("cfg_d_soc_empty", dr.soc_empty_percent, 3);
-  dnum("cfg_d_cell_hi", dr.cell_derate_high_mv, 3300);
+  dnum("cfg_d_cell_hi", dr.cell_derate_high_mv, 3100);
   dnum("cfg_d_cell_lo", dr.cell_empty_mv, 2900);
   dnum("cfg_d_max_charge", dr.max_charge_w, 10800);
   dnum("cfg_d_max_discharge", dr.max_discharge_w, 10800);
@@ -3709,7 +3709,7 @@ async function saveSettings() {
     soc_hard_stop_percent: n("cfg_d_soc_full", 99.5),
     soc_taper_discharge_start_percent: Math.max(n("cfg_d_soc_dlo", 10), n("cfg_d_soc_empty", 3)),
     soc_empty_percent: n("cfg_d_soc_empty", 3),
-    cell_derate_high_mv: Math.round(n("cfg_d_cell_hi", 3300)),
+    cell_derate_high_mv: Math.round(n("cfg_d_cell_hi", 3100)),
     cell_empty_mv: Math.round(n("cfg_d_cell_lo", 2900)),
     max_charge_w: Math.max(0, Math.round(n("cfg_d_max_charge", 0))),
     max_discharge_w: Math.max(0, Math.round(n("cfg_d_max_discharge", 0))),

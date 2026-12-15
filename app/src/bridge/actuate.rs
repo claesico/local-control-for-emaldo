@@ -351,6 +351,7 @@ mod tests {
                     intent: *intent,
                     power_w: *p,
                     estimated: false,
+                    sell_w: None,
                 })
                 .collect(),
             ..Default::default()

@@ -182,6 +182,7 @@ fn simulate(
                 slot_secs: 900,
                 sleep_min_slots: 0,
                 idle_cost_w: 0.0,
+                running_w: None,
             };
             match dp_fn(&dp_in) {
                 Some(p) => p.now_power_w as f64,

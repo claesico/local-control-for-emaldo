@@ -1,4 +1,9 @@
-## Unreleased
+## v0.28.0 — 2026-12-15
+
+Minor release: Store diagnostics and safety (a `powerstore` profile, a
+family-aware `--zero-setpoint`, `probe dump` and `probe can-poke`), plus the
+policy sell-or-keep / damped house-following work from #47 and the current-limit
+hold-off fix from #48.
 
 - **A `powerstore` hardware profile.** Setting `hardware.profile = "powerstore"`
   now supplies the BST Power Store layout in one switch — inverters on

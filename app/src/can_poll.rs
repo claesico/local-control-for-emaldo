@@ -567,8 +567,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     "error",
                     "can",
                     format!(
-                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; the vendor remedy is a module reset (battery-restart / bmtp 0x000b)",
-                        s.0, s.1, s.0, s.1
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedy: `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index; stop vendor app / lce-driver first)",
+                        s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
                     ),
                 );
             }

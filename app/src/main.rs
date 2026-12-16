@@ -201,6 +201,12 @@ fn normalize_args(mut a: Vec<String>) -> Vec<String> {
         match tok.as_str() {
             "probe" => match rest.next().as_deref() {
                 Some("mcu") => out.push("--mcu-probe".into()),
+                Some("mcu-reset") => {
+                    out.push("--mcu-reset".into());
+                    if let Some(t) = rest.next() {
+                        out.push(t);
+                    }
+                }
                 Some("can") => out.push("--can-probe".into()),
                 Some("rs485") => out.push("--rs485-probe".into()),
                 Some("prices") => out.push("--prices-probe".into()),
@@ -246,6 +252,31 @@ fn parse_num(s: &str) -> Option<i64> {
     } else {
         s.parse().ok()
     }
+}
+
+/// Parse a `probe mcu-reset` target: a 0-based battery pack index (`0..=255`,
+/// decimal or `0x..`) or `mcu` for the housekeeping MCU itself.
+/// Returns `(module, index)` for `bmtp.ResetModuleReq`.
+fn parse_mcu_reset_target(s: &str) -> Option<(u8, u8)> {
+    if s.trim().eq_ignore_ascii_case("mcu") {
+        return Some((mcu_proto::RESET_MODULE_MCU, 0));
+    }
+    parse_num(s)
+        .and_then(|v| u8::try_from(v).ok())
+        .map(|idx| (mcu_proto::RESET_MODULE_BATTERY, idx))
+}
+
+/// Whether a systemd unit is currently active (false when systemd is absent
+/// or the unit is inactive/failed).
+fn unit_active(unit: &str) -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Zero the HiSolar setpoint block (0x0FD8) on one port with an FC16
@@ -516,6 +547,7 @@ fn main() {
     let mut mcu_timeout_ms: Option<u64> = None;
     let mut no_mcu_registers = false;
     let mut mcu_send: Option<(u16, Vec<u8>)> = None;
+    let mut mcu_reset: Option<(u8, u8)> = None;
     let mut can_probe = false;
     let mut probe_dump = false;
     let mut can_poke = false;
@@ -586,6 +618,22 @@ fn main() {
                     mcu_send = Some((cmd, data));
                     i += 1;
                 }
+            }
+            "--mcu-reset" => {
+                let Some(target) = args.get(i + 1) else {
+                    eprintln!("mcu-reset: missing target (battery index 0..=255 or 'mcu')");
+                    std::process::exit(2);
+                };
+                match parse_mcu_reset_target(target) {
+                    Some(sel) => mcu_reset = Some(sel),
+                    None => {
+                        eprintln!(
+                            "mcu-reset: invalid target {target:?} (expected battery index 0..=255 or 'mcu')"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
             }
             "--mcu-raw-dump" => {
                 mcu_raw_dump = Some(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(5));
@@ -719,7 +767,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
+                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
             }
@@ -1295,6 +1343,64 @@ fn main() {
         let report = rs485::run(&ports, &bauds, &slaves, rs485_sniff, 300);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return;
+    }
+
+    if let Some((module, index)) = mcu_reset {
+        // Gated one-shot vendor ResetModule (0x000b): soft-reset a stuck
+        // battery pack ([0x01, index]) or the housekeeping MCU ([0x00, 0x00]).
+        // The MCU client is single-outstanding-request, so the UART must have
+        // exactly one owner — refuse while the vendor app or lce-driver is
+        // running and polling it.
+        let cfg = store.get();
+        let port = mcu_port.as_deref().unwrap_or(&cfg.hardware.mcu_port);
+        if vendor_app_running() {
+            eprintln!(
+                "mcu-reset: vendor app is running and owns {port}; stop monitor.service and monitor-dog.service first"
+            );
+            std::process::exit(1);
+        }
+        if unit_active("lce-driver.service") {
+            eprintln!(
+                "mcu-reset: lce-driver.service is active and polling {port}; stop it first (systemctl stop lce-driver.service)"
+            );
+            std::process::exit(1);
+        }
+        let timeout = std::time::Duration::from_millis(
+            mcu_timeout_ms
+                .unwrap_or(cfg.hardware.mcu_timeout_ms)
+                .max(100),
+        );
+        let payload = mcu_proto::reset_module_payload(module, index);
+        let label = if module == mcu_proto::RESET_MODULE_BATTERY {
+            format!("battery pack {index}")
+        } else {
+            "housekeeping MCU".to_string()
+        };
+        match mcu_proto::Client::open(port, cfg.hardware.mcu_baud, timeout) {
+            Ok(mut c) => {
+                eprintln!(
+                    "mcu-reset: sending ResetModule (0x000b) data={} to {label} via {port}",
+                    mcu_proto::hex(&payload)
+                );
+                match c.reset_module(module, index) {
+                    Ok(()) => {
+                        println!(
+                            "mcu-reset: {label} acknowledged ResetModule (0x000b, data={})",
+                            mcu_proto::hex(&payload)
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("mcu-reset: {label} failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("mcu-reset: open {port}: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // One-shot read-only probes (controlled live window / emulator bench).
@@ -2351,5 +2457,47 @@ mod role_tests {
             bridge_args(&a("bridge run --config /c.json")).join(" "),
             "run --config /c.json"
         );
+    }
+}
+
+#[cfg(test)]
+mod mcu_reset_cli_tests {
+    use super::*;
+
+    fn a(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn probe_mcu_reset_normalizes_to_legacy_flag() {
+        assert_eq!(
+            normalize_args(a("lce probe mcu-reset 2 --mcu-port /dev/pts/1")),
+            a("lce --mcu-reset 2 --mcu-port /dev/pts/1")
+        );
+        assert_eq!(
+            normalize_args(a("lce probe mcu-reset mcu")),
+            a("lce --mcu-reset mcu")
+        );
+    }
+
+    #[test]
+    fn reset_target_parses_pack_index_or_mcu() {
+        let bat = mcu_proto::RESET_MODULE_BATTERY;
+        let mcu = mcu_proto::RESET_MODULE_MCU;
+        assert_eq!(parse_mcu_reset_target("0"), Some((bat, 0)));
+        assert_eq!(parse_mcu_reset_target("2"), Some((bat, 2)));
+        assert_eq!(parse_mcu_reset_target("0x02"), Some((bat, 2)));
+        assert_eq!(parse_mcu_reset_target("255"), Some((bat, 255)));
+        assert_eq!(parse_mcu_reset_target("mcu"), Some((mcu, 0)));
+        assert_eq!(parse_mcu_reset_target(" MCU "), Some((mcu, 0)));
+        for bad in ["", "all", "-1", "256", "999", "pack2"] {
+            assert_eq!(parse_mcu_reset_target(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mcu_reset_stays_in_driver_role() {
+        assert!(matches!(role_of(&a("--mcu-reset 2")), Role::Auto));
+        assert!(matches!(role_of(&a("driver --mcu-reset 2")), Role::Driver));
     }
 }

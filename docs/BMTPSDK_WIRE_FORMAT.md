@@ -374,33 +374,127 @@ correct.
 
 ## 8b. Module reset (`ResetModule`, 0x000b) — the vendor's stuck-battery remedy
 
-A battery pack that is **present on the bus but stops reporting** (enumerated by
-the cabinet, no basic data) is handled by the vendor app with a per-module soft
-reset, exposed up the stack as the `battery-restart` command verb
-(`bmtpsdk.ResetModule` → `hermes.ResetModule` → `psyche.ResetModule`, with
-`maybeResetModule` as the automatic trigger and `RequestReset` for a
-module-initiated one). This is an **MCU (bmtp) write**, not a CAN frame — the
-MCU is the battery authority; the cabinet/BAK tunnel only carries the per-seat
-data reads.
+Status: **confirmed statically (Go type metadata + `cloudr` route chain) and
+captured live in the emulator** (vendor app v2.35.3 → `/dev/ttymxc2`). Full
+investigation log: `bucket/RESET_MODULE_RE.md`.
 
-Confirmed in the v2.36.8 emulator (vendor app + real `cabinet`/canapp + fake
-MCU/BMS): the app issues the read set `0x10xx` plus `0x0006`/`0x0008`/`0xff11`
-continuously, but **never emits `0x000b` on its own** — a module reset is only
-sent when commanded (the cloud `battery-restart`). A `ResetModuleReq` built in
-our recovered format parses cleanly, e.g. (id `0x1234`, empty payload):
+A battery pack that is **present/addressable on CAN but stops reporting** (no
+basic data) is reset by the vendor app through the **housekeeping MCU over
+Bmtp (`0x000b`)**, not by a CAN frame. The app never emits `0x000b`
+spontaneously — there is no automatic battery `maybeResetModule` in the
+firmware (the only `maybeResetModule` symbol belongs to the 4G modem driver,
+`gsmmodules.(*simcomModem)`). It is sent only when commanded via `cloudr`.
+
+### Request payload: 2 bytes `[Module, Index]`
+
+Recovered from Go type metadata (`bmtp.ResetModuleReq`, size = 2, no tags):
+
+| offset | size | field | type | meaning |
+|---|---|---|---|---|
+| 0 | 1 | `Module` | `bmtp.ResetModuleModule` (`uint8`) | `0x00` = housekeeping MCU itself; `0x01` = battery pack |
+| 1 | 1 | `Index` | `uint8` | 0-based battery index (`0`, `1`, `2`, …); `0x00` for MCU reset |
+
+`bmtp.ResetModuleRsp` is an **empty struct (size 0)** — the MCU acknowledges a
+reset with `Type=0x01`, the echoed `Id`, `Command=0x000b`, and **empty `Data`**
+(`Length = 0x0006`). There is no status byte in the response struct.
+
+### Exact wire frames
+
+Resetting **battery index 2** (`Module=0x01, Index=0x02`, request `Id=0x1234`):
 
 ```
-00 00 01 06 00 34 12 0b 00 00 00 2b
-              └id┘ └cmd┘     └xorsum
+00 00 01 08 00 34 12 0b 00 00 00 01 02 26
+│  │  │  └──┘ └──┘ └──┘  │  │  └──┘ └──┘│
+│  │  │    │     │    cmd=0x000b │  Data  └─ XOR of bytes[3..12] = 0x26
+│  │  │    │     │               └─ Enc=0, CmdVer=0
+│  │  │    │     └─ Id = 0x1234 (LE)
+│  │  │    └─ Length = 8 (6 + 2 payload bytes)
+│  │  └─ Platform = 0x01 (MCU)
+│  └─ Type = 0x00 (request)
+└─ ProtocolVersion = 0x00
 ```
 
-The selector is a **module type**, not a raw battery index: the cloud DTO is
-`cloudr.ResetModuleReq{ ModuleType \`json:"type"\` … }` and the bmtp enum type
-`bmtp.ResetModuleModule` enumerates the resettable classes. `[INFERENCE]` a
-one-byte type selects which subsystem to reset; the exact value for a **battery
-pack** is not yet pinned (the enum constants are not inline immediates). Close
-that gap by capturing a real vendor `battery-restart` — the app-side payload
-lands in the MCU log (our bench `fake_mcu.py` now logs a `0x000b` payload).
+Other verified examples (captured from the vendor app in `/sandbox/fake_mcu.log`):
+
+| Vendor cloud command | JSON body | `Data` | Full request frame | Expected response |
+|---|---|---|---|---|
+| `reset_module` | `{"type":1,"index":2}` | `01 02` | `00 00 01 08 00 f8 39 0b 00 00 00 01 02 c1` (`Id=0x39f8`) | `00 01 01 06 00 f8 39 0b 00 00 00 cc` |
+| `reboot_batteries` | `{"bats":[2]}` | `01 02` | `00 00 01 08 00 1f 3a 0b 00 00 00 01 02 25` (`Id=0x3a1f`) | `00 01 01 06 00 1f 3a 0b 00 00 00 28` |
+| `reset_mcu` | `{}` | `00 00` | `00 00 01 08 00 2c 3a 0b 00 00 00 00 00 15` (`Id=0x3a2c`) | `00 01 01 06 00 2c 3a 0b 00 00 00 1b` |
+
+### Vendor command path (how the app reaches `0x000b`)
+
+The reboot verbs are **`cloudr` (tower/e2e cloud router) commands**, **not MQTT**
+(the MQTT dispatcher only registers FCR/mFRR schedule commands):
+
+```
+cloudr "reset_module" (func39, 0xd23318)     {"type":1,"index":2}
+  └─ internal/modules.(*modules).Reset (0xcb0d70)
+cloudr "reboot_batteries" (func45, 0xd221f4) {"bats":[2], "user_id":..., "source":...}
+  └─ async func45.1 (0xd223c4): for bat in bats -> {Module:1, Index:bat}
+cloudr "reset_mcu" (func46, 0xd21d30)        {}
+  └─ async func46.1 (0xd21e98): {Module:0, Index:0}
+        │
+        ▼  bmtpsdk.Mcu.ResetModule(ctx, *bmtp.ResetModuleReq)   [itab slot 45]
+  mcuplugins.mcuSdk (0xcdc870) → complexBmtpSdk (0xcd575c)
+    → monitorGlobalErr (0xcd8c7c) → bmtpsdk.(*bmtpSdk).ResetModule (0x6075ec)
+        │
+        ▼  Command = 0x000b, SetRequestData(*bmtp.ResetModuleReq), SetResponseData(*bmtp.ResetModuleRsp)
+  Bmtp UART frame on /dev/ttymxc2
+```
+
+Two important distinctions from earlier notes:
+- `hermes.ResetModule` (`0x640048`, `hermes.Hermes` itab slot 102) is a
+  **different** method that power-cycles a pack over CAN/BAK
+  (`BatteryHub.RestartBattery`: off → 5 s → on → 7 s → hello). `cloudr`
+  `reset_module` / `reboot_batteries` do **not** call it; they call
+  `bmtpsdk.Mcu.ResetModule` (`0x000b`).
+- `systemdelegate.(*restartCtrl).Restart` (`0xcfdd48`) restarts the **IoT
+  module/application**, not a battery module.
+- `reboot_batteries` with an empty or omitted `bats` list is a **no-op** in the
+  vendor app (it does not mean "all batteries"). Only `Module=0` (MCU) and
+  `Module=1` (battery pack) are constructed anywhere in the binary (verified by
+  scanning all code references to `bmtp.ResetModuleReq` / `*bmtp.ResetModuleReq`).
+
+### Implementation in `lce`
+
+`lce` implements this as a gated one-shot operator command (never emitted in
+the normal poll loop):
+
+```sh
+# Battery pack by 0-based Bmtp index (0, 1, 2 for CAN seats 1, 2, 3):
+lce probe mcu-reset <INDEX> [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
+
+# Housekeeping MCU itself ([0x00, 0x00]):
+lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
+```
+
+- **Protocol (`app/src/mcu_proto.rs`):** `CMD_RESET_MODULE = 0x000B`,
+  `reset_module_payload(module, index)` (`[module, index]`),
+  `Client::reset_module(module, index)` and `validate_reset_module_rsp`.
+  `Client::reset_module` uses the single-outstanding-request `request` path,
+  requires a `Type=0x01` response with matching `seq`, `platform == MCU` and
+  `command == 0x000b`, and accepts an empty `ResetModuleRsp` payload (also
+  tolerating a single `0x00` status byte, which the vendor's streaming
+  `bmtp/encoding` decoder ignores). Any other non-empty payload is returned as
+  an error.
+- **UART ownership (`app/src/main.rs`):** `probe mcu-reset` refuses to run if
+  the vendor app (`vendor_app_running()`) or `lce-driver.service`
+  (`systemctl is-active`) is active, so the reset cannot interleave with a
+  running `0x10xx` poll loop. Stop the owner first (`systemctl stop
+  monitor-dog.service monitor.service` or `systemctl stop lce-driver.service`),
+  run the reset, then start it again.
+- **Index mapping:** `INDEX` is **0-based** (`BatteryHub.checkIfIndexOutOfBounds`
+  requires `0 <= index < len(batteries)`; `0x1006 ReadBatteryInfoByIndex` uses
+  the same index). A CAN seat `(1, S)` (`S = 1..3`) therefore maps to Bmtp
+  battery index `S - 1`; the stuck-seat warning in `can_poll.rs` prints the
+  exact `lce probe mcu-reset <S-1>` command.
+- **Verification:** unit-tested (exact captured request/response frames plus a
+  PTY end-to-end test) and run live on the ARM QEMU bench against
+  `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
+  `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
+- Do not confuse `0x000b` with `0x0002 BatteryShipControl` (ship mode) or
+  `0x0010 ResetInverter`.
 
 Related commands in the same control class: `0x0010 ResetInverter`,
 `0x0002 BatteryShipControl`. Battery firmware is pushed per-index by

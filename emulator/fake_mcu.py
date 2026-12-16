@@ -236,8 +236,10 @@ def resp_input_power():
 
 
 def resp_reset_module(data):
+    # bmtp.ResetModuleReq is 2 bytes: [Module (0=MCU, 1=battery), Index].
+    # bmtp.ResetModuleRsp is an empty struct (size=0), so the ACK has no Data.
     say("ResetModule (0x000b) payload=%s len=%d" % (bytes(data).hex(), len(data)))
-    return b"\x00"
+    return b""
 
 
 HANDLERS = {

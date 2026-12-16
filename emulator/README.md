@@ -895,6 +895,13 @@ are `set_fcr_schedule`, `set_complex_fcr_schedule` and `set_mfrr_schedule`
 `{cmd, code, result}`. In several minutes connected the app published nothing
 on its own.
 
+Reboot/reset commands (`reset_module`, `reboot_batteries`, `reset_mcu`,
+`reboot`) are **not** on MQTT — they are `cloudr` routes delivered over the e2e
+channel (`A0="SERVER"`, no `F1`, AES-CBC body under `chat_secret`). The first
+three send Bmtp **`0x000b ResetModule`** on `/dev/ttymxc2` with a 2-byte payload
+`[Module, Index]` (`01 <idx>` for a battery pack, `00 00` for the MCU); see
+[`../docs/BMTPSDK_WIRE_FORMAT.md`](../docs/BMTPSDK_WIRE_FORMAT.md) §8b.
+
 The command layouts, read from the binary's Go type information with
 `scripts/gotypes.py` (JSON names):
 
@@ -1009,7 +1016,9 @@ task, and a grid-frequency input.
 `/dev/ttymxc2`, and answers the vendor app's read-only poll set with
 synthetic powers/battery/inverter data. Run it instead of
 `ttymxc2-stub.py` (the stub only logs), then restart the app so it opens the
-new pty. It is stdlib-only and logs to `/sandbox/fake_mcu.log`.
+new pty. It is stdlib-only and logs to `/sandbox/fake_mcu.log`. It also logs
+`0x000b ResetModule` requests (`[Module, Index]`, e.g. `01 02` for battery 2)
+and acknowledges them with the empty `bmtp.ResetModuleRsp` payload.
 
 `can_replay.py` replays a real 130-byte type-7 BMS report (live capture
 2026-11-25) onto `can0` using the DIN page packing in

@@ -1,3 +1,32 @@
+## v0.29.1 — 2026-12-16
+
+Patch release: non-Bmtp battery-seat recovery (`lce probe can-reset`) for live
+units whose sidecar Bmtp server is silent, plus emulator support and hardware
+notes.
+
+- **`lce probe can-reset CAB SEAT`: power-cycle a stuck cabinet seat over CAN
+  type 2.** On live sidecars (`mcu_driver.ko` on UART2 + `/dev/mcu1`), the
+  Bmtp server is silent (`probe mcu` times out on `0x1000–0x1012`), so
+  `probe mcu-reset` (`0x000b`) cannot get an ACK. This implements the vendor's
+  other recovery path (`hermes.ResetModule` → `BatteryHub.RestartBattery` →
+  `cabinet.toggleBattery`, confirmed against `/root/bin/cabinet`'s
+  `dinSetBatteryStatus`): CAN type 2 to `cab<<4` (`0x85010010` for cabinet 1),
+  DLC 2, payload `[0x00, mask]` off → 5 s → `[mask, mask]` on (always sent) →
+  7 s settle while polling `7C 01`, with `mask = 0x80 >> (seat-1)`. It checks
+  the cabinet's `[0x01]` ACKs and reports `off_ack`, `on_ack`,
+  `reporting_after`, and `battery_after` as JSON. It refuses to power-cycle a
+  seat that did not answer type-5 discovery, requires `control.writes_enabled`
+  (honors `--read-only`), and refuses to run while the vendor app,
+  `/root/bin/cabinet` (`canapp`), or `lce-driver.service` is active. Note that
+  packs open their charge MOS on power cycle (re-closed by the driver when
+  writes are armed) and seat power cuts can leave pack contactors open on some
+  hardware.
+- **Emulator & docs.** `fake_bms.py` answers CAN type-2 seat power commands
+  with `[01]` ACKs and models seat power plus `BMS_STUCK_SEATS` (enumerates on
+  discovery, silent on `7C 01` until power-cycled), verified end-to-end on the
+  ARM QEMU bench. `docs/BMTPSDK_WIRE_FORMAT.md` adds §8c for the CAN type-2
+  wire format and expands §8b with the live sidecar sysfs/Din vs Bmtp caveat.
+
 ## v0.29.0 — 2026-12-16
 
 Minor release: gated battery-module recovery (`lce probe mcu-reset`) using the

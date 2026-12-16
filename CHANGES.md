@@ -1,3 +1,28 @@
+## v0.29.0 — 2026-12-16
+
+Minor release: gated battery-module recovery (`lce probe mcu-reset`) using the
+vendor's Bmtp `ResetModule` (`0x000b`) command, reverse-engineered from the
+vendor app's `cloudr` routes and verified live in the emulator.
+
+- **`lce probe mcu-reset INDEX|mcu`: soft-reset a stuck battery module through
+  the housekeeping MCU.** A pack that enumerates on CAN but stops reporting
+  basic data (flagged as `stuck` by the CAN poller) can now be reset with the
+  exact vendor command: Bmtp `0x000b ResetModule` with the 2-byte payload
+  `[Module, Index]` (`01 <idx>` for a battery pack, `00 00` for the MCU),
+  expecting the empty `ResetModuleRsp` ACK (a bare `0x00` status byte is also
+  tolerated). `INDEX` is the 0-based Bmtp pack index (`0..=2` for CAN seats
+  1..3, so CAN seat 2 → `lce probe mcu-reset 1`). The command is gated: it
+  refuses to run while the vendor app or `lce-driver.service` owns the MCU
+  UART, keeping the single-outstanding-request link free of interleaved
+  frames. The stuck-seat CAN warning now prints the exact recovery command.
+- **Protocol & emulator updates.** `mcu_proto` gains `CMD_RESET_MODULE`
+  (`0x000B`), payload/response helpers, and PTY end-to-end tests against the
+  captured frames; `docs/BMTPSDK_WIRE_FORMAT.md` §8b documents the confirmed
+  wire format, `cloudr` call chain, and index mapping; `fake_mcu.py`
+  acknowledges `0x000b` with the empty `ResetModuleRsp` payload, and the
+  emulator sandbox serves the global-config list and MQTT broker-auth
+  endpoints.
+
 ## v0.28.1 — 2026-12-15
 
 Patch: raw CAN frame capture in the diagnostics, so an addressable-but-silent

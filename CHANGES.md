@@ -1,3 +1,24 @@
+## v0.29.2 — 2026-12-16
+
+Patch release: clearer diagnostics and exit codes for `lce probe can-reset`
+after a live run returned `off_ack: 0, on_ack: 1` on a stuck seat.
+
+- **Full seat-power replies + mid-OFF liveness probe.** `can-reset` now
+  records the full CAN type-2 reply payloads (`off_reply`, `on_reply`)
+  alongside `off_ack`/`on_ack`, and polls `7C 01` midway through the 5 s OFF
+  window (`off_probe_reported`). If the seat still answers while supposedly
+  off, OFF was definitively rejected/ignored; if it stays silent, the report
+  states explicitly that silence is inconclusive on an already-stuck seat
+  (`0x00` can be either a cabinet reject/interlock or a power-state echo) and
+  recommends capturing raw CAN (`candump`) to inspect the reply DLC/bytes.
+- **Exit codes.** `--read-only` / `writes_enabled=false` now exits `2`
+  (`WOULD-WRITE`, nothing sent) instead of `0`, and any OFF or ON reply whose
+  first byte is not `0x01` (the vendor's `"cabinet operation fail"` condition)
+  exits `1` with a specific stderr diagnostic.
+- **Emulator.** `fake_bms.py` gains `BMS_REJECT_OFF` to simulate `[00]` OFF
+  replies on selected seats; both the accepted-OFF and rejected-OFF paths
+  (stuck and healthy seats) are verified on the ARM QEMU bench.
+
 ## v0.29.1 — 2026-12-16
 
 Patch release: non-Bmtp battery-seat recovery (`lce probe can-reset`) for live

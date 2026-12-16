@@ -591,7 +591,7 @@ impl Engine {
             // Last word on the setpoint: the main fuses. Only ever lowers
             // charging; non-charging setpoints pass through unchanged.
             let wanted_w = setpoint_w;
-            let (setpoint_w, mut fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+            let (setpoint_w, mut fuse) = fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
             fuse.planning_charge_w = charge_room.planning_w();
             let reason = if setpoint_w < wanted_w {
                 format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")

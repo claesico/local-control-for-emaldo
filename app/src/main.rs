@@ -1798,8 +1798,10 @@ fn main() {
         // or lce-driver).
         let c = store.get();
         if read_only || !c.control.writes_enabled {
-            eprintln!("can-reset: WOULD-WRITE (read-only / writes disabled), nothing sent");
-            return;
+            eprintln!(
+                "can-reset: WOULD-WRITE (read-only / writes disabled), nothing sent — refusing with exit 2"
+            );
+            std::process::exit(2);
         }
         let iface = can_iface
             .clone()
@@ -1832,18 +1834,32 @@ fn main() {
         match can_poll::restart_seat(&iface, cab, seat) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-                if rep.on_ack == Some(1) {
+                if rep.on_ack != Some(1) {
                     eprintln!(
-                        "can-reset {cab}:{seat}: ON acknowledged (reporting_after={})",
-                        rep.reporting_after
+                        "can-reset {cab}:{seat}: FAILED — cabinet did not ACK power-on with 0x01 (on_reply={:02x?}, off_reply={:02x?}); reporting_after={}",
+                        rep.on_reply, rep.off_reply, rep.reporting_after
                     );
-                    return;
+                    std::process::exit(1);
+                }
+                if rep.off_ack != Some(1) {
+                    if rep.off_probe_reported {
+                        eprintln!(
+                            "can-reset {cab}:{seat}: OFF rejected/ignored — cabinet replied {:02x?} (vendor toggleBattery: 'cabinet operation fail') and the seat STILL answered 7C 01 during the OFF window; no power-cycle occurred (ON reply {:02x?})",
+                            rep.off_reply, rep.on_reply
+                        );
+                    } else {
+                        eprintln!(
+                            "can-reset {cab}:{seat}: OFF returned {:02x?} instead of [01] (vendor toggleBattery: 'cabinet operation fail'). Seat was silent on 7C 01 during the OFF window, which is INCONCLUSIVE on an already-stuck seat (0x00 could be a reject/interlock or a state echo). ON replied {:02x?}; reporting_after={}. Capture raw CAN (e.g. `candump -t a can0`) during the run to inspect the OFF reply DLC/bytes.",
+                            rep.off_reply, rep.on_reply, rep.reporting_after
+                        );
+                    }
+                    std::process::exit(1);
                 }
                 eprintln!(
-                    "can-reset {cab}:{seat}: cabinet did not ACK power-on with status 1 (on_ack={:?})",
-                    rep.on_ack
+                    "can-reset {cab}:{seat}: OFF and ON acknowledged (off_reply={:02x?}, on_reply={:02x?}, reporting_after={})",
+                    rep.off_reply, rep.on_reply, rep.reporting_after
                 );
-                std::process::exit(1);
+                return;
             }
             Err(e) => {
                 eprintln!("can-reset: {e}");

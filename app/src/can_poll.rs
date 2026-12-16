@@ -281,15 +281,16 @@ pub fn seat_power_payload(seat: u8, on: bool) -> Result<[u8; 2], String> {
 
 /// Send one CAN type-2 seat power command (`dinSetBatteryStatus`) to cabinet
 /// `cab` and wait briefly for its type-2 reply from `src = cab << 4`.
-/// Returns `Ok(Some(status))` with the reply's first byte (`1` = OK in the
-/// vendor's `toggleBattery`), `Ok(None)` if the cabinet did not reply in time.
+/// Returns `Ok(Some(payload))` with the full reply payload (`payload[0] == 1`
+/// = OK in the vendor's `toggleBattery`; any other first byte is reported as
+/// `"cabinet operation fail"`), `Ok(None)` if the cabinet did not reply in time.
 pub fn set_seat_power(
     sock: &CanSocket,
     cab: u8,
     seat: u8,
     on: bool,
     ack_timeout: Duration,
-) -> Result<Option<u8>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     if cab == 0 {
         return Err("invalid cabinet 0 (expected >= 1)".into());
     }
@@ -308,7 +309,7 @@ pub fn set_seat_power(
                     continue;
                 }
                 if let Some(m) = asm.push(f) {
-                    return Ok(m.data.first().copied());
+                    return Ok(Some(m.data));
                 }
             }
             Ok(None) => {}
@@ -330,8 +331,16 @@ pub struct SeatRestartReport {
     pub discovered: Vec<(u8, u8)>,
     /// First byte of the cabinet's OFF reply (`Some(1)` = OK, `None` = no reply).
     pub off_ack: Option<u8>,
+    /// Full payload of the cabinet's OFF reply (empty if no reply).
+    pub off_reply: Vec<u8>,
     /// First byte of the cabinet's ON reply (`Some(1)` = OK, `None` = no reply).
     pub on_ack: Option<u8>,
+    /// Full payload of the cabinet's ON reply (empty if no reply).
+    pub on_reply: Vec<u8>,
+    /// True if the seat still answered `7C 01` midway through the OFF window,
+    /// proving OFF did not cut its power. `false` is inconclusive on a seat
+    /// that was already silent (stuck) before OFF.
+    pub off_probe_reported: bool,
     /// True if the seat answered a `7C 01` basic-data poll after power-on.
     pub reporting_after: bool,
     /// Decoded pack report after power-on, if it reported.
@@ -339,7 +348,8 @@ pub struct SeatRestartReport {
 }
 
 /// Non-Bmtp seat recovery (`hermes.ResetModule` → `BatteryHub.RestartBattery`):
-/// switch the seat OFF over CAN type 2, wait `off_wait`, switch it back ON
+/// switch the seat OFF over CAN type 2, wait `off_wait` (probing `7C 01` at
+/// the midpoint to see whether power actually dropped), switch it back ON
 /// (always attempted, even if the OFF ACK was lost), wait `settle`, then poll
 /// `7C 01` to check whether the pack reports again.
 ///
@@ -370,16 +380,26 @@ pub fn restart_seat_on(
         discovered,
         ..Default::default()
     };
-    // OFF: capture ACK/result but always proceed to ON so a lost ACK cannot
-    // skip the power-restore step.
+    // OFF: capture reply but always proceed to ON so a lost/rejected OFF ACK
+    // cannot skip the power-restore step.
     let off_res = set_seat_power(sock, cab, seat, false, Duration::from_millis(800));
-    std::thread::sleep(off_wait);
-    let on_res = set_seat_power(sock, cab, seat, true, Duration::from_millis(800));
-    if let Ok(ack) = off_res {
-        rep.off_ack = ack;
+    if off_wait >= Duration::from_millis(600) {
+        let probe_wait = Duration::from_millis(500);
+        std::thread::sleep((off_wait - probe_wait) / 2);
+        let mid = poll_once(sock, &[(cab, seat)], probe_wait);
+        rep.off_probe_reported = mid.iter().any(|b| b.cabinet == cab && b.position == seat);
+        std::thread::sleep(off_wait - (off_wait - probe_wait) / 2 - probe_wait);
+    } else {
+        std::thread::sleep(off_wait);
     }
-    if let Ok(ack) = on_res {
-        rep.on_ack = ack;
+    let on_res = set_seat_power(sock, cab, seat, true, Duration::from_millis(800));
+    if let Ok(Some(data)) = off_res.as_ref() {
+        rep.off_ack = data.first().copied();
+        rep.off_reply = data.clone();
+    }
+    if let Ok(Some(data)) = on_res.as_ref() {
+        rep.on_ack = data.first().copied();
+        rep.on_reply = data.clone();
     }
 
     // Settle window: poll `7C 01` until the seat reports basic data (the

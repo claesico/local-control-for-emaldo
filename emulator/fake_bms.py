@@ -42,6 +42,9 @@ Environment:
   BMS_STUCK_SEATS  comma list of "cab_seat" (e.g. "1_2"): seats that answer
                 discovery but stay silent on 7C 01 until power-cycled off/on
                 with CAN type 2 (models Leif's stuck module).
+  BMS_REJECT_OFF   comma list of "cab_seat": seats whose cabinet answers an
+                OFF command with [00] and keeps the seat powered on (tests
+                the rejected-OFF diagnostic path).
   BMS_LOG       log file (default /sandbox/bms.out)
   plus the BAK_* variables of fake_bak.py for the battery data.
 """
@@ -59,10 +62,12 @@ STATUS = int(os.environ.get("BMS_STATUS", "1"), 0)   # status byte 0: bits 0-1 s
 
 WATER = int(os.environ.get("BMS_WATER", "1000"), 0) & 0xFFFF   # < 620 = water detected
 STUCK = set()
-for _item in os.environ.get("BMS_STUCK_SEATS", "").split(","):
-    if "_" in _item:
-        _c, _s = _item.strip().split("_", 1)
-        STUCK.add((int(_c, 0) << 4) | int(_s, 0))
+REJECT_OFF = set()
+for _env, _set in (("BMS_STUCK_SEATS", STUCK), ("BMS_REJECT_OFF", REJECT_OFF)):
+    for _item in os.environ.get(_env, "").split(","):
+        if "_" in _item:
+            _c, _s = _item.strip().split("_", 1)
+            _set.add((int(_c, 0) << 4) | int(_s, 0))
 
 say = fake_bak.say
 
@@ -159,7 +164,7 @@ def main():
             st.feed(msg)
         elif type_ == 2 and seat == 0 and len(msg) == 2:
             a, b = msg
-            send(s, 2, cab << 4, [1])          # cabinet ACK -> Din TLV 3 [01]
+            rejected = False
             for n in range(1, CABINETS[cab] + 1):
                 bit = 0x80 >> (n - 1)
                 addr = (cab << 4) | n
@@ -169,10 +174,15 @@ def main():
                         stuck.discard(addr)
                         say(f"seat {cab}_{n}: power-cycle cleared stuck latch")
                 elif not a & bit and b & bit:
-                    powered_off.add(addr)
-                    streams.pop(addr, None)
-                    say(f"seat {cab}_{n}: powered off")
-            say(f"cabinet {cab}: set battery status [{a:02x}, {b:02x}] -> ACK 01")
+                    if addr in REJECT_OFF:
+                        rejected = True
+                        say(f"seat {cab}_{n}: OFF rejected")
+                    else:
+                        powered_off.add(addr)
+                        streams.pop(addr, None)
+                        say(f"seat {cab}_{n}: powered off")
+            send(s, 2, cab << 4, [0 if rejected else 1])
+            say(f"cabinet {cab}: set battery status [{a:02x}, {b:02x}] -> ACK {0 if rejected else 1:02x}")
         elif type_ == 9:
             send(s, 9, cab << 4, [STATUS, 0, mask(CABINETS[cab]), WATER >> 8, WATER & 0xFF, 0, 0])
             say(f"cabinet {cab}: status request {msg.hex()} -> replied")

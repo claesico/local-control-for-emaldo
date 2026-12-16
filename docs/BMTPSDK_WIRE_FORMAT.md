@@ -545,15 +545,25 @@ Recovered from both the Go binary and `/root/bin/cabinet` (symbols intact):
 - **Reply:** the cabinet answers on CAN **type 2** from `src = cab << 4`
   (`0x85011000`), first data byte **`0x01` = OK** (`dinCanFrameAnalysisProc`
   case 2 → `dinCabinetBatteryReplyToApp` → Din TLV 3 → `checkResponse`).
+  `canapp` forwards the cabinet MCU's reply payload verbatim; in the Go app,
+  `Cabinet.toggleBattery` (`0x5ea98c`) returns **`"cabinet operation fail"`**
+  for **any** first byte other than `0x01` (on both ON and OFF). Whether a
+  cabinet MCU's `0x00` on OFF means "rejected / interlock" or is a state echo
+  (`0` = off) is not defined in the userspace binaries.
 
 `lce probe can-reset CAB SEAT [--can-iface can0]` (`app/src/can_poll.rs`)
 speaks this CAN type-2 exchange directly on `can0` (no `canapp`/FIFO needed),
 checks that `(CAB, SEAT)` answers type-5 discovery before sending OFF, always
-sends ON after the 5 s off-window even if the OFF ACK was lost, waits 7 s while
-polling `7C 01`, and reports `off_ack`, `on_ack`, `reporting_after`, and
-`battery_after` as JSON. It requires `control.writes_enabled` (honors
-`--read-only`) and refuses to run while the vendor app, `/root/bin/cabinet`
-(`canapp`), or `lce-driver.service` is active.
+sends ON after the 5 s off-window even if the OFF ACK was lost, probes `7C 01`
+midway through the OFF window (`off_probe_reported` — `true` proves OFF did
+not cut power; `false` is inconclusive on an already-silent stuck seat), waits
+7 s while polling `7C 01`, and reports `off_ack`/`on_ack` (first byte),
+`off_reply`/`on_reply` (full payload), `off_probe_reported`,
+`reporting_after`, and `battery_after` as JSON (`Option<u8>` serializes `None`
+as `null`, `Some(0)` as `0`). It requires `control.writes_enabled` (exits `2`
+without sending on `--read-only` / writes disabled, and exits `1` if OFF did
+not return `0x01`) and refuses to run while the vendor app,
+`/root/bin/cabinet` (`canapp`), or `lce-driver.service` is active.
 
 **What it does and does not guarantee:** this is purely a remote power-cycle
 of one cabinet seat — there is no "unstick" register write in the vendor's

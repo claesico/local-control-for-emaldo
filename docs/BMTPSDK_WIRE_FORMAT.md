@@ -493,6 +493,17 @@ lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
   PTY end-to-end test) and run live on the ARM QEMU bench against
   `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
   `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
+- **Live-hardware caveat (observed on v0.29.0, 2026-12-16):** on live sidecars
+  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` times out if the
+  sidecar's **Bmtp** server is silent — the exact same condition under which
+  `probe mcu` times out on `0x1000–0x1012` (see `REGISTERS.md` "Live result on
+  the MCU link" and `DRIVER_OPERATION.md` §"The MCU link (sidecar)"). The web
+  UI's MCU card (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not
+  Bmtp, so it does not prove `0x000b` is reachable. `probe mcu-reset` already
+  uses the same `mcu_proto::Client` / `SerialPort::open_mcu` path as
+  `poll.rs`/`probe mcu`; there is no separate probe init/baud flag that makes
+  a silent Bmtp server answer. For units whose sidecar Bmtp layer is silent,
+  use the non-Bmtp cabinet seat power-cycle in §8c instead.
 - Do not confuse `0x000b` with `0x0002 BatteryShipControl` (ship mode) or
   `0x0010 ResetInverter`.
 
@@ -500,6 +511,60 @@ Related commands in the same control class: `0x0010 ResetInverter`,
 `0x0002 BatteryShipControl`. Battery firmware is pushed per-index by
 `hermes.UpgradeBatteries(version, []index)` — there is no `bms` entry in the
 cloud OTA catalogue, so module images are not delivered through that path.
+
+## 8c. Non-Bmtp seat power-cycle (`lce probe can-reset`) — CAN type 2
+
+The vendor app has a **second**, independent recovery path that does not use
+the sidecar's Bmtp server at all:
+
+```
+hermes.ResetModule (0x640048, {Module:1, Index:seat-1})
+  └─ BatteryHub.RestartBattery (0x5a3248):
+       1. toggleBattery(index, false)   → seat OFF
+       2. sleep 5 s
+       3. toggleBattery(index, true)    → seat ON
+       4. sleep 7 s
+       5. helloAtBattery(index)         → poll pack basic info
+            └─ cabinet.(*Cabinet).toggleBattery (0x5ea98c)
+                 writes "Din" 00 0a 03 02 <a> <b> xor to /run/cabinet/<cab>/out
+                      └─ /root/bin/cabinet: dinAppFrameReceiveProc (TLV 3)
+                           └─ dinSetBatteryStatus (0x12316)
+                                └─ dinCanPackingAndSend(type=2, dst=cab<<4, [a,b], 2)
+```
+
+Recovered from both the Go binary and `/root/bin/cabinet` (symbols intact):
+
+- **Seat bitmask (`cabinet.init.0` map @ `0x1dd5e2c`):** key `0..7` →
+  `0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01` (`0x80 >> (seat - 1)` for
+  1-based seats `1..8`).
+- **Payload (`[a, b]`):** ON = `[mask, mask]`; OFF = `[0x00, mask]`. For
+  cabinet 1 seat 2 (`mask = 0x40`): OFF = `[0x00, 0x40]`, ON = `[0x40, 0x40]`.
+- **CAN frame:** `id = 0x8000_0000 | (2 << 25) | (1 << 24) | (1 << 16) |
+  (0x00 << 8) | (cab << 4)` → **`0x85010010`** for cabinet 1, **DLC = 2**,
+  data = `[a, b]`.
+- **Reply:** the cabinet answers on CAN **type 2** from `src = cab << 4`
+  (`0x85011000`), first data byte **`0x01` = OK** (`dinCanFrameAnalysisProc`
+  case 2 → `dinCabinetBatteryReplyToApp` → Din TLV 3 → `checkResponse`).
+
+`lce probe can-reset CAB SEAT [--can-iface can0]` (`app/src/can_poll.rs`)
+speaks this CAN type-2 exchange directly on `can0` (no `canapp`/FIFO needed),
+checks that `(CAB, SEAT)` answers type-5 discovery before sending OFF, always
+sends ON after the 5 s off-window even if the OFF ACK was lost, waits 7 s while
+polling `7C 01`, and reports `off_ack`, `on_ack`, `reporting_after`, and
+`battery_after` as JSON. It requires `control.writes_enabled` (honors
+`--read-only`) and refuses to run while the vendor app, `/root/bin/cabinet`
+(`canapp`), or `lce-driver.service` is active.
+
+**What it does and does not guarantee:** this is purely a remote power-cycle
+of one cabinet seat — there is no "unstick" register write in the vendor's
+`RestartBattery`. It helps only if the stuck BMS reboots cleanly when its seat
+power drops and resumes answering `7C 01`. On live hardware, cutting pack-side
+power can leave pack contactors open until a physical power cycle, and packs
+open their charge MOS on every power cycle (re-closed by the driver's
+`7E D3 01 05` when writes are armed). Verified end-to-end in the QEMU emulator
+against `fake_bms.py` with `BMS_STUCK_SEATS=1_2` (silent before, `off_ack=1`,
+`on_ack=1`, `reporting_after=true` after); **not yet validated on a stuck live
+pack**.
 
 ## 9. Discrepancies: our code vs. the binary
 

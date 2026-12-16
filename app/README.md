@@ -130,6 +130,25 @@ while the vendor app or `lce-driver.service` owns the MCU UART — stop the owne
 first (`systemctl stop monitor-dog.service monitor.service`, or
 `systemctl stop lce-driver.service`), run the reset, then start it again.
 
+**Non-Bmtp seat recovery (`lce probe can-reset`):** on live sidecars where the
+Bmtp server is silent (`probe mcu` times out on `0x1000–0x1012`), `mcu-reset`
+cannot get an ACK. The vendor's other reset path power-cycles the cabinet seat
+directly over CAN type 2 (`dinSetBatteryStatus`):
+
+```bash
+lce probe can-reset 1 2   # cabinet 1, seat 2 (1-based): OFF 5 s → ON 7 s → 7C 01 poll
+```
+
+It checks type-5 discovery first (refusing to power-cycle an absent seat),
+sends `[0x00, mask]` then `[mask, mask]` (`mask = 0x80 >> (seat-1)`) to
+`0x85010010`, verifies the cabinet's `[0x01]` ACKs, and polls `7C 01` to report
+whether the pack actually resumed reporting (`reporting_after`). Requires
+`control.writes_enabled` (honors `--read-only`) and refuses to run while the
+vendor app, `/root/bin/cabinet` (`canapp`), or `lce-driver.service` is running.
+Note that packs open their charge MOS on power cycle (re-closed automatically
+by the driver when writes are armed), and seat power cuts can leave pack
+contactors open on some hardware (`docs/BMTPSDK_WIRE_FORMAT.md` §8c).
+
 First boot: open `https://<device-ip>:4443/`, set the admin password and
 MQTT broker in the setup wizard. The TLS cert is self-generated on first
 start and persisted next to the config (`web-cert.pem` / `web-key.pem`,

@@ -28,6 +28,12 @@ use std::time::{Duration, Instant};
 
 const TYPE_DISCOVERY: u8 = 5;
 const TYPE_TUNNEL: u8 = 7;
+/// CAN type 2 (`dinSetBatteryStatus` in `/root/bin/cabinet`): cabinet seat
+/// power switch. Sent to `dst = cab << 4` (seat 0 = cabinet) with a 2-byte
+/// `[a, b]` payload. Confirmed against `/root/bin/cabinet` (`dinSetBatteryStatus`
+/// @ `0x12316`) and the vendor app's `cabinet.(*Cabinet).toggleBattery`
+/// (`0x5ea98c`, whose `cabinet.init.0` map assigns `0x80 >> (seat-1)`).
+const TYPE_SET_BATTERY_STATUS: u8 = 2;
 
 /// A pack stays in the bank aggregate this long after its last answered
 /// poll. One missed reply must not swing the bank SoC: with packs at
@@ -256,6 +262,162 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
         }
     }
     None
+}
+
+/// Cabinet seat bitmask for the type-2 set-battery-status command:
+/// seat 1 = `0x80`, seat 2 = `0x40`, seat 3 = `0x20`, …, seat 8 = `0x01`
+/// (the vendor's `cabinet.init.0` map at `0x1dd5e2c`).
+pub fn seat_power_mask(seat: u8) -> Option<u8> {
+    (1..=8).contains(&seat).then(|| 0x80u8 >> (seat - 1))
+}
+
+/// 2-byte CAN type-2 payload `[a, b]` from the vendor's
+/// `cabinet.(*Cabinet).toggleBattery`: ON = `[mask, mask]`, OFF = `[0x00, mask]`.
+pub fn seat_power_payload(seat: u8, on: bool) -> Result<[u8; 2], String> {
+    let mask = seat_power_mask(seat)
+        .ok_or_else(|| format!("invalid cabinet seat {seat} (expected 1..=8)"))?;
+    Ok(if on { [mask, mask] } else { [0x00, mask] })
+}
+
+/// Send one CAN type-2 seat power command (`dinSetBatteryStatus`) to cabinet
+/// `cab` and wait briefly for its type-2 reply from `src = cab << 4`.
+/// Returns `Ok(Some(status))` with the reply's first byte (`1` = OK in the
+/// vendor's `toggleBattery`), `Ok(None)` if the cabinet did not reply in time.
+pub fn set_seat_power(
+    sock: &CanSocket,
+    cab: u8,
+    seat: u8,
+    on: bool,
+    ack_timeout: Duration,
+) -> Result<Option<u8>, String> {
+    if cab == 0 {
+        return Err("invalid cabinet 0 (expected >= 1)".into());
+    }
+    let payload = seat_power_payload(seat, on)?;
+    let cab_addr = cab << 4;
+    send_paged(sock, TYPE_SET_BATTERY_STATUS, 0x00, cab_addr, &payload)?;
+    let mut asm = Assembler::new();
+    let deadline = Instant::now() + ack_timeout;
+    while Instant::now() < deadline {
+        match sock.recv(Duration::from_millis(50)) {
+            Ok(Some((id, data))) => {
+                let Some(f) = crate::can::parse_din(id, &data) else {
+                    continue;
+                };
+                if f.typ != TYPE_SET_BATTERY_STATUS || f.src != cab_addr {
+                    continue;
+                }
+                if let Some(m) = asm.push(f) {
+                    return Ok(m.data.first().copied());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("can recv: {e}")),
+        }
+    }
+    Ok(None)
+}
+
+/// Report from a non-Bmtp cabinet seat power-cycle (`lce probe can-reset`).
+#[derive(Default, serde::Serialize)]
+pub struct SeatRestartReport {
+    pub iface: String,
+    pub cabinet: u8,
+    pub seat: u8,
+    /// Bitmask sent in the CAN type-2 payload for this seat (`0x80 >> (seat-1)`).
+    pub seat_mask: u8,
+    /// Seats enumerated by the type-5 discovery broadcast before toggling.
+    pub discovered: Vec<(u8, u8)>,
+    /// First byte of the cabinet's OFF reply (`Some(1)` = OK, `None` = no reply).
+    pub off_ack: Option<u8>,
+    /// First byte of the cabinet's ON reply (`Some(1)` = OK, `None` = no reply).
+    pub on_ack: Option<u8>,
+    /// True if the seat answered a `7C 01` basic-data poll after power-on.
+    pub reporting_after: bool,
+    /// Decoded pack report after power-on, if it reported.
+    pub battery_after: Option<CanBattery>,
+}
+
+/// Non-Bmtp seat recovery (`hermes.ResetModule` → `BatteryHub.RestartBattery`):
+/// switch the seat OFF over CAN type 2, wait `off_wait`, switch it back ON
+/// (always attempted, even if the OFF ACK was lost), wait `settle`, then poll
+/// `7C 01` to check whether the pack reports again.
+///
+/// Safety: runs type-5 discovery first and refuses to touch a seat that is
+/// not enumerated on the bus.
+pub fn restart_seat_on(
+    sock: &CanSocket,
+    cab: u8,
+    seat: u8,
+    off_wait: Duration,
+    settle: Duration,
+) -> Result<SeatRestartReport, String> {
+    let mask = seat_power_mask(seat)
+        .ok_or_else(|| format!("invalid cabinet seat {seat} (expected 1..=8)"))?;
+    if cab == 0 {
+        return Err("invalid cabinet 0 (expected >= 1)".into());
+    }
+    let discovered = discover(sock, Duration::from_secs(2));
+    if !discovered.contains(&(cab, seat)) {
+        return Err(format!(
+            "seat {cab}:{seat} did not answer discovery (present: {discovered:?}); refusing to power-cycle an absent seat"
+        ));
+    }
+    let mut rep = SeatRestartReport {
+        cabinet: cab,
+        seat,
+        seat_mask: mask,
+        discovered,
+        ..Default::default()
+    };
+    // OFF: capture ACK/result but always proceed to ON so a lost ACK cannot
+    // skip the power-restore step.
+    let off_res = set_seat_power(sock, cab, seat, false, Duration::from_millis(800));
+    std::thread::sleep(off_wait);
+    let on_res = set_seat_power(sock, cab, seat, true, Duration::from_millis(800));
+    if let Ok(ack) = off_res {
+        rep.off_ack = ack;
+    }
+    if let Ok(ack) = on_res {
+        rep.on_ack = ack;
+    }
+
+    // Settle window: poll `7C 01` until the seat reports basic data (the
+    // vendor waits 7 s before `helloAtBattery`).
+    let deadline = Instant::now() + settle;
+    while Instant::now() < deadline && !rep.reporting_after {
+        let got = poll_once(sock, &[(cab, seat)], Duration::from_millis(500));
+        if let Some(b) = got
+            .into_iter()
+            .find(|b| b.cabinet == cab && b.position == seat)
+        {
+            rep.reporting_after = true;
+            rep.battery_after = Some(b);
+        }
+    }
+    if let Err(e) = on_res {
+        return Err(format!("seat power-on failed after off-window: {e}"));
+    }
+    if let Err(e) = off_res {
+        return Err(format!("seat power-off failed (power-on was sent): {e}"));
+    }
+    Ok(rep)
+}
+
+/// One-shot cabinet seat power-cycle on `iface` using the vendor's exact
+/// timings (5 s off, 7 s settle). Driver, vendor app and cabinet bridge must
+/// be stopped.
+pub fn restart_seat(iface: &str, cab: u8, seat: u8) -> Result<SeatRestartReport, String> {
+    let sock = CanSocket::open(iface)?;
+    let mut rep = restart_seat_on(
+        &sock,
+        cab,
+        seat,
+        Duration::from_secs(5),
+        Duration::from_secs(7),
+    )?;
+    rep.iface = iface.to_string();
+    Ok(rep)
 }
 
 /// One active poll pass across discovered packs. Returns batteries read.
@@ -567,8 +729,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     "error",
                     "can",
                     format!(
-                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedy: `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index; stop vendor app / lce-driver first)",
-                        s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
+                        s.0, s.1, s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
                     ),
                 );
             }
@@ -800,6 +962,41 @@ mod tests {
             }
             assert_eq!(f[f.len() - 2], x ^ s, "checksum for {f:02x?}");
         }
+    }
+
+    #[test]
+    fn seat_power_payload_matches_vendor_bitmask_map() {
+        // Vendor `cabinet.init.0` map: index 0 -> 0x80, 1 -> 0x40, 2 -> 0x20.
+        assert_eq!(seat_power_payload(1, false).unwrap(), [0x00, 0x80]);
+        assert_eq!(seat_power_payload(1, true).unwrap(), [0x80, 0x80]);
+        assert_eq!(seat_power_payload(2, false).unwrap(), [0x00, 0x40]);
+        assert_eq!(seat_power_payload(2, true).unwrap(), [0x40, 0x40]);
+        assert_eq!(seat_power_payload(3, false).unwrap(), [0x00, 0x20]);
+        assert_eq!(seat_power_payload(3, true).unwrap(), [0x20, 0x20]);
+        assert_eq!(seat_power_mask(8), Some(0x01));
+        assert_eq!(seat_power_mask(0), None);
+        assert_eq!(seat_power_mask(9), None);
+        assert!(seat_power_payload(0, true).is_err());
+        assert!(seat_power_payload(9, true).is_err());
+    }
+
+    #[test]
+    fn can_type2_seat_frame_matches_cabinet_bridge() {
+        // `/root/bin/cabinet` `dinSetBatteryStatus(1, 0x40, 0x40)` calls
+        // `dinCanPackingAndSend(2, 1<<4, [0x40, 0x40], 2)` -> single complete
+        // page from canapp (src 0x00) to cabinet 1 (dst 0x10): 0x85010010.
+        let id = din_id(TYPE_SET_BATTERY_STATUS, true, 1, 0x00, 1 << 4);
+        assert_eq!(id, 0x8501_0010);
+        let f = crate::can::parse_din(id, &[0x40, 0x40]).unwrap();
+        assert_eq!(f.typ, 2);
+        assert_eq!(f.src, 0x00);
+        assert_eq!(f.dst, 0x10);
+        // Cabinet's type-2 reply comes from src = 0x10 -> 0x85011000.
+        let reply_id = din_id(TYPE_SET_BATTERY_STATUS, true, 1, 0x10, 0x00);
+        assert_eq!(reply_id, 0x8501_1000);
+        let rf = crate::can::parse_din(reply_id, &[0x01]).unwrap();
+        assert_eq!(rf.typ, TYPE_SET_BATTERY_STATUS);
+        assert_eq!(rf.src, 0x10);
     }
 
     #[test]

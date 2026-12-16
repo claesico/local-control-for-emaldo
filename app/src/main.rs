@@ -178,6 +178,28 @@ pub(crate) fn vendor_app_running() -> bool {
     false
 }
 
+/// Whether the vendor `canapp` cabinet bridge (`/root/bin/cabinet`) is
+/// running. It polls `can0` (discovery/status) and owns `/run/cabinet`, so
+/// direct CAN seat-control probes must not run alongside it.
+pub(crate) fn cabinet_bridge_running() -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(link) = std::fs::read_link(format!("/proc/{name}/exe")) {
+            if link == std::path::Path::new("/root/bin/cabinet") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The bridge's own argument list: everything except a leading `bridge` word.
 /// Global options (`--config`, `--state-dir`) stay where the operator put them;
 /// the bridge parser accepts them on either side of the command word.
@@ -215,6 +237,15 @@ fn normalize_args(mut a: Vec<String>) -> Vec<String> {
                 Some("dump") => out.push("--probe-dump".into()),
                 Some("can-poke") => {
                     out.push("--can-poke".into());
+                    if let Some(c) = rest.next() {
+                        out.push(c);
+                    }
+                    if let Some(s) = rest.next() {
+                        out.push(s);
+                    }
+                }
+                Some("can-reset") => {
+                    out.push("--can-reset".into());
                     if let Some(c) = rest.next() {
                         out.push(c);
                     }
@@ -553,6 +584,9 @@ fn main() {
     let mut can_poke = false;
     let mut poke_cab: Option<u8> = None;
     let mut poke_seat: Option<u8> = None;
+    let mut can_reset = false;
+    let mut reset_cab: Option<u8> = None;
+    let mut reset_seat: Option<u8> = None;
     let mut mcu_raw_dump: Option<u64> = None;
     let mut can_iface: Option<String> = None;
     let mut can_seconds = 5u64;
@@ -671,6 +705,29 @@ fn main() {
                     }
                 }
             }
+            "--can-reset" => {
+                can_reset = true;
+                if let Some(c) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                    match parse_num(c).and_then(|n| u8::try_from(n).ok()) {
+                        Some(n) => reset_cab = Some(n),
+                        None => {
+                            eprintln!("can-reset: invalid cabinet {c:?} (expected 1..=15)");
+                            std::process::exit(2);
+                        }
+                    }
+                    i += 1;
+                    if let Some(s) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                        match parse_num(s).and_then(|n| u8::try_from(n).ok()) {
+                            Some(n) => reset_seat = Some(n),
+                            None => {
+                                eprintln!("can-reset: invalid seat {s:?} (expected 1..=8)");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
             "--can-poll" => can_poll = true,
             "--rs485-probe" => rs485_probe = true,
             "--rs485-ports" => {
@@ -767,7 +824,8 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
+                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)
+       lce probe can-reset CAB SEAT [--can-iface IF]   (non-Bmtp seat power-cycle via CAN type-2 set-battery-status: off 5s / on 7s + re-poll; requires writes_enabled, vendor app + cabinet bridge + lce-driver stopped)\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
             }
@@ -1731,6 +1789,69 @@ fn main() {
         }
     }
 
+    if can_reset {
+        // Non-Bmtp cabinet seat recovery (vendor hermes.ResetModule ->
+        // BatteryHub.RestartBattery -> cabinet.toggleBattery): CAN type-2
+        // set-battery-status OFF -> 5 s -> ON -> 7 s settle -> 7C 01 poll.
+        // Cuts power to one seat, so respect writes_enabled / --read-only and
+        // require exclusive ownership of can0 (no vendor app, cabinet bridge,
+        // or lce-driver).
+        let c = store.get();
+        if read_only || !c.control.writes_enabled {
+            eprintln!("can-reset: WOULD-WRITE (read-only / writes disabled), nothing sent");
+            return;
+        }
+        let iface = can_iface
+            .clone()
+            .unwrap_or_else(|| c.hardware.can_iface.clone());
+        if vendor_app_running() {
+            eprintln!(
+                "can-reset: vendor app is running; stop monitor.service and monitor-dog.service first"
+            );
+            std::process::exit(1);
+        }
+        if cabinet_bridge_running() {
+            eprintln!("can-reset: /root/bin/cabinet (canapp) is running and polling {iface}; stop it first");
+            std::process::exit(1);
+        }
+        if unit_active("lce-driver.service") {
+            eprintln!(
+                "can-reset: lce-driver.service is active and polling {iface}; stop it first (systemctl stop lce-driver.service)"
+            );
+            std::process::exit(1);
+        }
+        let cab = reset_cab.unwrap_or(1);
+        let seat = reset_seat.unwrap_or(2);
+        if can_poll::seat_power_mask(seat).is_none() || cab == 0 {
+            eprintln!("can-reset: invalid target {cab}:{seat} (cabinet >= 1, seat 1..=8)");
+            std::process::exit(2);
+        }
+        eprintln!(
+            "can-reset: power-cycling cabinet seat {cab}:{seat} on {iface} (CAN type 2 off 5s / on 7s)"
+        );
+        match can_poll::restart_seat(&iface, cab, seat) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if rep.on_ack == Some(1) {
+                    eprintln!(
+                        "can-reset {cab}:{seat}: ON acknowledged (reporting_after={})",
+                        rep.reporting_after
+                    );
+                    return;
+                }
+                eprintln!(
+                    "can-reset {cab}:{seat}: cabinet did not ACK power-on with status 1 (on_ack={:?})",
+                    rep.on_ack
+                );
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("can-reset: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if can_probe {
         let cfg = store.get();
         match can::probe(
@@ -2499,5 +2620,22 @@ mod mcu_reset_cli_tests {
     fn mcu_reset_stays_in_driver_role() {
         assert!(matches!(role_of(&a("--mcu-reset 2")), Role::Auto));
         assert!(matches!(role_of(&a("driver --mcu-reset 2")), Role::Driver));
+    }
+
+    #[test]
+    fn probe_can_reset_normalizes_to_legacy_flag() {
+        assert_eq!(
+            normalize_args(a("lce probe can-reset 1 2 --can-iface vcan0")),
+            a("lce --can-reset 1 2 --can-iface vcan0")
+        );
+        assert_eq!(
+            normalize_args(a("lce probe can-reset")),
+            a("lce --can-reset")
+        );
+        assert!(matches!(role_of(&a("--can-reset 1 2")), Role::Auto));
+        assert!(matches!(
+            role_of(&a("driver --can-reset 1 2")),
+            Role::Driver
+        ));
     }
 }

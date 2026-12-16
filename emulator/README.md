@@ -360,7 +360,7 @@ FIFOs: `/run/cabinet/<cab>/{in,out}` for a cabinet and
 | 7 | both | battery tunnel: raw bytes of `<cab>/<seat>/out` to dest `cab<<4|seat`, replies from that source into `.../in` |
 | 9 | app -> cabinet (Din TLV 2), about 2 per s | status; reply >= 7 bytes `state b1 mask w_hi w_lo t_hi t_lo` |
 | 10 | app -> cabinet (Din TLV 4) | version; reply 24 bytes, three 8-byte strings |
-| 2 | app -> cabinet (Din TLV 3) | set battery status, 2 bytes |
+| 2 | app -> cabinet (Din TLV 3) | set battery status, 2 bytes `[a, b]` (`[mask, mask]` on / `[0, mask]` off, `mask = 0x80 >> (seat-1)`); cabinet ACKs on CAN type 2 from `cab<<4` with `[01]` |
 
 - The old fake used mask `0x07`, which canapp reads as seats 6-8 and rejects -
   that is why the tree never showed a battery.
@@ -1019,6 +1019,14 @@ synthetic powers/battery/inverter data. Run it instead of
 new pty. It is stdlib-only and logs to `/sandbox/fake_mcu.log`. It also logs
 `0x000b ResetModule` requests (`[Module, Index]`, e.g. `01 02` for battery 2)
 and acknowledges them with the empty `bmtp.ResetModuleRsp` payload.
+
+`fake_bms.py` is the `can0` cabinet/BMS responder used by `fake-bms.service`.
+It also answers CAN **type 2** (`set battery status [a, b]`, `0x85010010`) with
+an `[01]` ACK from `cab<<4` and powers individual seats off/on by bitmask
+(`0x80 >> (seat-1)`). Setting `BMS_STUCK_SEATS=1_2` makes seat 2 enumerate on
+discovery but stay silent on `7C 01` until power-cycled off/on — useful for
+testing `lce probe can-reset` (the non-Bmtp recovery path, see
+[`../docs/BMTPSDK_WIRE_FORMAT.md`](../docs/BMTPSDK_WIRE_FORMAT.md) §8c).
 
 `can_replay.py` replays a real 130-byte type-7 BMS report (live capture
 2026-11-25) onto `can0` using the DIN page packing in

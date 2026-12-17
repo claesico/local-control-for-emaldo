@@ -1,5 +1,43 @@
-## Unreleased
+## v0.30.0 — 2026-12-17
 
+Minor release: safety hardening of inverter control and battery CAN
+telemetry, price and SOC accuracy fixes, an optional price forecast for
+Finland, and a plan chart that matches the planner.
+
+- **Control: verified zero before non-zero setpoints.** At startup, after
+  Sleep and on inverter reattachment, every configured inverter port must
+  read back zero before the first non-zero request is admitted; an
+  incomplete check blocks the request with `STOP_ZERO` and retries next
+  cycle, so a silent port can no longer miss a command its neighbours act
+  on.
+- **Fuse: the charge ramp restarts after a charge-MOS veto.** When a pack's
+  open charge MOS zeroes the request through derating, the fuse ceiling is
+  cleared, so charging resumes with a fresh bounded ramp on the next new
+  meter sample instead of jumping back to the pre-interruption level.
+- **CAN: framed BAK basic reports are validated before use.** Length,
+  XOR/sum checksum, CR terminator and a sane SOC (≤ 10000 hundredths) are
+  now required on both the passive and polling paths; damaged replies are
+  rejected instead of becoming battery samples.
+- **CAN: battery bank SOC keeps its hundredths.** Packs aggregate at
+  hundredths-of-a-percent instead of whole percent, so the weighted bank
+  mean no longer loses fraction (about 55 Wh on a nominal 15 kWh bank),
+  and reserve-threshold cycling reacts to the real deficit.
+- **CAN: silent seats are tracked through empty polls.** A seat missing
+  from discovery keeps its `can.stuck` evidence, the diagnostic snapshot
+  updates on empty passes, and recovery is announced only when that
+  cabinet and seat actually report again.
+- **`probe mcu-reset` honours the read-only master switch.** With
+  `--read-only` or `writes_enabled=false` it now refuses before opening
+  the port and exits `2` (`WOULD-WRITE`), like `probe can-reset`.
+- **extpv: SunSpec reads follow declared model lengths.** The register
+  map is walked model by model with checked addresses and a bounded
+  number of reads, so devices whose layout differs from the stock
+  SolarEdge map (e.g. SMA Tripower) are read correctly without
+  out-of-range requests.
+- **prices: cached days are validated and follow clock changes.** A cached
+  day file is reused only when its delivery area, date and market currency
+  all match, so one market's numbers can no longer pass for another's, and
+  the refresher picks up DST/clock changes while it is running.
 - **The plan chart's dashed battery line now matches the planner.** It
   subtracted only the energy delivered, without the discharge loss or the
   standby draw, so a plan that empties the pack to a 7 % reserve was drawn

@@ -9,9 +9,7 @@
 // FC04 (read holding / input registers). The values are shown to the user;
 // they do not enter the battery's own PV or load figures.
 //
-// SunSpec register addresses are the map at base 40000 (zero-based) that
-// SolarEdge inverters publish: common block at 40000, inverter model
-// 101/102/103 at 40069.
+// SunSpec starts at 40000 (zero-based). The inverter may follow other models.
 //
 // SolarEdge accepts only a limited number of Modbus TCP connections, so one
 // connection is kept open and reused.
@@ -88,7 +86,7 @@ fn status_name(code: u16) -> String {
     }
 }
 
-/// Decode the SunSpec register block read from `BASE`.
+/// Decode SunSpec fields in the conventional 65-register common layout.
 pub fn decode(regs: &[u16]) -> Result<Reading, String> {
     if regs.len() < BLOCK_LEN as usize {
         return Err("short register block".into());
@@ -196,11 +194,53 @@ fn poll(client: &mut Option<Client>, cfg: &ExternalPvConfig) -> Result<Reading, 
 
 fn read_inverter(client: &mut Client, cfg: &ExternalPvConfig) -> Result<Reading, String> {
     match cfg.kind {
-        ExternalPvKind::Sunspec => {
-            decode(&client.read(FC_READ_HOLDING, cfg.unit_id, BASE, BLOCK_LEN)?)
-        }
+        ExternalPvKind::Sunspec => read_sunspec(client, cfg.unit_id),
         ExternalPvKind::Growatt => read_growatt(client, cfg.unit_id),
     }
+}
+
+/// Walk the model chain by declared length. Some devices reject reads
+/// spanning models, or even gaps between supported fields within a model.
+fn read_sunspec(client: &mut Client, unit: u8) -> Result<Reading, String> {
+    let mut read = |start, count| client.read(FC_READ_HOLDING, unit, start, count);
+    let mut regs = read(BASE, 2)?;
+    if text(&regs) != "SunS" {
+        return Err("not a SunSpec device (no SunS marker at 40000)".into());
+    }
+    regs.extend(read(BASE + 2, 2)?);
+    if regs[2] != 1 || regs[3] < 32 {
+        return Err("invalid SunSpec common model".into());
+    }
+    regs.extend(read(BASE + 4, 32)?);
+    let mut at = (BASE + 4)
+        .checked_add(regs[3])
+        .ok_or("SunSpec register overflow")?;
+    // Bound the number of requests even for a broken map.
+    for _ in 0..64 {
+        let data = at.checked_add(2).ok_or("SunSpec register overflow")?;
+        let header = read(at, 2)?;
+        let (did, len) = (header[0], header[1]);
+        if did == u16::MAX || len == 0 {
+            break;
+        }
+        let next = data.checked_add(len).ok_or("SunSpec register overflow")?;
+        if (101..=103).contains(&did) {
+            // Place only the fields used by decode in its conventional layout.
+            regs.resize(BLOCK_LEN as usize, 0);
+            regs[INVERTER_DID] = did;
+            let fields = [(AC_POWER, 2), (AC_ENERGY, 3), (DC_POWER, 2), (STATUS, 1)];
+            for (index, count) in fields {
+                let offset = (index - INVERTER_DID - 2) as u16;
+                if offset + count > len {
+                    return Err("short SunSpec inverter model".into());
+                }
+                regs[index..index + count as usize].copy_from_slice(&read(data + offset, count)?);
+            }
+            return decode(&regs);
+        }
+        at = next;
+    }
+    Err("SunSpec inverter model not found".into())
 }
 
 fn read_growatt_map(client: &mut Client, unit: u8, map: &growatt::Map) -> Result<Reading, String> {
@@ -352,21 +392,29 @@ mod tests {
         assert!(decode(&regs).is_err());
     }
 
-    #[test]
-    fn reads_over_tcp_with_fc03_only_and_reuses_the_connection() {
+    // Serve the same map with or without a ban on reads spanning models.
+    fn sunspec_polls(regs: Vec<u16>, boundaries: &[usize]) -> Result<Reading, String> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let boundaries = boundaries.to_vec();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            for _ in 0..2 {
-                let mut request = [0u8; 12];
-                socket.read_exact(&mut request).unwrap();
-                assert_eq!(request[6..12], [1, FC_READ_HOLDING, 0x9C, 0x40, 0, 110]);
-                let data: Vec<u8> = block().iter().flat_map(|r| r.to_be_bytes()).collect();
-                let mut answer = request[0..4].to_vec();
-                answer.extend_from_slice(&(data.len() as u16 + 3).to_be_bytes());
-                answer.extend_from_slice(&[1, FC_READ_HOLDING, data.len() as u8]);
-                answer.extend(data);
+            let mut request = [0u8; 12];
+            while socket.read_exact(&mut request).is_ok() {
+                assert_eq!(&request[6..8], &[1, FC_READ_HOLDING]);
+                let start = usize::from(u16::from_be_bytes([request[8], request[9]]) - BASE);
+                let end = start + usize::from(u16::from_be_bytes([request[10], request[11]]));
+                let body = if end > regs.len() || boundaries.iter().any(|&b| start < b && b < end) {
+                    vec![FC_READ_HOLDING | 0x80, 2]
+                } else {
+                    let mut data = vec![FC_READ_HOLDING, ((end - start) * 2) as u8];
+                    data.extend(regs[start..end].iter().flat_map(|r| r.to_be_bytes()));
+                    data
+                };
+                let mut answer = request[..4].to_vec();
+                answer.extend_from_slice(&(body.len() as u16 + 1).to_be_bytes());
+                answer.push(1);
+                answer.extend(body);
                 socket.write_all(&answer).unwrap();
             }
         });
@@ -378,9 +426,74 @@ mod tests {
             ..Default::default()
         };
         let mut client = None;
-        assert_eq!(poll(&mut client, &cfg).unwrap().ac_power_w, 4321.0);
-        assert_eq!(poll(&mut client, &cfg).unwrap().ac_power_w, 4321.0);
+        let result = poll(&mut client, &cfg).and_then(|first| {
+            let second = poll(&mut client, &cfg)?;
+            assert_eq!(first, second);
+            Ok(second)
+        });
+        drop(client);
         server.join().unwrap();
+        result
+    }
+
+    fn map(did: u16) -> Vec<u16> {
+        let mut regs = block();
+        regs[2..4].copy_from_slice(&[1, 65]);
+        regs[69..71].copy_from_slice(&[did, 50]);
+        regs.resize(121, 0);
+        regs.extend([0xffff, 0]);
+        regs
+    }
+
+    #[test]
+    fn reads_over_tcp_with_fc03_only_and_reuses_the_connection() {
+        for did in 101..=103 {
+            assert_eq!(
+                sunspec_polls(map(did), &[]).unwrap(),
+                decode(&block()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn respects_model_boundaries() {
+        assert_eq!(
+            sunspec_polls(map(101), &[2, 69, 121]).unwrap().ac_power_w,
+            4321.0
+        );
+    }
+
+    #[test]
+    fn reads_inverter_after_communications_models() {
+        let mut regs = map(103);
+        regs[3] = 66;
+        regs.splice(69..69, [0; 116]);
+        regs[70..72].copy_from_slice(&[11, 13]);
+        regs[85..87].copy_from_slice(&[12, 98]);
+        regs[199] = NOT_AVAILABLE_I16;
+        regs[209..212].copy_from_slice(&[0x2b, 0x3141, 1]);
+        for boundaries in [&[][..], &[2, 70, 85, 185, 237]] {
+            let r = sunspec_polls(regs.clone(), boundaries).unwrap();
+            assert!((r.lifetime_kwh - 28_306.57).abs() < 1e-8);
+            assert_eq!(r.ac_power_w, 0.0);
+        }
+    }
+
+    #[test]
+    fn night_counter_survives_missing_watts() {
+        let mut regs = map(102);
+        regs[AC_POWER] = NOT_AVAILABLE_I16;
+        let r = sunspec_polls(regs, &[]).unwrap();
+        assert!((r.lifetime_kwh - 1234.567).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_short_model_and_invalid_chain() {
+        for (id, len) in [(103, 36), (11, 0), (12, u16::MAX), (0xffff, 0)] {
+            let mut regs = map(103);
+            regs[69..71].copy_from_slice(&[id, len]);
+            assert!(sunspec_polls(regs, &[]).is_err());
+        }
     }
 
     /// What the fake inverter does with a read of one register map.

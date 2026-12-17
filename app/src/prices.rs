@@ -133,10 +133,15 @@ fn cache_path(dir: &Path, area: &str, date: &str) -> PathBuf {
 }
 
 /// Load a cached day file (top-level shape of `Prices` is fine to reuse; we
-/// only need the slots/version), returning slots regardless of area label.
+/// only need the slots/version). Check market, date and currency before use.
 fn load_cached(path: &Path) -> Option<Prices> {
     let txt = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<Prices>(&txt).ok()
+}
+
+fn matching_day(path: &Path, area: &str, currency: &str, date: &str) -> Option<Prices> {
+    load_cached(path).filter(|p| p.currency == currency && p.delivery_area == area
+        && p.today == date && !p.slots.is_empty())
 }
 
 fn store_cached(path: &Path, p: &Prices) {
@@ -160,7 +165,7 @@ pub fn day(
         Ok(b) if !b.trim().is_empty() => b,
         // Empty body (HTTP 204) = day not published yet; or a network error.
         _ => {
-            if let Some(cached) = load_cached(&path) {
+            if let Some(cached) = matching_day(&path, area, currency, date) {
                 return Ok((cached.version_today, cached.slots));
             }
             return Err(format!("no data for {date} @ {area}"));
@@ -334,8 +339,8 @@ fn published_day(
     date: &str,
     fetcher: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Vec<Slot>, String> {
-    match load_cached(&cache_path(dir, area, date)) {
-        Some(c) if c.currency == currency && !c.slots.is_empty() => Ok(c.slots),
+    match matching_day(&cache_path(dir, area, date), area, currency, date) {
+        Some(c) => Ok(c.slots),
         _ => day(dir, area, currency, date, fetcher).map(|(_, slots)| slots),
     }
 }
@@ -526,7 +531,7 @@ pub fn start(
                     Ok(p) => {
                         if profile_days > 0 {
                             if let Some(prof) =
-                                cached_profile(&dir, &r.area, &p.today, r.offset, profile_days)
+                                cached_profile(&dir, &r.area, &p.currency, &p.today, r.offset, profile_days)
                             {
                                 last_profile = Some(prof);
                             }
@@ -593,6 +598,7 @@ pub const MIN_PROFILE_DAYS: u32 = 3;
 pub fn cached_profile(
     dir: &Path,
     area: &str,
+    currency: &str,
     today: &str,
     offset: i64,
     days: u32,
@@ -608,12 +614,9 @@ pub fn cached_profile(
     for back in 1..=days {
         let day = today_days - back as i64;
         let date = timectl::date_string(day * 86_400, 0);
-        let Some(c) = load_cached(&cache_path(dir, area, &date)) else {
+        let Some(c) = matching_day(&cache_path(dir, area, &date), area, currency, &date) else {
             continue;
         };
-        if c.slots.is_empty() {
-            continue;
-        }
         used += 1;
         for s in &c.slots {
             let q = (s.start + offset).rem_euclid(86_400) / 900;
@@ -847,7 +850,7 @@ mod tests {
         write_day(&dir, today_days, 0, 96, 999.0);
         write_day(&dir, today_days, 4, 1, 0.0);
         let (prof, day_after, days) =
-            cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+            cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).expect("profile");
         assert_eq!(days, 4);
         // Quarter 0 across the days: [0, 100, 200, 300] → median 150.
         assert!((prof[0] - 0.15).abs() < 1e-12, "{}", prof[0]);
@@ -867,12 +870,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let today_days = timectl::ymd_to_unix_days(2026, 12, 8);
         write_day(&dir, today_days, 1, 96, 100.0);
-        assert!(cached_profile(&dir, "SE4", "2026-12-08", 0, 7).is_none());
+        assert!(cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).is_none());
         write_day(&dir, today_days, 2, 96, 200.0);
-        assert!(cached_profile(&dir, "SE4", "2026-12-08", 0, 7).is_none());
+        assert!(cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).is_none());
         write_day(&dir, today_days, 3, 96, 300.0);
         let (prof, _day_after, days) =
-            cached_profile(&dir, "SE4", "2026-12-08", 0, 7).expect("profile");
+            cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).expect("profile");
         assert_eq!(days, 3);
         // Quarter 10 across the days: [110, 210, 310] → median 210 EUR/MWh.
         assert!((prof[10] - 0.21).abs() < 1e-12, "{}", prof[10]);
@@ -997,5 +1000,48 @@ mod tests {
         };
         let d = timectl::date_string(1795561200, 3600);
         assert!((p.day_mean(&d, 3600).unwrap() - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn offline_day_checks_cache_identity() {
+        let dir = std::env::temp_dir().join(format!("lce-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let date = "2026-12-07";
+        write_day(&dir, timectl::ymd_to_unix_days(2026, 12, 8), 1, 96, -10.0);
+        let offline = |_: &str| Err("offline".to_string());
+        assert_eq!(day(&dir, "SE4", "EUR", date, offline).unwrap().1[0].eur_mwh, -10.0);
+        assert!(day(&dir, "SE4", "SEK", date, offline).is_err());
+        assert!(published_day(&dir, "SE4", "SEK", date, offline).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn misplaced_day_is_not_a_published_price() {
+        let dir = std::env::temp_dir().join(format!("lce-misplaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_day(&dir, timectl::ymd_to_unix_days(2026, 12, 8), 1, 96, 100.0);
+        for (area, date) in [("SE3", "2026-12-07"), ("SE4", "2026-12-06")] {
+            std::fs::copy(cache_path(&dir, "SE4", "2026-12-07"), cache_path(&dir, area, date)).unwrap();
+            assert!(published_day(&dir, area, "EUR", date, |_| Err("offline".into())).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profiles_exclude_misplaced_days() {
+        let dir = std::env::temp_dir().join(format!("lce-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = timectl::ymd_to_unix_days(2026, 12, 8);
+        for n in 1..=3 {
+            write_day(&dir, today, n, 96, -10.0);
+        }
+        let profile = || cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 3);
+        assert!(profile().is_some());
+        let path = cache_path(&dir, "SE4", "2026-12-07");
+        let mut bad = load_cached(&path).unwrap();
+        bad.currency = "SEK".into();
+        store_cached(&path, &bad);
+        assert!(profile().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

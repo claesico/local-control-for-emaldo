@@ -667,6 +667,11 @@ impl Store {
         }
     }
 
+    /// Record a diagnostic on a silent CAN cycle without dating old samples as new.
+    pub(crate) fn set_stuck_seats(&self, seats: Vec<(u8, u8)>) {
+        self.inner.lock().unwrap().state.can.stuck = seats;
+    }
+
     pub fn current(&self) -> State {
         self.inner.lock().unwrap().state.clone()
     }

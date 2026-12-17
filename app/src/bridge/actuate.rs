@@ -352,6 +352,7 @@ mod tests {
                     power_w: *p,
                     estimated: false,
                     sell_w: None,
+                    soc_end: None,
                 })
                 .collect(),
             ..Default::default()

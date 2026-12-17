@@ -372,6 +372,7 @@ fn from_api_plan(p: api::Plan) -> crate::optimizer::Plan {
                 power_w: s.power_w,
                 estimated: s.estimated,
                 sell_w: None,
+                soc_end: None,
             })
             .collect(),
         now_power_w: p.now_power_w,

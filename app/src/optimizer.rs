@@ -76,6 +76,12 @@ pub struct PlanSlot {
     /// house only with `sell_from_battery` off, as before).
     #[serde(default)]
     pub sell_w: Option<f64>,
+    /// Battery level the planner expects at the end of the slot, percent of
+    /// capacity, with its own losses and standby draw counted. None = the
+    /// planner does not say (the plan chart then estimates it from the slot
+    /// powers).
+    #[serde(default)]
+    pub soc_end: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -234,6 +240,7 @@ pub fn plan(inp: &Inputs) -> Plan {
             power_w: 0.0,
             estimated: inp.estimated_from.is_some_and(|f| *s >= f),
             sell_w: None,
+            soc_end: None,
         })
         .collect();
 

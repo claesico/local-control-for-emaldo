@@ -694,6 +694,66 @@ pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Stor
         .expect("spawn can poller");
 }
 
+fn poll_targets(mut packs: Vec<(u8, u8)>) -> (Vec<(u8, u8)>, bool) {
+    let assumed = packs.is_empty();
+    if assumed {
+        packs = vec![(1, 1), (1, 2), (1, 3)];
+    }
+    (packs, assumed)
+}
+
+#[derive(Default)]
+struct SeatWatch {
+    silent: std::collections::HashMap<(u8, u8), u32>,
+    alarmed: std::collections::HashSet<(u8, u8)>,
+}
+
+impl SeatWatch {
+    fn observe(
+        &mut self,
+        telem: &TelemStore,
+        packs: &[(u8, u8)],
+        assumed: bool,
+        got: &[CanBattery],
+    ) -> Vec<(u8, u8)> {
+        // Present-but-silent seats: discovered on the bus yet not reporting.
+        let reported: Vec<(u8, u8)> = got.iter().map(|b| (b.cabinet, b.position)).collect();
+        let stuck = if assumed {
+            self.silent.clear();
+            Vec::new()
+        } else {
+            stuck_seats(packs, &reported, &mut self.silent, STUCK_AFTER_CYCLES)
+        };
+        for s in &stuck {
+            if self.alarmed.insert(*s) {
+                telem.add_event(
+                    "error",
+                    "can",
+                    format!(
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
+                        s.0, s.1, s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
+                    ),
+                );
+            }
+        }
+        for s in self.alarmed.iter().copied().collect::<Vec<_>>() {
+            if reported.contains(&s) {
+                self.alarmed.remove(&s);
+                telem.add_event(
+                    "info",
+                    "can",
+                    format!("battery {}-{}: reporting again", s.0, s.1),
+                );
+            }
+        }
+        if got.is_empty() {
+            // No regular bank update on this path. Do not refresh updated_at.
+            telem.set_stuck_seats(stuck.clone());
+        }
+        stuck
+    }
+}
+
 fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Result<(), String> {
     let sock = CanSocket::open(iface)?;
     telem.update(|s| {
@@ -702,16 +762,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     });
     telem.add_event("info", "can", format!("active BMS poll on {iface}"));
     // Discover once; refresh every 60 s.
-    let mut packs = discover(&sock, Duration::from_secs(3));
-    if packs.is_empty() {
-        packs = vec![(1, 1), (1, 2), (1, 3)];
-    }
-    // When discovery returns nothing we fall back to assumed seats; those must
-    // not be reported as stuck (they were never confirmed present on the bus).
-    let mut assumed = packs.len() == 3 && {
-        let want = [(1u8, 1u8), (1, 2), (1, 3)];
-        packs == want
-    };
+    let (mut packs, mut assumed) = poll_targets(discover(&sock, Duration::from_secs(3)));
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
@@ -719,8 +770,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> =
         std::collections::HashMap::new();
     let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
-    let mut stuck_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
-    let mut silent: std::collections::HashMap<(u8, u8), u32> = std::collections::HashMap::new();
+    let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
     let mut climit = CurrentLimit::new();
     let mut climit_prev = false;
@@ -735,36 +785,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
-        // Present-but-silent seats: discovered on the bus yet not reporting.
-        let reported: Vec<(u8, u8)> = got.iter().map(|b| (b.cabinet, b.position)).collect();
-        let stuck = if assumed {
-            silent.clear();
-            Vec::new()
-        } else {
-            stuck_seats(&packs, &reported, &mut silent, STUCK_AFTER_CYCLES)
-        };
-        for s in &stuck {
-            if stuck_alarmed.insert(*s) {
-                telem.add_event(
-                    "error",
-                    "can",
-                    format!(
-                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
-                        s.0, s.1, s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
-                    ),
-                );
-            }
-        }
-        for s in stuck_alarmed.iter().copied().collect::<Vec<_>>() {
-            if !stuck.contains(&s) {
-                stuck_alarmed.remove(&s);
-                telem.add_event(
-                    "info",
-                    "can",
-                    format!("battery {}-{}: reporting again", s.0, s.1),
-                );
-            }
-        }
+        let stuck = watch.observe(telem, &packs, assumed, &got);
         if got.is_empty() {
             climit.below_release_since = None;
         } else {
@@ -915,6 +936,69 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(cabinet: u8, position: u8) -> CanBattery {
+        CanBattery {
+            cabinet,
+            position,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn seat_watch_distinguishes_discovery_from_fallback() {
+        let t = TelemStore::new();
+        let mut w = SeatWatch::default();
+        let (targets, guessed) = poll_targets(vec![]);
+        for _ in 0..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &targets, guessed, &[]).is_empty());
+        }
+        let (real, assumed) = poll_targets(vec![(1, 1), (1, 2), (1, 3)]);
+        let got = [report(1, 1), report(1, 3)];
+        for _ in 1..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &real, assumed, &got).is_empty());
+        }
+        assert_eq!(w.observe(&t, &real, assumed, &got), [(1, 2)]);
+    }
+
+    #[test]
+    fn seat_watch_records_empty_cycles_without_refreshing_samples() {
+        for seats in [vec![(2, 4)], vec![(1, 1), (1, 2), (2, 1), (2, 4)]] {
+            let t = TelemStore::new();
+            let mut w = SeatWatch::default();
+            for _ in 0..=STUCK_AFTER_CYCLES {
+                w.observe(&t, &seats, false, &[]);
+            }
+            assert_eq!(t.current().can.stuck, seats);
+            assert_eq!(t.current().updated_at, 0);
+            assert_eq!(t.events().len(), seats.len());
+        }
+    }
+
+    #[test]
+    fn seat_watch_requires_a_report_for_recovery() {
+        let t = TelemStore::new();
+        let mut w = SeatWatch::default();
+        let seats = [(2, 1), (2, 3)];
+        let one = [report(2, 1)];
+        let both = [report(2, 1), report(2, 3)];
+        t.update(|s| s.sleep.sleeping = true);
+        for _ in 1..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &seats, false, &one).is_empty());
+        }
+        t.update(|s| s.sleep.sleeping = false);
+        assert!(w.observe(&t, &seats, false, &both).is_empty());
+        assert!(t.events().is_empty());
+        for _ in 0..STUCK_AFTER_CYCLES {
+            w.observe(&t, &seats, false, &one);
+        }
+        w.observe(&t, &seats[..1], false, &one);
+        assert_eq!(t.events().len(), 1);
+        w.observe(&t, &seats, false, &both);
+        w.observe(&t, &seats, false, &both);
+        assert_eq!(t.events().len(), 2);
+        assert!(t.events()[1].message.contains("2-3: reporting again"));
+    }
 
     #[test]
     fn current_limit_requires_continuous_low_bank_current_to_release() {

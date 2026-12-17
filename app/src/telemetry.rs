@@ -342,6 +342,17 @@ pub struct PricesState {
     pub price_day_after: Vec<f64>,
     /// How many complete days the profile was built from (0 = none).
     pub price_profile_days: u32,
+    /// Price forecast in use for unpublished quarters ("" = none, the
+    /// median profile above is used), when it was fetched and how many
+    /// hours from now it still covers.
+    pub forecast_source: String,
+    pub forecast_updated_at: u64,
+    pub forecast_hours_ahead: u32,
+    /// The forecast itself: (hour start UNIX s, spot EUR/kWh). Empty when
+    /// off, never fetched, or too old to trust. Kept out of the published
+    /// state: the plan already carries the prices it was built on.
+    #[serde(skip)]
+    pub price_forecast: Vec<(i64, f64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

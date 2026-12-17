@@ -939,6 +939,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_prices_currency">Market currency</label><div class="f"><input id="cfg_prices_currency" placeholder="EUR"></div></div>
         <div class="srow"><label for="cfg_prices_display">Show prices in</label><div class="f"><select id="cfg_prices_display"><option value="">Automatic (DKK in DK, SEK in SE)</option><option value="DKK">DKK (kr)</option><option value="SEK">SEK (kr)</option><option value="EUR">EUR</option></select></div>
           <div class="help">Money fields on this page are entered in this currency too.</div></div>
+        <div class="srow"><label for="cfg_prices_forecast">Price forecast</label><div class="f"><select id="cfg_prices_forecast"><option value="">Off (median of the last days)</option><option value="nordpool-predict-fi">Finland: nordpool-predict-fi</option></select></div>
+          <div class="help">For the hours without a published price. Off: the planner assumes a typical day of the past week. The Finnish forecast (area FI only) knows wind, temperature and outages; the battery downloads it from GitHub every few hours and falls back to the median when it cannot. Takes effect after a restart.</div></div>
       </div>
       <h3>Tariff (what you pay on top of the spot price)</h3>
       <div class="sgrid">

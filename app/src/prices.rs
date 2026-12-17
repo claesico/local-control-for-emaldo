@@ -510,6 +510,8 @@ pub struct Refresher {
     pub keep_days: u64,
     /// Days of price profile to publish (0 = no profile).
     pub profile_days: u32,
+    /// `prices.forecast`: the price forecast source ("" = none).
+    pub forecast: String,
 }
 
 /// Background refresher: fetch today+tomorrow and publish a compact view into
@@ -528,9 +530,40 @@ pub fn start(
             let mut last_ok: Option<Prices> = None;
             let mut last_profile: Option<(Vec<f64>, Vec<f64>, u32)> = None;
             let mut delay = 0u64;
+            // Optional forecast for unpublished quarters (off by default).
+            let forecast_source = crate::price_forecast::source_for(&r.forecast, &r.area);
+            let mut forecast = forecast_source.and_then(|s| crate::price_forecast::load(&dir, s));
+            let mut forecast_next_try = 0i64;
             loop {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(delay.min(300)));
+                }
+                if let Some(source) = forecast_source {
+                    let now = timectl::now_unix();
+                    let due = forecast
+                        .as_ref()
+                        .is_none_or(|f| now - f.fetched_at >= crate::price_forecast::REFRESH_SECS);
+                    if due && now >= forecast_next_try {
+                        match crate::price_forecast::fetch(source, now, fetch_url) {
+                            Ok(f) => {
+                                crate::price_forecast::store(&dir, &f);
+                                telem.add_event(
+                                    "info",
+                                    "prices",
+                                    format!("forecast {source}: {} hours", f.hours.len()),
+                                );
+                                forecast = Some(f);
+                            }
+                            Err(e) => {
+                                forecast_next_try = now + crate::price_forecast::RETRY_SECS;
+                                telem.add_event(
+                                    "warn",
+                                    "prices",
+                                    format!("forecast {source}: {e} (the median estimate is used meanwhile)"),
+                                );
+                            }
+                        }
+                    }
                 }
                 let offset = offset_at(r.offset, timectl::now_unix());
                 match refresh_live_keep(&dir, &r.area, &r.currency, offset, r.keep_days) {
@@ -547,7 +580,7 @@ pub fn start(
                                 last_profile = Some(prof);
                             }
                         }
-                        publish(&telem, &p, r.offset, last_profile.as_ref());
+                        publish(&telem, &p, r.offset, last_profile.as_ref(), forecast.as_ref());
                         telem.add_event(
                             "info",
                             "prices",
@@ -565,7 +598,7 @@ pub fn start(
                     }
                     Err(e) => {
                         if let Some(p) = &last_ok {
-                            publish(&telem, p, r.offset, last_profile.as_ref());
+                            publish(&telem, p, r.offset, last_profile.as_ref(), forecast.as_ref());
                         }
                         telem.add_event(
                             "warn",
@@ -685,8 +718,20 @@ fn publish(
     p: &Prices,
     offset: Option<i64>,
     profile: Option<&(Vec<f64>, Vec<f64>, u32)>,
+    forecast: Option<&crate::price_forecast::Forecast>,
 ) {
     let now = timectl::now_unix();
+    // A forecast too old to trust is not handed to the planner.
+    let forecast = forecast.filter(|f| f.fresh(now));
+    let forecast_hours: Vec<(i64, f64)> = forecast
+        .map(|f| {
+            f.hours
+                .iter()
+                .copied()
+                .filter(|(t, _)| t + 3600 > now)
+                .collect()
+        })
+        .unwrap_or_default();
     let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
     let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
         start: s.start as u64,
@@ -724,6 +769,10 @@ fn publish(
             price_profile: profile.map(|(v, _, _)| v.clone()).unwrap_or_default(),
             price_day_after: profile.map(|(_, da, _)| da.clone()).unwrap_or_default(),
             price_profile_days: profile.map(|(_, _, d)| *d).unwrap_or(0),
+            forecast_source: forecast.map(|f| f.source.clone()).unwrap_or_default(),
+            forecast_updated_at: forecast.map(|f| f.fetched_at.max(0) as u64).unwrap_or(0),
+            forecast_hours_ahead: forecast_hours.len() as u32,
+            price_forecast: forecast_hours,
         };
     });
 }

@@ -478,6 +478,7 @@ fn run(config_path: &Path, state_override: Option<&str>) -> std::process::ExitCo
                     refresh_secs: cfg.prices.refresh_secs,
                     keep_days: 3,
                     profile_days: cfg.policy.optimizer.price_profile_days,
+                    forecast: cfg.prices.forecast.clone(),
                 },
                 bridge.telem.clone(),
             );

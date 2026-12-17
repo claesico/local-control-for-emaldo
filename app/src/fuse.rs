@@ -308,8 +308,10 @@ mod tests {
     fn charge_reconnection_starts_a_fresh_ramp() {
         let mut guard = FuseGuard::default();
         let wanted = 7586;
-        let mut policy = crate::config::PolicyConfig::default();
-        policy.fuse_guard = cfg();
+        let policy = crate::config::PolicyConfig {
+            fuse_guard: cfg(),
+            ..Default::default()
+        };
         let mut previous = 0;
         let mut tick = |offset, mos_open| {
             let t = NOW + offset;
@@ -343,8 +345,10 @@ mod tests {
 
     #[test]
     fn mos_restart_waits_for_a_new_meter_sample() {
-        let mut policy = crate::config::PolicyConfig::default();
-        policy.fuse_guard = cfg();
+        let policy = crate::config::PolicyConfig {
+            fuse_guard: cfg(),
+            ..Default::default()
+        };
         let mut guard = FuseGuard::default();
         let mut st = state([1.0; 3], NOW);
         st.battery.charge_blocked = true;

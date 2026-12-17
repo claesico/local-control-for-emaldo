@@ -244,7 +244,8 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 cell_avg_mv: (sum / bak.cells_mv.len() as u32) as u16,
                 voltage_mv: bak.voltage_mv,
                 current_ma: bak.current_ma,
-                soc_percent: bak.soc_percent,
+                soc_percent: bak.soc_hundredths / 100,
+                soc_hundredths: Some(bak.soc_hundredths),
                 full_charge: bak.full_charge,
                 discharges: bak.discharges,
                 health_percent: bak.health_percent,
@@ -1018,6 +1019,52 @@ mod tests {
         assert!(limit.desired(24.0, true, &d, at(135)));
         assert!(limit.desired(24.0, true, &d, at(194)));
         assert!(!limit.desired(24.0, true, &d, at(195)));
+    }
+
+    fn soc_report(raw: u16) -> crate::can::DinMessage {
+        let [hi, lo] = raw.to_be_bytes();
+        crate::can::DinMessage {
+            typ: 7,
+            src: 0x11,
+            dst: 0,
+            data: vec![0, 0, 0, 0, 1, 1, 12, 200, 3, 1, hi, lo, 4, 1, 0, 100],
+        }
+    }
+
+    #[test]
+    fn bank_soc_precision_both_paths_and_wire_format() {
+        for raw in [0, 1, 1099, 9949, 9950, 9951, 9999, 10000] {
+            let msg = soc_report(raw);
+            for pack in [
+                decode_tunnel(&msg.data).unwrap(),
+                crate::can::parse_battery_cells(&msg).unwrap(),
+            ] {
+                let json = serde_json::to_value(&pack).unwrap();
+                assert_eq!(json["soc_percent"].as_u64(), Some(u64::from(raw / 100)));
+                assert!(json.get("soc_hundredths").is_none());
+                let mut bank = crate::telemetry::BatteryState::default();
+                crate::can::apply_bank(&mut bank, &[pack]);
+                assert_eq!(bank.soc_percent, f64::from(raw) / 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn bank_soc_precision_weights_and_fallback() {
+        let mut packs = [1699, 1611, 1700].map(|raw| decode_tunnel(&soc_report(raw).data).unwrap());
+        let mut bank = crate::telemetry::BatteryState::default();
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.70);
+        packs[1].full_charge = 200;
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.5525);
+        assert!((bank.remaining_wh - 204.8 * 0.165525).abs() < 1e-9);
+        for pack in &mut packs {
+            pack.full_charge = 0;
+        }
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.70);
+        assert_eq!(bank.remaining_wh, 0.0);
     }
 
     #[test]

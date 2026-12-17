@@ -263,7 +263,7 @@ pub struct BakData {
     pub cells_mv: Vec<u16>,
     /// (30000 - raw) * 10 mA; + = charging
     pub current_ma: i32,
-    pub soc_percent: u16,
+    pub soc_hundredths: u16,
     pub full_charge: u16,
     pub discharges: u16,
     /// raw * 10 mV
@@ -356,7 +356,7 @@ fn decode_bak_tlv(data: &[u8], framed: bool) -> Option<BakData> {
                 if framed && raw > 10_000 {
                     return None;
                 }
-                out.soc_percent = raw / 100;
+                out.soc_hundredths = raw;
             }
             4 => {
                 out.full_charge = be16(d, 0)?;
@@ -434,7 +434,8 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         cell_avg_mv: (sum / bak.cells_mv.len() as u32) as u16,
         voltage_mv: bak.voltage_mv,
         current_ma: bak.current_ma,
-        soc_percent: bak.soc_percent,
+        soc_percent: bak.soc_hundredths / 100,
+        soc_hundredths: Some(bak.soc_hundredths),
         full_charge: bak.full_charge,
         discharges: bak.discharges,
         health_percent: bak.health_percent,
@@ -451,20 +452,21 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
     })
 }
 
-/// Per-pack usable capacity in Wh. BAK record 4 (`full_charge`) is the
+/// Per-pack usable capacity weight. BAK record 4 (`full_charge`) is the
 /// pack capacity in 10 mAh units — the same unit family as the emd
 /// battery's 0x1008/0x1009 registers (docs/REGISTERS.md): ~9860 raw ≈
 /// 98.6 Ah ≈ 5.1 kWh at the ~52 V pack voltage, matching the 4938 Wh/pack
 /// the vendor reports. Treating the raw value as Wh overstated the bank
 /// 2x (29.6 kWh instead of ~15 kWh) and the optimizer planned discharge
 /// energy that does not exist.
-fn pack_capacity_wh(p: &CanBattery) -> f64 {
-    let v = if p.voltage_mv > 0 {
-        p.voltage_mv as f64 / 1000.0
+/// Keep capacity in 10 mAh * mV until division to avoid rounding at SOC limits.
+fn pack_weight(p: &CanBattery) -> f64 {
+    let mv = if p.voltage_mv > 0 {
+        p.voltage_mv
     } else {
-        51.2 // nominal: 16 cells x 3.2 V
+        51_200
     };
-    p.full_charge as f64 * 0.01 * v
+    f64::from(p.full_charge) * f64::from(mv)
 }
 
 /// Aggregate the BAK packs into the driver's single battery bank. This is
@@ -477,18 +479,17 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
         return;
     }
     let n = packs.len() as f64;
-    let caps: Vec<f64> = packs.iter().map(pack_capacity_wh).collect();
-    let cap: f64 = caps.iter().sum();
-    let soc_sum: f64 = packs
-        .iter()
-        .zip(&caps)
-        .map(|(p, c)| p.soc_percent as f64 * c)
-        .sum();
-    if cap > 0.0 {
-        b.soc_percent = soc_sum / cap;
+    let hundredths = |p: &CanBattery| {
+        p.soc_hundredths
+            .map_or_else(|| f64::from(p.soc_percent) * 100.0, f64::from)
+    };
+    let weight: f64 = packs.iter().map(pack_weight).sum();
+    let weighted: f64 = packs.iter().map(|p| hundredths(p) * pack_weight(p)).sum();
+    b.soc_percent = if weight > 0.0 {
+        weighted / (weight * 100.0)
     } else {
-        b.soc_percent = packs.iter().map(|p| p.soc_percent as f64).sum::<f64>() / n;
-    }
+        packs.iter().map(hundredths).sum::<f64>() / (n * 100.0)
+    };
     b.voltage_v = packs.iter().map(|p| p.voltage_mv as f64).sum::<f64>() / 1000.0 / n;
     let current_a = packs.iter().map(|p| p.current_ma as f64).sum::<f64>() / 1000.0;
     b.current_a = current_a;
@@ -524,12 +525,8 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     b.soh_percent = soh;
     b.cycle_count = packs.iter().map(|p| p.discharges as u32).max().unwrap_or(0);
     b.modules = packs.len() as u32;
-    b.remaining_wh = if cap > 0.0 {
-        soc_sum / 100.0
-    } else {
-        cap * b.soc_percent / 100.0
-    };
-    b.capacity_wh = cap;
+    b.capacity_wh = weight / 100_000.0;
+    b.remaining_wh = b.capacity_wh * b.soc_percent / 100.0;
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

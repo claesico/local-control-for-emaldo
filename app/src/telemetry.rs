@@ -287,6 +287,9 @@ pub struct CanBattery {
     pub voltage_mv: u16,
     pub current_ma: i32,
     pub soc_percent: u16,
+    /// Keep the BAK resolution internally without changing the pack API or MQTT keys.
+    #[serde(skip)]
+    pub soc_hundredths: Option<u16>,
     pub full_charge: u16,
     pub discharges: u16,
     pub health_percent: u16,

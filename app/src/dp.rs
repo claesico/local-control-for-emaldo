@@ -455,6 +455,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             power_w: w as f64,
             estimated: inp.estimated_from.is_some_and(|f| starts[k] >= f),
             sell_w: Some(if w < 0 && beyond > 50.0 { beyond } else { 0.0 }),
+            soc_end: Some(energy_of(to) / cap_wh * 100.0),
         });
         j = to;
     }
@@ -897,6 +898,56 @@ mod tests {
         assert!(
             kept >= free - 1e-9 && kept - free <= KEEP_MARGIN_EUR,
             "free {free}, kept {kept}"
+        );
+    }
+
+    #[test]
+    fn dpp_slots_carry_the_level_the_planner_expects() {
+        // A dear evening the pack covers down to its floor. The level at the
+        // end of each discharge slot drops by more than the energy delivered
+        // (discharge loss), and the last one sits at the floor: a chart that
+        // only subtracts the delivered energy would stop about 3 % higher.
+        let now = 1_800_000_000;
+        let evening: Vec<(i64, f64, f64)> = (0..48)
+            .map(|i| {
+                if i < 8 {
+                    (now + i * 900, 0.45, 0.10)
+                } else {
+                    (now + i * 900, 0.15, 0.05)
+                }
+            })
+            .collect();
+        let mut i = inp(now, &evening, &[]);
+        i.load_w = 3000.0;
+        i.soc = 34.0;
+        let p = plan(&i).unwrap();
+        let cap = i.capacity_wh;
+        let floor =
+            crate::optimizer::planner_floor_percent(i.reserve_percent, i.reserve_margin_percent);
+        let mut level = i.soc;
+        let mut delivered_wh = 0.0;
+        for s in &p.slots {
+            let end = s.soc_end.expect("the DP planner states the level");
+            if s.power_w < 0.0 {
+                let out_wh = -s.power_w * 0.25;
+                delivered_wh += out_wh;
+                assert!(
+                    (level - end) * cap / 100.0 > out_wh,
+                    "slot {}: level {level:.2} -> {end:.2} for {out_wh:.0} Wh out",
+                    s.start
+                );
+            }
+            level = end;
+        }
+        assert!(delivered_wh > 1000.0, "{}", p.reason);
+        let lowest = p
+            .slots
+            .iter()
+            .filter_map(|s| s.soc_end)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            lowest >= floor - 0.01 && lowest < floor + 1.5,
+            "ends at the floor ({floor}): {lowest:.2}"
         );
     }
 

@@ -2048,9 +2048,10 @@ function planTimeAxis(x, from, to, top, bottom) {
 // the default window, `selected` the clicked time. Recorded data is loaded for
 // a wider range than the window, so a drag has something to uncover.
 const PLANHIST = {
-  days: 2, pan: 0, selected: null, drag: null, view: null, plan: null,
+  days: 2, zoom: false, pan: 0, selected: null, drag: null, view: null, plan: null,
   loaded: [0, 0], stamp: "", request: 0, published: [], samples: [], error: "",
 };
+const PLAN_ZOOM_BACK_SECS = 6 * 3600;
 const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
 // Never further back than there is data, and never further ahead than the
@@ -2085,11 +2086,26 @@ async function loadPlanHistory(stamp, from, to) {
   refreshPlanView();
 }
 
+function markPlanSpan() {
+  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.classList.toggle("on", !PLANHIST.zoom && +b.dataset.days === PLANHIST.days));
+  const z = $("plan_zoom");
+  if (z) z.classList.toggle("on", PLANHIST.zoom);
+}
+
 function setPlanDays(days) {
   PLANHIST.days = days;
+  PLANHIST.zoom = false;
   PLANHIST.pan = 0;
   PLANHIST.stamp = "";
-  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
+  markPlanSpan();
+  refreshPlanView();
+}
+
+function togglePlanZoom() {
+  PLANHIST.zoom = !PLANHIST.zoom;
+  PLANHIST.pan = 0;
+  PLANHIST.stamp = "";
+  markPlanSpan();
   refreshPlanView();
 }
 
@@ -2221,9 +2237,16 @@ function renderPlanner(st) {
   const lst = window.LASTSTATE;
   const now = Date.now() / 1000;
   const prices = lst && lst.prices;
-  const days = PLANHIST.days;
+  // Zoom: 24 hours (6 back, 18 ahead) on a chart twice as tall.
+  const zoom = PLANHIST.zoom;
+  const days = zoom ? 1 : PLANHIST.days;
   PLANHIST.plan = st;
-  const [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now), plan);
+  svg.classList.toggle("tall", zoom);
+  let [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now), plan);
+  if (zoom) {
+    start = Math.floor((now - PLAN_ZOOM_BACK_SECS) / 3600) * 3600;
+    end = start + 86400;
+  }
   const planEnd = plan.length ? Math.max(...plan.map((s) => s.start)) + 900 : null;
   PLANHIST.pan = clampPan(PLANHIST.pan, start, end, planEnd);
   const from = start - PLANHIST.pan, to = end - PLANHIST.pan;
@@ -2274,16 +2297,16 @@ function renderPlanner(st) {
     g += '<rect x="' + x(a).toFixed(1) + '" y="' + padT + '" width="' + width(b - a).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
     g += '<text x="' + (x(a) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
   });
-  // Slot-intent bands: sleep (inverters off) over the full height,
-  // self-use (house served by PV) and idle as thinner bands, so a plan of
-  // mostly non-power slots still reads as a plan.
+  // Slot-intent bands over the full height: sleep (inverters off),
+  // self-use (house served by PV) and idle, so a plan of mostly non-power
+  // slots still reads as a plan.
   planned.forEach((s, i) => {
     const band = s.intent === "sleep"
       ? { y: padT, h: height, fill: "#5a6acf", op: 0.28, label: "sleep", ly: padT + 10, lc: "#aab4ff" }
       : s.intent === "self_use"
-        ? { y: padT, h: height * 0.5, fill: "#3f9d63", op: 0.16, label: "self-use", ly: padT + 10, lc: "#2f7d4f" }
+        ? { y: padT, h: height, fill: "#3f9d63", op: 0.16, label: "self-use", ly: padT + 10, lc: "#2f7d4f" }
         : s.intent === "idle"
-          ? { y: padT, h: height * 0.5, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
+          ? { y: padT, h: height, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
           : null;
     if (!band) return;
     g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + band.y.toFixed(1) + '" width="' + width(900).toFixed(1) + '" height="' + band.h.toFixed(1) + '" fill="' + band.fill + '" opacity="' + band.op + '"/>';
@@ -2342,9 +2365,19 @@ function renderPlanner(st) {
     const cap = lst.battery.capacity_wh;
     let wh = cap * (lst.battery.soc_percent || 0) / 100;
     projected = [{ t: Math.max(from, now), v: lst.battery.soc_percent || 0 }];
+    // The planner's own level at the end of each slot when it gives one
+    // (losses and standby draw included). Otherwise the slot powers, with
+    // the configured round-trip loss split evenly over charge and discharge.
+    const eta = Math.min(1, Math.max(0.5, +((CFG && CFG.policy && CFG.policy.optimizer) || {}).round_trip_eff || 0.9));
+    const oneWay = Math.sqrt(eta);
     planned.forEach((s) => {
-      const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
-      wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * hours));
+      if (typeof s.soc_end === "number") {
+        wh = cap * s.soc_end / 100;
+      } else {
+        const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
+        const p = s.power_w || 0;
+        wh = Math.max(0, Math.min(cap, wh + (p > 0 ? p * oneWay : p / oneWay) * hours));
+      }
       projected.push({ t: s.start + 900, v: wh * 100 / cap });
     });
     g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
@@ -4247,6 +4280,7 @@ function wireDriverSettings() {
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_prices_display")) $("cfg_prices_display").addEventListener("change", resetRate);
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
+  if ($("plan_zoom")) $("plan_zoom").addEventListener("click", togglePlanZoom);
   wirePlanChart();
   wireBoost();
   if ($("user_add")) wireUsers();

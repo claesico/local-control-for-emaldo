@@ -1,3 +1,18 @@
+## Unreleased
+
+- **The plan chart's dashed battery line now matches the planner.** It
+  subtracted only the energy delivered, without the discharge loss or the
+  standby draw, so a plan that empties the pack to a 7 % reserve was drawn
+  ending near 10 % (and a planned charge was drawn too full). The DP plan now
+  states the level it expects at the end of each slot (`soc_end`) and the
+  chart draws that. For planners that do not say, the chart applies the
+  configured round-trip loss, split evenly over charge and discharge.
+- **Zoom on the plan chart.** A "Zoom 24 h" button next to the day buttons
+  shows 24 hours (6 back, 18 ahead) on a chart twice as tall. Dragging and
+  clicking a time work as before; a day button leaves the zoom.
+- **Idle and self-use bands run the full height of the plan chart**, like
+  the sleep band. At half height they stopped in mid-air on the taller chart.
+
 ## v0.29.2 — 2026-12-16
 
 Patch release: clearer diagnostics and exit codes for `lce probe can-reset`

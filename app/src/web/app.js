@@ -3195,6 +3195,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_prices_display")) $("cfg_prices_display").value = pr.display_currency || "";
   $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
   $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
+  if ($("cfg_prices_forecast")) $("cfg_prices_forecast").value = pr.forecast || "";
   $("cfg_solar_enabled").value = String(!!so.enabled);
   $("cfg_solar_lat").value = so.latitude ?? "";
   $("cfg_solar_lon").value = so.longitude ?? "";
@@ -3679,6 +3680,7 @@ async function saveSettings() {
     tz_offset_secs: n("cfg_prices_tz", 3600),
     tz_auto: $("cfg_prices_tz_auto") ? $("cfg_prices_tz_auto").checked : true,
     refresh_secs: n("cfg_prices_refresh", 21600),
+    forecast: $("cfg_prices_forecast") ? $("cfg_prices_forecast").value : "",
   });
   const so = c.solar || {};
   so.enabled = b("cfg_solar_enabled");

@@ -1242,6 +1242,12 @@ pub struct PricesConfig {
     pub tz_auto: bool,
     /// Background refresh interval (seconds); day-ahead changes once a day.
     pub refresh_secs: u64,
+    /// Price forecast for the quarters the day-ahead auction has not
+    /// published yet. Empty = none: the planner uses the median of the last
+    /// days. "nordpool-predict-fi" = the open Finnish forecast (area FI
+    /// only; fetched from GitHub every few hours). See `price_forecast`.
+    #[serde(default)]
+    pub forecast: String,
 }
 
 impl PricesConfig {
@@ -1280,6 +1286,7 @@ impl Default for PricesConfig {
             tz_offset_secs: 3600,
             tz_auto: true,
             refresh_secs: 6 * 3600,
+            forecast: String::new(),
         }
     }
 }

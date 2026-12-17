@@ -59,6 +59,7 @@ mod phasebal;
 mod planners;
 mod policy;
 mod poll;
+mod price_forecast;
 mod prices;
 #[cfg(test)]
 mod ptytest;
@@ -1915,6 +1916,7 @@ fn main() {
                     refresh_secs: c.prices.refresh_secs,
                     keep_days: c.paths.price_cache_days,
                     profile_days: c.policy.optimizer.price_profile_days,
+                    forecast: c.prices.forecast.clone(),
                 },
                 telem.clone(),
             );
@@ -2307,6 +2309,7 @@ fn main() {
                 refresh_secs: cfg0.prices.refresh_secs,
                 keep_days: cfg0.paths.price_cache_days,
                 profile_days: cfg0.policy.optimizer.price_profile_days,
+                forecast: cfg0.prices.forecast.clone(),
             },
             telem.clone(),
         );

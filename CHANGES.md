@@ -1,3 +1,21 @@
+## Unreleased
+
+- **Optional price forecast for Finland (off by default).** For the quarters
+  Nord Pool has not published yet the planner assumes the median of the last
+  days, which lags a change in the weather by about a week. With
+  `prices.forecast` set to `nordpool-predict-fi` (Settings, Spot prices,
+  "Price forecast"; area FI only) those quarters take the open
+  [nordpool-predict-fi](https://github.com/vividfog/nordpool-predict-fi)
+  forecast instead, which is built on wind, temperature, nuclear outages and
+  import capacity. Its hourly prices are read without their 25.5 % VAT and
+  go through the tariff like any spot price. The forecast also carries the
+  horizon past the day after tomorrow, up to `price_extend_hours`. Measured
+  on 24 Nov - 18 Dec 2026: hourly error for the day after tomorrow 3.5 c/kWh
+  against 7.6 c/kWh for the median, better on 20 of 23 days. The battery
+  downloads one file from GitHub every 3 hours, keeps the last one across a
+  restart, and goes back to the median when the file cannot be fetched or is
+  older than 36 hours. Other areas and the default are unchanged.
+
 ## v0.29.2 — 2026-12-16
 
 Patch release: clearer diagnostics and exit codes for `lce probe can-reset`

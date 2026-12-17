@@ -210,14 +210,14 @@ impl CurrentLimit {
 
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
-/// reuse `can::parse_bak_tlv` on the whole payload after skipping a 4-byte
-/// header if present, mirroring the live layout.
+/// reuse `can::parse_bak_report` to validate and strip a known BAK
+/// envelope if present, mirroring the live layout.
 fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
     // Prefer the same layout the passive path uses (4-byte header then TLV),
     // but also try from offset 0 in case the tunnel has no header.
     for start in [4usize, 0usize] {
         if data.len() > start + 8 && data[start] == 0x01 {
-            let bak = crate::can::parse_bak_tlv(&data[start..])?;
+            let bak = crate::can::parse_bak_report(data, start)?;
             if bak.cells_mv.is_empty() {
                 continue;
             }
@@ -1050,5 +1050,72 @@ mod tests {
         };
         assert_eq!(decode(0xE0), vec![1, 2, 3]); // live cabinet
         assert_eq!(decode(0x07), vec![1, 2, 3]); // emulator fake_bms
+    }
+
+    fn bak_report(payload: &[u8]) -> Vec<u8> {
+        bak_control_frame(0x7C, 1, payload)
+    }
+
+    fn both_paths(data: Vec<u8>) -> (bool, bool) {
+        let active = decode_tunnel(&data).is_some();
+        let msg = crate::can::DinMessage {
+            typ: 7,
+            src: 0x11,
+            dst: 0,
+            data,
+        };
+        (active, crate::can::parse_battery_cells(&msg).is_some())
+    }
+
+    // Three cells and 100.00% SOC. No assumption about a 16-cell pack.
+    const BASIC: &[u8] = &[1, 3, 12, 210, 12, 211, 12, 212, 3, 1, 0x27, 0x10];
+
+    #[test]
+    fn bak_validation_variants() {
+        assert_eq!(both_paths(bak_report(BASIC)), (true, true));
+        assert!(decode_tunnel(BASIC).is_some());
+        let mut extended = BASIC.to_vec();
+        extended.extend([99, 1, 0, 0]);
+        assert_eq!(both_paths(bak_report(&extended)), (true, true));
+    }
+
+    #[test]
+    fn bak_validation_checksum() {
+        let mut data = bak_report(BASIC);
+        let chk = data.len() - 2;
+        data[chk] ^= 1;
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_terminator() {
+        let mut data = bak_report(BASIC);
+        *data.last_mut().unwrap() = 0;
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_length() {
+        let mut data = bak_report(BASIC);
+        data[3] -= 1;
+        // Correct checksum for the inconsistent declared length.
+        let end = data.len() - 2;
+        data[end] = data[..end].iter().fold(0u8, |x, b| x ^ b)
+            ^ data[..end].iter().copied().fold(0u8, u8::wrapping_add);
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_truncated_record() {
+        let mut body = BASIC.to_vec();
+        body.extend([6, 5, 0, 0]);
+        assert_eq!(both_paths(bak_report(&body)), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_invalid_soc() {
+        let mut body = BASIC.to_vec();
+        *body.last_mut().unwrap() += 1;
+        assert_eq!(both_paths(bak_report(&body)), (false, false));
     }
 }

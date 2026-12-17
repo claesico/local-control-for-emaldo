@@ -297,9 +297,33 @@ fn be16(d: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*d.get(o)?, *d.get(o + 1)?]))
 }
 
-/// Parse the BAK record stream. Stops at the first unknown/truncated record,
-/// exactly like the vendor parser (the tail after record 11 is ignored).
+/// For BAK basic reports, validate the envelope before decoding any cells.
+/// Other tunnel layouts retain the existing offset and permissive TLV parser.
+pub(crate) fn parse_bak_report(data: &[u8], offset: usize) -> Option<BakData> {
+    let [0x7C, _, 0x01, len, ..] = data else {
+        return parse_bak_tlv(data.get(offset..)?);
+    };
+    let end = 4 + usize::from(*len);
+    if data.len() != end + 2 || data[end + 1] != 0x0D {
+        return None;
+    }
+    // Same CHK as bak_control_frame and emulator/fake_bak.py.
+    let (xor, sum) = data[..end]
+        .iter()
+        .fold((0u8, 0u8), |(x, s), &b| (x ^ b, s.wrapping_add(b)));
+    if data[end] != (xor ^ sum) {
+        return None;
+    }
+    decode_bak_tlv(&data[4..end], true)
+}
+
 pub fn parse_bak_tlv(data: &[u8]) -> Option<BakData> {
+    decode_bak_tlv(data, false)
+}
+
+// Stop at unknown extensions. A framed basic report must contain complete
+// known records before that point.
+fn decode_bak_tlv(data: &[u8], framed: bool) -> Option<BakData> {
     let mut out = BakData::default();
     let mut pos = 0usize;
     while pos + 2 <= data.len() {
@@ -308,6 +332,9 @@ pub fn parse_bak_tlv(data: &[u8]) -> Option<BakData> {
         let n = words * 2;
         let start = pos + 2;
         if start + n > data.len() {
+            if framed && matches!(typ, 1..=11) {
+                return None;
+            }
             break;
         }
         let d = &data[start..start + n];
@@ -325,7 +352,11 @@ pub fn parse_bak_tlv(data: &[u8]) -> Option<BakData> {
                 out.current_ma = (30000i32 - v as i32) * 10;
             }
             3 => {
-                out.soc_percent = be16(d, 0)? / 100;
+                let raw = be16(d, 0)?;
+                if framed && raw > 10_000 {
+                    return None;
+                }
+                out.soc_percent = raw / 100;
             }
             4 => {
                 out.full_charge = be16(d, 0)?;
@@ -376,7 +407,7 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
     if d.len() < 8 || d[4] != 0x01 {
         return None;
     }
-    let bak = parse_bak_tlv(&d[4..])?;
+    let bak = parse_bak_report(d, 4)?;
     if bak.cells_mv.is_empty() {
         return None;
     }

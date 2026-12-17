@@ -1911,7 +1911,7 @@ fn main() {
                 prices::Refresher {
                     area: c.prices.area.clone(),
                     currency: c.prices.currency.clone(),
-                    offset: c.prices.tz_offset_now(),
+                    offset: (!c.prices.tz_auto).then_some(c.prices.tz_offset_secs),
                     refresh_secs: c.prices.refresh_secs,
                     keep_days: c.paths.price_cache_days,
                     profile_days: c.policy.optimizer.price_profile_days,
@@ -2303,7 +2303,7 @@ fn main() {
             prices::Refresher {
                 area: cfg0.prices.area.clone(),
                 currency: cfg0.prices.currency.clone(),
-                offset: cfg0.prices.tz_offset_now(),
+                offset: (!cfg0.prices.tz_auto).then_some(cfg0.prices.tz_offset_secs),
                 refresh_secs: cfg0.prices.refresh_secs,
                 keep_days: cfg0.paths.price_cache_days,
                 profile_days: cfg0.policy.optimizer.price_profile_days,

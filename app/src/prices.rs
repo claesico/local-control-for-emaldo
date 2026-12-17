@@ -51,13 +51,17 @@ pub struct Prices {
     pub slots: Vec<Slot>,
 }
 
+fn offset_at(fixed: Option<i64>, ts: i64) -> i64 {
+    fixed.unwrap_or_else(|| timectl::local_offset_secs(ts))
+}
+
 impl Prices {
     /// Mean EUR/MWh for the slots of a given local date.
-    pub fn day_mean(&self, local_date: &str, offset: i64) -> Option<f64> {
+    pub fn day_mean(&self, local_date: &str, offset: Option<i64>) -> Option<f64> {
         let v: Vec<f64> = self
             .slots
             .iter()
-            .filter(|s| timectl::date_string(s.start, offset) == local_date)
+            .filter(|s| timectl::date_string(s.start, offset_at(offset, s.start)) == local_date)
             .map(|s| s.eur_mwh)
             .collect();
         if v.is_empty() {
@@ -493,8 +497,8 @@ pub fn refresh_live_keep(
 pub struct Refresher {
     pub area: String,
     pub currency: String,
-    /// Local UTC offset the delivery days are keyed by.
-    pub offset: i64,
+    /// None follows the system zone, including changes while running.
+    pub offset: Option<i64>,
     pub refresh_secs: u64,
     /// Per-day price cache retention.
     pub keep_days: u64,
@@ -522,11 +526,12 @@ pub fn start(
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(delay.min(300)));
                 }
-                match refresh_live_keep(&dir, &r.area, &r.currency, r.offset, r.keep_days) {
+                let offset = offset_at(r.offset, timectl::now_unix());
+                match refresh_live_keep(&dir, &r.area, &r.currency, offset, r.keep_days) {
                     Ok(p) => {
                         if profile_days > 0 {
                             if let Some(prof) =
-                                cached_profile(&dir, &r.area, &p.today, r.offset, profile_days)
+                                cached_profile(&dir, &r.area, &p.today, offset, profile_days)
                             {
                                 last_profile = Some(prof);
                             }
@@ -669,14 +674,14 @@ fn median(vals: &mut [f64]) -> f64 {
 fn publish(
     telem: &crate::telemetry::Store,
     p: &Prices,
-    offset: i64,
+    offset: Option<i64>,
     profile: Option<&(Vec<f64>, Vec<f64>, u32)>,
 ) {
     let now = timectl::now_unix();
     let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
     let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
         start: s.start as u64,
-        local_hhmm: timectl::local_hhmm(s.start, offset),
+        local_hhmm: timectl::local_hhmm(s.start, offset_at(offset, s.start)),
         eur_kwh: s.eur_kwh(),
         estimated,
     };
@@ -689,7 +694,7 @@ fn publish(
         .collect();
     if p.tomorrow.is_none() {
         next.extend(
-            estimated_tomorrow(p, offset)
+            estimated_tomorrow(p, offset_at(offset, p.fetched_at))
                 .iter()
                 .filter(|s| in_window(s.start))
                 .map(|s| to_slot(s, true)),
@@ -996,6 +1001,29 @@ mod tests {
             ..Default::default()
         };
         let d = timectl::date_string(1795561200, 3600);
-        assert!((p.day_mean(&d, 3600).unwrap() - 150.0).abs() < 1e-9);
+        assert!((p.day_mean(&d, Some(3600)).unwrap() - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delivery_days_follow_system_time_across_clock_changes() {
+        let march = parse_utc("2026-03-29T22:00:00Z").unwrap();
+        let october = parse_utc("2026-10-25T23:00:00Z").unwrap();
+        for t in [march, october] {
+            let at = timectl::local_offset_secs(t);
+            let midnight = crate::savings::local_midnight(t);
+            if timectl::local_offset_secs(midnight - 900) != timectl::local_offset_secs(midnight) {
+                continue;
+            }
+            let p = Prices {
+                slots: vec![
+                    Slot { start: midnight - 900, eur_mwh: 10.0 },
+                    Slot { start: midnight, eur_mwh: 30.0 },
+                ],
+                ..Default::default()
+            };
+            let date = timectl::date_string(t, at);
+            assert_eq!(p.day_mean(&date, None), Some(30.0));
+            assert_eq!(p.day_mean(&date, Some(timectl::local_offset_secs(midnight))), Some(30.0));
+        }
     }
 }

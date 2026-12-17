@@ -573,8 +573,14 @@ power can leave pack contactors open until a physical power cycle, and packs
 open their charge MOS on every power cycle (re-closed by the driver's
 `7E D3 01 05` when writes are armed). Verified end-to-end in the QEMU emulator
 against `fake_bms.py` with `BMS_STUCK_SEATS=1_2` (silent before, `off_ack=1`,
-`on_ack=1`, `reporting_after=true` after); **not yet validated on a stuck live
-pack**.
+`on_ack=1`, `reporting_after=true` after).
+
+**Live field result (Leif, 2026-12-16, `v0.29.1`):** on a module stuck after an
+interrupted vendor OTA (`off_reply=[00]`, `on_reply=[01]`), `can-reset` did
+**not** revive the pack (`reporting_after=false`). The vendor's IoT-button
+reset + app recommissioning (Ethernet) **did** revive all three packs, but its
+CAN/MCU sequence was not captured — see `ISSUES.md` §3 for the full case and
+the capture runbook for the next occurrence.
 
 ## 9. Discrepancies: our code vs. the binary
 

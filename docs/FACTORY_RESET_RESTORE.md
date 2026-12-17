@@ -35,6 +35,14 @@ It is a *partial* reset: it clears vendor state but leaves the OS intact.
 `/root` after the reset is a *superset* of the backup (33 entries vs 12): the
 reset deletes nothing there, it only writes `.reset_data`.
 
+**Field confirmation (2026-12-16, Leif's vendor-managed unit):** after an
+IoT-button reset (3 beeps → reboot → 2 beeps) + recommissioning in the app,
+`net-helper.service` (sshd on `:59282`), `authorized_keys`, and `/root`
+(including all `lce` binaries) survived; `.regtoken` and `.reset_data` were
+re-created around commissioning. This means a disk-logging `candump` started
+before commissioning can capture the vendor recovery sequence even if the
+interactive SSH session drops (see `ISSUES.md` §3).
+
 ## Restore procedure
 
 1. Recreate the account first (uid/gid matter for file ownership):

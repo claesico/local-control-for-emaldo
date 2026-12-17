@@ -21,36 +21,51 @@ use std::time::Duration;
 pub type SweepResult = (Vec<(String, String)>, Vec<(usize, String)>);
 
 pub struct Bus {
+    // Lock before ports. Keep attachment changes out of a setpoint transaction.
+    mapping: Mutex<u64>,
     ports: Mutex<Vec<Option<SerialPort>>>,
 }
 
 impl Bus {
     pub fn new() -> Arc<Bus> {
         Arc::new(Bus {
+            mapping: Mutex::new(0),
             ports: Mutex::new(Vec::new()),
         })
     }
 
+    pub(crate) fn pin_mapping(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.mapping.lock().unwrap()
+    }
+
     /// Attach the single (primary) port, replacing everything.
     pub fn attach(&self, port: SerialPort) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         *self.ports.lock().unwrap() = vec![Some(port)];
     }
 
     /// Attach a set of ports (index 0 = primary). Missing ones are skipped
     /// by the caller (pass only successfully opened ports in order).
     pub fn attach_all(&self, ports: Vec<SerialPort>) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
     }
 
     /// Add one more port after the others (a port that was silent when the
     /// bus was attached and answers now). Returns the number of ports held.
     pub fn attach_more(&self, port: SerialPort) -> usize {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         let mut guard = self.ports.lock().unwrap();
         guard.push(Some(port));
         guard.len()
     }
 
     pub fn detach(&self) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         self.ports.lock().unwrap().clear();
     }
 

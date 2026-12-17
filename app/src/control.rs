@@ -177,6 +177,23 @@ fn plain_write_result(rec: &WriteRecord) -> String {
     }
 }
 
+fn configured_ports(hw: &crate::config::HardwareConfig) -> &[String] {
+    if hw.inverter_ports.is_empty() {
+        std::slice::from_ref(&hw.serial_port)
+    } else {
+        &hw.inverter_ports
+    }
+}
+
+#[derive(PartialEq)]
+struct ZeroCheck {
+    since: u64,
+    mapping: u64,
+    configured: Vec<String>,
+    family: String,
+    slave: u8,
+}
+
 pub struct Controller {
     cfg: Arc<ConfigStore>,
     telem: Arc<TelemStore>,
@@ -189,9 +206,8 @@ pub struct Controller {
     /// API caller asked for a setpoint. The dead-man thread watches this and
     /// zeroes a latched setpoint when callers fall silent.
     heartbeat: Mutex<Instant>,
-    /// Set once the startup zero-verify (issue #23) has zeroed 0x0FD8 on
-    /// every inverter before the first non-zero setpoint of this process.
-    startup_zeroed: Mutex<bool>,
+    /// Last fully verified wake cycle and inverter mapping.
+    startup_zeroed: Mutex<Option<ZeroCheck>>,
 }
 
 /// The setpoint register per inverter family: HiSolar `0x0FD8` (signed
@@ -267,7 +283,7 @@ impl Controller {
                 window: VecDeque::new(),
             }),
             heartbeat: Mutex::new(Instant::now()),
-            startup_zeroed: Mutex::new(false),
+            startup_zeroed: Mutex::new(None),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -559,6 +575,7 @@ impl Controller {
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
         let in_block = !bst && req.register >= BLK_START && req.register < BLK_START + BLK_LEN;
+        let mapping = (req.register == setpoint_reg_fam(&fam)).then(|| self.bus.pin_mapping());
         let fanout = self.bus.len() > 1
             && (in_block || (bst && req.register == crate::regs::bst_control::MAX_POWER));
         // Gate 2: range. A system-wide wattage is checked against the
@@ -670,10 +687,21 @@ impl Controller {
         // Startup gate (issue #23): 0x0FD8 stays latched in the inverters
         // across a driver restart, and a cold boot can expose a latched
         // value before any host has spoken Modbus. Before the first
-        // non-zero setpoint of this process reaches the hardware, zero the
+        // non-zero setpoint after startup or wake reaches the hardware, zero the
         // register on every inverter and verify it reads back 0.
-        if req.register == setpoint_reg_fam(&fam) && value != 0 {
-            self.ensure_startup_zero(&cfg, slave, timeout);
+        if let Some(generation) = mapping.as_deref() {
+            let split = !bst
+                && phases == 3
+                && req.system_watts
+                && value == req.value
+                && req.phase_offsets.is_some_and(|o| o != [0; 3]);
+            if (value != 0 || split)
+                && !self.ensure_startup_zero(&cfg, &fam, slave, timeout, *generation)
+            {
+                rec.result =
+                    "STOP_ZERO: incomplete zero verification; non-zero request blocked".into();
+                return rec;
+            }
         }
         if bst {
             // BST steering: FC06 the sign-inverted per-phase setpoint to
@@ -916,19 +944,53 @@ impl Controller {
         rec
     }
 
-    /// Issue #23: zero the latched setpoint on every inverter once per
-    /// process start, before the first non-zero setpoint, and verify the
-    /// block reads back 0. The write itself uses FC16 block writes (the
-    /// inverters reject FC06 on the 0x0FD8 block), and the read-back uses
-    /// the 6-register block shape: single-register FC03 frames badly on
-    /// this device. A failure is logged loudly but does not stop the
-    /// requested write, which replaces the latched value anyway.
-    fn ensure_startup_zero(&self, cfg: &crate::config::Config, slave: u8, timeout: Duration) {
+    /// Re-arm after each physical Sleep. Only a fresh read-back from every
+    /// configured port admits a non-zero setpoint for this wake cycle.
+    fn ensure_startup_zero(
+        &self,
+        cfg: &crate::config::Config,
+        fam: &str,
+        slave: u8,
+        timeout: Duration,
+        mapping: u64,
+    ) -> bool {
         let mut done = self.startup_zeroed.lock().unwrap();
-        if *done {
-            return;
+        let sleep = self.telem.current().sleep;
+        let paths = self.bus.port_paths();
+        // Match Poller?s single-port fallback.
+        let expected = configured_ports(&cfg.hardware);
+        let attached = paths.iter().filter(|p| !p.is_empty()).count();
+        let all_present = !expected.is_empty()
+            && attached == expected.len()
+            && expected
+                .iter()
+                .enumerate()
+                .all(|(i, p)| !p.is_empty() && !expected[..i].contains(p) && paths.contains(p));
+        let unchanged = || {
+            let live = self.cfg.get();
+            let after = self.telem.current().sleep;
+            !after.sleeping
+                && after.since == sleep.since
+                && configured_ports(&live.hardware) == expected
+                && self.effective_family() == fam
+                && self.effective_slave(fam, &live) == slave
+                && live.control.writes_enabled
+        };
+        if sleep.sleeping || !all_present || !unchanged() {
+            *done = None;
+            return false;
         }
-        let fam = self.effective_family();
+        let key = ZeroCheck {
+            since: sleep.since,
+            mapping,
+            configured: expected.to_vec(),
+            family: fam.to_owned(),
+            slave,
+        };
+        if done.as_ref() == Some(&key) {
+            return true;
+        }
+        let mut ok = 0;
         if fam == "bst" {
             // BST: FC06 zero + decoded read-back per port (single-register
             // frames are the vendor's own shape for this register).
@@ -946,27 +1008,33 @@ impl Controller {
                         )
                     });
                 match v {
-                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => {}
-                    Ok(b) => self.telem.add_event("warn", "control", format!(
-                        "startup zero inv{idx}: reads {b:?}, expected 0 (latched setpoint survives; the requested write replaces it)")),
-                    Err(e) => self.telem.add_event("warn", "control", format!(
-                        "startup zero inv{idx} failed: {e}")),
+                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => ok += 1,
+                    Ok(b) => self.telem.add_event(
+                        "warn",
+                        "control",
+                        format!("startup zero inv{idx}: reads {b:?}, expected 0"),
+                    ),
+                    Err(e) => self.telem.add_event(
+                        "warn",
+                        "control",
+                        format!("startup zero inv{idx} failed: {e}"),
+                    ),
                 }
             }
-            *done = true;
-            return;
+            let complete = ok == expected.len() && unchanged();
+            *done = complete.then_some(key);
+            return complete;
         }
         let results = self.bus.write_setpoint_all(
             slave,
             0x0FD8,
             6,
-            setpoint_reg_fam(&fam),
+            setpoint_reg_fam(fam),
             0,
             None,
             timeout,
             cfg.control.skip_noop_writes,
         );
-        let mut ok = 0;
         let mut fails = Vec::new();
         for (i, r) in &results {
             match r {
@@ -981,7 +1049,8 @@ impl Controller {
         if results.is_empty() {
             fails.push("no inverter ports attached".into());
         }
-        if fails.is_empty() {
+        let complete = unchanged() && fails.is_empty() && ok == expected.len();
+        if complete {
             self.telem.add_event(
                 "info",
                 "control",
@@ -992,11 +1061,12 @@ impl Controller {
                 "error",
                 "control",
                 format!(
-                    "startup: setpoint zeroing incomplete ({ok} verified): {fails:?} — applying the requested setpoint anyway"
+                    "STOP_ZERO: setpoint zeroing incomplete ({ok}/{} verified): {fails:?}; power blocked", expected.len()
                 ),
             );
         }
-        *done = true;
+        *done = complete.then_some(key);
+        complete
     }
 
     /// The register value the hard limits allow for this request, and why it
@@ -1546,6 +1616,173 @@ impl Actuator for RegisterActuator {
 mod tests {
     use super::*;
     use crate::telemetry::Store as TelemStore;
+
+    #[test]
+    fn startup_requires_zero_readbacks() {
+        check_zero_readbacks("startup");
+    }
+
+    #[test]
+    fn reconnect_requires_zero_readbacks() {
+        check_zero_readbacks("reconnect");
+    }
+
+    #[test]
+    fn wake_requires_zero_readbacks() {
+        check_zero_readbacks("wake");
+    }
+
+    fn check_zero_readbacks(case: &'static str) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let dir = std::env::temp_dir().join(format!("emaldo-zero-{case}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let cfg = ConfigStore::load(&path).unwrap();
+        let bus = Bus::new();
+        let silent = Arc::new(AtomicBool::new(false));
+        let reorder = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new([const { AtomicUsize::new(0) }; 3]);
+        for i in 0..3 {
+            let (mut master, path) = crate::ptytest::open_pty();
+            bus.attach_more(crate::serial::SerialPort::open(&path, 9600).unwrap());
+            let (silent, writes) = (silent.clone(), writes.clone());
+            let (cfg, reorder) = (cfg.clone(), reorder.clone());
+            std::thread::spawn(move || {
+                let mut req = [0; 8];
+                let mut block = [0u8; 12];
+                while master.read_exact(&mut req).is_ok() {
+                    let mut reply = match req[1] {
+                        3 => {
+                            if i == usize::from(case == "startup") && silent.load(SeqCst) {
+                                continue;
+                            }
+                            if i == 1 && reorder.swap(false, SeqCst) {
+                                let mut next = cfg.get();
+                                next.hardware.inverter_ports.swap(0, 1);
+                                cfg.set_runtime(next);
+                            }
+                            let mut bytes = vec![req[0], 3, 12];
+                            bytes.extend(block);
+                            bytes
+                        }
+                        16 => {
+                            let mut tail = [0; 13];
+                            master.read_exact(&mut tail).unwrap();
+                            block[0] = req[7];
+                            block[1..].copy_from_slice(&tail[..11]);
+                            if block[..2] != [0, 0] {
+                                writes[i].fetch_add(1, SeqCst);
+                            }
+                            req[..6].to_vec()
+                        }
+                        _ => panic!("unexpected function"),
+                    };
+                    reply.extend(crate::modbus::crc16(&reply));
+                    if master.write_all(&reply).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut c = cfg.get();
+        c.hardware.inverter_ports = bus.port_paths();
+        c.control.writes_enabled = true;
+        c.control.min_write_interval_ms = 0;
+        c.control.inverter_timeout_ms = 200;
+        c.control.skip_noop_writes = true;
+        cfg.set_runtime(c);
+        let telem = TelemStore::new();
+        telem.update(|st| {
+            st.inverter_family = "hisolar".into();
+            st.battery.modules = 3;
+            st.battery.soc_percent = 50.0;
+            st.updated_at = crate::telemetry::now_unix();
+        });
+        let ctrl = Controller::new(cfg.clone(), telem.clone(), bus.clone(), dir.clone());
+        let send = |watts| {
+            let count = ctrl.status().write_count;
+            ctrl.request_system(0x0FD8, watts, "policy", "wake regression");
+            let start = Instant::now();
+            while ctrl.status().write_count == count {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctrl.status().last_result
+        };
+        let counts = || writes.each_ref().map(|n| n.load(SeqCst));
+        if case == "startup" {
+            // Keep the primary responsive for the pre-write snapshot.
+            silent.store(true, SeqCst);
+            let result = send(300);
+            assert_eq!(counts(), [0; 3], "{result}");
+            assert!(result.contains("STOP_ZERO"), "{result}");
+            silent.store(false, SeqCst);
+        }
+        let result = send(300);
+        assert_eq!(counts(), [1; 3], "{result}");
+        if case == "reconnect" {
+            // Replace the handles without changing the configured paths.
+            let paths = bus.port_paths();
+            let open = |p: &String| crate::serial::SerialPort::open(p, 9600).unwrap();
+            bus.attach_all(paths.iter().map(open).collect());
+            silent.store(true, SeqCst);
+            let result = send(600);
+            assert_eq!(counts(), [1; 3], "{result}");
+            assert!(result.contains("STOP_ZERO"), "{result}");
+            silent.store(false, SeqCst);
+            // Keep the PTY alive while it is absent from the bus.
+            let late = open(&paths[0]);
+            bus.attach_all(paths[1..].iter().map(open).collect());
+            assert!(send(600).contains("STOP_ZERO"));
+            assert_eq!(counts(), [1; 3]);
+            bus.attach_more(late);
+            assert!(send(600).contains("written+verified"));
+            assert_eq!(counts(), [2; 3]);
+        }
+        if case == "startup" {
+            let path = bus.port_paths()[0].clone();
+            let mut c = cfg.get();
+            c.hardware.inverter_ports.clear();
+            c.hardware.serial_port = path.clone();
+            cfg.set_runtime(c);
+            bus.attach(crate::serial::SerialPort::open(&path, 9600).unwrap());
+            let result = send(400);
+            assert_eq!(counts(), [2, 1, 1], "{result}");
+        }
+        if case == "wake" {
+            telem.update(|st| {
+                st.sleep.since = 100;
+                st.sleep.sleeping = true;
+            });
+            telem.update(|st| st.sleep.sleeping = false);
+            silent.store(true, SeqCst);
+            for watts in [600, 900] {
+                let result = send(watts);
+                assert_eq!(counts(), [1; 3], "{result}");
+                assert!(result.contains("STOP_ZERO"), "{result}");
+            }
+            silent.store(false, SeqCst);
+            // Change configured order during the retry, before its last read-back.
+            reorder.store(true, SeqCst);
+            assert!(send(600).contains("STOP_ZERO"));
+            assert!(!reorder.load(SeqCst));
+            assert_eq!(counts(), [1; 3]);
+            assert!(send(600).contains("written+verified"));
+            assert_eq!(counts(), [2; 3]);
+            let mut c = cfg.get();
+            c.hardware.inverter_ports.swap(0, 1);
+            cfg.set_runtime(c);
+            silent.store(true, SeqCst);
+            assert!(send(900).contains("STOP_ZERO"));
+            assert_eq!(counts(), [2; 3]);
+            silent.store(false, SeqCst);
+            assert!(send(900).contains("written+verified"));
+            assert_eq!(counts(), [3; 3]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn split_keeps_every_phase_on_the_side_of_the_total() {

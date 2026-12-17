@@ -1410,6 +1410,10 @@ fn main() {
         // exactly one owner — refuse while the vendor app or lce-driver is
         // running and polling it.
         let cfg = store.get();
+        if read_only || !cfg.control.writes_enabled {
+            eprintln!("mcu-reset: WOULD-WRITE (read-only / writes disabled), nothing sent");
+            std::process::exit(2);
+        }
         let port = mcu_port.as_deref().unwrap_or(&cfg.hardware.mcu_port);
         if vendor_app_running() {
             eprintln!(

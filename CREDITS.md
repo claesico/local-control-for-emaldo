@@ -49,7 +49,7 @@ disappears.
   model, which halves the hourly estimate error for unpublished quarters
   in his measurements.
 
-- **[claesico](https://github.com/claesico)** — a batch of safety and
+- **[Claes Hellenäs](https://github.com/claesico)** — a batch of safety and
   correctness hardening across the stack: the verified-zero inverter check
   that must pass on every configured port before a non-zero setpoint is
   admitted at startup, after Sleep or on reattachment; the fuse charge

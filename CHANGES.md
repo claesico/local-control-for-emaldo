@@ -1,3 +1,23 @@
+## v0.31.1 — 2026-12-18
+
+Patch release: an external OCPP charger that reports no car connected is no
+longer asked to start every minute — a Zaptec answered each of those
+requests with a StatusNotification and an audio alert.
+
+- **No start requests without a car.** When the charge point reports a state
+  no car can charge in (`Available`, `Faulted`, `Unavailable`, `Unknown`),
+  the controller holds with the reason "No car connected" instead of
+  sending `SetChargingProfile` + `RemoteStartTransaction` every 60 s for
+  as long as there is fuse room (no transaction begins while no car is
+  there, so the start retry never stopped). A charge point that has not
+  reported any state is trusted as before, and a running transaction is
+  managed as before.
+- **Timestamped OCPP log.** The lines for commands sent, messages received
+  and connect/disconnect now carry an RFC3339 timestamp, the sent frame
+  and the received payload (MeterValues cut to 300 chars), and each
+  decision change is logged, so an alert at the wall box can be correlated
+  with what was on the wire.
+
 ## v0.31.0 — 2026-12-18
 
 Minor release: an external car charger over OCPP 1.6J (off by default),

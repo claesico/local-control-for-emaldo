@@ -301,6 +301,16 @@ fn handshake(
     peer: &str,
     events: &Events,
 ) -> Result<Response, ErrorResponse> {
+    // Zaptec appends the charger serial to the URL in upper case (for example
+    // /zaptec/ZAP130375). The path does not select the charge point; logging
+    // it shows which device connected and what it asked for.
+    events(
+        "info",
+        &format!(
+            "charge point from {peer} requested path {}",
+            req.uri().path()
+        ),
+    );
     let offered: Vec<String> = req
         .headers()
         .get_all(SEC_WEBSOCKET_PROTOCOL)

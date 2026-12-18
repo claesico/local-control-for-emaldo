@@ -1,3 +1,47 @@
+## v0.31.0 — 2026-12-18
+
+Minor release: an external car charger over OCPP 1.6J (off by default),
+driver-controlled battery heat-film warming behind a "Battery is outside"
+switch, and the EV/OCPP settings gathered into their own tab.
+
+- **External car charger over OCPP 1.6J (off by default).** The driver can
+  act as an OCPP central system on the LAN: an external wall box (Zaptec
+  Go/Go2/Pro and other OCPP 1.6J charge points) connects to it, and the
+  driver starts and stops it and sets its current from the grid meter, the
+  main fuse and the battery. Off by default (`policy.ocpp_charger.enabled`)
+  and not yet field-tested on real hardware. Ported from klaparp's OCPP
+  commits and adapted: an `/api/v1/ocpp` admin API, an Overview status card,
+  a charge-point password, charge speed (A per phase) and phase settings, a
+  "who gets fuse room first" priority (battery or car), and an option for
+  whether the charger's draw passes the grid meter the battery reads.
+  Protocol fixes from Zaptec's OCPP documentation — ChangeConfiguration at
+  boot (the Go defaults MeterValueSampleInterval to 0), TriggerMessage during
+  sessions, connector-0 status kept apart, refused calls logged, RemoteStop
+  rate-limited, a WebSocket close frame on disconnect, and the charge point's
+  request path (its serial) logged at handshake.
+- **OCPP: an unmetered charger is still counted, and the settings stick.**
+  When the wall box is on a separate metering point the grid meter cannot
+  see, its own reported current joins the fuse watch and its power is added
+  to the shown grid and house figures, so the totals and the fuse limit stay
+  truthful. The settings save now posts the charger block before the form is
+  re-read, so un-ticking "draw passes the grid meter" — and typing a new
+  charge-point password — is no longer reverted.
+- **Battery heating (heat film) with a "Battery is outside" switch.** Under
+  the driver nothing commanded the packs' heat films (the vendor app's
+  temperature balancer is stopped), so an outside battery in winter would
+  never warm itself — LFP cells cannot be charged below 0 °C. The driver now
+  runs its own guard: it warms the films while the coldest pack is below a
+  threshold and releases them once warm (hysteresis + rate limit), through
+  sleep as well. The switch defaults to on for an outside installation — the
+  guard only heats when the packs are genuinely cold, so it stays idle inside
+  — with a manual on/off mode and a bounded `probe heat-film` test.
+- **EV settings get their own tab.** The EV charger settings (main fuse,
+  fuse margin, phases, charge mode and the external OCPP box) move out of
+  Base information into a dedicated "EV charger" tab structured like Solar,
+  with its own Save button and a `/settings/ev-charger/` deep link; "EV
+  charger present" moves to Base information → General, and the tab hides
+  while no charger is configured.
+
 ## v0.30.0 — 2026-12-17
 
 Minor release: safety hardening of inverter control and battery CAN

@@ -65,6 +65,11 @@ impl Default for EvSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inputs {
     pub connected: bool,
+    /// The charge point reports a state a car can charge in — or has not
+    /// reported any state yet. An explicit "no car" state (Available,
+    /// Faulted, Unavailable, Unknown) blocks remote starts: retrying a start
+    /// the charge point cannot fulfil only makes it signal every retry.
+    pub ev_connected: bool,
     /// The car is charging (a transaction is running).
     pub charging: bool,
     /// Current limit the charge point reports it is offering, A (None if unknown).
@@ -114,6 +119,7 @@ pub enum Reason {
     Disabled,
     Paused,
     NotConnected,
+    NoCar,
     NoMeter,
     FuseExceeded,
     BatteryDischarging,
@@ -128,6 +134,7 @@ impl Reason {
             Reason::Disabled => "Charger is off",
             Reason::Paused => "Charging is paused",
             Reason::NotConnected => "No charger connected",
+            Reason::NoCar => "No car connected",
             Reason::NoMeter => "No fresh grid meter reading: charging stopped",
             Reason::FuseExceeded => "Main fuse limit reached: charging stopped",
             Reason::BatteryDischarging => "Battery is supplying the house: charging waits",
@@ -170,6 +177,15 @@ impl EvController {
         }
         if !inputs.connected {
             return hold(Reason::NotConnected);
+        }
+        if !inputs.ev_connected {
+            // The charge point says no car can charge right now. Holding beats
+            // retrying a start it cannot fulfil every START_RETRY.
+            return if inputs.charging {
+                hold(Reason::Charging)
+            } else {
+                hold(Reason::NoCar)
+            };
         }
         if !inputs.meter_ok {
             return if inputs.charging {
@@ -249,6 +265,7 @@ mod tests {
     fn inputs() -> Inputs {
         Inputs {
             connected: true,
+            ev_connected: true,
             charging: false,
             offered_a: None,
             ev_w: 0.0,
@@ -316,6 +333,33 @@ mod tests {
             ..inputs()
         };
         assert_eq!(ctl.decide(&on(), &gone).action, Action::Hold);
+    }
+
+    #[test]
+    fn a_charge_point_without_a_car_is_not_asked_to_start() {
+        let ctl = EvController;
+        // Room is plenty, but the charge point reports no car: holding beats
+        // a remote start it cannot fulfil — and the signal it makes per retry.
+        let no_car = Inputs {
+            ev_connected: false,
+            ..inputs()
+        };
+        let d = ctl.decide(&on(), &no_car);
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::NoCar);
+        // A transaction that runs regardless of the reported state is left be.
+        let running = Inputs {
+            ev_connected: false,
+            charging: true,
+            offered_a: Some(13),
+            ..inputs()
+        };
+        assert_eq!(ctl.decide(&on(), &running).action, Action::Hold);
+        // With a car the same inputs start the charge.
+        assert!(matches!(
+            ctl.decide(&on(), &inputs()).action,
+            Action::Start { .. }
+        ));
     }
 
     #[test]

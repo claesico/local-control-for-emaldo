@@ -166,12 +166,15 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
         return;
     }
     events("info", &format!("charge point connected from {peer}"));
-    eprintln!("ocpp: charge point connected");
+    eprintln!("{} ocpp: charge point connected", now_rfc3339());
     loop {
         // Commands first, so a queued stop is not delayed by a busy charge point.
         let mut outgoing_ok = true;
         while let Ok(text) = rx.try_recv() {
-            eprintln!("ocpp: sending command to charge point");
+            eprintln!(
+                "{} ocpp: sending command to charge point: {text}",
+                now_rfc3339()
+            );
             if ws.send(Message::Text(text.into())).is_err() {
                 outgoing_ok = false;
                 break;
@@ -191,7 +194,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
             Err(WsError::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => {
-                eprintln!("ocpp: connection ended: {e}");
+                eprintln!("{} ocpp: connection ended: {e}", now_rfc3339());
                 break;
             }
         }
@@ -202,7 +205,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
     let _ = ws.send(Message::Close(None));
     lock(link).detach(session);
     events("info", "charge point disconnected");
-    eprintln!("ocpp: charge point disconnected");
+    eprintln!("{} ocpp: charge point disconnected", now_rfc3339());
 }
 
 /// Answer one frame from the charge point. False when the connection must close.
@@ -218,7 +221,15 @@ fn handle_text(
             action,
             payload,
         }) => {
-            eprintln!("ocpp: received {action} from charge point");
+            // The payload is what the charge point actually said: the status
+            // and error fields of a StatusNotification, for instance. Long
+            // payloads (MeterValues) are cut so the log stays readable.
+            let detail = payload.to_string();
+            let detail: String = detail.chars().take(300).collect();
+            eprintln!(
+                "{} ocpp: received {action} from charge point: {detail}",
+                now_rfc3339()
+            );
             let (reply, booted) = {
                 let mut link = lock(link);
                 let now = now_rfc3339();
@@ -285,7 +296,7 @@ fn handle_text(
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()

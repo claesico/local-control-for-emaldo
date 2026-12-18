@@ -141,6 +141,18 @@ impl EvHub {
             let inputs = inputs_from(&config.policy, &st, now, &link, memory.sent_current_a);
             EvController.decide(&settings, &inputs)
         };
+        let label = format!(
+            "{} ({})",
+            action_name(decision.action),
+            decision.reason.text()
+        );
+        if memory.last_label.as_deref() != Some(label.as_str()) {
+            eprintln!(
+                "{} ocpp: decision changed: {label}",
+                ocpp_server::now_rfc3339()
+            );
+            memory.last_label = Some(label);
+        }
         let commands = {
             let link = self.link();
             commands_for(
@@ -185,6 +197,8 @@ struct Memory {
     /// When the last stop was sent, and for which transaction.
     last_stop: Option<u64>,
     last_stop_tx: Option<i64>,
+    /// The last decision logged, so a change is visible in the log.
+    last_label: Option<String>,
 }
 
 fn settings_from(ev: &OcppChargerConfig) -> EvSettings {
@@ -219,8 +233,15 @@ fn inputs_from(
         .current_offered_a
         .map(|a| a.round() as u32)
         .or(sent_current_a);
+    // A charge point that reports no car (Available, Faulted, ...) blocks
+    // the start; one that has not reported any state yet is trusted as of old.
+    let ev_connected = matches!(
+        point.connector_status.as_str(),
+        "" | "Preparing" | "Charging" | "SuspendedEV" | "SuspendedEVSE" | "Finishing"
+    );
     Inputs {
         connected: link.connected(),
+        ev_connected,
         charging: point.transaction_id.is_some(),
         offered_a,
         ev_w: point.meter.power_w.unwrap_or(0.0),

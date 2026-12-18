@@ -550,6 +550,11 @@ pub struct PolicyConfig {
     /// entirely before anything is written.
     #[serde(default)]
     pub derate: DerateConfig,
+    /// Battery heat-film (cell warming) control: the driver's replacement for
+    /// the vendor app's temperature balancer. The "Battery is outside" switch
+    /// (`battery_outdoors`) masters the cold-weather temperature guard.
+    #[serde(default)]
+    pub heat_film: HeatFilmConfig,
     /// Protects the facility's main fuses by lowering the charge power
     /// (see fuse.rs).
     #[serde(default)]
@@ -849,6 +854,62 @@ impl Default for DerateConfig {
             current_limit_holdoff_s: 60,
             max_bank_current_a: 0.0,
             max_pack_current_a: 0.0,
+        }
+    }
+}
+
+/// Battery heat-film (cell warming) control.
+///
+/// Each pack carries a resistive heat film (Emaldo documents up to ~200 W per
+/// battery "briefly ... in cold weather"). Under the vendor app its
+/// `temperatureBalancer` decides when to run the films; under the **driver**
+/// that app is stopped and nothing commands them, so an outdoor battery in
+/// winter would never warm itself — LFP cells cannot be charged below 0 °C
+/// (`derate.charge_temp_min_c`) and degrade quickly underneath. This module is
+/// the driver's replacement for that balancer.
+///
+/// The web app's **"Battery is outside"** switch is `battery_outdoors`: the
+/// master enable for the temperature guard. An outside installation is cold,
+/// so the guard heats the films while the packs are cold and releases them
+/// once warm; an inside installation (heated garage) stays warm, so the guard
+/// idles and the films are only ever driven by an explicit manual `mode`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeatFilmConfig {
+    /// Web app "Battery is outside" switch — the temperature guard's master
+    /// enable. When `true` and `mode == "auto"`, the guard turns the heat
+    /// films on while the coldest pack temperature is below `on_below_c` and
+    /// releases them above `off_above_c`. When `false` (the default: an inside,
+    /// warm installation) the guard stays idle and no film is ever commanded
+    /// automatically.
+    pub battery_outdoors: bool,
+    /// Control mode. `"auto"` follows the temperature guard (`battery_outdoors`
+    /// decides whether it is live). `"on"` / `"off"` force the films regardless
+    /// of temperature — a manual override for testing and maintenance. A manual
+    /// `"on"`/`"off"` is still gated by `control.writes_enabled` (dry-run when
+    /// writes are not armed), like every other control write.
+    pub mode: String,
+    /// Start heating while the coldest pack temperature (BAK block 5) is below
+    /// this °C. Default 5: LFP charging is blocked below 0 °C, so warming starts
+    /// above that and the pack is ready to charge before it is needed.
+    pub on_below_c: f64,
+    /// Release heating once the coldest pack temperature rises above this °C.
+    /// Hysteresis over `on_below_c` keeps the film from cycling every degree.
+    pub off_above_c: f64,
+    /// Minimum seconds between heat-film on/off transitions. The film draws
+    /// real power from the pack, so the guard rate-limits itself rather than
+    /// chattering around the thresholds.
+    pub min_interval_s: u64,
+}
+
+impl Default for HeatFilmConfig {
+    fn default() -> Self {
+        Self {
+            battery_outdoors: false,
+            mode: "auto".into(),
+            on_below_c: 5.0,
+            off_above_c: 10.0,
+            min_interval_s: 120,
         }
     }
 }
@@ -1231,6 +1292,7 @@ impl Default for PolicyConfig {
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
             derate: DerateConfig::default(),
+            heat_film: HeatFilmConfig::default(),
             fuse_guard: FuseGuardConfig::default(),
             ocpp_charger: OcppChargerConfig::default(),
             phase_balance: PhaseBalanceConfig::default(),

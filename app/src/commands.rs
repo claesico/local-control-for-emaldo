@@ -53,6 +53,7 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
         "ev_mode" => "mode",
         "ev_switch" => "action",
         "set_mode" => "mode",
+        "heat_film" => "mode",
         _ => return args.clone(),
     };
     serde_json::json!({ key: args })
@@ -260,6 +261,15 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             }
             update_config(ctx, |c| c.policy.grid_limit_w = w as i32)?;
             Ok(format!("grid (anti-reflux) limit set to {w} W"))
+        }
+        "heat_film" => {
+            let mode = args["mode"].as_str().ok_or("missing mode (auto|on|off)")?;
+            let normalized = match mode {
+                "auto" | "on" | "off" => mode,
+                other => return Err(format!("invalid heat_film mode {other:?} (auto|on|off)")),
+            };
+            update_config(ctx, |c| c.policy.heat_film.mode = normalized.to_string())?;
+            Ok(format!("heat film mode set to {normalized}"))
         }
         "set_override" => {
             let slots: Vec<u8> = match args["slots"].as_array() {

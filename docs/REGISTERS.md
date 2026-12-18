@@ -245,7 +245,7 @@ hardware:
   | 3 | SOC | `raw / 100` % |
   | 4 | full charge | capacity in **10 mAh** (same unit family as the emd battery's 0x1008/9): ~9860 raw ≈ 98.6 Ah ≈ 5.1 kWh/pack at ~52 V. NOT Wh — treating it as Wh overstates the bank 2x (29.6 vs ~15.5 kWh); `can.rs::pack_capacity_wh` converts via measured pack voltage |
   | 5 | 6 temperatures | low byte of each word: `deciK = (b-50)*10+2731` |
-  | 6 | state/error flags | vendor `checkBatteryStateAndErr` |
+  | 6 | state/error flags | vendor `checkBatteryStateAndErr`; byte[2] charge/discharge MOS, byte[3] current-limiting, byte[5] 0x10 = heat film heating (bit map in `emulator/README.md`; control in DRIVER_OPERATION.md "Battery heating") |
   | 7 | discharge count | raw |
   | 8 | pack voltage | `raw * 10` mV |
   | 9 | health | `raw / 100` % |

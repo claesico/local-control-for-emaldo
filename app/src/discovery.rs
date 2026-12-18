@@ -166,6 +166,14 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         "battery/current_limiting",
         st.battery.current_limiting.into(),
     );
+    p(
+        "battery/heat_film_active",
+        st.battery.heat_film_active.into(),
+    );
+    p(
+        "battery/heat_film_mode",
+        st.battery.heat_film_mode.clone().into(),
+    );
     p("pv/power_w", st.pv.power_w.into());
     p("load/net_w", st.load.net_w.into());
     if st.prices.enabled || !st.prices.today.is_empty() {
@@ -566,6 +574,22 @@ pub fn publish_discovery(
         serde_json::json!({
         "stat_t": format!("{base}/battery/current_limiting"), "payload_on": "true", "payload_off": "false",
         "icon": "mdi:current-dc"}),
+    );
+    add(
+        "binary_sensor",
+        "heat_film",
+        "Battery heating (heat film)",
+        serde_json::json!({
+        "stat_t": format!("{base}/battery/heat_film_active"), "payload_on": "true", "payload_off": "false",
+        "dev_cla": "running", "icon": "mdi:heat-wave"}),
+    );
+    add(
+        "select",
+        "heat_film_mode",
+        "Battery heating mode",
+        serde_json::json!({
+        "cmd_t": format!("{base}/cmd/heat_film"), "stat_t": format!("{base}/battery/heat_film_mode"),
+        "options": ["auto", "on", "off"], "icon": "mdi:thermometer", "entity_category": "config"}),
     );
     add(
         "sensor",

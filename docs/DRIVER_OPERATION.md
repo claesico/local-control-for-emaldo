@@ -537,10 +537,55 @@ The driver toggles it from the measured bank current with hysteresis
 `current_limit_trip_a`, release below `current_limit_release_a` after
 `current_limit_holdoff_s`, rate-limited to one toggle per ~5 s per run,
 and only when `control.writes_enabled`. This is independent of the
-derating clamp — it makes the packs enforce their own cap rather than
-only relying on the inverter setpoint. Each transition is logged
-(`battery` events) and published as the "Proactive current limiting"
-binary sensor in Home Assistant.
+  derating clamp — it makes the packs enforce their own cap rather than
+  only relying on the inverter setpoint. Each transition is logged
+  (`battery` events) and published as the "Proactive current limiting"
+  binary sensor in Home Assistant.
+
+## Battery heating (heat film / cell warming)
+
+Each pack carries a resistive heat film for cell warming (Emaldo documents
+up to ~200 W per battery "briefly … in cold weather"). The vendor app's
+`temperatureBalancer` drives it: it sends **`7E 00 E3 01 01 <chk> 0D`**
+(film on) and **`7E 00 E3 01 02 <chk> 0D`** (film off) — same type-7 DIN
+layout as the charge-MOS `D3` commands — and the pack reports its state in
+BAK state block 6 **byte[5] bit 0x10** (`HeatedFilmStatusHeatingUp`; mapped
+against the vendor decode in `emulator/fake_bak.py`, `ST5_HEATING`). Under
+the **driver** that app is stopped and nothing commanded the films, so an
+outside battery in winter would never warm itself — LFP cells cannot be
+charged below `derate.charge_temp_min_c` and degrade quickly underneath.
+The driver now carries its own guard.
+
+The **"Battery is outside"** switch (`policy.heat_film.battery_outdoors`,
+default off — Setup → Battery) masters the temperature guard. An outside
+installation is cold, so the guard is live: it turns the films on while the
+coldest pack temperature is below `on_below_c` (default 5 °C) and releases
+them above `off_above_c` (default 10 °C, hysteresis), rate-limited by
+`min_interval_s`. An inside, heated installation stays warm, so the guard
+idles and the films are never commanded automatically. `mode`
+(`auto`/`on`/`off`) force-overrides for testing and maintenance; a manual
+on/off responds immediately but is still gated by `control.writes_enabled`
+(dry-run notes the intent without transmitting, like the current limiter).
+
+The guard runs in the CAN poller **through sleep as well**: the films are
+pack-side (DC), powered from the pack and commanded over CAN, which stays
+alive while asleep — sleep only switches the inverters (AC side) through
+the housekeeping MCU, never the BMS. So a battery warming itself in pause
+mode is unaffected by sleep. Verified on live hardware 2026-12-18: a
+bounded `7E E3 01` pulse to pack 1:1 flipped state block 6 byte[5] 0x10 to
+heating and back to idle on `7E E3 02`, and the pack warmed even at 16–21 °C
+— a direct command is not temperature-gated inside the pack. (The pulse ran
+while the unit was awake; the sleep-independence is the architectural
+argument above plus the already-live-verified fact that pack CAN telemetry
+continues at 0.00 A through a sleep run.) `lce probe heat-film CAB SEAT
+[SECS]` runs that bounded pulse itself with a dead-man OFF.
+
+Status is published as `battery/heat_film_active` (plus per-pack
+`can/batteries/<n>/heat_film_heating` and the diagnostic snapshot leaves),
+the mode as `battery/heat_film_mode`; Home Assistant gets a "Battery
+heating (heat film)" running sensor and a "Battery heating mode" select.
+The web app shows a "Heating" row in the device tree, a per-pack "heating"
+tag, and a status line under the Battery heating settings.
 
 ## The MCU link (sidecar)
 

@@ -291,6 +291,14 @@ impl BakData {
     pub fn current_limiting(&self) -> Option<bool> {
         self.state.get(3).map(|b| *b != 0)
     }
+    /// The heat film is actively warming the cells. BAK state block 6
+    /// byte[5] bit 0x10 = `HeatedFilmStatusHeatingUp` (the vendor's own enum);
+    /// bit clear / block absent = not heating. Mapped against the vendor app's
+    /// decode in emulator/fake_bak.py (`ST5_HEATING`) and emulator/README.md.
+    /// The pack reports this; the driver only commands it (`7E E3 01/02`).
+    pub fn heat_film_heating(&self) -> bool {
+        self.state.get(5).map(|b| b & 0x10 != 0).unwrap_or(false)
+    }
 }
 
 fn be16(d: &[u8], o: usize) -> Option<u16> {
@@ -444,6 +452,7 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         charge_mos_open: bak.charge_mos_open(),
         charging: bak.charging(),
         current_limiting: bak.current_limiting().unwrap_or(false),
+        heat_film_heating: bak.heat_film_heating(),
         last_seen: crate::telemetry::now_unix(),
         // Per-cell voltages and per-sensor temperatures for the Batteries
         // tab (ported from Hannes Westman's fork).
@@ -495,6 +504,7 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     b.current_a = current_a;
     b.power_w = b.voltage_v * current_a;
     b.charge_blocked = packs.iter().any(|p| p.charge_mos_open);
+    b.heat_film_active = packs.iter().any(|p| p.heat_film_heating);
     let tmin = packs
         .iter()
         .map(|p| p.temp_min_c)
@@ -772,6 +782,23 @@ mod tests {
         // invent an alarm from missing data.
         let bak = parse_bak_tlv(&hexbytes("08011474")).unwrap();
         assert!(!bak.charge_mos_open());
+    }
+
+    #[test]
+    fn bak_state_block_decodes_heat_film() {
+        // byte[5] 0x10 = HeatedFilmStatusHeatingUp (emulator/fake_bak.py
+        // ST5_HEATING, mapped against the vendor app's own decode).
+        let bak = parse_bak_tlv(&hexbytes("08011474060500000000001000000000")).unwrap();
+        assert!(bak.heat_film_heating());
+        // byte[5] clear = not heating.
+        let bak = parse_bak_tlv(&hexbytes("08011474060500000000000000000000")).unwrap();
+        assert!(!bak.heat_film_heating());
+        // byte[7] 0x20 (HeatedFilmStatus 0 = not heating) must NOT read as heating.
+        let bak = parse_bak_tlv(&hexbytes("08011474060500000000000000200000")).unwrap();
+        assert!(!bak.heat_film_heating());
+        // No state block = not heating (never invent a state from missing data).
+        let bak = parse_bak_tlv(&hexbytes("08011474")).unwrap();
+        assert!(!bak.heat_film_heating());
     }
 
     #[test]

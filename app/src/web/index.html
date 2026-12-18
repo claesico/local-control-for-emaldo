@@ -1006,6 +1006,20 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="sgrid" id="cfg_planner_settings" style="display:none"></div>
       <p><button id="backtest-run" class="ghost" data-admin>Run backtest (no battery vs greedy vs DP)</button></p>
       <p class="muted small" id="backtest_msg"></p>
+      <h3>Battery heating (heat film)</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_hf_outdoors">Battery is outside</label><div class="f"><input id="cfg_hf_outdoors" type="checkbox"></div>
+          <div class="help">The cold-weather temperature guard for the packs' heat films. An outside battery gets cold — LFP cells cannot be charged below 0&nbsp;°C — so the driver warms the films while the packs are cold and releases them once warm, keeping the battery chargeable. Leave this off for an inside, heated installation: the guard then stays idle and the films are only ever driven by the manual mode below. Needs the active CAN BMS poll.</div></div>
+        <div class="srow"><label for="cfg_hf_mode">Mode</label><div class="f"><select id="cfg_hf_mode"><option value="auto">auto (temperature guard)</option><option value="on">on (force)</option><option value="off">off (force)</option></select></div>
+          <div class="help">"auto" follows the guard above; "on"/"off" force the films regardless of temperature (testing/maintenance). A manual on/off still needs control writes enabled.</div></div>
+        <div class="srow"><label for="cfg_hf_on_below">Start heating below (°C)</label><div class="f"><input id="cfg_hf_on_below" type="number" step="0.5"></div>
+          <div class="help">Coldest pack temperature at which the films switch on.</div></div>
+        <div class="srow"><label for="cfg_hf_off_above">Stop heating above (°C)</label><div class="f"><input id="cfg_hf_off_above" type="number" step="0.5"></div>
+          <div class="help">Coldest pack temperature at which the films switch off — hysteresis above the start threshold.</div></div>
+        <div class="srow"><label for="cfg_hf_min_interval">Minimum on/off interval (s)</label><div class="f"><input id="cfg_hf_min_interval" type="number" step="10" min="0"></div>
+          <div class="help">Rate limit so the guard does not chatter around the thresholds. The film draws up to ~200&nbsp;W per pack from the battery.</div></div>
+      </div>
+      <p class="muted small" id="heatfilm_status">–</p>
       <h3>Main fuse guard (battery charging)</h3>
       <div class="sgrid">
         <div class="srow"><label for="cfg_fuseguard_on">Limit charging to keep the main fuses</label><div class="f"><input id="cfg_fuseguard_on" type="checkbox"></div>

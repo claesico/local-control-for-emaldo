@@ -258,6 +258,15 @@ fn normalize_args(mut a: Vec<String>) -> Vec<String> {
                         out.push(s);
                     }
                 }
+                Some("heat-film") => {
+                    out.push("--heat-film-test".into());
+                    if let Some(c) = rest.next() {
+                        out.push(c);
+                    }
+                    if let Some(s) = rest.next() {
+                        out.push(s);
+                    }
+                }
                 Some("ev") => out.push("--ev-probe".into()),
                 Some("state") => out.push("--state-dump".into()),
                 other => out.push(format!("--unknown-probe={}", other.unwrap_or(""))),
@@ -592,6 +601,10 @@ fn main() {
     let mut can_reset = false;
     let mut reset_cab: Option<u8> = None;
     let mut reset_seat: Option<u8> = None;
+    let mut heat_film_test = false;
+    let mut hf_cab: Option<u8> = None;
+    let mut hf_seat: Option<u8> = None;
+    let mut hf_pulse_secs = 8u64;
     let mut mcu_raw_dump: Option<u64> = None;
     let mut can_iface: Option<String> = None;
     let mut can_seconds = 5u64;
@@ -734,6 +747,36 @@ fn main() {
                 }
             }
             "--can-poll" => can_poll = true,
+            "--heat-film-test" => {
+                heat_film_test = true;
+                if let Some(c) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                    match parse_num(c).and_then(|n| u8::try_from(n).ok()) {
+                        Some(n) => hf_cab = Some(n),
+                        None => {
+                            eprintln!("heat-film-test: invalid cabinet {c:?} (expected 1..=15)");
+                            std::process::exit(2);
+                        }
+                    }
+                    i += 1;
+                    if let Some(s) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                        match parse_num(s).and_then(|n| u8::try_from(n).ok()) {
+                            Some(n) => hf_seat = Some(n),
+                            None => {
+                                eprintln!("heat-film-test: invalid seat {s:?} (expected 1..=8)");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 1;
+                        // Optional pulse length in seconds (third positional).
+                        if let Some(p) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                            if let Some(n) = parse_num(p) {
+                                hf_pulse_secs = n.max(1) as u64;
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
             "--rs485-probe" => rs485_probe = true,
             "--rs485-ports" => {
                 if let Some(v) = args.get(i + 1) {
@@ -1793,6 +1836,85 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("can-poke: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if heat_film_test {
+        // Bounded heat-film test: pulse the films ON on one pack (ideally while
+        // the unit is asleep), sample the pack's reported heat-film state and
+        // current, then force OFF and confirm. Sends control frames, so it is
+        // gated by writes_enabled / --read-only like every other write. It opens
+        // its own CAN socket and transmits only two frames, so it may run
+        // alongside the driver (which holds the sleep window) — stop the driver
+        // only if you want exclusive bus ownership. The OFF command is sent on
+        // every path, so the film cannot be left on by an error.
+        let c = store.get();
+        if read_only || !c.control.writes_enabled {
+            eprintln!(
+                "heat-film-test: WOULD-WRITE (read-only / writes disabled), nothing sent — refusing with exit 2"
+            );
+            std::process::exit(2);
+        }
+        let iface = can_iface
+            .clone()
+            .unwrap_or_else(|| c.hardware.can_iface.clone());
+        let mcu_dir = c.policy.sleep.mcu_dir.clone();
+        let cab = hf_cab.unwrap_or(1);
+        let seat = hf_seat.unwrap_or(1);
+        eprintln!(
+            "heat-film-test: pulsing heat film on {cab}:{seat} via {iface} for {hf_pulse_secs}s (dead-man OFF)"
+        );
+        match can_poll::heat_film_test(&iface, cab, seat, hf_pulse_secs, &mcu_dir) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                match rep.inverters_off {
+                    Some(true) => eprintln!(
+                        "heat-film-test: unit was ASLEEP (inverters off) — a valid pause-mode test"
+                    ),
+                    Some(false) => eprintln!(
+                        "heat-film-test: WARNING — inverters were ON; this is not a pause-mode test"
+                    ),
+                    None => eprintln!(
+                        "heat-film-test: could not read the inverter sleep state (MCU sysfs)"
+                    ),
+                }
+                eprintln!(
+                    "heat-film-test: on_sent={} off_sent={}",
+                    rep.on_sent, rep.off_sent
+                );
+                if let Some(b) = &rep.baseline {
+                    eprintln!(
+                        "  baseline:  heating={} current={} mA temp={:.1}..{:.1} °C",
+                        b.heating, b.current_ma, b.temp_min_c, b.temp_max_c
+                    );
+                }
+                for s in &rep.samples {
+                    eprintln!(
+                        "  t+{:>5} ms: heating={} current={} mA temp={:.1}..{:.1} °C",
+                        s.ms, s.heating, s.current_ma, s.temp_min_c, s.temp_max_c
+                    );
+                }
+                if let Some(a) = &rep.after_off {
+                    eprintln!(
+                        "  after OFF: heating={} current={} mA",
+                        a.heating, a.current_ma
+                    );
+                }
+                if rep.any_heating {
+                    eprintln!(
+                        "heat-film-test: RESULT — the pack reported heating during the pulse"
+                    );
+                } else {
+                    eprintln!(
+                        "heat-film-test: RESULT — the pack did NOT report heating (a warm pack may be BMS-gated, or the film path is not alive while asleep)"
+                    );
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("heat-film-test: {e}");
                 std::process::exit(1);
             }
         }

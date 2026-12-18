@@ -1456,13 +1456,17 @@ function renderDriverState(st) {
     treeRow("Voltage / current", (st.battery.voltage_v || 0).toFixed(2) + " V · " + (st.battery.current_a || 0).toFixed(1) + " A") +
     treeRow("Temperature", (st.battery.temp_c || 0).toFixed(1) + " °C") +
     treeRow("Remaining", Math.round(st.battery.remaining_wh || 0) + " / " + Math.round(st.battery.capacity_wh || 0) + " Wh") +
-    treeRow("Health / cycles", (st.battery.soh_percent || 0).toFixed(0) + " % · " + (st.battery.cycle_count || 0)));
+    treeRow("Health / cycles", (st.battery.soh_percent || 0).toFixed(0) + " % · " + (st.battery.cycle_count || 0)) +
+    treeRow("Heating", (st.battery.heat_film_active ? "films heating" : "idle") +
+      (st.battery.heat_film_mode && st.battery.heat_film_mode !== "auto"
+        ? " · mode " + st.battery.heat_film_mode : "")));
   const packs = (st.can && st.can.batteries) || [];
   if (packs.length) {
     tree += treeGroup("Packs (" + packs.length + ")",
       packs.map((x) => treeRow("Pack " + x.cabinet + "·" + x.position,
         (x.soc_percent || 0) + "% · " + ((x.voltage_mv || 0) / 1000).toFixed(2) + " V · " +
-        ((x.current_ma || 0) / 1000).toFixed(2) + " A")).join(""), false);
+        ((x.current_ma || 0) / 1000).toFixed(2) + " A" +
+        (x.heat_film_heating ? " · heating" : ""))).join(""), false);
   }
   let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, (i.running ? "running" : "off") +
     (i.fan_raw == null ? "" : " · fan " + (i.fan_raw === 1 ? "on" : i.fan_raw === 0 ? "off" : "status " + i.fan_raw)))).join("");
@@ -1494,6 +1498,13 @@ function renderDriverState(st) {
       : xp.connected ? (xp.model || "?") + " — " + (xp.status || "") + " · " +
         fmtkW(xp.ac_power_w || 0) + " AC · " + (xp.lifetime_kwh || 0).toFixed(0) + " kWh lifetime"
       : "not connected" + (xp.error ? ": " + xp.error : "");
+  }
+  const hfEl = $("heatfilm_status");
+  if (hfEl) {
+    const b = st.battery || {};
+    hfEl.textContent = (b.heat_film_active ? "films heating" : "idle") +
+      " · mode " + (b.heat_film_mode || "auto") +
+      " · coldest pack " + (b.temp_min_c || 0).toFixed(1) + " °C";
   }
 
   const badge = $("mode");
@@ -3338,6 +3349,12 @@ function fillSettingsFields(CFG) {
   dnum("cfg_d_climit_hold", dr.current_limit_holdoff_s, 60);
   dnum("cfg_d_max_bank_a", dr.max_bank_current_a, 0);
   dnum("cfg_d_max_pack_a", dr.max_pack_current_a, 0);
+  const hf = po.heat_film || {};
+  if ($("cfg_hf_outdoors")) $("cfg_hf_outdoors").checked = !!hf.battery_outdoors;
+  if ($("cfg_hf_mode")) $("cfg_hf_mode").value = hf.mode || "auto";
+  dnum("cfg_hf_on_below", hf.on_below_c, 5);
+  dnum("cfg_hf_off_above", hf.off_above_c, 10);
+  dnum("cfg_hf_min_interval", hf.min_interval_s, 120);
   const ct = CFG.control || {};
   if ($("cfg_deadman")) $("cfg_deadman").value = ct.deadman_secs ?? 120;
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
@@ -3826,6 +3843,15 @@ async function saveSettings() {
     max_pack_current_a: Math.max(0, n("cfg_d_max_pack_a", 0)),
   });
   pol.derate = der;
+  if ($("cfg_hf_outdoors")) {
+    pol.heat_film = Object.assign(pol.heat_film || {}, {
+      battery_outdoors: $("cfg_hf_outdoors").checked,
+      mode: $("cfg_hf_mode") ? $("cfg_hf_mode").value : "auto",
+      on_below_c: n("cfg_hf_on_below", 5),
+      off_above_c: n("cfg_hf_off_above", 10),
+      min_interval_s: Math.max(0, Math.round(n("cfg_hf_min_interval", 120))),
+    });
+  }
   if ($("cfg_deadman")) c.control = Object.assign(c.control || {}, { deadman_secs: Math.max(0, Math.round(n("cfg_deadman", 120))) });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: moneyEur("cfg_opt_spread", 0.03),

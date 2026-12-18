@@ -64,6 +64,15 @@ pub struct BatteryState {
     /// The packs' proactive current-limiting mode is on (20 A pack cap).
     #[serde(default)]
     pub current_limiting: bool,
+    /// Any pack's heat film is actively warming the cells (BAK state block 6).
+    #[serde(default)]
+    pub heat_film_active: bool,
+    /// The heat-film controller's current mode/command: "auto" (temperature
+    /// guard, idle unless `policy.heat_film.battery_outdoors`), "on" or "off"
+    /// (manual), or "" when the CAN poller is not running. Mirrors what the
+    /// driver last commanded.
+    #[serde(default)]
+    pub heat_film_mode: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -307,6 +316,11 @@ pub struct CanBattery {
     /// cap). `None` when the pack did not report its state block.
     #[serde(default)]
     pub current_limiting: bool,
+    /// BAK state block 6 byte[5] 0x10: the pack's heat film is actively
+    /// warming the cells (`HeatedFilmStatusHeatingUp`). Reported by the pack;
+    /// the driver commands it via `7E E3 01/02` (see `policy.heat_film`).
+    #[serde(default)]
+    pub heat_film_heating: bool,
     pub last_seen: u64,
 }
 

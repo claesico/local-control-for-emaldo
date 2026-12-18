@@ -130,6 +130,20 @@ fn current_limit_off_frame() -> Vec<u8> {
     bak_control_frame(0x7E, 0xD3, &[0x02, 0x02, 0x04])
 }
 
+/// `7E E3 01`: turn a pack's heat film ON (warm the cells). This is the command
+/// the vendor app's `temperatureBalancer` sends (via `bak.(*BAK).OpenHeatfilm`
+/// → `7E E3 01`) when a pack is cold; the pack acknowledges by echoing the
+/// payload and reports the real state in BAK state block 6 byte[5] 0x10
+/// (`HeatedFilmStatusHeatingUp`). The film draws up to ~200 W from the pack.
+fn heat_film_on_frame() -> Vec<u8> {
+    bak_control_frame(0x7E, 0xE3, &[0x01])
+}
+
+/// `7E E3 02`: turn a pack's heat film OFF (`bak.(*BAK).CloseHeatfilm`).
+fn heat_film_off_frame() -> Vec<u8> {
+    bak_control_frame(0x7E, 0xE3, &[0x02])
+}
+
 /// Proactive current-limiting watchdog. The packs expose a pack-local cap
 /// (`7E D3 01 07` on, `7E D3 02 04` off); the driver toggles it from the
 /// measured bank current with hysteresis, rate-limited, and only when writes
@@ -208,6 +222,110 @@ impl CurrentLimit {
     }
 }
 
+/// Heat-film temperature guard — the driver's replacement for the vendor
+/// app's `temperatureBalancer`. Commands the packs' heat films (`7E E3 01/02`)
+/// from the coldest pack temperature, with hysteresis and a rate limit. The
+/// guard is only live when `policy.heat_film.battery_outdoors` is set (an
+/// outside, cold installation); a manual `mode` of "on"/"off" forces the films
+/// regardless. Every send is gated by `control.writes_enabled` (dry-run notes
+/// the intent but does not transmit), like the current limiter.
+struct HeatFilm {
+    /// Last state commanded to the packs (not the packs' reported state).
+    on: bool,
+    last_toggle: Instant,
+    fires: u64,
+}
+
+impl HeatFilm {
+    fn new() -> Self {
+        HeatFilm {
+            on: false,
+            last_toggle: Instant::now(),
+            fires: 0,
+        }
+    }
+
+    /// Desired film state. `"on"`/`"off"` force it; `"auto"` runs the
+    /// temperature guard, which is idle unless `battery_outdoors`. Hysteresis:
+    /// start heating below `on_below_c`, release above `off_above_c` (clamped
+    /// to be at least `on_below_c` so a misconfiguration cannot chatter). An
+    /// unknown temperature (INFINITY — no pack reported) never commands heat.
+    fn desired(
+        &self,
+        mode: &str,
+        battery_outdoors: bool,
+        on_below_c: f64,
+        off_above_c: f64,
+        coldest_c: f64,
+    ) -> bool {
+        match mode {
+            "on" => true,
+            "off" => false,
+            _ => {
+                if !battery_outdoors {
+                    return false;
+                }
+                let release = off_above_c.max(on_below_c);
+                if self.on {
+                    // Heating: keep going while cold, release once warm.
+                    coldest_c < release
+                } else {
+                    // Idle: start heating once cold.
+                    coldest_c < on_below_c
+                }
+            }
+        }
+    }
+
+    fn drive(
+        &mut self,
+        sock: &CanSocket,
+        packs: &[(u8, u8)],
+        hf: &crate::config::HeatFilmConfig,
+        coldest_c: f64,
+        writes: bool,
+    ) -> bool {
+        let want = self.desired(
+            &hf.mode,
+            hf.battery_outdoors,
+            hf.on_below_c,
+            hf.off_above_c,
+            coldest_c,
+        );
+        if want != self.on {
+            // Rate-limit the auto guard against threshold chatter; a manual
+            // on/off responds immediately.
+            let manual = matches!(hf.mode.as_str(), "on" | "off");
+            let cooled = self.last_toggle.elapsed() >= Duration::from_secs(hf.min_interval_s);
+            if manual || cooled {
+                if want && !writes {
+                    // Dry-run: note the intent once, do not send.
+                    self.last_toggle = Instant::now();
+                    return self.on;
+                }
+                let frame = if want {
+                    heat_film_on_frame()
+                } else {
+                    heat_film_off_frame()
+                };
+                let mut sent = 0;
+                for (cab, seat) in packs {
+                    let addr = (cab << 4) | (seat & 0x0F);
+                    if send_paged(sock, TYPE_TUNNEL, 0x00, addr, &frame).is_ok() {
+                        sent += 1;
+                    }
+                }
+                if sent > 0 {
+                    self.on = want;
+                    self.last_toggle = Instant::now();
+                    self.fires += 1;
+                }
+            }
+        }
+        self.on
+    }
+}
+
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
 /// reuse `can::parse_bak_report` to validate and strip a known BAK
@@ -254,6 +372,7 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 charge_mos_open: bak.charge_mos_open(),
                 charging: bak.charging(),
                 current_limiting: bak.current_limiting().unwrap_or(false),
+                heat_film_heating: bak.heat_film_heating(),
                 last_seen: crate::telemetry::now_unix(),
                 // Per-cell voltages and per-sensor temperatures for the
                 // Batteries tab (ported from Hannes Westman's fork).
@@ -674,6 +793,145 @@ pub fn poke(iface: &str, cab: u8, seat: u8, seconds: u64) -> Result<PokeReport, 
     Ok(rep)
 }
 
+/// One sample of the target pack during a heat-film test pulse.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct HeatFilmSample {
+    /// Milliseconds since the pulse started.
+    pub ms: u64,
+    /// The pack's reported heat-film state (BAK state block 6 byte[5] 0x10,
+    /// `HeatedFilmStatusHeatingUp`).
+    pub heating: bool,
+    /// Pack current (mA, + = charging). The film draws from the pack, so a
+    /// live film shows up here even before the status bit is trusted.
+    pub current_ma: i32,
+    pub temp_min_c: f64,
+    pub temp_max_c: f64,
+}
+
+/// Result of a bounded heat-film test pulse.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct HeatFilmTestReport {
+    pub iface: String,
+    pub cabinet: u8,
+    pub seat: u8,
+    /// Tunnel address written to: `(cabinet << 4) | seat`.
+    pub target_addr: u8,
+    /// True when every housekeeping-MCU inverter switch read 0 at test start
+    /// (the unit was in a sleep window). None when the MCU sysfs was
+    /// unreadable, so the operator can confirm the sleep context themselves.
+    pub inverters_off: Option<bool>,
+    /// Pack state just before the pulse.
+    pub baseline: Option<HeatFilmSample>,
+    /// Whether the ON command frame was transmitted.
+    pub on_sent: bool,
+    /// Samples taken during the pulse window.
+    pub samples: Vec<HeatFilmSample>,
+    /// Whether the OFF (dead-man) command frame was transmitted.
+    pub off_sent: bool,
+    /// Pack state after the OFF command.
+    pub after_off: Option<HeatFilmSample>,
+    /// True when any in-pulse sample reported the film heating.
+    pub any_heating: bool,
+}
+
+fn hf_sample(b: &CanBattery, ms: u64) -> HeatFilmSample {
+    HeatFilmSample {
+        ms,
+        heating: b.heat_film_heating,
+        current_ma: b.current_ma,
+        temp_min_c: b.temp_min_c,
+        temp_max_c: b.temp_max_c,
+    }
+}
+
+/// Read the housekeeping-MCU inverter switches (`inverter_<n>`); None when the
+/// sysfs directory is unreadable or holds no switch. Records whether the unit
+/// was asleep at test start.
+fn read_inverters_off(mcu_dir: &str) -> Option<bool> {
+    let mut all_off = true;
+    let mut seen = false;
+    if let Ok(entries) = std::fs::read_dir(mcu_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let idx = name.strip_prefix("inverter_").unwrap_or("");
+            if idx.is_empty() || !idx.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(v) = std::fs::read_to_string(e.path()) {
+                seen = true;
+                if v.trim() != "0" {
+                    all_off = false;
+                }
+            }
+        }
+    }
+    if seen {
+        Some(all_off)
+    } else {
+        None
+    }
+}
+
+/// Bounded, dead-man-protected heat-film test. While the unit is (ideally) in
+/// a sleep window, pulse the heat film ON on one pack, sample its reported
+/// state and current for `pulse_secs`, then force it OFF and confirm. The OFF
+/// command is sent on every path after the ON attempt, so a sampling error
+/// cannot leave the film on. Opens its own CAN socket: the driver may be
+/// stopped, or may keep running and hold the sleep window (SocketCAN lets a
+/// second socket share the bus; this probe only transmits two frames).
+pub fn heat_film_test(
+    iface: &str,
+    cab: u8,
+    seat: u8,
+    pulse_secs: u64,
+    mcu_dir: &str,
+) -> Result<HeatFilmTestReport, String> {
+    if cab == 0 {
+        return Err("invalid cabinet 0 (expected >= 1)".into());
+    }
+    if !(1..=8).contains(&seat) {
+        return Err(format!("invalid seat {seat} (expected 1..=8)"));
+    }
+    let sock = CanSocket::open(iface)?;
+    let addr = (cab << 4) | (seat & 0x0F);
+    let packs = [(cab, seat)];
+    let poll = |s: &CanSocket| -> Option<CanBattery> {
+        poll_once(s, &packs, Duration::from_millis(700))
+            .into_iter()
+            .find(|b| b.cabinet == cab && b.position == seat)
+    };
+    let mut rep = HeatFilmTestReport {
+        iface: iface.to_string(),
+        cabinet: cab,
+        seat,
+        target_addr: addr,
+        inverters_off: read_inverters_off(mcu_dir),
+        ..Default::default()
+    };
+    if let Some(b) = poll(&sock) {
+        rep.baseline = Some(hf_sample(&b, 0));
+    }
+    // ON (best effort — the dead-man OFF below is sent regardless).
+    rep.on_sent = send_paged(&sock, TYPE_TUNNEL, 0x00, addr, &heat_film_on_frame()).is_ok();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(pulse_secs.max(1));
+    while Instant::now() < deadline {
+        if let Some(b) = poll(&sock) {
+            let ms = start.elapsed().as_millis() as u64;
+            rep.any_heating |= b.heat_film_heating;
+            rep.samples.push(hf_sample(&b, ms));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // DEAD-MAN: always send OFF, then confirm.
+    rep.off_sent = send_paged(&sock, TYPE_TUNNEL, 0x00, addr, &heat_film_off_frame()).is_ok();
+    std::thread::sleep(Duration::from_millis(800));
+    if let Some(b) = poll(&sock) {
+        rep.after_off = Some(hf_sample(&b, start.elapsed().as_millis() as u64));
+    }
+    Ok(rep)
+}
+
 /// Continuous active poller for the service (when the vendor app is retired).
 /// `cfg` gates the charge-MOS re-assert behind `control.writes_enabled`.
 pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Store>) {
@@ -775,6 +1033,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut spread_alarmed = false;
     let mut climit = CurrentLimit::new();
     let mut climit_prev = false;
+    let mut hfilm = HeatFilm::new();
+    let mut hfilm_prev = false;
     loop {
         if last_disc.elapsed() > Duration::from_secs(60) {
             let p = discover(&sock, Duration::from_secs(2));
@@ -911,6 +1171,43 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 telem.update(|s| s.battery.current_limiting = on);
             }
+            // Heat-film temperature guard (the driver's replacement for the
+            // vendor temperatureBalancer): warm the packs when cold, release
+            // when warm. Live only when policy.heat_film.battery_outdoors (or a
+            // manual mode); runs through sleep too — the films are pack-side,
+            // independent of the inverters. Gated by control.writes_enabled.
+            {
+                let cfg0 = cfg.get();
+                let hf = &cfg0.policy.heat_film;
+                // Coldest temperature this cycle, from packs that actually
+                // reported one (a pack with no temps reads 0.0 and must not be
+                // mistaken for "cold"). INFINITY when none reported → the guard
+                // holds its current state rather than guessing.
+                let coldest = list
+                    .iter()
+                    .filter(|b| !b.temps_c.is_empty())
+                    .map(|b| b.temp_min_c)
+                    .fold(f64::INFINITY, f64::min);
+                let on = hfilm.drive(&sock, &packs, hf, coldest, cfg0.control.writes_enabled);
+                if on != hfilm_prev {
+                    let detail = if coldest.is_finite() {
+                        format!(" (coldest pack {:.1} °C)", coldest)
+                    } else {
+                        String::new()
+                    };
+                    telem.add_event(
+                        "info",
+                        "battery",
+                        if on {
+                            format!("heat film ON, mode {}{}", hf.mode, detail)
+                        } else {
+                            format!("heat film OFF, mode {}{}", hf.mode, detail)
+                        },
+                    );
+                    hfilm_prev = on;
+                }
+                telem.update(|s| s.battery.heat_film_mode = hf.mode.clone());
+            }
             // Spread watch: log on state change only.
             if let Some((min, max)) = spread {
                 if max - min >= SOC_SPREAD_WARN {
@@ -1019,6 +1316,58 @@ mod tests {
         assert!(limit.desired(24.0, true, &d, at(135)));
         assert!(limit.desired(24.0, true, &d, at(194)));
         assert!(!limit.desired(24.0, true, &d, at(195)));
+    }
+
+    #[test]
+    fn heat_film_frames_match_the_bak_wire_format() {
+        // `7E E3 01` heat film on, `7E E3 02` off (emulator/fake_bak.py).
+        let on = heat_film_on_frame();
+        assert_eq!(on.len(), 7);
+        assert_eq!(&on[..5], &[0x7E, 0x00, 0xE3, 0x01, 0x01]);
+        assert_eq!(on[6], 0x0D);
+        let off = heat_film_off_frame();
+        assert_eq!(&off[..5], &[0x7E, 0x00, 0xE3, 0x01, 0x02]);
+        assert_eq!(off[6], 0x0D);
+        // Checksum = xor ^ sum8 of the body, exactly as bak_control_frame.
+        for f in [&on, &off] {
+            let (x, s) = f[..f.len() - 2]
+                .iter()
+                .fold((0u8, 0u8), |(x, s), &b| (x ^ b, s.wrapping_add(b)));
+            assert_eq!(f[f.len() - 2], x ^ s);
+        }
+    }
+
+    #[test]
+    fn heat_film_guard_is_idle_indoors_and_hysteretic_outdoors() {
+        // Indoors (battery_outdoors=false): never heats, even when freezing.
+        let g = HeatFilm::new();
+        assert!(!g.desired("auto", false, 5.0, 10.0, -10.0));
+        // Outdoors, cold, idle -> start heating.
+        let mut g = HeatFilm::new();
+        assert!(g.desired("auto", true, 5.0, 10.0, 4.0));
+        // Outdoors, mild, idle -> stay off (not below the start threshold).
+        g.on = false;
+        assert!(!g.desired("auto", true, 5.0, 10.0, 7.0));
+        // Outdoors, heating, still cold -> hold on.
+        g.on = true;
+        assert!(g.desired("auto", true, 5.0, 10.0, 4.0));
+        // Hysteresis band (on_below..release): holding on stays on.
+        assert!(g.desired("auto", true, 5.0, 10.0, 8.0));
+        // ...and idle in the band stays off.
+        g.on = false;
+        assert!(!g.desired("auto", true, 5.0, 10.0, 8.0));
+        // Outdoors, heating, warm enough -> release.
+        g.on = true;
+        assert!(!g.desired("auto", true, 5.0, 10.0, 10.0));
+        // Manual override ignores temperature and battery_outdoors.
+        assert!(HeatFilm::new().desired("on", false, 5.0, 10.0, 30.0));
+        assert!(!HeatFilm::new().desired("off", true, 5.0, 10.0, -20.0));
+        // Unknown temperature (no pack reported) never commands heat.
+        let mut g = HeatFilm::new();
+        g.on = true;
+        assert!(!g.desired("auto", true, 5.0, 10.0, f64::INFINITY));
+        g.on = false;
+        assert!(!g.desired("auto", true, 5.0, 10.0, f64::INFINITY));
     }
 
     fn soc_report(raw: u16) -> crate::can::DinMessage {

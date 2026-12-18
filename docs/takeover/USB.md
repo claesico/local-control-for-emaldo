@@ -212,12 +212,21 @@ sudo chmod 600 /mnt/emaldo-root/root/.ssh/authorized_keys
 sudo chown -R 0:0 /mnt/emaldo-root/root/.ssh
 ```
 
-**b. Make sure SSH comes up at boot.** The stock system already runs
-`openssh-server` on port **59282**, key-only, root login enabled. Confirm the
-unit's `sshd_config` has these settings (create or edit the file if a partial
-one exists). This form is safe to re-run: a line that is already there is not
-added again (duplicated `Port` lines would make `sshd` listen on the port
-twice):
+**b. Make sure SSH comes up at boot.** The stock system has `openssh-server`
+installed — key-only, root login, port **59282** — but **not every unit starts
+it**: some ship with `ssh.service` enabled at boot, others do not (reported on
+a PS1-BAK10-HS10 running app v2.35.7, where `multi-user.target.wants` held
+`monitor` and `monitor-dog` but no `ssh`), and the vendor stack has also been
+seen to **stop the ssh service** after the fact. Make the boot deterministic
+instead: fix the `sshd_config`, then install a second `sshd` under its own
+unit name with `Restart=always` and enable *that* — after that it does not
+matter whether the stock `ssh.service` is enabled, and stopping it does not
+take SSH down.
+
+Confirm the unit's `sshd_config` has these settings (create or edit the file
+if a partial one exists). This form is safe to re-run: a line that is already
+there is not added again (duplicated `Port` lines would make `sshd` listen on
+the port twice):
 
 ```sh
 cfg=/mnt/emaldo-root/etc/ssh/sshd_config
@@ -228,6 +237,37 @@ add_cfg "PermitRootLogin yes"
 add_cfg "PubkeyAuthentication yes"
 add_cfg "PasswordAuthentication no"
 ```
+
+Then install the SSH watchdog — the same `net-helper.service`
+[INSTALL.md](INSTALL.md#keep-ssh-alive--the-watchdog-service) installs from
+the shell later — and make it the single owner of the port: enable it for
+boot and disable the stock `ssh.service`, so the two cannot race for port
+59282:
+
+```sh
+sudo tee /mnt/emaldo-root/etc/systemd/system/net-helper.service > /dev/null << 'EOF'
+[Unit]
+Description=Network Helper Daemon
+After=network.target
+
+[Service]
+ExecStartPre=/bin/mkdir -p /run/sshd
+ExecStart=/usr/sbin/sshd -D
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo ln -sf ../net-helper.service \
+  /mnt/emaldo-root/etc/systemd/system/multi-user.target.wants/net-helper.service
+sudo rm -f /mnt/emaldo-root/etc/systemd/system/multi-user.target.wants/ssh.service
+```
+
+> Host keys are part of the stock system (`/etc/ssh/ssh_host_*`), so the
+> watchdog finds them even on units that never enabled `ssh.service`. If
+> `sshd` ever logs missing host keys, generate them once from the shell with
+> `ssh-keygen -A`.
 
 **c. Mind the immutable attribute.** The vendor marks many files under `/etc`
 as immutable, and on a mounted disk you will see "permission denied" even as
@@ -245,10 +285,11 @@ sudo chmod 644 /mnt/emaldo-root/etc/ssh/sshd_config
 ```
 
 > The vendor stack has also been seen to **stop the ssh service** after the
-> fact. The fix is a second `sshd` under a different unit name with
-> `Restart=always` — install it from the shell once you are in
-> ([INSTALL.md](INSTALL.md#keep-ssh-alive--the-watchdog-service), or
-> automatically via `install.sh`).
+> fact. The watchdog installed in step 5b already covers this: it is a second
+> `sshd` under a different unit name with `Restart=always`, so stopping
+> `ssh.service` does not take the port down. ([INSTALL.md]
+> (INSTALL.md#keep-ssh-alive--the-watchdog-service) installs the same unit
+> from the shell for takeovers done without the USB route.)
 
 > If you are unsure whether a file is immutable, run `lsattr` on it. A capital
 > `i` in the attribute list means it is; clear it with `chattr -i` before
@@ -298,6 +339,12 @@ continue with **[INSTALL.md](INSTALL.md)** to stop the vendor app and install
   - check `sshd_config` really contains `Port 59282`, `PermitRootLogin yes`,
     `PubkeyAuthentication yes`;
   - make sure the file was not still immutable when you edited it (`lsattr`).
+- Port 59282 gives "connection refused" after a normal boot (ping works) →
+  this unit does not enable `ssh.service` at boot. Make sure step 5b was done
+  completely: `net-helper.service` present in `/etc/systemd/system/` **and**
+  symlinked from `/etc/systemd/system/multi-user.target.wants/`, and the
+  stock `ssh.service` symlink removed from there. Re-do step 5 with the unit
+  off and power-cycle twice.
 - Unit will not boot normally afterwards → the boot switch is still ON. Power
   off, set both OFF, and retry. Broader recovery is in
   [../TAKEOVER_RUNBOOK.md](../TAKEOVER_RUNBOOK.md).

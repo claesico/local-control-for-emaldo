@@ -28,6 +28,12 @@ use std::time::{Duration, Instant};
 
 const TYPE_DISCOVERY: u8 = 5;
 const TYPE_TUNNEL: u8 = 7;
+/// CAN type 2 (`dinSetBatteryStatus` in `/root/bin/cabinet`): cabinet seat
+/// power switch. Sent to `dst = cab << 4` (seat 0 = cabinet) with a 2-byte
+/// `[a, b]` payload. Confirmed against `/root/bin/cabinet` (`dinSetBatteryStatus`
+/// @ `0x12316`) and the vendor app's `cabinet.(*Cabinet).toggleBattery`
+/// (`0x5ea98c`, whose `cabinet.init.0` map assigns `0x80 >> (seat-1)`).
+const TYPE_SET_BATTERY_STATUS: u8 = 2;
 
 /// A pack stays in the bank aggregate this long after its last answered
 /// poll. One missed reply must not swing the bank SoC: with packs at
@@ -131,31 +137,60 @@ fn current_limit_off_frame() -> Vec<u8> {
 struct CurrentLimit {
     on: bool,
     last_toggle: Instant,
-    last_off: Instant,
+    below_release_since: Option<Instant>,
     fires: u64,
 }
 
 impl CurrentLimit {
     fn new() -> Self {
-        CurrentLimit { on: false, last_toggle: Instant::now(), last_off: Instant::now(), fires: 0 }
+        CurrentLimit {
+            on: false,
+            last_toggle: Instant::now(),
+            below_release_since: None,
+            fires: 0,
+        }
     }
 
-    fn drive(&mut self, sock: &CanSocket, packs: &[(u8, u8)], amps: f64, d: &crate::config::DerateConfig, writes: bool) -> bool {
-        let want = if self.on {
-            // Release once the current has fallen below the release level for
-            // the hold-off (or immediately on a big drop).
-            amps < d.current_limit_release_a
-                && self.last_off.elapsed() >= Duration::from_secs(d.current_limit_holdoff_s)
-        } else {
-            amps > d.current_limit_trip_a
-        };
+    fn desired(
+        &mut self,
+        amps: f64,
+        complete: bool,
+        d: &crate::config::DerateConfig,
+        now: Instant,
+    ) -> bool {
+        if !self.on {
+            self.below_release_since = None;
+            return amps > d.current_limit_trip_a;
+        }
+        if complete && amps < d.current_limit_release_a {
+            let since = self.below_release_since.get_or_insert(now);
+            return now.duration_since(*since) < Duration::from_secs(d.current_limit_holdoff_s);
+        }
+        self.below_release_since = None;
+        true
+    }
+
+    fn drive(
+        &mut self,
+        sock: &CanSocket,
+        packs: &[(u8, u8)],
+        amps: f64,
+        complete: bool,
+        d: &crate::config::DerateConfig,
+        writes: bool,
+    ) -> bool {
+        let want = self.desired(amps, complete, d, Instant::now());
         if want != self.on && self.last_toggle.elapsed() >= Duration::from_secs(5) {
             if want && !writes {
                 // Dry-run: note the intent once, do not send.
                 self.last_toggle = Instant::now();
                 return self.on;
             }
-            let frame = if want { current_limit_on_frame() } else { current_limit_off_frame() };
+            let frame = if want {
+                current_limit_on_frame()
+            } else {
+                current_limit_off_frame()
+            };
             let mut sent = 0;
             for (cab, seat) in packs {
                 let addr = (cab << 4) | (seat & 0x0F);
@@ -166,13 +201,8 @@ impl CurrentLimit {
             if sent > 0 {
                 self.on = want;
                 self.last_toggle = Instant::now();
-                if !want {
-                    self.last_off = Instant::now();
-                }
                 self.fires += 1;
             }
-        } else if !want {
-            self.last_off = Instant::now();
         }
         self.on
     }
@@ -180,14 +210,14 @@ impl CurrentLimit {
 
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
-/// reuse `can::parse_bak_tlv` on the whole payload after skipping a 4-byte
-/// header if present, mirroring the live layout.
+/// reuse `can::parse_bak_report` to validate and strip a known BAK
+/// envelope if present, mirroring the live layout.
 fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
     // Prefer the same layout the passive path uses (4-byte header then TLV),
     // but also try from offset 0 in case the tunnel has no header.
     for start in [4usize, 0usize] {
         if data.len() > start + 8 && data[start] == 0x01 {
-            let bak = crate::can::parse_bak_tlv(&data[start..])?;
+            let bak = crate::can::parse_bak_report(data, start)?;
             if bak.cells_mv.is_empty() {
                 continue;
             }
@@ -214,7 +244,8 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 cell_avg_mv: (sum / bak.cells_mv.len() as u32) as u16,
                 voltage_mv: bak.voltage_mv,
                 current_ma: bak.current_ma,
-                soc_percent: bak.soc_percent,
+                soc_percent: bak.soc_hundredths / 100,
+                soc_hundredths: Some(bak.soc_hundredths),
                 full_charge: bak.full_charge,
                 discharges: bak.discharges,
                 health_percent: bak.health_percent,
@@ -232,6 +263,182 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
         }
     }
     None
+}
+
+/// Cabinet seat bitmask for the type-2 set-battery-status command:
+/// seat 1 = `0x80`, seat 2 = `0x40`, seat 3 = `0x20`, …, seat 8 = `0x01`
+/// (the vendor's `cabinet.init.0` map at `0x1dd5e2c`).
+pub fn seat_power_mask(seat: u8) -> Option<u8> {
+    (1..=8).contains(&seat).then(|| 0x80u8 >> (seat - 1))
+}
+
+/// 2-byte CAN type-2 payload `[a, b]` from the vendor's
+/// `cabinet.(*Cabinet).toggleBattery`: ON = `[mask, mask]`, OFF = `[0x00, mask]`.
+pub fn seat_power_payload(seat: u8, on: bool) -> Result<[u8; 2], String> {
+    let mask = seat_power_mask(seat)
+        .ok_or_else(|| format!("invalid cabinet seat {seat} (expected 1..=8)"))?;
+    Ok(if on { [mask, mask] } else { [0x00, mask] })
+}
+
+/// Send one CAN type-2 seat power command (`dinSetBatteryStatus`) to cabinet
+/// `cab` and wait briefly for its type-2 reply from `src = cab << 4`.
+/// Returns `Ok(Some(payload))` with the full reply payload (`payload[0] == 1`
+/// = OK in the vendor's `toggleBattery`; any other first byte is reported as
+/// `"cabinet operation fail"`), `Ok(None)` if the cabinet did not reply in time.
+pub fn set_seat_power(
+    sock: &CanSocket,
+    cab: u8,
+    seat: u8,
+    on: bool,
+    ack_timeout: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    if cab == 0 {
+        return Err("invalid cabinet 0 (expected >= 1)".into());
+    }
+    let payload = seat_power_payload(seat, on)?;
+    let cab_addr = cab << 4;
+    send_paged(sock, TYPE_SET_BATTERY_STATUS, 0x00, cab_addr, &payload)?;
+    let mut asm = Assembler::new();
+    let deadline = Instant::now() + ack_timeout;
+    while Instant::now() < deadline {
+        match sock.recv(Duration::from_millis(50)) {
+            Ok(Some((id, data))) => {
+                let Some(f) = crate::can::parse_din(id, &data) else {
+                    continue;
+                };
+                if f.typ != TYPE_SET_BATTERY_STATUS || f.src != cab_addr {
+                    continue;
+                }
+                if let Some(m) = asm.push(f) {
+                    return Ok(Some(m.data));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("can recv: {e}")),
+        }
+    }
+    Ok(None)
+}
+
+/// Report from a non-Bmtp cabinet seat power-cycle (`lce probe can-reset`).
+#[derive(Default, serde::Serialize)]
+pub struct SeatRestartReport {
+    pub iface: String,
+    pub cabinet: u8,
+    pub seat: u8,
+    /// Bitmask sent in the CAN type-2 payload for this seat (`0x80 >> (seat-1)`).
+    pub seat_mask: u8,
+    /// Seats enumerated by the type-5 discovery broadcast before toggling.
+    pub discovered: Vec<(u8, u8)>,
+    /// First byte of the cabinet's OFF reply (`Some(1)` = OK, `None` = no reply).
+    pub off_ack: Option<u8>,
+    /// Full payload of the cabinet's OFF reply (empty if no reply).
+    pub off_reply: Vec<u8>,
+    /// First byte of the cabinet's ON reply (`Some(1)` = OK, `None` = no reply).
+    pub on_ack: Option<u8>,
+    /// Full payload of the cabinet's ON reply (empty if no reply).
+    pub on_reply: Vec<u8>,
+    /// True if the seat still answered `7C 01` midway through the OFF window,
+    /// proving OFF did not cut its power. `false` is inconclusive on a seat
+    /// that was already silent (stuck) before OFF.
+    pub off_probe_reported: bool,
+    /// True if the seat answered a `7C 01` basic-data poll after power-on.
+    pub reporting_after: bool,
+    /// Decoded pack report after power-on, if it reported.
+    pub battery_after: Option<CanBattery>,
+}
+
+/// Non-Bmtp seat recovery (`hermes.ResetModule` → `BatteryHub.RestartBattery`):
+/// switch the seat OFF over CAN type 2, wait `off_wait` (probing `7C 01` at
+/// the midpoint to see whether power actually dropped), switch it back ON
+/// (always attempted, even if the OFF ACK was lost), wait `settle`, then poll
+/// `7C 01` to check whether the pack reports again.
+///
+/// Safety: runs type-5 discovery first and refuses to touch a seat that is
+/// not enumerated on the bus.
+pub fn restart_seat_on(
+    sock: &CanSocket,
+    cab: u8,
+    seat: u8,
+    off_wait: Duration,
+    settle: Duration,
+) -> Result<SeatRestartReport, String> {
+    let mask = seat_power_mask(seat)
+        .ok_or_else(|| format!("invalid cabinet seat {seat} (expected 1..=8)"))?;
+    if cab == 0 {
+        return Err("invalid cabinet 0 (expected >= 1)".into());
+    }
+    let discovered = discover(sock, Duration::from_secs(2));
+    if !discovered.contains(&(cab, seat)) {
+        return Err(format!(
+            "seat {cab}:{seat} did not answer discovery (present: {discovered:?}); refusing to power-cycle an absent seat"
+        ));
+    }
+    let mut rep = SeatRestartReport {
+        cabinet: cab,
+        seat,
+        seat_mask: mask,
+        discovered,
+        ..Default::default()
+    };
+    // OFF: capture reply but always proceed to ON so a lost/rejected OFF ACK
+    // cannot skip the power-restore step.
+    let off_res = set_seat_power(sock, cab, seat, false, Duration::from_millis(800));
+    if off_wait >= Duration::from_millis(600) {
+        let probe_wait = Duration::from_millis(500);
+        std::thread::sleep((off_wait - probe_wait) / 2);
+        let mid = poll_once(sock, &[(cab, seat)], probe_wait);
+        rep.off_probe_reported = mid.iter().any(|b| b.cabinet == cab && b.position == seat);
+        std::thread::sleep(off_wait - (off_wait - probe_wait) / 2 - probe_wait);
+    } else {
+        std::thread::sleep(off_wait);
+    }
+    let on_res = set_seat_power(sock, cab, seat, true, Duration::from_millis(800));
+    if let Ok(Some(data)) = off_res.as_ref() {
+        rep.off_ack = data.first().copied();
+        rep.off_reply = data.clone();
+    }
+    if let Ok(Some(data)) = on_res.as_ref() {
+        rep.on_ack = data.first().copied();
+        rep.on_reply = data.clone();
+    }
+
+    // Settle window: poll `7C 01` until the seat reports basic data (the
+    // vendor waits 7 s before `helloAtBattery`).
+    let deadline = Instant::now() + settle;
+    while Instant::now() < deadline && !rep.reporting_after {
+        let got = poll_once(sock, &[(cab, seat)], Duration::from_millis(500));
+        if let Some(b) = got
+            .into_iter()
+            .find(|b| b.cabinet == cab && b.position == seat)
+        {
+            rep.reporting_after = true;
+            rep.battery_after = Some(b);
+        }
+    }
+    if let Err(e) = on_res {
+        return Err(format!("seat power-on failed after off-window: {e}"));
+    }
+    if let Err(e) = off_res {
+        return Err(format!("seat power-off failed (power-on was sent): {e}"));
+    }
+    Ok(rep)
+}
+
+/// One-shot cabinet seat power-cycle on `iface` using the vendor's exact
+/// timings (5 s off, 7 s settle). Driver, vendor app and cabinet bridge must
+/// be stopped.
+pub fn restart_seat(iface: &str, cab: u8, seat: u8) -> Result<SeatRestartReport, String> {
+    let sock = CanSocket::open(iface)?;
+    let mut rep = restart_seat_on(
+        &sock,
+        cab,
+        seat,
+        Duration::from_secs(5),
+        Duration::from_secs(7),
+    )?;
+    rep.iface = iface.to_string();
+    Ok(rep)
 }
 
 /// One active poll pass across discovered packs. Returns batteries read.
@@ -272,6 +479,40 @@ fn collect(f: DinFrame, asm: &mut Assembler, out: &mut Vec<CanBattery>) {
         }
     }
 }
+
+/// Seats that discovery enumerated on the bus (present) but that produced no
+/// basic-data report in a poll cycle. Returns those silent for `at_least`
+/// consecutive cycles — the "addressable but stuck" state (present on the bus
+/// and answering discovery, yet reporting no pack data), which the vendor treats
+/// as a stuck module (battery-restart / ResetModule). `silent` is a persistent
+/// per-seat counter kept across cycles; it is cleared when a seat reports or
+/// when a seat drops off discovery.
+pub fn stuck_seats(
+    present: &[(u8, u8)],
+    reported: &[(u8, u8)],
+    silent: &mut std::collections::HashMap<(u8, u8), u32>,
+    at_least: u32,
+) -> Vec<(u8, u8)> {
+    for p in present {
+        if reported.contains(p) {
+            silent.remove(p);
+        } else {
+            *silent.entry(*p).or_insert(0) += 1;
+        }
+    }
+    silent.retain(|k, _| present.contains(k));
+    let mut out: Vec<(u8, u8)> = present
+        .iter()
+        .copied()
+        .filter(|p| silent.get(p).copied().unwrap_or(0) >= at_least)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Consecutive poll cycles a discovered seat must stay silent before we call it
+/// stuck. At ~2.5 s/cycle this is a comfortable margin over transient misses.
+const STUCK_AFTER_CYCLES: u32 = 5;
 
 /// Discover cabinets via type-5 broadcast; returns (cab, seat) pairs. The
 /// reply mask has bit 7 = seat 1.
@@ -352,6 +593,87 @@ pub fn probe(iface: &str, seconds: u64) -> Result<Vec<CanBattery>, String> {
     Ok(best)
 }
 
+/// Report from an active seat poke (diagnostic only).
+#[derive(Default, serde::Serialize)]
+pub struct PokeReport {
+    pub iface: String,
+    pub target: (u8, u8),
+    /// Tunnel address of the target: `(cabinet << 4) | seat`.
+    pub target_addr: u8,
+    /// Seats the type-5 discovery broadcast enumerated.
+    pub discovered: Vec<(u8, u8)>,
+    /// True if any frame arrived from the target's source address.
+    pub answered: bool,
+    /// Decoded pack for the target, if it reported basic data.
+    pub battery: Option<CanBattery>,
+    /// Every distinct source address that answered, with a frame count — lets a
+    /// silent seat be told apart from one answering under a different address.
+    pub addrs_seen: std::collections::BTreeMap<u8, u64>,
+    /// Bounded raw frames from the target's source address as `"<id8hex>:<data hex>"`.
+    /// A seat that answers only discovery/ACK (bootloader or cabinet-fronted) looks
+    /// different from one emitting BMS app payloads, so the hex decides whether a
+    /// non-reporting module is alive-but-stuck or genuinely dead.
+    pub frames: Vec<String>,
+}
+
+/// Frames captured per poked seat, enough to decode the payload offline without
+/// ballooning the JSON.
+const POKE_FRAME_CAP: usize = 48;
+
+/// Active, **read-only** poke of one cabinet/seat (diagnostic only; the driver
+/// and vendor app must be stopped). Sends the type-5 discovery broadcast, then
+/// a `7C 01` basic-data request (`bak_basic_request`) to the seat's tunnel
+/// address, and reports whether that seat answers. Sends no control frames —
+/// no charge-MOS (`7E D3 01 05`) and no current-limit commands — so it cannot
+/// change battery state. Used to answer "is the dropped module addressable on
+/// the bus at all, or silent?".
+pub fn poke(iface: &str, cab: u8, seat: u8, seconds: u64) -> Result<PokeReport, String> {
+    let sock = CanSocket::open(iface)?;
+    let target_addr = (cab << 4) | (seat & 0x0F);
+    let mut rep = PokeReport {
+        iface: iface.to_string(),
+        target: (cab, seat),
+        target_addr,
+        discovered: discover(&sock, Duration::from_secs(3)),
+        ..Default::default()
+    };
+    let req = bak_basic_request();
+    let mut asm = Assembler::new();
+    let mut got: Vec<CanBattery> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(seconds.max(2));
+    let mut next_req = Instant::now();
+    while Instant::now() < deadline {
+        if Instant::now() >= next_req {
+            let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, target_addr, &req);
+            next_req = Instant::now() + Duration::from_millis(400);
+        }
+        match sock.recv(Duration::from_millis(100)) {
+            Ok(Some((id, data))) => {
+                // Capture every raw frame on the wire (not only DIN-parseable ones):
+                // a module stuck in a bootloader may emit standard-id or non-DIN
+                // traffic that parse_din drops, and that is exactly what we want to see.
+                if rep.frames.len() < POKE_FRAME_CAP {
+                    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                    rep.frames.push(format!("{id:08x}:{hex}"));
+                }
+                if let Some(f) = crate::can::parse_din(id, &data) {
+                    *rep.addrs_seen.entry(f.src).or_insert(0) += 1;
+                    if f.src == target_addr {
+                        rep.answered = true;
+                    }
+                    collect(f, &mut asm, &mut got);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    rep.battery = got
+        .into_iter()
+        .find(|b| b.cabinet == cab && b.position == seat);
+    Ok(rep)
+}
+
 /// Continuous active poller for the service (when the vendor app is retired).
 /// `cfg` gates the charge-MOS re-assert behind `control.writes_enabled`.
 pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Store>) {
@@ -373,6 +695,66 @@ pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Stor
         .expect("spawn can poller");
 }
 
+fn poll_targets(mut packs: Vec<(u8, u8)>) -> (Vec<(u8, u8)>, bool) {
+    let assumed = packs.is_empty();
+    if assumed {
+        packs = vec![(1, 1), (1, 2), (1, 3)];
+    }
+    (packs, assumed)
+}
+
+#[derive(Default)]
+struct SeatWatch {
+    silent: std::collections::HashMap<(u8, u8), u32>,
+    alarmed: std::collections::HashSet<(u8, u8)>,
+}
+
+impl SeatWatch {
+    fn observe(
+        &mut self,
+        telem: &TelemStore,
+        packs: &[(u8, u8)],
+        assumed: bool,
+        got: &[CanBattery],
+    ) -> Vec<(u8, u8)> {
+        // Present-but-silent seats: discovered on the bus yet not reporting.
+        let reported: Vec<(u8, u8)> = got.iter().map(|b| (b.cabinet, b.position)).collect();
+        let stuck = if assumed {
+            self.silent.clear();
+            Vec::new()
+        } else {
+            stuck_seats(packs, &reported, &mut self.silent, STUCK_AFTER_CYCLES)
+        };
+        for s in &stuck {
+            if self.alarmed.insert(*s) {
+                telem.add_event(
+                    "error",
+                    "can",
+                    format!(
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
+                        s.0, s.1, s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
+                    ),
+                );
+            }
+        }
+        for s in self.alarmed.iter().copied().collect::<Vec<_>>() {
+            if reported.contains(&s) {
+                self.alarmed.remove(&s);
+                telem.add_event(
+                    "info",
+                    "can",
+                    format!("battery {}-{}: reporting again", s.0, s.1),
+                );
+            }
+        }
+        if got.is_empty() {
+            // No regular bank update on this path. Do not refresh updated_at.
+            telem.set_stuck_seats(stuck.clone());
+        }
+        stuck
+    }
+}
+
 fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Result<(), String> {
     let sock = CanSocket::open(iface)?;
     telem.update(|s| {
@@ -381,10 +763,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     });
     telem.add_event("info", "can", format!("active BMS poll on {iface}"));
     // Discover once; refresh every 60 s.
-    let mut packs = discover(&sock, Duration::from_secs(3));
-    if packs.is_empty() {
-        packs = vec![(1, 1), (1, 2), (1, 3)];
-    }
+    let (mut packs, mut assumed) = poll_targets(discover(&sock, Duration::from_secs(3)));
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
@@ -392,6 +771,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> =
         std::collections::HashMap::new();
     let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
+    let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
     let mut climit = CurrentLimit::new();
     let mut climit_prev = false;
@@ -400,12 +780,16 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             let p = discover(&sock, Duration::from_secs(2));
             if !p.is_empty() {
                 packs = p;
+                assumed = false;
             }
             last_disc = Instant::now();
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
-        if !got.is_empty() {
+        let stuck = watch.observe(telem, &packs, assumed, &got);
+        if got.is_empty() {
+            climit.below_release_since = None;
+        } else {
             // Charge-MOS watch: a pack with an open charge path accepts no
             // charge current at all (setpoints verify, 0 W flows). The
             // vendor canapp closes it with D3 05; do the same, rate-limited,
@@ -468,6 +852,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 s.can.frames += 4 * packs.len() as u64;
                 s.can.messages += list.len() as u64;
+                s.can.stuck = stuck;
                 // Aggregate over every pack heard recently, not just the
                 // ones that answered this cycle.
                 let now = crate::telemetry::now_unix();
@@ -493,8 +878,19 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 let d = &cfg0.policy.derate;
                 let st = telem.current();
                 let on = if d.enabled && d.proactive_current_limit {
-                    climit.drive(&sock, &packs, st.battery.current_a.abs(), d, cfg0.control.writes_enabled)
+                    let complete = packs.iter().all(|&(cab, seat)| {
+                        list.iter().any(|b| b.cabinet == cab && b.position == seat)
+                    });
+                    climit.drive(
+                        &sock,
+                        &packs,
+                        st.battery.current_a.abs(),
+                        complete,
+                        d,
+                        cfg0.control.writes_enabled,
+                    )
                 } else {
+                    climit.below_release_since = None;
                     false
                 };
                 if on != climit_prev {
@@ -502,7 +898,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                         if on { "warn" } else { "info" },
                         "battery",
                         if on {
-                            format!("proactive current limiting ON ({:.0} A > {:.0} A)", st.battery.current_a.abs(), d.current_limit_trip_a)
+                            format!(
+                                "proactive current limiting ON ({:.0} A > {:.0} A)",
+                                st.battery.current_a.abs(),
+                                d.current_limit_trip_a
+                            )
                         } else {
                             "proactive current limiting OFF".to_string()
                         },
@@ -537,6 +937,135 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(cabinet: u8, position: u8) -> CanBattery {
+        CanBattery {
+            cabinet,
+            position,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn seat_watch_distinguishes_discovery_from_fallback() {
+        let t = TelemStore::new();
+        let mut w = SeatWatch::default();
+        let (targets, guessed) = poll_targets(vec![]);
+        for _ in 0..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &targets, guessed, &[]).is_empty());
+        }
+        let (real, assumed) = poll_targets(vec![(1, 1), (1, 2), (1, 3)]);
+        let got = [report(1, 1), report(1, 3)];
+        for _ in 1..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &real, assumed, &got).is_empty());
+        }
+        assert_eq!(w.observe(&t, &real, assumed, &got), [(1, 2)]);
+    }
+
+    #[test]
+    fn seat_watch_records_empty_cycles_without_refreshing_samples() {
+        for seats in [vec![(2, 4)], vec![(1, 1), (1, 2), (2, 1), (2, 4)]] {
+            let t = TelemStore::new();
+            let mut w = SeatWatch::default();
+            for _ in 0..=STUCK_AFTER_CYCLES {
+                w.observe(&t, &seats, false, &[]);
+            }
+            assert_eq!(t.current().can.stuck, seats);
+            assert_eq!(t.current().updated_at, 0);
+            assert_eq!(t.events().len(), seats.len());
+        }
+    }
+
+    #[test]
+    fn seat_watch_requires_a_report_for_recovery() {
+        let t = TelemStore::new();
+        let mut w = SeatWatch::default();
+        let seats = [(2, 1), (2, 3)];
+        let one = [report(2, 1)];
+        let both = [report(2, 1), report(2, 3)];
+        t.update(|s| s.sleep.sleeping = true);
+        for _ in 1..STUCK_AFTER_CYCLES {
+            assert!(w.observe(&t, &seats, false, &one).is_empty());
+        }
+        t.update(|s| s.sleep.sleeping = false);
+        assert!(w.observe(&t, &seats, false, &both).is_empty());
+        assert!(t.events().is_empty());
+        for _ in 0..STUCK_AFTER_CYCLES {
+            w.observe(&t, &seats, false, &one);
+        }
+        w.observe(&t, &seats[..1], false, &one);
+        assert_eq!(t.events().len(), 1);
+        w.observe(&t, &seats, false, &both);
+        w.observe(&t, &seats, false, &both);
+        assert_eq!(t.events().len(), 2);
+        assert!(t.events()[1].message.contains("2-3: reporting again"));
+    }
+
+    #[test]
+    fn current_limit_requires_continuous_low_bank_current_to_release() {
+        let d = crate::config::DerateConfig::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut limit = CurrentLimit::new();
+        assert!(!limit.desired(45.0, true, &d, at(0)));
+        assert!(limit.desired(63.0, true, &d, at(0)));
+        limit.on = true;
+        assert!(limit.desired(63.0, true, &d, at(5)));
+        assert!(limit.desired(24.0, true, &d, at(10)));
+        assert!(limit.desired(24.0, true, &d, at(69)));
+        assert!(limit.desired(25.0, true, &d, at(70)));
+        assert!(limit.desired(24.0, true, &d, at(75)));
+        assert!(limit.desired(10.0, false, &d, at(130)));
+        assert!(limit.desired(24.0, true, &d, at(135)));
+        assert!(limit.desired(24.0, true, &d, at(194)));
+        assert!(!limit.desired(24.0, true, &d, at(195)));
+    }
+
+    fn soc_report(raw: u16) -> crate::can::DinMessage {
+        let [hi, lo] = raw.to_be_bytes();
+        crate::can::DinMessage {
+            typ: 7,
+            src: 0x11,
+            dst: 0,
+            data: vec![0, 0, 0, 0, 1, 1, 12, 200, 3, 1, hi, lo, 4, 1, 0, 100],
+        }
+    }
+
+    #[test]
+    fn bank_soc_precision_both_paths_and_wire_format() {
+        for raw in [0, 1, 1099, 9949, 9950, 9951, 9999, 10000] {
+            let msg = soc_report(raw);
+            for pack in [
+                decode_tunnel(&msg.data).unwrap(),
+                crate::can::parse_battery_cells(&msg).unwrap(),
+            ] {
+                let json = serde_json::to_value(&pack).unwrap();
+                assert_eq!(json["soc_percent"].as_u64(), Some(u64::from(raw / 100)));
+                assert!(json.get("soc_hundredths").is_none());
+                let mut bank = crate::telemetry::BatteryState::default();
+                crate::can::apply_bank(&mut bank, &[pack]);
+                assert_eq!(bank.soc_percent, f64::from(raw) / 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn bank_soc_precision_weights_and_fallback() {
+        let mut packs = [1699, 1611, 1700].map(|raw| decode_tunnel(&soc_report(raw).data).unwrap());
+        let mut bank = crate::telemetry::BatteryState::default();
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.70);
+        packs[1].full_charge = 200;
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.5525);
+        assert!((bank.remaining_wh - 204.8 * 0.165525).abs() < 1e-9);
+        for pack in &mut packs {
+            pack.full_charge = 0;
+        }
+        crate::can::apply_bank(&mut bank, &packs);
+        assert_eq!(bank.soc_percent, 16.70);
+        assert_eq!(bank.remaining_wh, 0.0);
+    }
 
     #[test]
     fn bak_request_shape() {
@@ -587,6 +1116,41 @@ mod tests {
     }
 
     #[test]
+    fn seat_power_payload_matches_vendor_bitmask_map() {
+        // Vendor `cabinet.init.0` map: index 0 -> 0x80, 1 -> 0x40, 2 -> 0x20.
+        assert_eq!(seat_power_payload(1, false).unwrap(), [0x00, 0x80]);
+        assert_eq!(seat_power_payload(1, true).unwrap(), [0x80, 0x80]);
+        assert_eq!(seat_power_payload(2, false).unwrap(), [0x00, 0x40]);
+        assert_eq!(seat_power_payload(2, true).unwrap(), [0x40, 0x40]);
+        assert_eq!(seat_power_payload(3, false).unwrap(), [0x00, 0x20]);
+        assert_eq!(seat_power_payload(3, true).unwrap(), [0x20, 0x20]);
+        assert_eq!(seat_power_mask(8), Some(0x01));
+        assert_eq!(seat_power_mask(0), None);
+        assert_eq!(seat_power_mask(9), None);
+        assert!(seat_power_payload(0, true).is_err());
+        assert!(seat_power_payload(9, true).is_err());
+    }
+
+    #[test]
+    fn can_type2_seat_frame_matches_cabinet_bridge() {
+        // `/root/bin/cabinet` `dinSetBatteryStatus(1, 0x40, 0x40)` calls
+        // `dinCanPackingAndSend(2, 1<<4, [0x40, 0x40], 2)` -> single complete
+        // page from canapp (src 0x00) to cabinet 1 (dst 0x10): 0x85010010.
+        let id = din_id(TYPE_SET_BATTERY_STATUS, true, 1, 0x00, 1 << 4);
+        assert_eq!(id, 0x8501_0010);
+        let f = crate::can::parse_din(id, &[0x40, 0x40]).unwrap();
+        assert_eq!(f.typ, 2);
+        assert_eq!(f.src, 0x00);
+        assert_eq!(f.dst, 0x10);
+        // Cabinet's type-2 reply comes from src = 0x10 -> 0x85011000.
+        let reply_id = din_id(TYPE_SET_BATTERY_STATUS, true, 1, 0x10, 0x00);
+        assert_eq!(reply_id, 0x8501_1000);
+        let rf = crate::can::parse_din(reply_id, &[0x01]).unwrap();
+        assert_eq!(rf.typ, TYPE_SET_BATTERY_STATUS);
+        assert_eq!(rf.src, 0x10);
+    }
+
+    #[test]
     fn din_id_roundtrips_through_parse() {
         let id = din_id(TYPE_TUNNEL, true, 2, 0x12, 0x00);
         let f = crate::can::parse_din(id, &[0; 8]).unwrap();
@@ -617,5 +1181,72 @@ mod tests {
         };
         assert_eq!(decode(0xE0), vec![1, 2, 3]); // live cabinet
         assert_eq!(decode(0x07), vec![1, 2, 3]); // emulator fake_bms
+    }
+
+    fn bak_report(payload: &[u8]) -> Vec<u8> {
+        bak_control_frame(0x7C, 1, payload)
+    }
+
+    fn both_paths(data: Vec<u8>) -> (bool, bool) {
+        let active = decode_tunnel(&data).is_some();
+        let msg = crate::can::DinMessage {
+            typ: 7,
+            src: 0x11,
+            dst: 0,
+            data,
+        };
+        (active, crate::can::parse_battery_cells(&msg).is_some())
+    }
+
+    // Three cells and 100.00% SOC. No assumption about a 16-cell pack.
+    const BASIC: &[u8] = &[1, 3, 12, 210, 12, 211, 12, 212, 3, 1, 0x27, 0x10];
+
+    #[test]
+    fn bak_validation_variants() {
+        assert_eq!(both_paths(bak_report(BASIC)), (true, true));
+        assert!(decode_tunnel(BASIC).is_some());
+        let mut extended = BASIC.to_vec();
+        extended.extend([99, 1, 0, 0]);
+        assert_eq!(both_paths(bak_report(&extended)), (true, true));
+    }
+
+    #[test]
+    fn bak_validation_checksum() {
+        let mut data = bak_report(BASIC);
+        let chk = data.len() - 2;
+        data[chk] ^= 1;
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_terminator() {
+        let mut data = bak_report(BASIC);
+        *data.last_mut().unwrap() = 0;
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_length() {
+        let mut data = bak_report(BASIC);
+        data[3] -= 1;
+        // Correct checksum for the inconsistent declared length.
+        let end = data.len() - 2;
+        data[end] = data[..end].iter().fold(0u8, |x, b| x ^ b)
+            ^ data[..end].iter().copied().fold(0u8, u8::wrapping_add);
+        assert_eq!(both_paths(data), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_truncated_record() {
+        let mut body = BASIC.to_vec();
+        body.extend([6, 5, 0, 0]);
+        assert_eq!(both_paths(bak_report(&body)), (false, false));
+    }
+
+    #[test]
+    fn bak_validation_invalid_soc() {
+        let mut body = BASIC.to_vec();
+        *body.last_mut().unwrap() += 1;
+        assert_eq!(both_paths(bak_report(&body)), (false, false));
     }
 }

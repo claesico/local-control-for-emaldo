@@ -360,7 +360,7 @@ FIFOs: `/run/cabinet/<cab>/{in,out}` for a cabinet and
 | 7 | both | battery tunnel: raw bytes of `<cab>/<seat>/out` to dest `cab<<4|seat`, replies from that source into `.../in` |
 | 9 | app -> cabinet (Din TLV 2), about 2 per s | status; reply >= 7 bytes `state b1 mask w_hi w_lo t_hi t_lo` |
 | 10 | app -> cabinet (Din TLV 4) | version; reply 24 bytes, three 8-byte strings |
-| 2 | app -> cabinet (Din TLV 3) | set battery status, 2 bytes |
+| 2 | app -> cabinet (Din TLV 3) | set battery status, 2 bytes `[a, b]` (`[mask, mask]` on / `[0, mask]` off, `mask = 0x80 >> (seat-1)`); cabinet ACKs on CAN type 2 from `cab<<4` with `[01]` |
 
 - The old fake used mask `0x07`, which canapp reads as seats 6-8 and rejects -
   that is why the tree never showed a battery.
@@ -630,6 +630,22 @@ output, 0 when only the grid meter sees it (the app's "additional load"):
 | meter `0x0067`-`0x0069` | reg 4017 + `(1 - LINE) x LOAD`, + = import |
 | battery (`bak_power`) | sum of `S + PV`, W into the packs |
 
+**Phases.** The app regulates each phase by itself: it writes every inverter
+the setpoint that zeroes the meter phase it believes that inverter is on, and
+its order is `USB3`, `USB0`, `USB2` = meter phases 1, 2, 3 (`0x0067`-`0x0069`).
+With the model wired in another order an even load still works, but an uneven
+one makes the three setpoints chase each other. `phase_test.py` checks this
+case for whatever controls the inverters (the app, or `lce driver`):
+
+```
+python3 /sandbox/phase_test.py             # 2000 / 400 / 170 W on the phases
+python3 /sandbox/phase_test.py 3000 0 500  # PASS when every meter phase ends near 0
+```
+
+The app settles in about 10 s at `-2000 / -400 / -170`. A controller that
+writes the same third to all three inverters fails with the phases at about
+`+1140 / -460 / -690`: the sum is zero, the single phases are not.
+
 So the line output is treated as passed through from the grid side, and S as
 the power the inverter converts between AC and its battery/PV side. That is
 what the app's reactions fit: with the load on the line output it writes S =
@@ -879,6 +895,13 @@ are `set_fcr_schedule`, `set_complex_fcr_schedule` and `set_mfrr_schedule`
 `{cmd, code, result}`. In several minutes connected the app published nothing
 on its own.
 
+Reboot/reset commands (`reset_module`, `reboot_batteries`, `reset_mcu`,
+`reboot`) are **not** on MQTT — they are `cloudr` routes delivered over the e2e
+channel (`A0="SERVER"`, no `F1`, AES-CBC body under `chat_secret`). The first
+three send Bmtp **`0x000b ResetModule`** on `/dev/ttymxc2` with a 2-byte payload
+`[Module, Index]` (`01 <idx>` for a battery pack, `00 00` for the MCU); see
+[`../docs/BMTPSDK_WIRE_FORMAT.md`](../docs/BMTPSDK_WIRE_FORMAT.md) §8b.
+
 The command layouts, read from the binary's Go type information with
 `scripts/gotypes.py` (JSON names):
 
@@ -993,7 +1016,17 @@ task, and a grid-frequency input.
 `/dev/ttymxc2`, and answers the vendor app's read-only poll set with
 synthetic powers/battery/inverter data. Run it instead of
 `ttymxc2-stub.py` (the stub only logs), then restart the app so it opens the
-new pty. It is stdlib-only and logs to `/sandbox/fake_mcu.log`.
+new pty. It is stdlib-only and logs to `/sandbox/fake_mcu.log`. It also logs
+`0x000b ResetModule` requests (`[Module, Index]`, e.g. `01 02` for battery 2)
+and acknowledges them with the empty `bmtp.ResetModuleRsp` payload.
+
+`fake_bms.py` is the `can0` cabinet/BMS responder used by `fake-bms.service`.
+It also answers CAN **type 2** (`set battery status [a, b]`, `0x85010010`) with
+an `[01]` ACK from `cab<<4` and powers individual seats off/on by bitmask
+(`0x80 >> (seat-1)`). Setting `BMS_STUCK_SEATS=1_2` makes seat 2 enumerate on
+discovery but stay silent on `7C 01` until power-cycled off/on — useful for
+testing `lce probe can-reset` (the non-Bmtp recovery path, see
+[`../docs/BMTPSDK_WIRE_FORMAT.md`](../docs/BMTPSDK_WIRE_FORMAT.md) §8c).
 
 `can_replay.py` replays a real 130-byte type-7 BMS report (live capture
 2026-11-25) onto `can0` using the DIN page packing in

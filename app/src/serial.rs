@@ -12,6 +12,11 @@ use std::time::Duration;
 
 pub struct SerialPort {
     file: std::fs::File,
+    /// Device path the port was opened from (`/dev/ttyCH9344USB0`, …).
+    /// The controller uses it to re-key the phase map onto the bus's
+    /// attach order (phasebal.rs): a port re-attached by the re-probe
+    /// lands at the end of the bus list, not at its configured position.
+    pub path: String,
 }
 
 impl SerialPort {
@@ -56,7 +61,10 @@ impl SerialPort {
                     return Err(format!("tcgetattr: {err}"));
                 }
                 // Raw char device: the kernel driver already owns the UART.
-                return Ok(SerialPort { file });
+                return Ok(SerialPort {
+                    file,
+                    path: port.to_string(),
+                });
             }
             libc::cfmakeraw(&mut t);
             t.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CSIZE);
@@ -91,7 +99,10 @@ impl SerialPort {
             };
             let _ = libc::ioctl(fd, TIOCSRS485, &rs);
         }
-        Ok(SerialPort { file })
+        Ok(SerialPort {
+            file,
+            path: port.to_string(),
+        })
     }
 
     /// Blocking read with timeout. Returns the number of bytes read.

@@ -13,6 +13,14 @@
 // Deliberately simple (median of a few hundred samples) so it is explainable,
 // cheap on the module, and robust to EV-charging outliers — a car charge is a
 // rare, large spike that the median ignores.
+//
+// Optional outdoor-temperature term (`policy.optimizer.load_temp`): a heated
+// house uses more the colder it is, which a weekday profile cannot follow.
+// With the term on, each recorded sample first has its heating share removed
+// (`w_per_degree` × degrees below `below_c` at that hour), the profile is
+// learned from what is left, and the forecast temperature of each planned
+// quarter puts the heating share back. The result follows the weather
+// forecast instead of the weather of the last weeks.
 
 use crate::history::Sample;
 
@@ -33,6 +41,41 @@ pub struct LoadForecast {
     pub weekday_quarter: Vec<f64>,
     /// True once any bucket had enough samples to be trusted.
     pub learned: bool,
+    /// Outdoor-temperature term added on top of the profile, when in use.
+    pub temp: Option<TempTerm>,
+}
+
+/// The heating share of the load: `w_per_degree` W for every degree the
+/// outdoor air is below `below_c`.
+#[derive(Clone, Debug)]
+pub struct TempTerm {
+    pub w_per_degree: f64,
+    pub below_c: f64,
+    pub series: crate::outtemp::Series,
+    /// Mean heating share over the samples the profile was learned from; used
+    /// for a planned quarter the temperature forecast does not reach.
+    pub mean_extra_w: f64,
+}
+
+impl TempTerm {
+    pub fn new(cfg: &crate::config::LoadTempConfig, series: crate::outtemp::Series) -> TempTerm {
+        TempTerm {
+            w_per_degree: cfg.w_per_degree.max(0.0),
+            below_c: cfg.below_c,
+            series,
+            mean_extra_w: 0.0,
+        }
+    }
+
+    /// Heating share (W) at an outdoor temperature.
+    pub fn extra_at_temp(&self, temp_c: f64) -> f64 {
+        self.w_per_degree * (self.below_c - temp_c).max(0.0)
+    }
+
+    /// Heating share (W) at a time, or None when the temperature is unknown.
+    pub fn extra_w(&self, ts: i64) -> Option<f64> {
+        self.series.at(ts).map(|c| self.extra_at_temp(c))
+    }
 }
 
 impl LoadForecast {
@@ -40,7 +83,68 @@ impl LoadForecast {
     /// weekday/quarter bucket (schedule tables are local time elsewhere too).
     pub fn at(&self, ts: i64) -> f64 {
         let (dow, q) = local_dow_quarter(ts);
-        self.weekday_quarter[dow * QUARTERS + q]
+        let base = self.weekday_quarter[dow * QUARTERS + q];
+        match &self.temp {
+            Some(t) => base + t.extra_w(ts).unwrap_or(t.mean_extra_w),
+            None => base,
+        }
+    }
+
+    /// Forecast energy (kWh) over `[from, to)`, summed per quarter-hour.
+    pub fn energy_kwh(&self, from: i64, to: i64) -> f64 {
+        let mut wh = 0.0;
+        let mut t = from;
+        while t < to {
+            let end = (t - t.rem_euclid(SECS_PER_QUARTER) + SECS_PER_QUARTER).min(to);
+            wh += self.at(t) * (end - t) as f64 / 3600.0;
+            t = end;
+        }
+        wh / 1000.0
+    }
+}
+
+/// Start of the local day containing `ts`, and of the two days after it.
+pub fn local_day_starts(ts: i64) -> (i64, i64, i64) {
+    fn midnight(ts: i64) -> i64 {
+        unsafe {
+            let t = ts as libc::time_t;
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            ts - (tm.tm_hour as i64 * 3600 + tm.tm_min as i64 * 60 + tm.tm_sec as i64)
+        }
+    }
+    // 26 h past a midnight is always inside the next day, DST days included.
+    let today = midnight(ts);
+    let tomorrow = midnight(today + 26 * 3600);
+    let after = midnight(tomorrow + 26 * 3600);
+    (today, tomorrow, after)
+}
+
+/// What the Plan page says about the consumption the plan counts on.
+pub fn summarize(
+    f: &LoadForecast,
+    now: i64,
+    fallback_load_w: f64,
+    scale: f64,
+) -> crate::telemetry::LoadForecastInfo {
+    let (_, tomorrow, after) = local_day_starts(now);
+    let kwh = |from: i64, to: i64| {
+        if f.learned {
+            f.energy_kwh(from, to) * scale
+        } else {
+            fallback_load_w.max(0.0) * scale * (to - from).max(0) as f64 / 3_600_000.0
+        }
+    };
+    let temp = f.temp.as_ref().filter(|_| f.learned);
+    crate::telemetry::LoadForecastInfo {
+        learned: f.learned,
+        temp_adjusted: temp.is_some(),
+        today_rest_kwh: kwh(now, tomorrow),
+        tomorrow_kwh: kwh(tomorrow, after),
+        today_rest_temp_c: temp.and_then(|t| t.series.mean(now, tomorrow)),
+        tomorrow_temp_c: temp.and_then(|t| t.series.mean(tomorrow, after)),
+        w_per_degree: temp.map(|t| t.w_per_degree).unwrap_or(0.0),
+        below_c: temp.map(|t| t.below_c).unwrap_or(0.0),
     }
 }
 
@@ -74,15 +178,45 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// its `load` value is the measurement. Negative loads (net export before the
 /// load is isolated) are ignored.
 pub fn build(samples: &[Sample]) -> LoadForecast {
+    build_with(samples, None)
+}
+
+/// Like `build`, with an optional outdoor-temperature term. Samples from hours
+/// without a known temperature cannot have their heating share removed, so
+/// they are left out; when that leaves nothing to learn from (the temperature
+/// history does not reach the recorded days yet), the plain profile is used.
+pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
+    let mut temp = temp.filter(|t| t.w_per_degree > 0.0 && !t.series.is_empty());
     let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); 7 * QUARTERS];
     let mut by_quarter: Vec<Vec<f64>> = vec![Vec::new(); QUARTERS];
+    let (mut extra_sum, mut extra_n) = (0.0, 0usize);
     for s in samples {
         if s.load <= 0.0 {
             continue;
         }
+        let load = match &temp {
+            Some(t) => match t.extra_w(s.t) {
+                Some(extra) => {
+                    extra_sum += extra;
+                    extra_n += 1;
+                    (s.load - extra).max(0.0)
+                }
+                None => continue,
+            },
+            None => s.load,
+        };
         let (dow, q) = local_dow_quarter(s.t);
-        buckets[dow * QUARTERS + q].push(s.load);
-        by_quarter[q].push(s.load);
+        buckets[dow * QUARTERS + q].push(load);
+        by_quarter[q].push(load);
+    }
+    if temp.is_some() {
+        let enough = buckets.iter().any(|b| b.len() >= MIN_BUCKET);
+        if !enough {
+            return build_with(samples, None);
+        }
+        if let Some(t) = temp.as_mut() {
+            t.mean_extra_w = extra_sum / extra_n.max(1) as f64;
+        }
     }
 
     let mut weekday_quarter = vec![f64::NAN; 7 * QUARTERS];
@@ -127,14 +261,25 @@ pub fn build(samples: &[Sample]) -> LoadForecast {
     LoadForecast {
         weekday_quarter,
         learned,
+        temp: temp.filter(|_| learned),
     }
 }
 
-/// Convenience: build a forecast from a history directory, or return an empty
-/// (flat) forecast when there is no usable history.
-pub fn from_dir(dir: &std::path::Path) -> LoadForecast {
+/// Build a forecast from a history directory, or return an empty (flat)
+/// forecast when there is no usable history. The outdoor-temperature term is
+/// added when it is switched on and a temperature series has been fetched
+/// (`outtemp.rs` keeps it next to the history).
+pub fn from_dir_with(dir: &std::path::Path, cfg: &crate::config::LoadTempConfig) -> LoadForecast {
     let samples = crate::history::load(dir);
-    build(&samples)
+    let temp = if cfg.enabled && cfg.w_per_degree > 0.0 {
+        crate::outtemp::load_cached(dir).map(|s| TempTerm::new(cfg, s))
+    } else {
+        None
+    };
+    match temp {
+        Some(t) => build_with(&samples, Some(t)),
+        None => build(&samples),
+    }
 }
 
 #[cfg(test)]
@@ -153,7 +298,136 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
+    }
+
+    /// Hourly temperatures covering `[from, to)`, from a function of the time.
+    fn temps(from: i64, to: i64, f: impl Fn(i64) -> f64) -> crate::outtemp::Series {
+        let start = from - from.rem_euclid(3600);
+        let hours: Vec<i64> = (0..)
+            .map(|i| start + i * 3600)
+            .take_while(|h| *h < to)
+            .collect();
+        crate::outtemp::Series {
+            temp_c: hours.iter().map(|h| f(*h)).collect(),
+            hours,
+            ..Default::default()
+        }
+    }
+
+    fn term(w_per_degree: f64, below_c: f64, series: crate::outtemp::Series) -> TempTerm {
+        TempTerm::new(
+            &crate::config::LoadTempConfig {
+                enabled: true,
+                w_per_degree,
+                below_c,
+            },
+            series,
+        )
+    }
+
+    #[test]
+    fn temperature_term_follows_the_forecast_not_the_history() {
+        // Four weeks at 0 °C with 1000 W base + 200 W/°C below 10 °C = 3000 W.
+        let base = 1_700_000_000i64 - (1_700_000_000 % 3600);
+        let end = base + 4 * 7 * 86400;
+        let samples: Vec<Sample> = (0..(4 * 7 * QUARTERS))
+            .map(|q| sample(base + q as i64 * SECS_PER_QUARTER, 3000.0))
+            .collect();
+        // History at 0 °C; the next day -10 °C, the day after +20 °C.
+        let series = temps(base, end + 2 * 86400, |h| {
+            if h < end {
+                0.0
+            } else if h < end + 86400 {
+                -10.0
+            } else {
+                20.0
+            }
+        });
+        let plain = build(&samples);
+        assert!((plain.at(end + 3600) - 3000.0).abs() < 1.0);
+        let f = build_with(&samples, Some(term(200.0, 10.0, series)));
+        assert!(f.learned && f.temp.is_some());
+        // Base profile has the heating share removed.
+        assert!(
+            (f.weekday_quarter[0] - 1000.0).abs() < 1.0,
+            "{}",
+            f.weekday_quarter[0]
+        );
+        // Cold day: 1000 + 200 × 20; mild day: base only.
+        assert!(
+            (f.at(end + 3600) - 5000.0).abs() < 1.0,
+            "{}",
+            f.at(end + 3600)
+        );
+        assert!((f.at(end + 86400 + 3600) - 1000.0).abs() < 1.0);
+        // Beyond the temperature forecast: the history's mean heating share.
+        assert!((f.at(end + 10 * 86400) - 3000.0).abs() < 1.0);
+        // A day at -10 °C is 24 h × 5 kW.
+        assert!((f.energy_kwh(end, end + 86400) - 120.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn temperature_term_needs_temperatures_for_the_recorded_days() {
+        let base = 1_700_000_000i64 - (1_700_000_000 % 3600);
+        let samples: Vec<Sample> = (0..(4 * 7 * QUARTERS))
+            .map(|q| sample(base + q as i64 * SECS_PER_QUARTER, 2000.0))
+            .collect();
+        // Temperatures only for a period long after the history: nothing can
+        // be normalised, so the plain profile is used and no term is added.
+        let far = base + 400 * 86400;
+        let f = build_with(
+            &samples,
+            Some(term(200.0, 10.0, temps(far, far + 86400, |_| -20.0))),
+        );
+        assert!(f.learned);
+        assert!(f.temp.is_none());
+        assert!((f.at(far + 3600) - 2000.0).abs() < 1.0);
+        // A zero slope is the same as off.
+        let f = build_with(
+            &samples,
+            Some(term(0.0, 10.0, temps(base, base + 86400, |_| 0.0))),
+        );
+        assert!(f.temp.is_none());
+    }
+
+    #[test]
+    fn heating_share_never_makes_the_base_negative() {
+        let base = 1_700_000_000i64 - (1_700_000_000 % 3600);
+        let end = base + 4 * 7 * 86400;
+        let samples: Vec<Sample> = (0..(4 * 7 * QUARTERS))
+            .map(|q| sample(base + q as i64 * SECS_PER_QUARTER, 500.0))
+            .collect();
+        // A slope far too steep for this house: 1000 W/°C × 10 °C > 500 W.
+        let f = build_with(
+            &samples,
+            Some(term(1000.0, 10.0, temps(base, end + 86400, |_| 0.0))),
+        );
+        assert!(f.weekday_quarter.iter().all(|w| *w >= 0.0));
+        assert!(f.at(end + 3600) >= 0.0);
+    }
+
+    #[test]
+    fn local_days_are_consecutive() {
+        let now = 1_700_000_000i64;
+        let (today, tomorrow, after) = local_day_starts(now);
+        assert!(today <= now && now < tomorrow && tomorrow < after);
+        // 23..25 h apart (a DST change moves a day by an hour).
+        for d in [tomorrow - today, after - tomorrow] {
+            assert!((23 * 3600..=25 * 3600).contains(&d), "{d}");
+        }
+    }
+
+    #[test]
+    fn summary_uses_the_current_load_until_something_is_learned() {
+        let now = 1_700_000_000i64;
+        let (_, tomorrow, after) = local_day_starts(now);
+        let s = summarize(&build(&[]), now, 2000.0, 1.0);
+        assert!(!s.learned && !s.temp_adjusted);
+        let day_h = (after - tomorrow) as f64 / 3600.0;
+        assert!((s.tomorrow_kwh - 2.0 * day_h).abs() < 1e-6);
+        assert!(s.tomorrow_temp_c.is_none());
     }
 
     #[test]

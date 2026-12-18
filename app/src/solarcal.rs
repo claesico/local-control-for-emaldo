@@ -131,52 +131,17 @@ pub fn learn(samples: &[Sample], forecast_hours: &[i64], forecast_w: &[f64]) -> 
     }
 }
 
-fn cache_path(dir: &std::path::Path) -> std::path::PathBuf {
-    dir.join("solar-calibration.json")
-}
-
-/// Persist a calibration (best-effort) next to the history.
-pub fn store_cached(dir: &std::path::Path, cal: &SolarCalibration) {
-    if let Ok(txt) = serde_json::to_string_pretty(cal) {
-        let _ = std::fs::write(cache_path(dir), txt);
-    }
-}
-
-/// Convenience: learn from a history directory plus the cached forecast on
-/// disk. A previously stored calibration (e.g. from the Open-Meteo historical
-/// backfill) wins; otherwise learn from live history against the cached
-/// forecast; with neither, the identity (no correction).
+/// Learn from a history directory plus the cached forecast on disk; without
+/// a forecast, the identity (no correction). Relearned on every replan, so it
+/// follows the panels as the season and the shading change. (A one-off
+/// calibration from Open-Meteo's historical forecast used to be stored here
+/// and then won over this for good, which froze the learning.)
 pub fn learn_dir(dir: &std::path::Path) -> SolarCalibration {
-    if let Ok(txt) = std::fs::read_to_string(cache_path(dir)) {
-        if let Ok(cal) = serde_json::from_str::<SolarCalibration>(&txt) {
-            if cal.learned {
-                return cal;
-            }
-        }
-    }
     let samples = crate::history::load(dir);
     match crate::solar::load_cached(dir) {
         Some(f) => learn(&samples, &f.hours, &f.power_w),
         None => SolarCalibration::default(),
     }
-}
-
-/// Learn from an Open-Meteo historical `Hourly` series (backfill) paired with
-/// the measured PV in history. The historical series is the "forecast" side;
-/// its computed power is compared to the actual PV, then the calibration is
-/// cached so the engine uses it immediately.
-pub fn backfill(
-    dir: &std::path::Path,
-    cfg: &crate::config::SolarConfig,
-    hist: &crate::solar::Hourly,
-) -> SolarCalibration {
-    let forecast = crate::solar::compute(cfg, hist);
-    let samples = crate::history::load(dir);
-    let cal = learn(&samples, &forecast.hours, &forecast.power_w);
-    if cal.learned {
-        store_cached(dir, &cal);
-    }
-    cal
 }
 
 #[cfg(test)]
@@ -195,6 +160,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 
@@ -234,5 +200,92 @@ mod tests {
             learned: true,
         };
         assert_eq!(cal.apply(1_000, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_second_learn_pass_follows_changed_production() {
+        // Learning is never frozen: a second pass over changed production
+        // data must produce updated corrections, not repeat the first ones.
+        let base = 1_700_000_000i64 - (1_700_000_000 % 3600);
+        let pass = |pv: f64| {
+            let mut samples = Vec::new();
+            let mut hours = Vec::new();
+            let mut fw = Vec::new();
+            for h in 0..(24 * 5) {
+                let t = base + h as i64 * 3600;
+                samples.push(sample(t, pv));
+                hours.push(t);
+                fw.push(1000.0);
+            }
+            learn(&samples, &hours, &fw)
+        };
+        let first = pass(600.0); // actual 60 % of the forecast
+        let second = pass(1000.0); // production now matches the forecast
+        assert!(first.learned && second.learned);
+        let t = base + 3600;
+        assert!((first.apply(t, 1000.0) - 600.0).abs() < 120.0, "{first:?}");
+        assert!(
+            (second.apply(t, 1000.0) - 1000.0).abs() < 60.0,
+            "{second:?}"
+        );
+        assert_ne!(first.hourly, second.hourly);
+    }
+
+    #[test]
+    fn learn_dir_ignores_a_stored_calibration_file() {
+        // The one-off calibration used to be stored here and then won over
+        // the learners for good (frozen learning). learn_dir must not read
+        // it: without a forecast the correction is the identity, and with
+        // history it is learned from the data, never from the stale file.
+        let dir = std::env::temp_dir().join(format!("lce-solarcal-relearn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = SolarCalibration {
+            global: 0.5,
+            hourly: [0.5; 24],
+            samples: 9_999,
+            learned: true,
+        };
+        std::fs::write(
+            dir.join("solar-calibration.json"),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+        // No forecast cached yet: identity, not the stale 0.5 scale.
+        let cal = learn_dir(&dir);
+        assert!(!cal.learned);
+        assert_eq!(cal.apply(1_000, 500.0), 500.0);
+        // History + cached forecast: the correction is learned from the data.
+        let now = crate::telemetry::now_unix() as i64;
+        let base = now - now % 3600 - 4 * 86_400;
+        let mut lines = String::new();
+        let mut hours = Vec::new();
+        let mut power = Vec::new();
+        for h in 0..48 {
+            let t = base + h as i64 * 3600;
+            lines.push_str(&serde_json::to_string(&sample(t, 1000.0)).unwrap());
+            lines.push('\n');
+            hours.push(t);
+            power.push(1000.0);
+        }
+        std::fs::write(dir.join("history.jsonl"), lines).unwrap();
+        let f = crate::solar::Forecast {
+            latitude: 55.4,
+            longitude: 13.1,
+            kwp: 9.0,
+            fetched_at: now,
+            hours: hours.clone(),
+            power_w: power,
+            peak_w: 1000.0,
+            day_kwh: 48.0,
+        };
+        crate::solar::store_cached(&dir, &f);
+        let cal = learn_dir(&dir);
+        assert!(cal.learned, "learning must run despite the stale file");
+        assert!(
+            (cal.apply(hours[0], 1000.0) - 1000.0).abs() < 1.0,
+            "actual == forecast -> scale 1.0, not the stale 0.5"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

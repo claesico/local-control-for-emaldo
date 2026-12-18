@@ -112,15 +112,21 @@ def fake_result(path):
     if "get_master_config_area" in p:
         return dict(AREA, gmtime=gm)
     if "get-global-config" in p:
-        # The real response is a list of config items, not {"config": {...}}.
+        # The real response is a list of config items, not {"config": [...]}.
         # rc_enabled_by_default means "sshd enabled by default"; the vendor
         # defaults are false/critical. See vendor_get-global-config.json.
-        return {"config": [
+        return [
             {"config_id": "emulator-1", "config_item": "rc_enabled_by_default",
              "default_value": "false", "bmt_value": "", "note": "sshd"},
             {"config_id": "emulator-2", "config_item": "access_security_level",
              "default_value": "critical", "bmt_value": "", "note": "access"},
-        ], "gmtime": gm}
+            {"config_id": "emulator-3", "config_item": "mqtt_broker_router_url",
+             "default_value": "https://api.emaldo.com", "bmt_value": "https://api.emaldo.com",
+             "note": "mqtt"},
+        ]
+    if "auth/broker_url" in p or "access/auth" in p:
+        return {"broker_url": os.environ.get("SANDBOX_BROKER_URL", "mqtts://api.emaldo.com:8883"), "token": "emaldo-local",
+                "expired_at": int(time.time()) + 86400, "gmtime": gm}
     if "get-balance-contract-status" in p:
         return {"is_pause": False, "is_signed": True, "revenue_type": 3,
                 "gmtime": gm}
@@ -154,16 +160,17 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(LOG, "a", buffering=1) as f:
             f.write(json.dumps(rec) + "\n")
         result = fake_result(self.path)
+        cmd = "reboot_batteries" if "iot-online" in self.path.lower() else ""
         is_gm2 = (raw.get("gm") == "2" and "iv" in raw)
         if is_gm2:
             iv = raw["iv"].encode()
             pt = json.dumps(result, separators=(",", ":")).encode()
             ct = AES.new(APP_SECRET, AES.MODE_CBC, iv).encrypt(pad(pt, 16))
-            out = json.dumps({"Status": 1, "Action": "", "Cmd": "",
+            out = json.dumps({"Status": 1, "Action": "", "Cmd": cmd,
                               "ErrorMessage": "", "MessageId": "",
                               "Result": base64.b64encode(ct).decode()}).encode()
         else:
-            out = json.dumps({"Status": 1, "Action": "", "Cmd": "",
+            out = json.dumps({"Status": 1, "Action": "", "Cmd": cmd,
                               "ErrorMessage": "", "MessageId": "",
                               "Result": rc4(APP_SECRET,
                                             json.dumps(result).encode()).hex()}).encode()

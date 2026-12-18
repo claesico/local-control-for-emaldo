@@ -15,7 +15,7 @@ the learned forecasts can use it.
 | `history-daily.jsonl` | **daily roll-up**, one object per finished day that has left the raw window |
 | `history.jsonl` | legacy single file; read on upgrade, split into day files, then left empty |
 
-Retention is Settings → *Keep raw history (days)* (`history.raw_days`, default
+Retention is Setup → *Keep raw history (days)* (`history.raw_days`, default
 30) and *Keep daily roll-up (days, 0 = forever)* (`history.rollup_days`).
 Appends only touch today's file: the write cost does not grow with history, and
 the raw window is what the learned load/PV models read.

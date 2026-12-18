@@ -74,7 +74,29 @@ pub struct InverterState {
     pub power_w: f64,
     pub frequency_hz: f64,
     pub dc_temp_c: f64,
+    /// Phase (AC) voltage the inverter sees, V. HiSolar does not report it
+    /// in the read block; BST does (0xFE11 x0.1, live Store captures).
+    /// 0 = not read / not available for this family.
+    #[serde(default)]
+    pub voltage_v: f64,
     pub faults: Vec<String>,
+    /// Raw fan status byte the inverter reports ("Fans Pack 01-03" in the
+    /// vendor app): HiSolar register 0x0FC9 low byte (vendor
+    /// `parseSlowFromCache`), or the MCU InverterInfo fan byte.
+    /// 0 = stopped, 1 = running; None = not read yet.
+    #[serde(default)]
+    pub fan_raw: Option<u8>,
+}
+
+impl InverterState {
+    /// The fan runs, as the vendor app shows it (raw 1 = RUNNING; any other
+    /// value is shown as not running, a fan fault arrives as an error).
+    /// Read by the discovery tests; the MQTT fan state uses `fan_raw` until
+    /// a consumer for the derived flag lands.
+    #[cfg(test)]
+    pub fn fan_on(&self) -> Option<bool> {
+        self.fan_raw.map(|r| r == 1)
+    }
 }
 
 /// Housekeeping-MCU sysfs snapshot (/sys/class/mcu/mcu1/*). Values are the
@@ -105,15 +127,70 @@ pub struct FuseStatus {
     pub planning_charge_w: Option<i32>,
 }
 
+/// The house consumption the current plan counts on.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LoadForecastInfo {
+    /// False until the recorded history is long enough for a profile; the
+    /// figures are then the current load held flat.
+    pub learned: bool,
+    /// The outdoor-temperature term is part of the figures.
+    pub temp_adjusted: bool,
+    /// Forecast consumption from now to local midnight (kWh).
+    pub today_rest_kwh: f64,
+    /// Forecast consumption of the next local day (kWh).
+    pub tomorrow_kwh: f64,
+    /// Mean forecast outdoor temperature of the same two periods (°C), when
+    /// the temperature term is in use.
+    pub today_rest_temp_c: Option<f64>,
+    pub tomorrow_temp_c: Option<f64>,
+    pub w_per_degree: f64,
+    pub below_c: f64,
+}
+
+/// Sell or keep, for the running quarter: fixed when the quarter's first
+/// plan is made, so it does not flicker with every replan.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SellAdvice {
+    /// Start of the quarter the figures are for (UNIX s); 0 = none yet.
+    pub slot: i64,
+    /// What a kWh sold from the battery earns in this quarter, EUR/kWh.
+    pub sell_eur_kwh: f64,
+    /// The export price above which selling beats keeping: what the plan
+    /// otherwise gets out of that kWh later, plus wear, EUR/kWh.
+    pub keep_eur_kwh: f64,
+    /// Selling a kWh now earns more than keeping it.
+    pub good: bool,
+    /// The same in a sentence.
+    pub text: String,
+}
+
 /// Phase-2 policy engine state (updated each policy tick).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PolicyInfo {
+    /// Sell-or-keep comparison of the running quarter (DP planner).
+    #[serde(default)]
+    pub sell: SellAdvice,
+    /// House consumption the plan counts on (optimize mode).
+    #[serde(default)]
+    pub load_forecast: LoadForecastInfo,
     /// What the main fuse guard sees and does.
     #[serde(default)]
     pub fuse: FuseStatus,
     /// End of a running manual charge (unix seconds), 0 when none.
     #[serde(default)]
     pub boost_until: u64,
+    /// Setpoint per inverter port while the per-phase split is in use, W
+    /// (they sum to `setpoint_w`). Empty with the equal split.
+    #[serde(default)]
+    pub phase_setpoints_w: Vec<i32>,
+    /// The policy is steering the grid toward zero right now (covering the
+    /// house or storing the PV surplus). The slot table counts these seconds.
+    #[serde(default)]
+    pub zero_aim: bool,
+    /// Within-slot balancing offset in the current setpoint, W (+ = charge
+    /// more / discharge less). 0 when off or outside its window.
+    #[serde(default)]
+    pub slot_balance_w: i32,
     pub mode: String,
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,
@@ -186,6 +263,11 @@ pub struct CanState {
     pub frames: u64,
     pub messages: u64,
     pub batteries: Vec<CanBattery>,
+    /// Seats discovery enumerated (present on the bus) but which have reported
+    /// no basic data for several consecutive cycles — the "addressable but
+    /// stuck" state the vendor treats with a module reset (`battery-restart`).
+    #[serde(default)]
+    pub stuck: Vec<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -205,6 +287,9 @@ pub struct CanBattery {
     pub voltage_mv: u16,
     pub current_ma: i32,
     pub soc_percent: u16,
+    /// Keep the BAK resolution internally without changing the pack API or MQTT keys.
+    #[serde(skip)]
+    pub soc_hundredths: Option<u16>,
     pub full_charge: u16,
     pub discharges: u16,
     pub health_percent: u16,
@@ -242,6 +327,32 @@ pub struct PricesState {
     /// unpublished, the tail is today's curve shifted +24 h, flagged
     /// `estimated`.
     pub next_slots: Vec<PriceSlot>,
+    /// Median spot price per quarter of the local day (96 entries, index =
+    /// local quarter 0..95, EUR/kWh) over the last N complete published
+    /// delivery days. The planner uses it for unpublished quarters and to
+    /// extend the price horizon past the last known slot. Empty when too
+    /// few days are cached.
+    pub price_profile: Vec<f64>,
+    /// Per-quarter median spot profile (EUR/kWh, 96 entries) for the day
+    /// after the estimated day, built with the window rolled one day
+    /// forward: the estimated tomorrow (the median profile) as one day plus
+    /// the N-1 most recent real days. The Optimal/Quick planners extend the
+    /// horizon with this instead of pulling a far day toward the current
+    /// horizon mean. Empty when too few days are cached.
+    pub price_day_after: Vec<f64>,
+    /// How many complete days the profile was built from (0 = none).
+    pub price_profile_days: u32,
+    /// Price forecast in use for unpublished quarters ("" = none, the
+    /// median profile above is used), when it was fetched and how many
+    /// hours from now it still covers.
+    pub forecast_source: String,
+    pub forecast_updated_at: u64,
+    pub forecast_hours_ahead: u32,
+    /// The forecast itself: (hour start UNIX s, spot EUR/kWh). Empty when
+    /// off, never fetched, or too old to trust. Kept out of the published
+    /// state: the plan already carries the prices it was built on.
+    #[serde(skip)]
+    pub price_forecast: Vec<(i64, f64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -299,6 +410,17 @@ pub struct MeterState {
     pub day: String,
     pub import_kwh: f64,
     pub export_kwh: f64,
+    /// The running settlement slot (quarter-hour): start (unix seconds, 0
+    /// while unknown) and the energy so far.
+    #[serde(default)]
+    pub slot_start: i64,
+    #[serde(default)]
+    pub slot_import_wh: f64,
+    #[serde(default)]
+    pub slot_export_wh: f64,
+    /// import - export of the running slot: what it would settle as now.
+    #[serde(default)]
+    pub slot_net_wh: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -349,6 +471,11 @@ pub struct State {
     #[serde(default)]
     pub external_pv: ExternalPvState,
     pub load: PowerReading,
+    /// Inverter register family the poller detected ("hisolar"/"bst"),
+    /// empty until the auto-probe answered. An explicit
+    /// `hardware.inverter_family` config pins it and this stays empty.
+    #[serde(default)]
+    pub inverter_family: String,
     /// Total inverter -> AC line output ("keep-on"/backup circuits), summed
     /// over all inverters. Vendor channel `KeepOn` = hermes
     /// `RetrieveOutputToLine`, register 0x0FBF of the 0x0FA0 block
@@ -554,6 +681,11 @@ impl Store {
         }
     }
 
+    /// Record a diagnostic on a silent CAN cycle without dating old samples as new.
+    pub(crate) fn set_stuck_seats(&self, seats: Vec<(u8, u8)>) {
+        self.inner.lock().unwrap().state.can.stuck = seats;
+    }
+
     pub fn current(&self) -> State {
         self.inner.lock().unwrap().state.clone()
     }
@@ -573,6 +705,7 @@ impl Store {
     pub fn add_event(&self, level: &str, source: &str, msg: impl Into<String>) {
         let msg = msg.into();
         eprintln!("{level} [{}] {msg}", source);
+        crate::logship::emit(level, source, &msg);
         let mut g = self.inner.lock().unwrap();
         g.events.push(Event {
             time: now_unix(),
@@ -591,7 +724,6 @@ impl Store {
     }
 }
 
-
 #[cfg(test)]
 mod derive_load_tests {
     use super::*;
@@ -603,11 +735,15 @@ mod derive_load_tests {
         st.grid.net_w = 579.0;
         derive_load(&mut st);
         assert_eq!(st.load.net_w, 579.0); // grid only, so far
-        // Battery arrives later (discharging -163.65 W). Derived load must
-        // RECOMPUTE (this was the bug: it stayed 579).
+                                          // Battery arrives later (discharging -163.65 W). Derived load must
+                                          // RECOMPUTE (this was the bug: it stayed 579).
         st.battery.power_w = -163.65;
         derive_load(&mut st);
-        assert!((st.load.net_w - (579.0 + 163.65)).abs() < 0.01, "load {}", st.load.net_w);
+        assert!(
+            (st.load.net_w - (579.0 + 163.65)).abs() < 0.01,
+            "load {}",
+            st.load.net_w
+        );
     }
 
     #[test]
@@ -637,7 +773,11 @@ mod derive_load_tests {
         let mut st = State::default();
         st.grid.net_w = 2021.0;
         st.battery.power_w = 1222.0;
-        assert!((addition_w(&st) - 799.0).abs() < 0.01, "{}", addition_w(&st));
+        assert!(
+            (addition_w(&st) - 799.0).abs() < 0.01,
+            "{}",
+            addition_w(&st)
+        );
         // Keep-on and vehicle sinks subtract out.
         st.keepon_w = 150.0;
         st.vehicle_w = 3600.0;
@@ -663,7 +803,9 @@ mod derive_load_tests {
     #[test]
     fn signal_filter_reacts_to_a_sustained_step() {
         let mut f = SignalFilter::default();
-        f.push(1000.0); f.push(1000.0); f.push(1000.0);
+        f.push(1000.0);
+        f.push(1000.0);
+        f.push(1000.0);
         // two big samples in a row -> real step, window resets, output follows
         f.push(5000.0);
         let out = f.push(5000.0);

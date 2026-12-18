@@ -372,6 +372,216 @@ Note `InverterFcr` and `WriteM2p2ChargePower` are **`0x0016`/`0x0015`** — cont
 `0x10xx`. The read poll set our driver uses (`0x1000/0x1003/0x1004/0x1005/0x100A/0x100E`) is
 correct.
 
+## 8b. Module reset (`ResetModule`, 0x000b) — the vendor's stuck-battery remedy
+
+Status: **confirmed statically (Go type metadata + `cloudr` route chain) and
+captured live in the emulator** (vendor app v2.35.3 → `/dev/ttymxc2`). Full
+investigation log: `bucket/RESET_MODULE_RE.md`.
+
+A battery pack that is **present/addressable on CAN but stops reporting** (no
+basic data) is reset by the vendor app through the **housekeeping MCU over
+Bmtp (`0x000b`)**, not by a CAN frame. The app never emits `0x000b`
+spontaneously — there is no automatic battery `maybeResetModule` in the
+firmware (the only `maybeResetModule` symbol belongs to the 4G modem driver,
+`gsmmodules.(*simcomModem)`). It is sent only when commanded via `cloudr`.
+
+### Request payload: 2 bytes `[Module, Index]`
+
+Recovered from Go type metadata (`bmtp.ResetModuleReq`, size = 2, no tags):
+
+| offset | size | field | type | meaning |
+|---|---|---|---|---|
+| 0 | 1 | `Module` | `bmtp.ResetModuleModule` (`uint8`) | `0x00` = housekeeping MCU itself; `0x01` = battery pack |
+| 1 | 1 | `Index` | `uint8` | 0-based battery index (`0`, `1`, `2`, …); `0x00` for MCU reset |
+
+`bmtp.ResetModuleRsp` is an **empty struct (size 0)** — the MCU acknowledges a
+reset with `Type=0x01`, the echoed `Id`, `Command=0x000b`, and **empty `Data`**
+(`Length = 0x0006`). There is no status byte in the response struct.
+
+### Exact wire frames
+
+Resetting **battery index 2** (`Module=0x01, Index=0x02`, request `Id=0x1234`):
+
+```
+00 00 01 08 00 34 12 0b 00 00 00 01 02 26
+│  │  │  └──┘ └──┘ └──┘  │  │  └──┘ └──┘│
+│  │  │    │     │    cmd=0x000b │  Data  └─ XOR of bytes[3..12] = 0x26
+│  │  │    │     │               └─ Enc=0, CmdVer=0
+│  │  │    │     └─ Id = 0x1234 (LE)
+│  │  │    └─ Length = 8 (6 + 2 payload bytes)
+│  │  └─ Platform = 0x01 (MCU)
+│  └─ Type = 0x00 (request)
+└─ ProtocolVersion = 0x00
+```
+
+Other verified examples (captured from the vendor app in `/sandbox/fake_mcu.log`):
+
+| Vendor cloud command | JSON body | `Data` | Full request frame | Expected response |
+|---|---|---|---|---|
+| `reset_module` | `{"type":1,"index":2}` | `01 02` | `00 00 01 08 00 f8 39 0b 00 00 00 01 02 c1` (`Id=0x39f8`) | `00 01 01 06 00 f8 39 0b 00 00 00 cc` |
+| `reboot_batteries` | `{"bats":[2]}` | `01 02` | `00 00 01 08 00 1f 3a 0b 00 00 00 01 02 25` (`Id=0x3a1f`) | `00 01 01 06 00 1f 3a 0b 00 00 00 28` |
+| `reset_mcu` | `{}` | `00 00` | `00 00 01 08 00 2c 3a 0b 00 00 00 00 00 15` (`Id=0x3a2c`) | `00 01 01 06 00 2c 3a 0b 00 00 00 1b` |
+
+### Vendor command path (how the app reaches `0x000b`)
+
+The reboot verbs are **`cloudr` (tower/e2e cloud router) commands**, **not MQTT**
+(the MQTT dispatcher only registers FCR/mFRR schedule commands):
+
+```
+cloudr "reset_module" (func39, 0xd23318)     {"type":1,"index":2}
+  └─ internal/modules.(*modules).Reset (0xcb0d70)
+cloudr "reboot_batteries" (func45, 0xd221f4) {"bats":[2], "user_id":..., "source":...}
+  └─ async func45.1 (0xd223c4): for bat in bats -> {Module:1, Index:bat}
+cloudr "reset_mcu" (func46, 0xd21d30)        {}
+  └─ async func46.1 (0xd21e98): {Module:0, Index:0}
+        │
+        ▼  bmtpsdk.Mcu.ResetModule(ctx, *bmtp.ResetModuleReq)   [itab slot 45]
+  mcuplugins.mcuSdk (0xcdc870) → complexBmtpSdk (0xcd575c)
+    → monitorGlobalErr (0xcd8c7c) → bmtpsdk.(*bmtpSdk).ResetModule (0x6075ec)
+        │
+        ▼  Command = 0x000b, SetRequestData(*bmtp.ResetModuleReq), SetResponseData(*bmtp.ResetModuleRsp)
+  Bmtp UART frame on /dev/ttymxc2
+```
+
+Two important distinctions from earlier notes:
+- `hermes.ResetModule` (`0x640048`, `hermes.Hermes` itab slot 102) is a
+  **different** method that power-cycles a pack over CAN/BAK
+  (`BatteryHub.RestartBattery`: off → 5 s → on → 7 s → hello). `cloudr`
+  `reset_module` / `reboot_batteries` do **not** call it; they call
+  `bmtpsdk.Mcu.ResetModule` (`0x000b`).
+- `systemdelegate.(*restartCtrl).Restart` (`0xcfdd48`) restarts the **IoT
+  module/application**, not a battery module.
+- `reboot_batteries` with an empty or omitted `bats` list is a **no-op** in the
+  vendor app (it does not mean "all batteries"). Only `Module=0` (MCU) and
+  `Module=1` (battery pack) are constructed anywhere in the binary (verified by
+  scanning all code references to `bmtp.ResetModuleReq` / `*bmtp.ResetModuleReq`).
+
+### Implementation in `lce`
+
+`lce` implements this as a gated one-shot operator command (never emitted in
+the normal poll loop):
+
+```sh
+# Battery pack by 0-based Bmtp index (0, 1, 2 for CAN seats 1, 2, 3):
+lce probe mcu-reset <INDEX> [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
+
+# Housekeeping MCU itself ([0x00, 0x00]):
+lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
+```
+
+- **Protocol (`app/src/mcu_proto.rs`):** `CMD_RESET_MODULE = 0x000B`,
+  `reset_module_payload(module, index)` (`[module, index]`),
+  `Client::reset_module(module, index)` and `validate_reset_module_rsp`.
+  `Client::reset_module` uses the single-outstanding-request `request` path,
+  requires a `Type=0x01` response with matching `seq`, `platform == MCU` and
+  `command == 0x000b`, and accepts an empty `ResetModuleRsp` payload (also
+  tolerating a single `0x00` status byte, which the vendor's streaming
+  `bmtp/encoding` decoder ignores). Any other non-empty payload is returned as
+  an error.
+- **UART ownership (`app/src/main.rs`):** `probe mcu-reset` refuses to run if
+  the vendor app (`vendor_app_running()`) or `lce-driver.service`
+  (`systemctl is-active`) is active, so the reset cannot interleave with a
+  running `0x10xx` poll loop. Stop the owner first (`systemctl stop
+  monitor-dog.service monitor.service` or `systemctl stop lce-driver.service`),
+  run the reset, then start it again.
+- **Index mapping:** `INDEX` is **0-based** (`BatteryHub.checkIfIndexOutOfBounds`
+  requires `0 <= index < len(batteries)`; `0x1006 ReadBatteryInfoByIndex` uses
+  the same index). A CAN seat `(1, S)` (`S = 1..3`) therefore maps to Bmtp
+  battery index `S - 1`; the stuck-seat warning in `can_poll.rs` prints the
+  exact `lce probe mcu-reset <S-1>` command.
+- **Verification:** unit-tested (exact captured request/response frames plus a
+  PTY end-to-end test) and run live on the ARM QEMU bench against
+  `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
+  `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
+- **Live-hardware caveat (observed on v0.29.0, 2026-12-16):** on live sidecars
+  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` times out if the
+  sidecar's **Bmtp** server is silent — the exact same condition under which
+  `probe mcu` times out on `0x1000–0x1012` (see `REGISTERS.md` "Live result on
+  the MCU link" and `DRIVER_OPERATION.md` §"The MCU link (sidecar)"). The web
+  UI's MCU card (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not
+  Bmtp, so it does not prove `0x000b` is reachable. `probe mcu-reset` already
+  uses the same `mcu_proto::Client` / `SerialPort::open_mcu` path as
+  `poll.rs`/`probe mcu`; there is no separate probe init/baud flag that makes
+  a silent Bmtp server answer. For units whose sidecar Bmtp layer is silent,
+  use the non-Bmtp cabinet seat power-cycle in §8c instead.
+- Do not confuse `0x000b` with `0x0002 BatteryShipControl` (ship mode) or
+  `0x0010 ResetInverter`.
+
+Related commands in the same control class: `0x0010 ResetInverter`,
+`0x0002 BatteryShipControl`. Battery firmware is pushed per-index by
+`hermes.UpgradeBatteries(version, []index)` — there is no `bms` entry in the
+cloud OTA catalogue, so module images are not delivered through that path.
+
+## 8c. Non-Bmtp seat power-cycle (`lce probe can-reset`) — CAN type 2
+
+The vendor app has a **second**, independent recovery path that does not use
+the sidecar's Bmtp server at all:
+
+```
+hermes.ResetModule (0x640048, {Module:1, Index:seat-1})
+  └─ BatteryHub.RestartBattery (0x5a3248):
+       1. toggleBattery(index, false)   → seat OFF
+       2. sleep 5 s
+       3. toggleBattery(index, true)    → seat ON
+       4. sleep 7 s
+       5. helloAtBattery(index)         → poll pack basic info
+            └─ cabinet.(*Cabinet).toggleBattery (0x5ea98c)
+                 writes "Din" 00 0a 03 02 <a> <b> xor to /run/cabinet/<cab>/out
+                      └─ /root/bin/cabinet: dinAppFrameReceiveProc (TLV 3)
+                           └─ dinSetBatteryStatus (0x12316)
+                                └─ dinCanPackingAndSend(type=2, dst=cab<<4, [a,b], 2)
+```
+
+Recovered from both the Go binary and `/root/bin/cabinet` (symbols intact):
+
+- **Seat bitmask (`cabinet.init.0` map @ `0x1dd5e2c`):** key `0..7` →
+  `0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01` (`0x80 >> (seat - 1)` for
+  1-based seats `1..8`).
+- **Payload (`[a, b]`):** ON = `[mask, mask]`; OFF = `[0x00, mask]`. For
+  cabinet 1 seat 2 (`mask = 0x40`): OFF = `[0x00, 0x40]`, ON = `[0x40, 0x40]`.
+- **CAN frame:** `id = 0x8000_0000 | (2 << 25) | (1 << 24) | (1 << 16) |
+  (0x00 << 8) | (cab << 4)` → **`0x85010010`** for cabinet 1, **DLC = 2**,
+  data = `[a, b]`.
+- **Reply:** the cabinet answers on CAN **type 2** from `src = cab << 4`
+  (`0x85011000`), first data byte **`0x01` = OK** (`dinCanFrameAnalysisProc`
+  case 2 → `dinCabinetBatteryReplyToApp` → Din TLV 3 → `checkResponse`).
+  `canapp` forwards the cabinet MCU's reply payload verbatim; in the Go app,
+  `Cabinet.toggleBattery` (`0x5ea98c`) returns **`"cabinet operation fail"`**
+  for **any** first byte other than `0x01` (on both ON and OFF). Whether a
+  cabinet MCU's `0x00` on OFF means "rejected / interlock" or is a state echo
+  (`0` = off) is not defined in the userspace binaries.
+
+`lce probe can-reset CAB SEAT [--can-iface can0]` (`app/src/can_poll.rs`)
+speaks this CAN type-2 exchange directly on `can0` (no `canapp`/FIFO needed),
+checks that `(CAB, SEAT)` answers type-5 discovery before sending OFF, always
+sends ON after the 5 s off-window even if the OFF ACK was lost, probes `7C 01`
+midway through the OFF window (`off_probe_reported` — `true` proves OFF did
+not cut power; `false` is inconclusive on an already-silent stuck seat), waits
+7 s while polling `7C 01`, and reports `off_ack`/`on_ack` (first byte),
+`off_reply`/`on_reply` (full payload), `off_probe_reported`,
+`reporting_after`, and `battery_after` as JSON (`Option<u8>` serializes `None`
+as `null`, `Some(0)` as `0`). It requires `control.writes_enabled` (exits `2`
+without sending on `--read-only` / writes disabled, and exits `1` if OFF did
+not return `0x01`) and refuses to run while the vendor app,
+`/root/bin/cabinet` (`canapp`), or `lce-driver.service` is active.
+
+**What it does and does not guarantee:** this is purely a remote power-cycle
+of one cabinet seat — there is no "unstick" register write in the vendor's
+`RestartBattery`. It helps only if the stuck BMS reboots cleanly when its seat
+power drops and resumes answering `7C 01`. On live hardware, cutting pack-side
+power can leave pack contactors open until a physical power cycle, and packs
+open their charge MOS on every power cycle (re-closed by the driver's
+`7E D3 01 05` when writes are armed). Verified end-to-end in the QEMU emulator
+against `fake_bms.py` with `BMS_STUCK_SEATS=1_2` (silent before, `off_ack=1`,
+`on_ack=1`, `reporting_after=true` after).
+
+**Live field result (Leif, 2026-12-16, `v0.29.1`):** on a module stuck after an
+interrupted vendor OTA (`off_reply=[00]`, `on_reply=[01]`), `can-reset` did
+**not** revive the pack (`reporting_after=false`). The vendor's IoT-button
+reset + app recommissioning (Ethernet) **did** revive all three packs, but its
+CAN/MCU sequence was not captured — see `ISSUES.md` §3 for the full case and
+the capture runbook for the next occurrence.
+
 ## 9. Discrepancies: our code vs. the binary
 
 Frame-relevant:

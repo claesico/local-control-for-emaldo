@@ -1,3 +1,521 @@
+## v0.30.0 — 2026-12-17
+
+Minor release: safety hardening of inverter control and battery CAN
+telemetry, price and SOC accuracy fixes, an optional price forecast for
+Finland, and a plan chart that matches the planner.
+
+- **Control: verified zero before non-zero setpoints.** At startup, after
+  Sleep and on inverter reattachment, every configured inverter port must
+  read back zero before the first non-zero request is admitted; an
+  incomplete check blocks the request with `STOP_ZERO` and retries next
+  cycle, so a silent port can no longer miss a command its neighbours act
+  on.
+- **Fuse: the charge ramp restarts after a charge-MOS veto.** When a pack's
+  open charge MOS zeroes the request through derating, the fuse ceiling is
+  cleared, so charging resumes with a fresh bounded ramp on the next new
+  meter sample instead of jumping back to the pre-interruption level.
+- **CAN: framed BAK basic reports are validated before use.** Length,
+  XOR/sum checksum, CR terminator and a sane SOC (≤ 10000 hundredths) are
+  now required on both the passive and polling paths; damaged replies are
+  rejected instead of becoming battery samples.
+- **CAN: battery bank SOC keeps its hundredths.** Packs aggregate at
+  hundredths-of-a-percent instead of whole percent, so the weighted bank
+  mean no longer loses fraction (about 55 Wh on a nominal 15 kWh bank),
+  and reserve-threshold cycling reacts to the real deficit.
+- **CAN: silent seats are tracked through empty polls.** A seat missing
+  from discovery keeps its `can.stuck` evidence, the diagnostic snapshot
+  updates on empty passes, and recovery is announced only when that
+  cabinet and seat actually report again.
+- **`probe mcu-reset` honours the read-only master switch.** With
+  `--read-only` or `writes_enabled=false` it now refuses before opening
+  the port and exits `2` (`WOULD-WRITE`), like `probe can-reset`.
+- **extpv: SunSpec reads follow declared model lengths.** The register
+  map is walked model by model with checked addresses and a bounded
+  number of reads, so devices whose layout differs from the stock
+  SolarEdge map (e.g. SMA Tripower) are read correctly without
+  out-of-range requests.
+- **prices: cached days are validated and follow clock changes.** A cached
+  day file is reused only when its delivery area, date and market currency
+  all match, so one market's numbers can no longer pass for another's, and
+  the refresher picks up DST/clock changes while it is running.
+- **The plan chart's dashed battery line now matches the planner.** It
+  subtracted only the energy delivered, without the discharge loss or the
+  standby draw, so a plan that empties the pack to a 7 % reserve was drawn
+  ending near 10 % (and a planned charge was drawn too full). The DP plan now
+  states the level it expects at the end of each slot (`soc_end`) and the
+  chart draws that. For planners that do not say, the chart applies the
+  configured round-trip loss, split evenly over charge and discharge.
+- **Zoom on the plan chart.** A "Zoom 24 h" button next to the day buttons
+  shows 24 hours (6 back, 18 ahead) on a chart twice as tall. Dragging and
+  clicking a time work as before; a day button leaves the zoom.
+- **Idle and self-use bands run the full height of the plan chart**, like
+  the sleep band. At half height they stopped in mid-air on the taller chart.
+- **Optional price forecast for Finland (off by default).** For the quarters
+  Nord Pool has not published yet the planner assumes the median of the last
+  days, which lags a change in the weather by about a week. With
+  `prices.forecast` set to `nordpool-predict-fi` (Settings, Spot prices,
+  "Price forecast"; area FI only) those quarters take the open
+  [nordpool-predict-fi](https://github.com/vividfog/nordpool-predict-fi)
+  forecast instead, which is built on wind, temperature, nuclear outages and
+  import capacity. Its hourly prices are read without their 25.5 % VAT and
+  go through the tariff like any spot price. The forecast also carries the
+  horizon past the day after tomorrow, up to `price_extend_hours`. Measured
+  on 24 Nov - 18 Dec 2026: hourly error for the day after tomorrow 3.5 c/kWh
+  against 7.6 c/kWh for the median, better on 20 of 23 days. The battery
+  downloads one file from GitHub every 3 hours, keeps the last one across a
+  restart, and goes back to the median when the file cannot be fetched or is
+  older than 36 hours. Other areas and the default are unchanged.
+
+## v0.29.2 — 2026-12-16
+
+Patch release: clearer diagnostics and exit codes for `lce probe can-reset`
+after a live run returned `off_ack: 0, on_ack: 1` on a stuck seat.
+
+- **Full seat-power replies + mid-OFF liveness probe.** `can-reset` now
+  records the full CAN type-2 reply payloads (`off_reply`, `on_reply`)
+  alongside `off_ack`/`on_ack`, and polls `7C 01` midway through the 5 s OFF
+  window (`off_probe_reported`). If the seat still answers while supposedly
+  off, OFF was definitively rejected/ignored; if it stays silent, the report
+  states explicitly that silence is inconclusive on an already-stuck seat
+  (`0x00` can be either a cabinet reject/interlock or a power-state echo) and
+  recommends capturing raw CAN (`candump`) to inspect the reply DLC/bytes.
+- **Exit codes.** `--read-only` / `writes_enabled=false` now exits `2`
+  (`WOULD-WRITE`, nothing sent) instead of `0`, and any OFF or ON reply whose
+  first byte is not `0x01` (the vendor's `"cabinet operation fail"` condition)
+  exits `1` with a specific stderr diagnostic.
+- **Emulator.** `fake_bms.py` gains `BMS_REJECT_OFF` to simulate `[00]` OFF
+  replies on selected seats; both the accepted-OFF and rejected-OFF paths
+  (stuck and healthy seats) are verified on the ARM QEMU bench.
+
+## v0.29.1 — 2026-12-16
+
+Patch release: non-Bmtp battery-seat recovery (`lce probe can-reset`) for live
+units whose sidecar Bmtp server is silent, plus emulator support and hardware
+notes.
+
+- **`lce probe can-reset CAB SEAT`: power-cycle a stuck cabinet seat over CAN
+  type 2.** On live sidecars (`mcu_driver.ko` on UART2 + `/dev/mcu1`), the
+  Bmtp server is silent (`probe mcu` times out on `0x1000–0x1012`), so
+  `probe mcu-reset` (`0x000b`) cannot get an ACK. This implements the vendor's
+  other recovery path (`hermes.ResetModule` → `BatteryHub.RestartBattery` →
+  `cabinet.toggleBattery`, confirmed against `/root/bin/cabinet`'s
+  `dinSetBatteryStatus`): CAN type 2 to `cab<<4` (`0x85010010` for cabinet 1),
+  DLC 2, payload `[0x00, mask]` off → 5 s → `[mask, mask]` on (always sent) →
+  7 s settle while polling `7C 01`, with `mask = 0x80 >> (seat-1)`. It checks
+  the cabinet's `[0x01]` ACKs and reports `off_ack`, `on_ack`,
+  `reporting_after`, and `battery_after` as JSON. It refuses to power-cycle a
+  seat that did not answer type-5 discovery, requires `control.writes_enabled`
+  (honors `--read-only`), and refuses to run while the vendor app,
+  `/root/bin/cabinet` (`canapp`), or `lce-driver.service` is active. Note that
+  packs open their charge MOS on power cycle (re-closed by the driver when
+  writes are armed) and seat power cuts can leave pack contactors open on some
+  hardware.
+- **Emulator & docs.** `fake_bms.py` answers CAN type-2 seat power commands
+  with `[01]` ACKs and models seat power plus `BMS_STUCK_SEATS` (enumerates on
+  discovery, silent on `7C 01` until power-cycled), verified end-to-end on the
+  ARM QEMU bench. `docs/BMTPSDK_WIRE_FORMAT.md` adds §8c for the CAN type-2
+  wire format and expands §8b with the live sidecar sysfs/Din vs Bmtp caveat.
+
+## v0.29.0 — 2026-12-16
+
+Minor release: gated battery-module recovery (`lce probe mcu-reset`) using the
+vendor's Bmtp `ResetModule` (`0x000b`) command, reverse-engineered from the
+vendor app's `cloudr` routes and verified live in the emulator.
+
+- **`lce probe mcu-reset INDEX|mcu`: soft-reset a stuck battery module through
+  the housekeeping MCU.** A pack that enumerates on CAN but stops reporting
+  basic data (flagged as `stuck` by the CAN poller) can now be reset with the
+  exact vendor command: Bmtp `0x000b ResetModule` with the 2-byte payload
+  `[Module, Index]` (`01 <idx>` for a battery pack, `00 00` for the MCU),
+  expecting the empty `ResetModuleRsp` ACK (a bare `0x00` status byte is also
+  tolerated). `INDEX` is the 0-based Bmtp pack index (`0..=2` for CAN seats
+  1..3, so CAN seat 2 → `lce probe mcu-reset 1`). The command is gated: it
+  refuses to run while the vendor app or `lce-driver.service` owns the MCU
+  UART, keeping the single-outstanding-request link free of interleaved
+  frames. The stuck-seat CAN warning now prints the exact recovery command.
+- **Protocol & emulator updates.** `mcu_proto` gains `CMD_RESET_MODULE`
+  (`0x000B`), payload/response helpers, and PTY end-to-end tests against the
+  captured frames; `docs/BMTPSDK_WIRE_FORMAT.md` §8b documents the confirmed
+  wire format, `cloudr` call chain, and index mapping; `fake_mcu.py`
+  acknowledges `0x000b` with the empty `ResetModuleRsp` payload, and the
+  emulator sandbox serves the global-config list and MQTT broker-auth
+  endpoints.
+
+## v0.28.1 — 2026-12-15
+
+Patch: raw CAN frame capture in the diagnostics, so an addressable-but-silent
+battery module can be told apart as alive-but-stuck versus genuinely dead.
+
+- **Raw CAN frame capture in `probe dump` and `probe can-poke`.** A seat that
+  only answers addressing/discovery (a module stuck in a bootloader, or one the
+  cabinet bridge answers for) looks identical to a live one in the summary —
+  both can report `answered: true` yet `battery: null`. `can-poke` now returns a
+  bounded sample of raw frames (`id:payload` hex) so a non-reporting module's
+  payload decides whether it is alive-but-stuck or genuinely dead, and
+  `probe dump --section can` now buckets up to six raw frames per source.
+
+## v0.28.0 — 2026-12-15
+
+Minor release: Store diagnostics and safety (a `powerstore` profile, a
+family-aware `--zero-setpoint`, `probe dump` and `probe can-poke`), plus the
+policy sell-or-keep / damped house-following work from #47 and the current-limit
+hold-off fix from #48.
+
+- **A `powerstore` hardware profile.** Setting `hardware.profile = "powerstore"`
+  now supplies the BST Power Store layout in one switch — inverters on
+  USB0/USB2/USB3 at slave 0xFF, the register family pinned to `bst`, the b-sensor
+  grid meter enabled, and CAN_BMS polling enabled (the Store's battery truth is
+  the CAN bus, and closing the charge-MOS so charging actually flows depends on
+  it). Without it a Store owner had to set family, slave, ports, `can_poll` and
+  the meter by hand. Any explicit field still overrides the profile, and the
+  default `powercore2` Core profile is unchanged. The three inverter ports are
+  listed positionally (port i drives phase i), matching the Core convention; the
+  Store's physical phase wiring is not yet confirmed on a live unit, so a phase
+  mismatch is corrected with `policy.phase_balance.inverter_phases`.
+- **`--zero-setpoint` is now family-aware.** The systemd `ExecStopPost`/
+  `ExecStartPre` fail-safe only ever wrote the HiSolar `0x0FD8` block, so on a
+  Store a stopped or crashed driver left a latched `0xFE1D` steering the
+  inverters — a BST `0xFE1D` holds its value across a driver restart (confirmed
+  on a live Store). The fail-safe now zeroes the correct register per family
+  (HiSolar FC16 `0x0FD8`, BST FC06 `0xFE1D`), matching the in-process dead-man
+  and the startup zero-verify, which were already family-aware.
+- **`lce probe dump`: a model-agnostic register + CAN snapshot.** Auto-probes
+  each port's family/slave, reads that family's standard register catalog, reads
+  the grid meter, and captures SocketCAN in parallel so pack current is logged
+  alongside the register windows. Replaces the per-owner `--rs485-read` recipe
+  with one reproducible artifact (JSON) for mapping registers on models we do
+  not own, and surfaces which BMS modules actually enumerate on the bus. The
+  catalog lives in `regs::{probe_table,inverter_catalog,meter_catalog}`; a new
+  model is one entry. The CAN capture now also reports every raw CAN id seen
+  (`can::Summary.by_id`), not just reassembled DIN messages — so a module that
+  has dropped off the bus entirely is distinguishable from one that is present
+  but not sending cell reports.
+- **Unbounded power limit is flagged at startup.** With `charge_limit_w`/
+  `discharge_limit_w` at 0 (no limit) the effective cap is the 10 kW hardware
+  ceiling, which is near a full-C rate on a small Store; a default-config test
+  would otherwise push full power silently. The driver now logs a warning when
+  writes are live and a limit is unbounded. Semantics are unchanged (0 is still
+  a legitimate "no limit" for a large bank).
+- **`lce probe can-poke CAB SEAT`: active, read-only BMS seat probe.** Sends the
+  type-5 discovery broadcast and a `7C 01` basic-data request aimed at one
+  cabinet/seat (tunnel address `(cab<<4)|seat`), then reports whether that seat
+  answers and which source addresses did. Diagnoses a dropped module — addressable
+  on the bus vs fully silent — without a power cycle. Sends no control frames (no
+  charge-MOS, no current-limit), so it cannot change battery state. Diagnostic
+  only; driver/app must be stopped.
+- **With selling on, a discharge sized to the house follows the house.**
+  The DP planner now marks each discharge slot as house-sized or as a sale
+  (`sell_w` in the plan). Only a planned sale keeps its planned power; a
+  house-sized slot follows the measured house load, as it does with selling
+  off. Before, every discharge slot held the forecast power with selling on
+  and exported what the house did not use (seen live: 1.6-2.3 kW sold at
+  spot in quarters planned to cover the house). Planners that do not mark
+  their slots behave as before.
+- **Sell or keep, per quarter.** The DP plan carries what a kWh sold now
+  earns (`sell_eur_kwh`) and the export price a sale has to beat
+  (`keep_eur_kwh`: what the plan otherwise gets out of that kWh later, plus
+  wear). `policy.sell` in the state holds the comparison and a sentence for
+  the running quarter, fixed at the quarter's first plan.
+- **House-following is damped.** A slot that covers the house (Discharge
+  with selling off, SelfUse) set "grid minus battery reading" outright on
+  every tick. The battery reading is DC power and trails the meter, so each
+  correction overshot: live, successive setpoints of -2651, 0, -3626, 0,
+  -3880 W and the grid swinging between 1.7 kW import and 3.7 kW export.
+  The estimate is now only the starting point; after that each tick moves
+  the last setpoint by 30 % of what the meter still shows. Tested against a
+  model of the unit with late readings and slow inverters.
+- **A running quarter is not flipped by a near tie.** Late in a peak the
+  pack cannot cover, which quarter to skip is close to a tie, and a replan
+  inside the 15:30 quarter stopped a discharge after one minute and the next
+  replan restarted it five minutes later. The DP planner now gets the
+  setpoint the slot already runs on and keeps that kind of action (charge,
+  discharge, rest) unless another is better by more than 0.05 EUR over the
+  plan. A replan at a slot boundary is unaffected.
+- **The bleed estimate waits for the battery to settle.** The inverters'
+  start-up draw (150-300 W for the first seconds after a wake-up) and the
+  ramp after a setpoint change were sampled as standing bleed: the estimate
+  went from 78 W to 150 W in one wake-up, which is what tipped the plan
+  above (and the 160 W of 12 Dec). Samples are now skipped for 60 s after a
+  wake-up and 30 s after a setpoint step.
+- **Low-cell discharge derating starts at 3100 mV, not 3300 mV** (new
+  default; a stored `derate.cell_derate_high_mv` is kept). LFP cells read
+  3.20-3.25 V under a few kW of load even when nearly full, so every
+  discharge was cut (seen live: to 88 % at 92 % SoC). The taper to zero at
+  `cell_empty_mv` (2900 mV) is unchanged.
+
+## v0.27.0 — 2026-12-14
+
+- **BST (Power Store) driver now reads and steers the inverters.** On a Store
+  the port-attach probe still only tried the HiSolar setpoint block `0x0FD8`,
+  which a BST unit never answers — so no inverter port attached, the family
+  auto-probe and the BST write path had nothing to fan out to, and a policy
+  charge wrote nowhere (the technical panel showed "inverters: –"). The
+  attach probe is now family-agnostic: it tries the HiSolar block **and** the
+  BST telemetry block `0xFE06`, keeping any port where a Modbus slave answers
+  (even with an exception), so a Store attaches exactly like a Core.
+  `poll::read_once_bst` also now decodes the `0xFE06` block into named
+  per-inverter fields — grid frequency (`0xFE13` x0.01) and phase voltage
+  (`0xFE11` x0.1) — instead of only flagging the inverters running; the
+  power-like registers (`0xFE14`/`0xFE15`/`0xFE1A`/`0xFE1B`) read close to the
+  *commanded* setpoint on the discharge side and stay at 0 until a measured
+  register is confirmed, so the pack truth remains the CAN BMS. Field offsets
+  live in `regs::bst_field`, documented in docs/REGISTERS.md "BST". Also
+  corrected REGISTERS.md: the BST AC unit on the vendor's AC port (slave 0x10)
+  is V1..V3 + frequency only, **not** the grid CT — the grid meter is the
+  usual b-sensor on the meter port.
+
+- **New "Patient" planner (ported from Hannes Westman's klaparp fork).** A
+  forecaster-based Simple variant that keeps the battery's energy for the
+  most expensive hours: when a higher price comes later in the horizon, it
+  holds a sale back and runs the house from the grid in the meantime
+  (`Intent::Hold`), and it counts the house load an idle battery-run slot
+  draws so it never sells energy the house is about to use. As part of the
+  same port, a dear slot is never put to sleep in the Simple/Patient
+  planner — a sleeping inverter leaves the house on the grid and strands the
+  battery through the peak. In Westman's repository this is the
+  **`simple_forecast`** planner, labelled **"History based predict"**; we
+  renamed it **Patient** (`patient` in config, MQTT `policy/mode` and the
+  web/HA selectors) to fit our Quick / Simple / Optimal naming. Plain Simple
+  and every other planner are unchanged. See CREDITS.md for the mapping.
+
+- **Sleep phases are visible in the plan chart's history.** History
+  samples now record the policy's sleep state (`"sleep": true` while the
+  inverters are off), and the Plan page shades recorded sleep spans with
+  the same band the plan uses — so the zero lines and the missing PV in
+  a quiet-hours stretch read as intentional, not as lost data. Recorded
+  from this build forward; older samples predate the flag.
+
+- **A power limit of 0 means "no limit" everywhere, in both directions.**
+  0 is the default for `charge_limit_w` and `discharge_limit_w`. With hard
+  limits (driver role) it already became the 10 kW ceiling. Without them the
+  planners read 0 as 3000 W while the code that runs a slot read it as 0 W,
+  so a planned discharge covered nothing and a self-use slot stored nothing;
+  a manual charge used 3000 W. All readers now go through
+  `PolicyConfig::charge_limit()` / `discharge_limit()` (0 = the 10 kW
+  hardware maximum). The backtest and `--plan` follow.
+
+- **DP planner: no bleed while the inverters sleep** — the planner billed the
+  measured standby bleed in every slot, also in the sleep runs where the
+  inverters are off and the pack loses nothing. With a 160 W bleed the cost
+  of holding a cheap night charge until the evening wiped out its gain, and
+  a unit at its floor planned no charge at all. Resting in a sleep run now
+  keeps the pack's energy.
+
+## v0.26.0 — 2026-12-13
+
+- **BST inverter family (Power Store) — dual-family driver with
+  auto-detection.** The vendor's `inverters/bst` package was disassembled
+  (Leif's Store report + our app binary): telemetry FC03 `0xFE06` x24,
+  setpoint FC06 `0xFE1D` s16 sign-inverted, +-3600 W/phase, slave 0xFF,
+  MPPT/battery-max unsupported. `hardware.inverter_family` defaults to
+  **"auto"**: one read-only probe at startup (0x0FA0 on slave 1 vs
+  0xFE06 on slave 255) picks the dialect — a Core keeps running HiSolar,
+  a Store runs BST with no config edit — and the choice sticks for the
+  process lifetime; an explicit family pins it. Writes wait until the
+  family is detected, then go through the BST path (FC06 + decoded
+  read-back verify, startup/dead-man zero, BST-shaped snapshot/
+  rollback). HiSolar behavior is unchanged. The 24-register field decode
+  is still TODO(live dumps). Layout documented in docs/REGISTERS.md
+  "BST".
+
+## v0.25.0 — 2026-12-13
+
+- **The settings split continues; the setup guide stops leaking into the
+  page.** The settings form is now **Base information**
+  (`/settings/base/`), and the password and user accounts are
+  **Authentication** (`/settings/authentication/`) — both new entries in
+  the nav's Settings group, next to Setup and Solar. All EV settings are
+  consolidated in the form's **EV charging** section (charger presence,
+  fuse and phases are always there; the charge mode below them appears
+  once a charger is configured), and the section tab in the form
+  highlights while active. Latitude and longitude moved from Solar to
+  **Location and prices**, next to the address lookup that fills them in.
+  The role-pane pass
+  no longer wipes the initial `hidden` of cards that manage their own
+  visibility, so the setup guide (which read as "price area DK1" at the
+  top of `/settings/setup/` even on an SE4 installation) now appears only
+  when opened from its button, and then pre-filled with the current price
+  area.
+- **The grid company field explains what it asks for.** The owner of the
+  grid you are connected to (nätägare / netselskab) — not the company that
+  sells you the electricity; the help text under Base information →
+  Location and prices and in the setup guide says so per country now.
+- **Ports from Hannes Westman's fork (klaparp), 0.16.x:**
+  - *MQTT:* `policy/mode` is a bare label from one writer (the retained label
+    and the snapshot), not three writers with different encodings — HA's
+    work-mode select stops erroring. "Quick" is the **greedy** model only;
+    the simple planner reports as **"simple"** (new select option, settable
+    via `set_mode`).
+  - *Grid:* the meter's measured per-phase currents reach the UI
+    (`grid_phase_a` on the live feed, alongside per-phase watts) — apparent
+    current instead of W/230 V, which read a third low on inductive loads.
+  - *Simple planner:* sells against what the stored energy cost (average
+    grid price + wear per kWh taken in, PV surplus free) instead of the
+    day's cheapest charge level, so an expensive day discharges when the
+    battery was filled on a cheaper one; and the cheap-hours window is
+    sized for 70% of the charge limit plus slack, with stepped catch-up
+    tolerance (never at the use price) when the battery would otherwise
+    not be full by the first expensive period.
+- **The Plan tab shows what the planner actually plans.** The chart window
+  extends past the published day-ahead into the plan's estimated tail
+  (capped at the third day's midnight), a **3 days** toggle joins the span
+  buttons, and the graph can be dragged toward the future as well as the
+  past — as far as the planner's estimates reach. Self-use and idle slots
+  now render as labelled bands instead of being invisible, so a plan of
+  mostly non-power slots still reads as a plan. Defaults unchanged.
+- **Setup → Solar is its own page.** `Settings → Solar` (`/settings/solar/`)
+  holds coordinates, panels, MPPT inputs and the forecast model; the rest of
+  the settings stays at `/settings/setup/`. Both are SPA routes with
+  back/forward support, the nav sidebar has a Solar entry, and the strings
+  table shows the installed kWp. The battery's MPPT inputs are now editable.
+- **The setup guide remembers the address.** The address is stored with the
+  coordinates (`solar.address`, written on geocode and on Apply) and
+  pre-fills the guide, the location fields and the PV page on later visits —
+  no more empty fields on an already-configured battery.
+- **dp.rs regression test**: a plan may spend the sliver above the reserve
+  but must never cross the reserve floor (documents the 2026-12-13
+  production observation and the standby-draw economics behind it).
+- `docs/API.md`: the firmware's `/bmt/*` cloud API uses AES-256-CBC with the
+  product `app_secret` and a per-request `iv` (the phone app's RC4 scheme is
+  a different generation); login exchange, endpoint inventory and base-URL
+  drift documented. (Committed separately as
+  "document battery to server communication".)
+  bought, ten times the electricity tax plus a typical transfer fee. As a
+  flat per-kWh cost it inflated each round-trip loss tenfold, so the
+  planners saw no profit in ordinary arbitrage (e.g. 5 c at night against
+  14 c the next evening) and planned no charging at all. Installs that
+  picked the preset keep their stored value: check *Import markup* under
+  Setup → Tariff.
+
+- **Plan chart readable in the light theme** — the battery-level (SoC) line,
+  its 0/50/100 % labels and the hour gridlines were drawn in the dark
+  theme's fixed near-white and vanished on the light background; they now
+  use the theme's text colour (`--fg`).
+
+## v0.24.1 — 2026-12-12
+
+- **The DP planner sees a price picture beyond the published day-ahead** —
+  two new `optimizer` settings, both on by default. `price_profile_days`
+  (7) builds a median spot-price profile per quarter of the local day from
+  the last complete published delivery days in the price cache; the
+  horizon's not-yet-published quarters (today's curve mirrored +24 h until
+  Nordpool publishes) are filled from that profile instead of the mirror,
+  and `price_extend_hours` (24) plans the same profile, level-adjusted so
+  its mean equals the known horizon's mean, past the last known price — so
+  the planner can hold a charge for a cheaper day after tomorrow instead of
+  only valuing stored energy at the end-of-horizon mean. Validated in a
+  shadow comparison over 48 winter days by Leif Kristiansson against his
+  planning model built around exactly this longer price horizon: with
+  identical inputs the algorithms match, and the whole measured difference
+  came from the price picture. The profile needs at least three cached days
+  (`price_cache_days` retention is always ≥ 31); below that the planner
+  falls back to the mirrored curve. The greedy planner is unchanged.
+  Extended prices are flagged `estimated` in the plan like the mirrored
+  tail already was.
+
+## v0.24.0 — 2026-12-11
+
+- **Grouped navigation, icons and flow detail popups** — the nav is grouped
+  into **Energy**, **System** and **Settings**, each entry with an icon, and
+  clicking a node in the flow diagram (illustrated or simple) opens a live
+  detail card for that component: battery, grid, load, solar or EV. The
+  System page is renamed **Updates & Logs** and the Settings page **Setup**,
+  so no group repeats one of its page names; the bridge-only Configuration
+  card on the Updates & Logs page stays out of the driver view. Adapted
+  from the klaparp fork's UI.
+- **Dark and light themes for the web UI** — the page now follows the OS
+  (`prefers-color-scheme`) by default and can be forced dark or light with the
+  new `web.theme` config key (`"system"` is the default; Setup → General →
+  Theme). The stylesheet's colours are CSS custom properties with a light
+  palette override keyed on `data-theme` on the root element, so the sign-in
+  page follows the theme too (ported from Hannes Westman's fork).
+
+- **The whole state on MQTT once a minute** — a slow schedule publishes every
+  measurable value in the telemetry state as `<prefix>/<path>` (arrays of up
+  to 32 scalars split per element: per-pack cell voltages, per-phase meter
+  values, per-inverter detail), and Home Assistant gets auto-generated
+  `diagnostic` entities for everything the hand-written entities do not
+  already read. The realtime schedule is unchanged; the snapshot is the slow
+  layer for values that change slowly or that no dashboard needs at 1 s rate
+  (ported from Hannes Westman's fork).
+
+- **MQTT commands can require a token** — `mqtt.command_token`: when set,
+  every command on `<prefix>/cmd/#` must carry `"token": "<secret>"` in its
+  payload or it is refused on `resp/<cmd>` (and logged to Events) without
+  reaching the command handlers. Empty (the default) keeps the previous
+  open behaviour. Without it, on a broker without ACLs, anyone who can
+  publish can steer the battery — set a token or lock the broker down.
+- **Phase split follows a re-attached inverter** — the balancer's
+  `inverter_phases` is defined in `hardware.inverter_ports` order, but a
+  port re-attached by the 30 s re-probe lands at the end of the bus list,
+  so the split could drive the phases apart until a restart. The map is
+  now re-keyed by port path before every split write
+  (`phasebal::resolve_phase_map`); ports the configured list does not name
+  keep their attach index.
+- **Chunked HTTP bodies are de-chunked on bytes** — `https_get` converted
+  the response to UTF-8 before cutting the chunk framing by byte offsets;
+  an invalid byte inside the body shifted every later offset, so a slice
+  could land mid-character and panic the driver (seen as a flaky
+  grid-owner test against the live Energi Data Service). The framing is
+  now cut on the raw bytes and UTF-8 is decoded once, after.
+- **Grid energy per quarter-hour, and ending each one at zero** — where the
+  bill nets bought against sold inside the settlement period (Finland: per
+  quarter-hour), only the net of each quarter-hour costs anything. The
+  5-minute history averages hide what happens inside one, so the driver now
+  keeps a 48-hour table from every meter sample (`grid-slots.json`,
+  `GET /api/v1/grid/slots`): energy bought, energy sold, the net, and the
+  share of the quarter-hour in which the battery was following the house.
+  History shows it with a summary of how the quarter-hours that aimed at
+  zero came out. New opt-in `policy.slot_balance` (Setup → "End each
+  quarter-hour at zero"): while the battery covers the house or stores the
+  PV surplus, the setpoint gets an offset of `-net so far / time left`, so
+  what a load step imported before the battery caught up is exported again
+  before the quarter-hour ends (and the other way round). It acts from
+  `start_after_secs` (300) into the quarter-hour until `stop_before_secs`
+  (30) before the end, limited to `max_correction_w` (1000). Charging,
+  selling, idle and sleep slots are left alone; the discharge and charge
+  limits, the reserve and the fuse guard still hold. Status carries
+  `meter.slot_*`, `policy.zero_aim` and `policy.slot_balance_w`.
+- **Battery power shared by the load on each phase** — new opt-in
+  `policy.phase_balance` (Setup → "Battery power per phase"). The three
+  inverters are one per phase and until now always got the same third of
+  the setpoint, so with an uneven house load the battery exported on the
+  light phases what the house imported on the loaded one: the phase sum was
+  zero, but a meter that counts each phase by itself (the driver's own
+  daily counters among them) saw export and import at once. With it on,
+  the policy still decides the total, and a slow loop on the grid meter's
+  per-phase power moves it between the inverters until all three phases
+  read the same (`offset -= gain * (phase - mean)` per meter sample). No
+  inverter is run against the direction of the total, the per-phase
+  register limit holds, and without a fresh meter or with fewer than three
+  inverters attached the equal split is written as before.
+  `inverter_phases` tells which meter phase each inverter port feeds.
+  Status carries `policy.phase_setpoints_w`; the journal line of a split
+  write reads `(a / b / c W on the phases)`.
+- **Load forecast follows the outdoor temperature** — new
+  `policy.optimizer.load_temp` (`enabled`, `w_per_degree`, `below_c`; off by
+  default, *Settings → Planner*). With it on, the driver keeps an hourly
+  outdoor temperature series for the configured location (Open-Meteo, past
+  days and forecast in one request, cached as `outdoor-temp.json`), removes
+  the heating share from the recorded load before learning the weekday
+  profile, and adds the heating share of the forecast temperature to each
+  planned quarter-hour. A cold snap raises tomorrow's planned load, a mild
+  spell lowers it. Samples without a known temperature are left out; with no
+  usable temperatures the plain profile is used.
+- **Plan tab: expected house consumption** — a line under the status shows
+  the kWh the plan counts on for the rest of today and for tomorrow
+  (`policy.load_forecast` in the telemetry), the forecast outdoor temperature
+  when the heating term is in use, and whether the figure is learned or the
+  current load held flat.
+- **Takeover docs: the SSH watchdog is installed offline, and the Wi-Fi
+  route carries a version warning** — USB.md step 5b now writes
+  `net-helper.service` onto the disk (enabled via symlink, the stock
+  `ssh.service` symlink removed): some units ship without `ssh.service`
+  enabled at boot, so SSH was down after the first reboot and the cabinet
+  had to be opened twice. The Wi-Fi (`dc_act`) route is documented as
+  working only up to the 2.35.x line — app v2.35.7 changed the gateway
+  path and breaks it, and Finnish/Swedish units currently run v2.35.7+.
+
 ## v0.23.0 — 2026-12-10
 
 - **Flow diagram numbers: watts, amps or cost per hour** — `web.flow_unit`

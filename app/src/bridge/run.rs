@@ -471,11 +471,15 @@ fn run(config_path: &Path, state_override: Option<&str>) -> std::process::ExitCo
         if cfg.prices.enabled && !cfg.prices.area.is_empty() {
             crate::prices::start(
                 dir.clone(),
-                cfg.prices.area.clone(),
-                cfg.prices.currency.clone(),
-                cfg.prices.tz_offset_secs,
-                cfg.prices.refresh_secs,
-                3,
+                crate::prices::Refresher {
+                    area: cfg.prices.area.clone(),
+                    currency: cfg.prices.currency.clone(),
+                    offset: (!cfg.prices.tz_auto).then_some(cfg.prices.tz_offset_secs),
+                    refresh_secs: cfg.prices.refresh_secs,
+                    keep_days: 3,
+                    profile_days: cfg.policy.optimizer.price_profile_days,
+                    forecast: cfg.prices.forecast.clone(),
+                },
                 bridge.telem.clone(),
             );
         }

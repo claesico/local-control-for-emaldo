@@ -1,0 +1,979 @@
+{
+"se": {
+"source": "Energimarknadsinspektionen (Ei), elnätsföretagens elnätsavgifter för hushållskunder 2022-2026; fee = rörlig avgift, villa 16 A 5 000 kWh/år, öre/kWh excl. VAT",
+"companies": [
+{
+"name": "AB Borlänge Energi Elnät",
+"ore_kwh": 25.6,
+"year": 2026
+},
+{
+"name": "Affärsverken Elnät i Karlskrona AB",
+"ore_kwh": 30.3,
+"year": 2026
+},
+{
+"name": "Ale El Elnät AB",
+"ore_kwh": 20.0,
+"year": 2026
+},
+{
+"name": "Alingsås Energi Elnät AB"
+},
+{
+"name": "Almnäs Elnät AB",
+"ore_kwh": 24.34,
+"year": 2026
+},
+{
+"name": "Alvesta Elnät AB",
+"ore_kwh": 27.93,
+"year": 2026
+},
+{
+"name": "Arvika Elnät AB",
+"ore_kwh": 20.7,
+"year": 2026
+},
+{
+"name": "Bengtsfors Energi Nät AB",
+"ore_kwh": 27.7,
+"year": 2026
+},
+{
+"name": "Bergs Tingslags Elektriska AB"
+},
+{
+"name": "Bjäre Kraft Elnät AB",
+"ore_kwh": 15.4,
+"year": 2026
+},
+{
+"name": "Bjärke Energi ek. för."
+},
+{
+"name": "Blåsjön Nät AB",
+"ore_kwh": 10.0,
+"year": 2026
+},
+{
+"name": "Bodens Energi Nät AB",
+"ore_kwh": 19.0,
+"year": 2026
+},
+{
+"name": "Boo Energi ek. för.",
+"ore_kwh": 24.5,
+"year": 2026
+},
+{
+"name": "Borgholm Energi Elnät AB",
+"ore_kwh": 22.94,
+"year": 2026
+},
+{
+"name": "Brittedals Elnät ek. för.",
+"ore_kwh": 15.31,
+"year": 2026
+},
+{
+"name": "Bromölla Energi och Vatten AB",
+"ore_kwh": 27.0,
+"year": 2026
+},
+{
+"name": "C4 Elnät AB",
+"ore_kwh": 7.93,
+"year": 2025
+},
+{
+"name": "Carlfors Bruk E Björklund & Co KB"
+},
+{
+"name": "Dala Energi Elnät AB"
+},
+{
+"name": "Degerfors Elnät AB"
+},
+{
+"name": "E.ON Energidistribution AB (Norr)",
+"ore_kwh": 78.8,
+"year": 2026
+},
+{
+"name": "E.ON Energidistribution AB (Stockholm)",
+"ore_kwh": 46.24,
+"year": 2026
+},
+{
+"name": "E.ON Energidistribution AB (Syd & Mellersta)",
+"ore_kwh": 69.72,
+"year": 2026
+},
+{
+"name": "Eksjö Elnät AB",
+"ore_kwh": 20.1,
+"year": 2026
+},
+{
+"name": "Ellevio AB (Edsbyn)"
+},
+{
+"name": "Ellevio AB (f.d. Elverket Vallentuna)"
+},
+{
+"name": "Ellevio AB (F.d. Nynäshamn)"
+},
+{
+"name": "Ellevio AB (Fd Hamra Besparingsskog)"
+},
+{
+"name": "Ellevio AB (Mellansverige)"
+},
+{
+"name": "Ellevio AB (Stockholm inkl. Ekerö)"
+},
+{
+"name": "Ellevio AB (Södra Norrland och Dalarna)"
+},
+{
+"name": "Ellevio AB (Västkusten)"
+},
+{
+"name": "Ellevio AB (Västra Svealand)"
+},
+{
+"name": "Emmaboda Elnät AB",
+"ore_kwh": 26.3,
+"year": 2026
+},
+{
+"name": "Eskilstuna Energi och Miljö Elnät AB",
+"ore_kwh": 23.52,
+"year": 2026
+},
+{
+"name": "Falbygdens Energi Nät AB"
+},
+{
+"name": "Falkenberg Energi Elnät AB",
+"ore_kwh": 6.95,
+"year": 2026
+},
+{
+"name": "Falu Elnät AB",
+"ore_kwh": 12.0,
+"year": 2025
+},
+{
+"name": "Filipstad Energinät AB",
+"ore_kwh": 24.0,
+"year": 2026
+},
+{
+"name": "Gislaved Energi Elnät AB",
+"ore_kwh": 24.49,
+"year": 2026
+},
+{
+"name": "Gotlands Elnät AB",
+"ore_kwh": 42.0,
+"year": 2026
+},
+{
+"name": "Grästorps Energi ek. för.",
+"ore_kwh": 21.0,
+"year": 2026
+},
+{
+"name": "Gävle Energi Elnät AB",
+"ore_kwh": 12.0,
+"year": 2025
+},
+{
+"name": "Göteborg Energi Nät AB"
+},
+{
+"name": "Götene Elförening ek. för.",
+"ore_kwh": 18.5,
+"year": 2026
+},
+{
+"name": "Habo Energi Kraft AB",
+"ore_kwh": 18.9,
+"year": 2026
+},
+{
+"name": "Hallstaviks Elverk ek. för.",
+"ore_kwh": 29.22,
+"year": 2026
+},
+{
+"name": "Halmstads Energi och Miljö Nät AB",
+"ore_kwh": 8.0,
+"year": 2026
+},
+{
+"name": "Hedemora Elnät AB",
+"ore_kwh": 24.7,
+"year": 2026
+},
+{
+"name": "Herrljunga Elnät AB",
+"ore_kwh": 24.5,
+"year": 2026
+},
+{
+"name": "Hjo Elnät AB",
+"ore_kwh": 28.5,
+"year": 2026
+},
+{
+"name": "Hjärtums Elförening ek för",
+"ore_kwh": 19.9,
+"year": 2026
+},
+{
+"name": "Hofors Elverk AB",
+"ore_kwh": 19.8,
+"year": 2025
+},
+{
+"name": "Härjeåns Nät AB",
+"ore_kwh": 5.0,
+"year": 2026
+},
+{
+"name": "Härnösand Elnät AB",
+"ore_kwh": 10.56,
+"year": 2026
+},
+{
+"name": "Härryda Energi AB",
+"ore_kwh": 19.12,
+"year": 2026
+},
+{
+"name": "Höganäs Energi Elnät AB",
+"ore_kwh": 20.27,
+"year": 2026
+},
+{
+"name": "Jukkasjärvi Sockens Belysningsförening u.p.a."
+},
+{
+"name": "Jämtkraft Elnät AB",
+"ore_kwh": 6.0,
+"year": 2026
+},
+{
+"name": "Jönköping Energinät AB",
+"ore_kwh": 23.44,
+"year": 2025
+},
+{
+"name": "Kalmar Energi Elnät AB",
+"ore_kwh": 5.04,
+"year": 2026
+},
+{
+"name": "Karlsborgs Elnät AB",
+"ore_kwh": 17.6,
+"year": 2026
+},
+{
+"name": "Karlshamn Elnät AB",
+"ore_kwh": 47.22,
+"year": 2026
+},
+{
+"name": "Karlskoga Elnät AB"
+},
+{
+"name": "Karlstads Elnät AB"
+},
+{
+"name": "Kraftringen Nät AB",
+"ore_kwh": 16.73,
+"year": 2026
+},
+{
+"name": "Kristinehamns Elnät AB"
+},
+{
+"name": "Kungälv Energi AB",
+"ore_kwh": 19.7,
+"year": 2025
+},
+{
+"name": "Kvänumsbygdens Energi ek. för.",
+"ore_kwh": 17.3,
+"year": 2026
+},
+{
+"name": "Landskrona Energi AB",
+"ore_kwh": 17.23,
+"year": 2026
+},
+{
+"name": "Lerum Nät AB",
+"ore_kwh": 31.16,
+"year": 2026
+},
+{
+"name": "LEVA Nät AB",
+"ore_kwh": 4.73,
+"year": 2026
+},
+{
+"name": "Lidköping Elnät AB",
+"ore_kwh": 12.2,
+"year": 2026
+},
+{
+"name": "Linde Energi Elnät AB",
+"ore_kwh": 24.4,
+"year": 2026
+},
+{
+"name": "Ljungby Energinät AB",
+"ore_kwh": 14.34,
+"year": 2026
+},
+{
+"name": "Ljusdal Elnät AB",
+"ore_kwh": 14.0,
+"year": 2026
+},
+{
+"name": "LKAB Nät AB",
+"ore_kwh": 14.36,
+"year": 2026
+},
+{
+"name": "Luleå Energi Elnät AB",
+"ore_kwh": 14.5,
+"year": 2026
+},
+{
+"name": "Malung-Sälens Elnät AB"
+},
+{
+"name": "Mellersta Skånes Kraft ek. för.",
+"ore_kwh": 20.0,
+"year": 2026
+},
+{
+"name": "Mjölby Kraftnät AB",
+"ore_kwh": 28.24,
+"year": 2025
+},
+{
+"name": "Mälarenergi Elnät AB",
+"ore_kwh": 35.8,
+"year": 2025
+},
+{
+"name": "Mölndal Energi Nät AB",
+"ore_kwh": 12.4,
+"year": 2025
+},
+{
+"name": "Nacka Energi AB"
+},
+{
+"name": "Njudung Sävsjö Elnät AB",
+"ore_kwh": 31.63,
+"year": 2026
+},
+{
+"name": "Njudung Vetlanda Elnät AB",
+"ore_kwh": 28.62,
+"year": 2026
+},
+{
+"name": "Norrtälje Energi AB",
+"ore_kwh": 21.6,
+"year": 2026
+},
+{
+"name": "Nossebroortens Energi ek. för.",
+"ore_kwh": 27.0,
+"year": 2026
+},
+{
+"name": "Nybro Energi Elnät AB",
+"ore_kwh": 26.44,
+"year": 2026
+},
+{
+"name": "Näckåns Elnät AB",
+"ore_kwh": 29.4,
+"year": 2025
+},
+{
+"name": "Nässjö Affärsverk Elnät AB",
+"ore_kwh": 24.4,
+"year": 2026
+},
+{
+"name": "Nätkraft Borås Infra AB",
+"ore_kwh": 12.56,
+"year": 2026
+},
+{
+"name": "Olofströms Kraft Nät AB",
+"ore_kwh": 14.84,
+"year": 2026
+},
+{
+"name": "Olseröds Elektriska Distributionsförening u.p.a.",
+"ore_kwh": 17.18,
+"year": 2026
+},
+{
+"name": "Oskarshamn Energi Nät AB",
+"ore_kwh": 9.96,
+"year": 2026
+},
+{
+"name": "Oxelö Energi AB",
+"ore_kwh": 22.0,
+"year": 2026
+},
+{
+"name": "Partille Energi Nät AB"
+},
+{
+"name": "PiteEnergi Elnät AB",
+"ore_kwh": 14.96,
+"year": 2026
+},
+{
+"name": "Ronneby Miljöteknik Elnät AB",
+"ore_kwh": 40.89,
+"year": 2026
+},
+{
+"name": "Rödeby Elverk ek. för.",
+"ore_kwh": 26.17,
+"year": 2026
+},
+{
+"name": "Sala-Heby Energi Elnät AB"
+},
+{
+"name": "Sandhult-Sandareds Elnät AB",
+"ore_kwh": 19.3,
+"year": 2026
+},
+{
+"name": "Sandviken Energi Elnät AB",
+"ore_kwh": 24.19,
+"year": 2026
+},
+{
+"name": "SEVAB Nät AB",
+"ore_kwh": 24.4,
+"year": 2026
+},
+{
+"name": "Sjogerstads Elektriska Distributionsförening ek. för.",
+"ore_kwh": 20.9,
+"year": 2026
+},
+{
+"name": "Sjöbo Elnät AB",
+"ore_kwh": 9.08,
+"year": 2026
+},
+{
+"name": "Skara Elnät AB",
+"ore_kwh": 18.0,
+"year": 2026
+},
+{
+"name": "Skellefteå Kraft Elnät AB",
+"ore_kwh": 8.8,
+"year": 2026
+},
+{
+"name": "Skurups Elverk AB",
+"ore_kwh": 27.84,
+"year": 2026
+},
+{
+"name": "Skyllberg Elnät AB",
+"ore_kwh": 48.8,
+"year": 2026
+},
+{
+"name": "Skånska Energi Nät AB",
+"ore_kwh": 16.73,
+"year": 2026
+},
+{
+"name": "Skövde Energi Elnät AB"
+},
+{
+"name": "Smedjebacken Energi Nät AB",
+"ore_kwh": 25.5,
+"year": 2026
+},
+{
+"name": "Sollentuna Elnät AB",
+"ore_kwh": 0.0,
+"year": 2026
+},
+{
+"name": "Staffanstorps Energi AB",
+"ore_kwh": 21.52,
+"year": 2026
+},
+{
+"name": "Sturefors Eldistribution AB",
+"ore_kwh": 31.2,
+"year": 2026
+},
+{
+"name": "Sundsvall Elnät AB",
+"ore_kwh": 21.1,
+"year": 2026
+},
+{
+"name": "Söderhamn Elnät AB",
+"ore_kwh": 16.2,
+"year": 2026
+},
+{
+"name": "Södra Hallands Kraft ek. för.",
+"ore_kwh": 15.9,
+"year": 2025
+},
+{
+"name": "Sölvesborgs Elnät AB",
+"ore_kwh": 20.0,
+"year": 2026
+},
+{
+"name": "Sölvesborgs Energi & Vatten AB",
+"ore_kwh": 20.0,
+"year": 2025
+},
+{
+"name": "Sörbylunds Elnät HB",
+"ore_kwh": 32.0,
+"year": 2026
+},
+{
+"name": "Tekniska verken Katrineholm Nät AB"
+},
+{
+"name": "Tekniska verken Linköping Nät AB"
+},
+{
+"name": "Telge Elnät AB"
+},
+{
+"name": "Tibro Elnät AB",
+"ore_kwh": 24.5,
+"year": 2026
+},
+{
+"name": "Tidaholms Elnät AB",
+"ore_kwh": 24.8,
+"year": 2026
+},
+{
+"name": "Tranås Energi Elnät AB",
+"ore_kwh": 28.92,
+"year": 2026
+},
+{
+"name": "Trelleborgs Elnät AB",
+"ore_kwh": 9.06,
+"year": 2026
+},
+{
+"name": "Trollhättan Energi Elnät AB",
+"ore_kwh": 9.72,
+"year": 2026
+},
+{
+"name": "Töre Energi ek. för.",
+"ore_kwh": 18.0,
+"year": 2026
+},
+{
+"name": "Uddevalla Energi Elnät AB",
+"ore_kwh": 13.0,
+"year": 2026
+},
+{
+"name": "Ulricehamns Energi Elnät AB",
+"ore_kwh": 23.5,
+"year": 2026
+},
+{
+"name": "Umeå Energi Elnät AB",
+"ore_kwh": 18.1,
+"year": 2026
+},
+{
+"name": "Upplands Energi ek. för.",
+"ore_kwh": 20.5,
+"year": 2026
+},
+{
+"name": "Vaggeryds Elverk AB",
+"ore_kwh": 22.8,
+"year": 2026
+},
+{
+"name": "Vallebygdens Energi ek. för.",
+"ore_kwh": 26.0,
+"year": 2026
+},
+{
+"name": "Vara Energi ek. för.",
+"ore_kwh": 23.0,
+"year": 2026
+},
+{
+"name": "Varberg Energi Elnät AB",
+"ore_kwh": 0.0,
+"year": 2026
+},
+{
+"name": "Varbergsortens Elnät AB"
+},
+{
+"name": "Vattenfall Eldistribution AB (Lokalnät Norr)",
+"ore_kwh": 35.6,
+"year": 2026
+},
+{
+"name": "Vattenfall Eldistribution AB (Lokalnät Syd)",
+"ore_kwh": 35.6,
+"year": 2026
+},
+{
+"name": "Vimmerby Energi Nät AB",
+"ore_kwh": 34.16,
+"year": 2026
+},
+{
+"name": "VänerEnergi AB",
+"ore_kwh": 11.86,
+"year": 2026
+},
+{
+"name": "Värnamo Elnät AB",
+"ore_kwh": 25.6,
+"year": 2026
+},
+{
+"name": "Västerbergslagens Elnät AB",
+"ore_kwh": 34.4,
+"year": 2026
+},
+{
+"name": "Västerviks Kraft-Elnät AB",
+"ore_kwh": 26.6,
+"year": 2026
+},
+{
+"name": "Västra Orusts Energitjänst ek. för.",
+"ore_kwh": 12.75,
+"year": 2026
+},
+{
+"name": "Växjö Energi Elnät AB"
+},
+{
+"name": "Ystad Energi Elnät AB",
+"ore_kwh": 5.09,
+"year": 2026
+},
+{
+"name": "Ålem Energi Elnät AB",
+"ore_kwh": 18.8,
+"year": 2026
+},
+{
+"name": "Årsunda Kraft & Belysningsförening ek. för.",
+"ore_kwh": 29.0,
+"year": 2026
+},
+{
+"name": "Åsele Elnät AB",
+"ore_kwh": 26.0,
+"year": 2026
+},
+{
+"name": "Öresundskraft Elnät AB",
+"ore_kwh": 17.21,
+"year": 2026
+},
+{
+"name": "Österlens Kraft Elnät AB",
+"ore_kwh": 16.09,
+"year": 2026
+},
+{
+"name": "Östra Kinds Elnät AB",
+"ore_kwh": 25.0,
+"year": 2026
+},
+{
+"name": "Övertorneå Energi AB",
+"ore_kwh": 16.0,
+"year": 2026
+},
+{
+"name": "Övik Energi Nät AB",
+"ore_kwh": 9.44,
+"year": 2026
+}
+]
+},
+"fi": {
+"source": "Energiavirasto, sähkön siirron verkonhaltijakohtaiset keskihinnat, 2024/7 (newest month published); names only",
+"companies": [
+{
+"name": "Alajärven Sähkö Oy"
+},
+{
+"name": "Alva Sähköverkko Oy"
+},
+{
+"name": "Caruna Espoo Oy"
+},
+{
+"name": "Caruna Oy"
+},
+{
+"name": "Elenia Verkko Oyj"
+},
+{
+"name": "Enontekiön Sähkö Oy"
+},
+{
+"name": "ESE-Verkko Oy"
+},
+{
+"name": "Esse Elektro-Kraft Ab"
+},
+{
+"name": "Forssan Verkkopalvelut Oy"
+},
+{
+"name": "Haminan Energia Oy"
+},
+{
+"name": "Haukiputaan Sähköosuuskunta"
+},
+{
+"name": "Helen Sähköverkko Oy"
+},
+{
+"name": "Herrfors Nät-Verkko Oy Ab"
+},
+{
+"name": "Iin Energia Oy"
+},
+{
+"name": "Imatran Seudun Sähkönsiirto Oy"
+},
+{
+"name": "Jakobstads Energiverk"
+},
+{
+"name": "Jeppo Kraft Andelslag"
+},
+{
+"name": "Jylhän Sähköosuuskunta"
+},
+{
+"name": "Järvi-Suomen Energia Oy"
+},
+{
+"name": "Kajave Oy"
+},
+{
+"name": "Kemin Energia ja Vesi Oy"
+},
+{
+"name": "Keminmaan Energia Oy"
+},
+{
+"name": "Keravan Energia Oy"
+},
+{
+"name": "Keuruun Sähkö Oy"
+},
+{
+"name": "Koillis-Lapin Sähkö Oy"
+},
+{
+"name": "Koillis-Satakunnan Sähkö Oy"
+},
+{
+"name": "Kokemäen Sähkö Oy"
+},
+{
+"name": "Kokkolan Energiaverkot Oy"
+},
+{
+"name": "Kronoby Elverk Ab"
+},
+{
+"name": "KSS Verkko Oy"
+},
+{
+"name": "Kuopion Sähköverkko Oy"
+},
+{
+"name": "Kuoreveden Sähkö Oy"
+},
+{
+"name": "Kymenlaakson Sähköverkko Oy"
+},
+{
+"name": "Köyliön-Säkylän Sähkö Oy"
+},
+{
+"name": "Lahti Energia Sähköverkko Oy"
+},
+{
+"name": "Lammaisten Energia Oy"
+},
+{
+"name": "Lankosken Sähkö Oy"
+},
+{
+"name": "Lappeenrannan Energiaverkot Oy"
+},
+{
+"name": "Lehtimäen Sähkö Oy"
+},
+{
+"name": "Leppäkosken Sähkö Oy"
+},
+{
+"name": "Muonion Sähköosuuskunta"
+},
+{
+"name": "Naantalin Energia Oy"
+},
+{
+"name": "Nivos Energia Oy"
+},
+{
+"name": "Nurmijärven Sähköverkko Oy"
+},
+{
+"name": "Nykarleby Kraftverk Ab"
+},
+{
+"name": "Okun Energia Oy"
+},
+{
+"name": "Oulun Energia Sähköverkko Oy"
+},
+{
+"name": "Oulun Seudun Sähkö Verkkopalvelut Oy"
+},
+{
+"name": "Paneliankosken Voima Oy"
+},
+{
+"name": "Parikkalan Valo Oy"
+},
+{
+"name": "PKS Sähkösiirto Oy"
+},
+{
+"name": "Pori Energia Sähköverkot Oy"
+},
+{
+"name": "Porvoon Sähköverkko Oy"
+},
+{
+"name": "Raahen Energia Oy"
+},
+{
+"name": "Rantakairan Sähkö Oy"
+},
+{
+"name": "Raseborgs Energi Ab - Raaseporin Energia Oy"
+},
+{
+"name": "Rauman Energia Sähköverkko Oy"
+},
+{
+"name": "Rovakaira Oy"
+},
+{
+"name": "Rovaniemen Verkko Oy"
+},
+{
+"name": "Sallila Sähkönsiirto Oy"
+},
+{
+"name": "Savon Voima Verkko Oy"
+},
+{
+"name": "Seiverkot Oy"
+},
+{
+"name": "Sipoon Energia Oy"
+},
+{
+"name": "Tampereen Sähköverkko Oy"
+},
+{
+"name": "Tenergia Oy"
+},
+{
+"name": "TLS Verkko"
+},
+{
+"name": "Tornion Energia Oy"
+},
+{
+"name": "Tunturiverkko Oy"
+},
+{
+"name": "Turku Energia Sähköverkot Oy"
+},
+{
+"name": "Vaasan Sähköverkko Oy"
+},
+{
+"name": "Vakka-Suomen Voima Oy"
+},
+{
+"name": "Valkeakosken Energia Oy"
+},
+{
+"name": "Vantaan Energia Sähköverkot Oy"
+},
+{
+"name": "Vatajankoski Sähköverkko Oy"
+},
+{
+"name": "Verkko Korpela Oy"
+},
+{
+"name": "Vetelin Energia Oy"
+},
+{
+"name": "Vimpelin Voima Oy"
+},
+{
+"name": "Äänekosken Energia Oy"
+}
+]
+}
+}

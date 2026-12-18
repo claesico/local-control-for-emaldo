@@ -58,21 +58,27 @@ pub struct Report {
 
 fn group_by_slot(samples: &[Sample]) -> Vec<Sample> {
     // History is already one sample per 5-min slot; collapse to 15-min slots
-    // by averaging the samples that fall in each quarter.
+    // by averaging the samples that fall in each quarter. The sleep flag is
+    // carried as "majority of the quarter slept" so a replay can skip slots
+    // the policy spent with the inverters off.
     use std::collections::BTreeMap;
-    let mut acc: BTreeMap<i64, (f64, usize, f64, f64, f64, f64)> = BTreeMap::new();
+    /// Per slot: (load sum, sample count, pv sum, price sum, veh sum, soc
+    /// sum, sleep sample count).
+    type SlotAcc = (f64, usize, f64, f64, f64, f64, u32);
+    let mut acc: BTreeMap<i64, SlotAcc> = BTreeMap::new();
     for s in samples {
         let slot = s.t - s.t.rem_euclid(900);
-        let e = acc.entry(slot).or_insert((0.0, 0, 0.0, 0.0, 0.0, 0.0));
+        let e = acc.entry(slot).or_insert((0.0, 0, 0.0, 0.0, 0.0, 0.0, 0));
         e.0 += s.load;
         e.1 += 1;
         e.2 += s.pv;
         e.3 += s.price;
         e.4 += s.veh;
         e.5 += s.soc;
+        e.6 += u32::from(s.sleep);
     }
     acc.into_iter()
-        .map(|(t, (load, n, pv, price, veh, soc))| {
+        .map(|(t, (load, n, pv, price, veh, soc, sleep))| {
             let n = n.max(1) as f64;
             Sample {
                 t,
@@ -85,6 +91,7 @@ fn group_by_slot(samples: &[Sample]) -> Vec<Sample> {
                 keepon: 0.0,
                 veh: veh / n,
                 sp: 0.0,
+                sleep: sleep * 2 > n as u32,
             }
         })
         .collect()
@@ -120,16 +127,8 @@ fn simulate(
     let eta = o.round_trip_eff.clamp(0.5, 1.0).sqrt();
     let floor_wh = capacity_wh * soc_lo / 100.0;
     let cap_wh = capacity_wh * soc_hi / 100.0;
-    let charge_w = if policy.charge_limit_w > 0 {
-        policy.charge_limit_w as f64
-    } else {
-        3000.0
-    };
-    let discharge_w = if policy.discharge_limit_w > 0 {
-        policy.discharge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let charge_w = f64::from(policy.charge_limit());
+    let discharge_w = f64::from(policy.discharge_limit());
 
     let mut wh = capacity_wh * soc_start / 100.0;
     let mut cost = 0.0;
@@ -171,6 +170,7 @@ fn simulate(
                 wear_eur_per_kwh: o.wear_eur_per_kwh,
                 self_consumption_w: o.self_consumption_w,
                 forced_idle: &[],
+                forced: &[],
                 ev_slots: if o.ev_no_discharge && s.veh > 500.0 {
                     &[s.t]
                 } else {
@@ -182,6 +182,7 @@ fn simulate(
                 slot_secs: 900,
                 sleep_min_slots: 0,
                 idle_cost_w: 0.0,
+                running_w: None,
             };
             match dp_fn(&dp_in) {
                 Some(p) => p.now_power_w as f64,
@@ -204,6 +205,7 @@ fn simulate(
                 min_spread: o.min_spread_eur_kwh,
                 self_consumption_w: o.self_consumption_w,
                 forced_idle: &[],
+                forced: &[],
                 estimated_from: None,
                 sleep_min_slots: 0,
                 sell_from_battery: o.sell_from_battery,
@@ -390,6 +392,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 

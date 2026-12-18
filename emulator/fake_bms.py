@@ -31,12 +31,20 @@ Types handled:
       switches the inverters off about 40 s later, so the default is dry;
       t = 9-bit signed value (t_hi << 1 | t_lo >> 7), 0 0 = none
   10  cabinet version request -> reply 24 bytes: three 8-byte strings
-  2   set battery status [a, b] (logged only)
+  2   set battery status [a, b] -> ACK [01] from cab<<4; seat bitmask
+      0x80 >> (seat-1): [mask, mask] powers a seat on, [0, mask] powers it off.
+      Off seats stop answering type-7 polls until powered back on.
 
 Environment:
   BMS_CABINETS  "cab:batteries,..." (default "1:3"; e.g. "1:3,2:5" adds an
                 external cabinet with five batteries)
   BMS_WATER     water sensor word (default 1000 = dry; below 620 = water alarm)
+  BMS_STUCK_SEATS  comma list of "cab_seat" (e.g. "1_2"): seats that answer
+                discovery but stay silent on 7C 01 until power-cycled off/on
+                with CAN type 2 (models Leif's stuck module).
+  BMS_REJECT_OFF   comma list of "cab_seat": seats whose cabinet answers an
+                OFF command with [00] and keeps the seat powered on (tests
+                the rejected-OFF diagnostic path).
   BMS_LOG       log file (default /sandbox/bms.out)
   plus the BAK_* variables of fake_bak.py for the battery data.
 """
@@ -53,6 +61,13 @@ VERSION = b"HW1.0.0\x00" + b"SW1.0.0\x00"   # two 8-byte strings; the cabinet uu
 STATUS = int(os.environ.get("BMS_STATUS", "1"), 0)   # status byte 0: bits 0-1 state, bit 3 = bootloader
 
 WATER = int(os.environ.get("BMS_WATER", "1000"), 0) & 0xFFFF   # < 620 = water detected
+STUCK = set()
+REJECT_OFF = set()
+for _env, _set in (("BMS_STUCK_SEATS", STUCK), ("BMS_REJECT_OFF", REJECT_OFF)):
+    for _item in os.environ.get(_env, "").split(","):
+        if "_" in _item:
+            _c, _s = _item.strip().split("_", 1)
+            _set.add((int(_c, 0) << 4) | int(_s, 0))
 
 say = fake_bak.say
 
@@ -105,6 +120,7 @@ def main():
     s.bind(("can0",))
     say(f"fake BMS up on can0, cabinets {CABINETS}")
     streams, rx, polls = {}, Reassembler(), 0
+    powered_off, stuck, silent_logged = set(), set(STUCK), set()
     while True:
         try:
             frame = s.recv(64)
@@ -134,12 +150,39 @@ def main():
             say(f"type {type_} for absent {cab}_{seat}: {msg.hex()}")
             continue
         if type_ == 7 and seat:
+            if dst in powered_off or dst in stuck:
+                if dst not in silent_logged:
+                    silent_logged.add(dst)
+                    why = "powered off" if dst in powered_off else "stuck"
+                    say(f"battery {cab}_{seat}: silent ({why})")
+                continue
             st = streams.get(dst)
             if st is None:
                 st = streams[dst] = fake_bak.Stream(
                     f"battery {cab}_{seat}",
                     lambda data, a=dst: send(s, 7, a, data), fixed_addr=dst)
             st.feed(msg)
+        elif type_ == 2 and seat == 0 and len(msg) == 2:
+            a, b = msg
+            rejected = False
+            for n in range(1, CABINETS[cab] + 1):
+                bit = 0x80 >> (n - 1)
+                addr = (cab << 4) | n
+                if a & bit and b & bit:
+                    powered_off.discard(addr)
+                    if addr in stuck:
+                        stuck.discard(addr)
+                        say(f"seat {cab}_{n}: power-cycle cleared stuck latch")
+                elif not a & bit and b & bit:
+                    if addr in REJECT_OFF:
+                        rejected = True
+                        say(f"seat {cab}_{n}: OFF rejected")
+                    else:
+                        powered_off.add(addr)
+                        streams.pop(addr, None)
+                        say(f"seat {cab}_{n}: powered off")
+            send(s, 2, cab << 4, [0 if rejected else 1])
+            say(f"cabinet {cab}: set battery status [{a:02x}, {b:02x}] -> ACK {0 if rejected else 1:02x}")
         elif type_ == 9:
             send(s, 9, cab << 4, [STATUS, 0, mask(CABINETS[cab]), WATER >> 8, WATER & 0xFF, 0, 0])
             say(f"cabinet {cab}: status request {msg.hex()} -> replied")

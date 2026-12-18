@@ -179,6 +179,7 @@ pub fn start(
         .name("meter".into())
         .spawn(move || {
             let mut counters = Counters::load(&dir);
+            crate::slotnet::init(&dir);
             let mut misses = 0u32;
             let mut stored_at = 0u64;
             // Rolling window for net_w_avg (median-of-3 + 3-sample mean) with a
@@ -199,7 +200,14 @@ pub fn start(
                         }
                         let net = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
                         smooth = smooth_net(&mut recent, net, smooth);
-                        publish(&telem, &counters, &r, smooth);
+                        // Quarter-hour table: the phase-summed net, split
+                        // into import and export inside each slot.
+                        let (aim, spot) = {
+                            let st = telem.current();
+                            (st.policy.zero_aim, crate::history::spot_now(&st, r.at as i64))
+                        };
+                        let slot = crate::slotnet::note(&dir, r.at, net, aim, spot);
+                        publish(&telem, &counters, &r, smooth, slot.as_ref());
                     }
                     None => {
                         misses += 1;
@@ -238,7 +246,13 @@ fn smooth_net(recent: &mut std::collections::VecDeque<f64>, net: f64, prev_avg: 
     (median + net) / 2.0
 }
 
-fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_w_avg: f64) {
+fn publish(
+    telem: &crate::telemetry::Store,
+    c: &Counters,
+    r: &MeterReading,
+    net_w_avg: f64,
+    slot: Option<&crate::slotnet::Slot>,
+) {
     telem.update(|st| {
         st.meter = crate::telemetry::MeterState {
             available: true,
@@ -258,6 +272,10 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
             export_kwh: c.export_wh / 1000.0,
+            slot_start: slot.map(|s| s.start).unwrap_or(0),
+            slot_import_wh: slot.map(|s| s.import_wh).unwrap_or(0.0),
+            slot_export_wh: slot.map(|s| s.export_wh).unwrap_or(0.0),
+            slot_net_wh: slot.map(|s| s.net_wh()).unwrap_or(0.0),
         };
         // Mirror the meter into the main grid view while no fresher
         // MCU/inverter power reading exists. This used to be gated on

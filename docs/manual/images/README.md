@@ -12,8 +12,8 @@ same file name.
 | `plan.png` | Plan tab: policy & control card, reason line, 48 h price chart with the plan bars. |
 | `history.png` | History tab: the 48 h chart (SOC, grid, PV, load). |
 | `schedule.png` | Schedule tab: the 96-slot day-schedule editor (driver role). |
-| `settings.png` | Settings tab: MQTT, Prices, PV array, Battery / hardware (Reserve, Absolute min SOC, optimizer). |
-| `system.png` | System tab: role, configuration, Events log. |
+| `settings.png` | Setup tab: MQTT, Prices, PV array, Battery / hardware (Reserve, Absolute min SOC, optimizer). |
+| `system.png` | Updates & Logs tab: role, configuration, Events log. |
 
 Tips for re-capturing:
 

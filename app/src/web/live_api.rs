@@ -28,6 +28,8 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "pv_w": st.pv.power_w,
         "grid_w": st.grid.net_w,
+        "grid_phase_w": grid_phase_w(st),
+        "grid_phase_a": grid_phase_a(st),
         "battery_w": st.battery.power_w,
         "load_w": st.load.net_w,
         "ev_w": st.vehicle_w,
@@ -37,6 +39,20 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
         "price_currency": st.prices.currency,
         "updated_at": st.updated_at,
     }))
+}
+
+/// Per-phase power at the meter, W (+ = import), when the meter is present.
+fn grid_phase_w(st: &State) -> Option<[i32; 3]> {
+    st.meter.available.then_some(st.meter.power_w)
+}
+
+/// Per-phase current as the meter measures it, A (apparent: it includes the
+/// reactive current that the active power alone does not show). None while the
+/// meter is absent.
+fn grid_phase_a(st: &State) -> Option<[f64; 3]> {
+    st.meter
+        .available
+        .then(|| st.meter.current_a.map(|a| (a * 100.0).round() / 100.0))
 }
 
 #[cfg(test)]
@@ -55,8 +71,39 @@ mod tests {
         let reply = live_json(&signed_up(), &State::default()).unwrap();
         let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["battery_w", "ev_enabled", "ev_w", "grid_w", "load_w",
-            "price_currency", "price_eur_kwh", "pv_w", "soc_percent", "updated_at"]);
+        assert_eq!(
+            keys,
+            [
+                "battery_w",
+                "ev_enabled",
+                "ev_w",
+                "grid_phase_a",
+                "grid_phase_w",
+                "grid_w",
+                "load_w",
+                "price_currency",
+                "price_eur_kwh",
+                "pv_w",
+                "soc_percent",
+                "updated_at"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_meter_s_measured_phase_currents_reach_the_flow_feed() {
+        let mut st = State::default();
+        st.meter.available = true;
+        st.meter.current_a = [2.464, 2.2, 3.9];
+        let reply = live_json(&signed_up(), &st).unwrap();
+        // Rounded to whole centiamps of display precision; apparent current,
+        // not W / 230 V.
+        assert_eq!(reply["grid_phase_a"], serde_json::json!([2.46, 2.2, 3.9]));
+        assert_eq!(reply["grid_phase_w"], serde_json::json!([0, 0, 0]));
+        // Without a meter there is nothing to show.
+        let reply = live_json(&signed_up(), &State::default()).unwrap();
+        assert!(reply["grid_phase_a"].is_null());
+        assert!(reply["grid_phase_w"].is_null());
     }
 
     #[test]
@@ -69,8 +116,18 @@ mod tests {
     #[test]
     fn gives_the_price_of_the_current_quarter() {
         let slots = vec![
-            crate::telemetry::PriceSlot { start: 0, local_hhmm: String::new(), eur_kwh: 0.10, estimated: false },
-            crate::telemetry::PriceSlot { start: 900, local_hhmm: String::new(), eur_kwh: 0.20, estimated: false },
+            crate::telemetry::PriceSlot {
+                start: 0,
+                local_hhmm: String::new(),
+                eur_kwh: 0.10,
+                estimated: false,
+            },
+            crate::telemetry::PriceSlot {
+                start: 900,
+                local_hhmm: String::new(),
+                eur_kwh: 0.20,
+                estimated: false,
+            },
         ];
         let price_at = |now: u64| {
             let st = crate::telemetry::State {

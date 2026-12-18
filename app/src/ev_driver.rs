@@ -72,15 +72,24 @@ impl EvHub {
             0
         } else {
             let log_telem = Arc::clone(&telem);
-            let events: ocpp_server::Events =
-                Arc::new(move |level: &str, message: &str| log_telem.add_event(level, "ocpp", message));
+            let events: ocpp_server::Events = Arc::new(move |level: &str, message: &str| {
+                log_telem.add_event(level, "ocpp", message)
+            });
             match ocpp_server::spawn(server, Arc::clone(&link), events) {
                 Ok(port) => {
-                    telem.add_event("info", "ocpp", format!("charge point listener on port {port}"));
+                    telem.add_event(
+                        "info",
+                        "ocpp",
+                        format!("charge point listener on port {port}"),
+                    );
                     port
                 }
                 Err(e) => {
-                    telem.add_event("error", "ocpp", format!("charge point port {} unavailable: {e}", ev.ocpp_port));
+                    telem.add_event(
+                        "error",
+                        "ocpp",
+                        format!("charge point port {} unavailable: {e}", ev.ocpp_port),
+                    );
                     0
                 }
             }
@@ -92,13 +101,15 @@ impl EvHub {
         });
         let worker = Arc::clone(&hub);
         let loop_telem = Arc::clone(&telem);
-        let spawned = thread::Builder::new().name("ev-control".into()).spawn(move || {
-            let mut memory = Memory::default();
-            loop {
-                worker.tick(&cfg, &loop_telem, &mut memory);
-                thread::sleep(TICK);
-            }
-        });
+        let spawned = thread::Builder::new()
+            .name("ev-control".into())
+            .spawn(move || {
+                let mut memory = Memory::default();
+                loop {
+                    worker.tick(&cfg, &loop_telem, &mut memory);
+                    thread::sleep(TICK);
+                }
+            });
         if let Err(e) = spawned {
             telem.add_event("error", "ocpp", format!("control thread not started: {e}"));
         }
@@ -106,7 +117,10 @@ impl EvHub {
     }
 
     pub fn status(&self) -> EvStatus {
-        self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn set_status(&self, status: EvStatus) {
@@ -129,7 +143,13 @@ impl EvHub {
         };
         let commands = {
             let link = self.link();
-            commands_for(decision.action, &link, memory, now, config.policy.ocpp_charger.phases)
+            commands_for(
+                decision.action,
+                &link,
+                memory,
+                now,
+                config.policy.ocpp_charger.phases,
+            )
         };
         if !commands.is_empty() {
             let mut link = self.link();
@@ -143,7 +163,8 @@ impl EvHub {
         // fuse watch on an unmetered charger depends on the charge point's
         // own current, and charge points do not all sample by themselves.
         if self.link().point().transaction_id.is_some() {
-            self.link().command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
+            self.link()
+                .command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
         }
         self.set_status(EvStatus {
             reason: decision.reason.text().into(),
@@ -231,9 +252,12 @@ fn overloaded_with_external_car(
     fuse::overloaded(fuse_cfg, st, now)
         || (fuse_cfg.enabled
             && fuse::meter_usable(st, now)
-            && st.meter.current_a.iter().zip(point.meter.current_a).any(
-                |(meter_a, car_a)| car_a.is_some_and(|a| meter_a + a > fuse_cfg.limit_a()),
-            ))
+            && st
+                .meter
+                .current_a
+                .iter()
+                .zip(point.meter.current_a)
+                .any(|(meter_a, car_a)| car_a.is_some_and(|a| meter_a + a > fuse_cfg.limit_a())))
 }
 
 /// The OCPP commands for a decision. Start and stop act on the transaction the
@@ -249,7 +273,9 @@ fn commands_for(
         Action::Hold => Vec::new(),
         Action::SetCurrent { current_a } => {
             memory.sent_current_a = Some(current_a);
-            vec![ocpp::set_charging_profile(CONNECTOR, current_a, phases, PROFILE_ID)]
+            vec![ocpp::set_charging_profile(
+                CONNECTOR, current_a, phases, PROFILE_ID,
+            )]
         }
         Action::Start { current_a } => {
             let retry_due = memory

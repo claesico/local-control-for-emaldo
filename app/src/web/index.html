@@ -16,13 +16,51 @@
     --fg:#eaf6f1; --mut:#8fb3a8; --line:#1f4a52;
     --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b;
     --acc:#28c7a6; --acc2:#7cf6b0; --danger:#ff6b6b;
+    /* Surfaces and text colours used across the page. */
+    --glass:#ffffff12; --glass2:#ffffff0f; --glass3:#ffffff14;
+    --line-soft:#ffffff10; --line-faint:#ffffff08;
+    --well:#061018; --field:#08151f; --field-line:#30363d; --node:#0c2233; --on-acc:#04140f;
+    --ok-bg:#28c7a633; --bad-bg:#ff6b6b22; --bad-fg:#ff9d9d;
+    --warn:#f0b429; --warn-bg:#f0b42914;
+    --card-a:#16304a88; --card-b:#10243688; --glow1:#0f4f4a55; --glow2:#17406e55;
+  }
+  /* Light: light surfaces, darker accents so text and lines stay readable. */
+  [data-theme="light"] {
+    --bg1:#eef7f4; --bg2:#dde9f4;
+    --card:#ffffffe6; --card2:#f6fbf9;
+    --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
+    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+    --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
+    --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
+    --line-soft:#0f2a2214; --line-faint:#0f2a220c;
+    --well:#f1f7f5; --field:#ffffff; --field-line:#c3d9d2; --node:#f4faf8; --on-acc:#ffffff;
+    --ok-bg:#14a08533; --bad-bg:#d6313122; --bad-fg:#b42424;
+    --warn:#b9860f; --warn-bg:#b9860f1a;
+    --card-a:#ffffffdd; --card-b:#ffffffc8; --glow1:#7fd6c260; --glow2:#9ab8ff55;
+  }
+  /* Default (no data-theme, or "system"): follow the OS, unless forced dark.
+     Same palette as [data-theme="light"]. */
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg1:#eef7f4; --bg2:#dde9f4;
+      --card:#ffffffe6; --card2:#f6fbf9;
+      --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
+      --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+      --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
+      --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
+      --line-soft:#0f2a2214; --line-faint:#0f2a220c;
+      --well:#f1f7f5; --field:#ffffff; --field-line:#c3d9d2; --node:#f4faf8; --on-acc:#ffffff;
+      --ok-bg:#14a08533; --bad-bg:#d6313122; --bad-fg:#b42424;
+      --warn:#b9860f; --warn-bg:#b9860f1a;
+      --card-a:#ffffffdd; --card-b:#ffffffc8; --glow1:#7fd6c260; --glow2:#9ab8ff55;
+    }
   }
   * { box-sizing: border-box; }
   body {
     margin:0; color:var(--fg); font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;
     background:
-      radial-gradient(1200px 600px at 80% -10%, #0f4f4a55, transparent 60%),
-      radial-gradient(900px 500px at -10% 10%, #17406e55, transparent 55%),
+      radial-gradient(1200px 600px at 80% -10%, var(--glow1), transparent 60%),
+      radial-gradient(900px 500px at -10% 10%, var(--glow2), transparent 55%),
       linear-gradient(160deg, var(--bg1), var(--bg2) 70%);
     background-attachment: fixed; min-height:100vh;
   }
@@ -31,19 +69,19 @@
   h2 { font-size: 13px; color: var(--mut); text-transform: uppercase; letter-spacing: .12em; margin: 0 0 10px; }
   h3 { font-size: 14px; color: var(--acc2); margin: 18px 0 6px; font-weight:600; }
   .card {
-    background: linear-gradient(180deg, #16304a88, #10243688);
-    border:1px solid #ffffff14; border-radius: 18px; padding: 18px; margin: 14px 0;
+    background: linear-gradient(180deg, var(--card-a), var(--card-b));
+    border:1px solid var(--glass3); border-radius: 18px; padding: 18px; margin: 14px 0;
     backdrop-filter: blur(10px); box-shadow: 0 10px 30px #00000040;
   }
   label { display:block; margin: 10px 0 4px; color: var(--mut); font-size: 12px; text-transform:uppercase; letter-spacing:.06em; }
-  input, select { width:100%; padding:9px 11px; border-radius:10px; border:1px solid var(--line); background:#08151f; color:var(--fg); }
+  input, select { width:100%; padding:9px 11px; border-radius:10px; border:1px solid var(--field-line); background:var(--field); color:var(--fg); }
   button {
     margin-top:14px; padding:10px 18px; border:0; border-radius:12px; cursor:pointer; font-weight:700;
-    color:#05221b; background: linear-gradient(135deg, var(--acc2), var(--acc));
+    color:var(--on-acc); background: linear-gradient(135deg, var(--acc2), var(--acc));
     box-shadow: 0 6px 18px #28c7a644; transition: transform .08s ease, box-shadow .2s;
   }
   button:hover { transform: translateY(-1px); box-shadow: 0 10px 24px #28c7a666; }
-  button.ghost { background: #ffffff12; color: var(--fg); box-shadow:none; border:1px solid var(--line); }
+  button.ghost { background: var(--glass); color: var(--fg); box-shadow:none; border:1px solid var(--line); }
   .row { display:flex; gap:14px; flex-wrap:wrap; }
   .row > div { flex:1; min-width:150px; }
   .big { font-size:24px; font-weight:800; }
@@ -51,30 +89,30 @@
   #msg { min-height: 20px; color:var(--acc2); }
   #msg.err { color:var(--danger); }
   .hidden { display:none; }
-  .pill { display:inline-block; padding:3px 11px; border-radius:999px; background:#ffffff14; font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+  .pill { display:inline-block; padding:3px 11px; border-radius:999px; background:var(--glass3); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
-  td, th { padding:6px 8px; text-align:left; border-bottom:1px solid #ffffff10; }
+  td, th { padding:6px 8px; text-align:left; border-bottom:1px solid var(--line-soft); }
   th { color:var(--mut); font-weight:600; }
   code, pre { font:12px/1.45 ui-monospace,monospace; }
-  pre { white-space:pre-wrap; word-break:break-all; background:#061018; padding:12px; border-radius:10px; max-height:320px; overflow:auto; }
+  pre { white-space:pre-wrap; word-break:break-all; background:var(--well); padding:12px; border-radius:10px; max-height:320px; overflow:auto; }
   .planner-wrap { margin-top:14px; }
   .planner-head { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.08em; margin-bottom:4px; }
   .planner-legend i { display:inline-block; width:9px; height:9px; border-radius:2px; margin:0 4px 0 10px; vertical-align:middle; }
-  #planner { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
-  #histchart { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
-  svg.chart:fullscreen { width:100vw; height:100vh; border-radius:0; background:#061018; cursor:zoom-out; }
+  #planner { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
+  #histchart { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
+  svg.chart:fullscreen { width:100vw; height:100vh; border-radius:0; background:var(--well); cursor:zoom-out; }
   .tree { font-size:14px; }
-  .dt-grp { border:1px solid #ffffff10; border-radius:12px; margin:8px 0; overflow:hidden; }
-  .dt-grp > summary { cursor:pointer; padding:9px 12px; background:#ffffff08; font-weight:600; color:var(--acc2); list-style:none; }
+  .dt-grp { border:1px solid var(--line-soft); border-radius:12px; margin:8px 0; overflow:hidden; }
+  .dt-grp > summary { cursor:pointer; padding:9px 12px; background:var(--line-faint); font-weight:600; color:var(--acc2); list-style:none; }
   .dt-grp > summary::-webkit-details-marker { display:none; }
   .dt-grp > summary:before { content:'▸ '; color:var(--mut); }
   .dt-grp[open] > summary:before { content:'▾ '; }
-  .dt-row { display:flex; justify-content:space-between; gap:14px; padding:7px 12px; border-top:1px solid #ffffff08; }
+  .dt-row { display:flex; justify-content:space-between; gap:14px; padding:7px 12px; border-top:1px solid var(--line-faint); }
   .dt-k { color:var(--mut); white-space:nowrap; }
   .dt-v { text-align:right; word-break:break-word; }
   .chip { display:inline-block; padding:1px 9px; border-radius:999px; font-size:12px; font-weight:600; }
-  .chip.ok { background:#28c7a633; color:var(--acc2); }
-  .chip.off { background:#ff6b6b22; color:#ff9d9d; }
+  .chip.ok { background:var(--ok-bg); color:var(--acc2); }
+  .chip.off { background:var(--bad-bg); color:var(--bad-fg); }
 
   /* ---- energy flow hero ---- */
   .hero { position:relative; overflow:hidden; padding: 8px 4px 2px; }
@@ -88,7 +126,7 @@
   .flow .arc.active.rev { animation-direction: reverse; }
   .flow .spark { fill:#fff; }
   @keyframes flow { to { stroke-dashoffset: -22; } }
-  /* Illustrated diagram (Settings → App → Power flow picture). */
+  /* Illustrated diagram (Setup → App → Power flow picture). */
   .flow-ill { width:100%; height:auto; max-height:600px; display:block; margin:0 auto; }
   .flow-ill .plasma { fill:none; stroke-width:3px; stroke-linecap:round; stroke-dasharray:40 100; animation: plasma 2s linear infinite; }
   .hero .why { text-align:center; margin:6px 0 0; font-size:14px; color:var(--fg); }
@@ -96,10 +134,23 @@
   @media (prefers-reduced-motion: reduce) { .flow .arc.active, .flow-ill .plasma { animation: none; } .flow-ill .plasma { stroke-dasharray: none; } }
   .legend { display:flex; gap:18px; flex-wrap:wrap; justify-content:center; margin-top:6px; font-size:12px; color:var(--mut); }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; vertical-align:middle; }
-  .soc-bar { height:10px; border-radius:6px; background:#ffffff14; overflow:hidden; margin-top:8px; }
+  /* Experimental: flow nodes are clickable and open a small detail popup. */
+  .flow .fnode, .flow-ill .fnode { cursor:pointer; }
+  .flow .fnode:focus-visible, .flow-ill .fnode:focus-visible { outline:none; }
+  .flow .fnode.sel { filter: drop-shadow(0 0 5px var(--acc2)); }
+  .flow-pop { position:absolute; z-index:40; width:max-content; max-width:min(300px, calc(100% - 12px));
+    background:var(--card2); color:var(--fg); border:1px solid var(--line); border-radius:12px;
+    padding:9px 12px 7px; box-shadow:0 14px 34px #00000059; font-size:12px; }
+  .flow-pop-h { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 4px; }
+  .flow-pop-h span { font-size:12px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--acc2); }
+  #flow_pop_x { margin:0; padding:1px 6px; border:0; border-radius:6px; background:var(--glass2); color:var(--mut);
+    font-weight:400; font-size:13px; line-height:1.4; cursor:pointer; box-shadow:none; }
+  #flow_pop_x:hover { transform:none; box-shadow:none; color:var(--fg); }
+  .flow-pop .kv { padding:2px 0; font-size:12px; }
+  .soc-bar { height:10px; border-radius:6px; background:var(--glass3); overflow:hidden; margin-top:8px; }
   .soc-bar > span { display:block; height:100%; background:linear-gradient(90deg,var(--battery),var(--acc)); transition:width .6s; }
   .cells { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; margin:8px 0; }
-  .cell { background:#061018; border:1px solid var(--line); border-radius:6px; padding:4px 2px; text-align:center; font-size:12px; }
+  .cell { background:var(--well); border:1px solid var(--line); border-radius:6px; padding:4px 2px; text-align:center; font-size:12px; }
   .cell small { display:block; color:var(--mut); font-size:10px; }
   .cell.high { border-color:var(--load); color:var(--load); }
   .cell.low { border-color:var(--grid); color:var(--grid); }
@@ -113,9 +164,9 @@
 
   /* nav pills */
   .tabs { display:flex; gap:8px; flex-wrap:wrap; margin: 6px 0 12px; }
-  .tabs a { padding:7px 14px; border-radius:999px; background:#ffffff0f; color:var(--fg); text-decoration:none; font-size:13px; border:1px solid transparent; }
+  .tabs a { padding:7px 14px; border-radius:999px; background:var(--glass2); color:var(--fg); text-decoration:none; font-size:13px; border:1px solid transparent; }
   .tabs a:hover { border-color:var(--line); }
-  .tabs .tabbtn { padding:7px 14px; border-radius:999px; background:#ffffff0f; color:var(--fg); font-size:13px; border:1px solid transparent; box-shadow:none; margin:0; font-weight:400; }
+  .tabs .tabbtn { padding:7px 14px; border-radius:999px; background:var(--glass2); color:var(--fg); font-size:13px; border:1px solid transparent; box-shadow:none; margin:0; font-weight:400; }
   .tabs .tabbtn:hover { border-color:var(--line); transform:none; }
   .banner { display:flex; align-items:center; gap:12px; }
   .banner .dot { width:9px; height:9px; border-radius:50%; background:var(--acc); box-shadow:0 0 12px var(--acc); }
@@ -130,12 +181,13 @@
 .card { background:var(--card2); border:1px solid var(--line); border-radius:14px; padding:14px; margin:12px 0; }
 .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); margin:0 0 8px; }
 .big { font-size:26px; font-weight:800; }
-.kv { display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-bottom:1px solid #ffffff08; font-size:13px; }
+.kv { display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-bottom:1px solid var(--line-faint); font-size:13px; }
 .kv b { font-weight:600; }
 .muted, .mut { color:var(--mut); }
 .small { font-size:12px; }
 .mono { font-family:ui-monospace,monospace; }
-.chart { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
+.chart { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
+#planner.tall { height:400px; }
 .chart:fullscreen { width:100vw; height:100vh; border-radius:0; }
 .slots { display:grid; grid-template-columns:repeat(8,1fr); gap:6px 4px; margin:8px 0; }
 .slots select { width:100%; font-size:11px; padding:2px; }
@@ -154,9 +206,9 @@ label { display:block; margin:8px 0 2px; color:var(--mut); font-size:12px; }
 #sessions table td { font-size:11px; }
 #sessions { overflow-x:auto; }
 #sessions table { min-width:0; }
-input, select { background:#0d1117; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; }
-button { background:var(--acc); color:#04140f; border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
-button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
+input, select { background:var(--field); color:var(--fg); border:1px solid var(--field-line); border-radius:6px; padding:6px; }
+button { background:var(--acc); color:var(--on-acc); border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
+button.ghost { background:var(--glass); color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
 /* (Logo markup ported from Hannes Westman's fork; ours shows the project
    icon instead of his bolt glyph and keeps the configured name's casing.) */
@@ -170,17 +222,69 @@ footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:cent
 /* The script hides things with the `hidden` attribute, which any `display`
    rule here would otherwise override (tabs and the user field when signed out). */
 [hidden] { display:none !important; }
-header nav { display:flex; gap:6px; flex-wrap:wrap; }
-header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
-header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
-.badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#ffffff14; }
-.badge.ok { background:#28c7a633; color:var(--acc2); }
-.badge.warn { background:#ff6b6b22; color:#ff9d9d; }
+header nav { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-start; }
+header nav button { background:var(--glass2); color:var(--fg); font-weight:500; }
+header nav button.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
+/* Experimental: the nav pills are clustered into labelled groups. Groups are
+   flex sections of the same wrapping menu, so on a narrow screen each group
+   simply becomes a full-width section instead of a fixed column. */
+.nav-grp { display:flex; flex-direction:column; gap:4px; padding:4px 6px 6px;
+  border:1px solid var(--line-faint); border-radius:12px; }
+.nav-grp-t { font-size:10px; letter-spacing:.14em; text-transform:uppercase; color:var(--mut); padding:0 6px; }
+.nav-grp-i { display:flex; gap:6px; flex-wrap:wrap; }
+header nav button { display:inline-flex; align-items:center; gap:7px; }
+.ico { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.8;
+  stroke-linecap:round; stroke-linejoin:round; flex:none; }
+@media (max-width:640px) { .nav-grp { flex:1 1 100%; } }
+/* A group whose every button is advanced-only disappears with Advanced off. */
+body:not(.adv) .nav-grp:not(:has(.nav-grp-i button:not([data-adv]))) { display:none; }
+.badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:var(--glass3); }
+.badge.ok { background:var(--ok-bg); color:var(--acc2); }
+.badge.warn { background:var(--bad-bg); color:var(--bad-fg); }
+/* Our own pick list under a field (the browser's datalist popup is easy to miss). */
+.picklist { position:absolute; z-index:50; max-height:260px; overflow-y:auto; background:var(--field); border:1px solid var(--field-line);
+  border-radius:6px; box-shadow:0 8px 24px #0009; font-size:13px; }
+.picklist div { padding:6px 10px; cursor:pointer; white-space:nowrap; }
+.picklist div.on, .picklist div:hover { background:#1f6feb33; }
+.picklist .none { color:var(--mut); cursor:default; }
+.advice { border-left:4px solid var(--warn); background:var(--warn-bg); padding:10px 14px; border-radius:6px; margin:8px 0 12px; font-size:13px; line-height:1.5; }
 
 /* Advanced mode: technical panes stay hidden until the operator opts in. */
 body:not(.adv) [data-adv] { display:none !important; }
+[hidden] { display:none !important; }
+/* Settings: one label column, one field column, help under the field. */
+.set-tabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 14px; }
+.set-tabs button.on { background:var(--acc); color:var(--on-acc); font-weight:700; border-color:var(--acc); }
+.sgrid { display:grid; grid-template-columns:minmax(200px, 36%) 1fr; gap:6px 18px; align-items:center; margin:4px 0 10px; }
+.sgrid .srow { display:contents; }
+.sgrid .srow[hidden] { display:none; }
+.sgrid label { margin:0; font-size:13px; color:var(--fg); text-transform:none; letter-spacing:0; }
+.sgrid .f { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.sgrid .f > input:not([type=checkbox]):not([type=radio]), .sgrid .f > select { flex:1; min-width:120px; max-width:360px; }
+.sgrid input[type=checkbox], .sgrid input[type=radio] { width:auto; margin:0; }
+.sgrid .f > button { margin-top:0; margin-bottom:0; }
+/* Our own pick list under a field (the browser's datalist popup was easy to miss). */
+.picklist { position:absolute; z-index:50; max-height:260px; overflow-y:auto; background:var(--field); border:1px solid var(--field-line);
+  border-radius:6px; box-shadow:0 8px 24px #0009; font-size:13px; }
+.picklist div { padding:6px 10px; cursor:pointer; white-space:nowrap; }
+.picklist div.on, .picklist div:hover { background:#1f6feb33; }
+.picklist .none { color:var(--mut); cursor:default; }
+.advice { border-left:4px solid var(--warn); background:var(--warn-bg); padding:10px 14px; border-radius:6px; margin:8px 0 12px; font-size:13px; line-height:1.5; }
+.sgrid .f label.cb { font-size:13px; color:var(--fg); margin:2px 0; }
+.sgrid .f label.cb:has(input[type=radio]) { flex-basis:100%; }
+.sgrid .help { grid-column:2; margin:-4px 0 4px; color:var(--mut); font-size:12px; }
+.set-sec h3 { margin:18px 0 6px; font-size:14px; }
+.ov-list p { margin:5px 0; }
+.ov-list a, .ov-checks a { cursor:pointer; }
+.ov-checks { margin:8px 0; padding-left:18px; }
+.ov-checks li { margin:3px 0; color:var(--warn); }
+.ov-checks li.ok { color:var(--mut); list-style:none; margin-left:-18px; }
+@media (max-width:640px) { .sgrid { grid-template-columns:1fr; } .sgrid .help { grid-column:1; } }
+/* The setup guide has the screen to itself: no tabs, no other cards. */
+body.wiz-open #nav, body.wiz-open main > section:not(#settings), body.wiz-open #settings > :not(#wiz) { display:none !important; }
+body.wiz-open #wiz { max-width:760px; margin:24px auto; }
 body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !important; }
-#adv-toggle.on { background:var(--acc); color:#04140f; font-weight:700; }
+#adv-toggle.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
 
 /* Schedule grid: each slot shows its quarter-hour range above the select. */
 .slots > div { min-width:0; }
@@ -189,20 +293,60 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </style>
 </head>
 <body>
+<!-- Experimental: menu icons, 24px grid, stroke drawn with currentColor so
+     both themes colour them from the surrounding text. Shapes reused from
+     Hannes Westman's fork where they fit. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 11l8-6.5 8 6.5M6 9.8V19h12V9.8"/><path d="M10 19v-4.5h4V19"/></symbol>
+  <symbol id="i-plan" viewBox="0 0 24 24"><path d="M4 19.5h16"/><path d="M6 15.5l4-4.5 3.2 3 4.8-6.5"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-schedule" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10h16M9 3.5v4M15 3.5v4"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4"/></symbol>
+  <symbol id="i-battery" viewBox="0 0 24 24"><rect x="3" y="7" width="16" height="10" rx="2"/><path d="M21 10.5v3"/><path d="M7 10v4M10.5 10v4" stroke-width="2.4"/></symbol>
+  <symbol id="i-hardware" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9.5 3.5v3.5M14.5 3.5v3.5M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.5v4.9M12 21.5v-4.9M2.5 12h4.9M21.5 12h-4.9M5.28 5.28l3.46 3.46M18.72 5.28l-3.46 3.46M5.28 18.72l3.46-3.46M18.72 18.72l-3.46-3.46"/></symbol>
+  <symbol id="i-logs" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8.5h6M9 12h6M9 15.5h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-base" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v4.5M12 7.6v.4"/></symbol>
+  <symbol id="i-auth" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14v2.5"/></symbol>
+  <symbol id="i-advanced" viewBox="0 0 24 24"><path d="M14.5 4.5a4.5 4.5 0 0 0-4.3 6L4.5 16a2 2 0 0 0 3 3l5.5-5.7a4.5 4.5 0 0 0 6-4.3l-2.6 1-2.2-.6-.6-2.2 1-2.6z"/></symbol>
+  <symbol id="i-solar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke-width="1.6" stroke-linecap="round" fill="none" stroke="currentColor"/></symbol>
+</defs></svg>
 <header>
   <h1 class="logo logo-sm" id="hdr-logo"><img src="/icon.svg" alt=""><span>Local Control for Emaldo</span></h1>
+  <!-- Experimental: the same tabs as before, clustered into labelled groups.
+       Every data-tab/data-pane/data-adv hook the app.js tab switching relies
+       on is unchanged; only the presentation is grouped. -->
   <nav id="nav">
-    <button data-tab="overview" class="on">Overview</button>
-    <button data-tab="history" data-pane="history">History</button>
-    <button data-tab="plan" data-pane="plan">Plan</button>
-    <button data-tab="ev" data-pane="ev">EV charging</button>
-    <button data-tab="batteries" data-pane="batteries" data-adv>Batteries</button>
-    <button data-tab="schedule" data-pane="schedule">Schedule</button>
-    <button data-tab="settings" data-pane="settings">Settings</button>
-    <button data-tab="hardware" data-pane="hardware" data-adv>Hardware</button>
-    <button data-tab="system" data-pane="system" data-adv>System</button>
-    <button data-tab="logs" data-pane="logs" data-adv>Logs</button>
-    <button id="adv-toggle" title="Show technical panes and options">Advanced</button>
+    <div class="nav-grp" role="group" aria-label="Energy">
+      <div class="nav-grp-t">Energy</div>
+      <div class="nav-grp-i">
+        <button data-tab="overview" class="on"><svg class="ico" aria-hidden="true"><use href="#i-overview"/></svg><span>Overview</span></button>
+        <button data-tab="plan" data-pane="plan"><svg class="ico" aria-hidden="true"><use href="#i-plan"/></svg><span>Plan</span></button>
+        <button data-tab="history" data-pane="history"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span>History</span></button>
+        <button data-tab="schedule" data-pane="schedule"><svg class="ico" aria-hidden="true"><use href="#i-schedule"/></svg><span>Schedule</span></button>
+        <button data-tab="ev" data-pane="ev"><svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg><span>EV charging</span></button>
+      </div>
+    </div>
+    <div class="nav-grp" role="group" aria-label="System">
+      <div class="nav-grp-t">System</div>
+      <div class="nav-grp-i">
+        <button data-tab="batteries" data-pane="batteries" data-adv><svg class="ico" aria-hidden="true"><use href="#i-battery"/></svg><span>Batteries</span></button>
+        <button data-tab="hardware" data-pane="hardware" data-adv><svg class="ico" aria-hidden="true"><use href="#i-hardware"/></svg><span>Hardware</span></button>
+        <button data-tab="system" data-pane="system" data-adv><svg class="ico" aria-hidden="true"><use href="#i-system"/></svg><span>Updates &amp; Logs</span></button>
+        <button data-tab="logs" data-pane="logs" data-adv><svg class="ico" aria-hidden="true"><use href="#i-logs"/></svg><span>Logs</span></button>
+      </div>
+    </div>
+    <div class="nav-grp" role="group" aria-label="Settings">
+      <div class="nav-grp-t">Settings</div>
+      <div class="nav-grp-i">
+        <button data-tab="settings" data-pane="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span>Setup</span></button>
+        <button data-tab="base" data-pane="base"><svg class="ico" aria-hidden="true"><use href="#i-base"/></svg><span>Base information</span></button>
+        <button data-tab="solar" data-pane="solar"><svg class="ico" aria-hidden="true"><use href="#i-solar"/></svg><span>Solar</span></button>
+        <button data-tab="authentication" data-pane="authentication"><svg class="ico" aria-hidden="true"><use href="#i-auth"/></svg><span>Authentication</span></button>
+        <button id="adv-toggle" title="Show technical panes and options"><svg class="ico" aria-hidden="true"><use href="#i-advanced"/></svg><span>Advanced</span></button>
+      </div>
+    </div>
   </nav>
   <div id="mode" class="badge" title="Role and connection status">connecting…</div>
   <div id="whoami" class="badge" hidden></div>
@@ -214,7 +358,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <div class="logo logo-lg" role="img" aria-label="Local Control for Emaldo"><img src="/icon.svg" alt=""><span>Local Control for Emaldo</span></div>
   <div class="card">
     <h2>First-run setup</h2>
-    <p class="muted">Set the operator password. Everything below stays editable in Settings.</p>
+    <p class="muted">Set the operator password. Everything below stays editable in Setup.</p>
     <label id="su-user-field">Operator name <input id="su_user" value="operator" autocomplete="username"></label>
     <label>Password (min 10 chars) <input id="su_pw" type="password" autocomplete="new-password"></label>
     <label>Device name <input id="su_name" value="Power Core"></label>
@@ -247,25 +391,25 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <path id="a_bat"  class="arc" style="stroke:var(--battery)" d="M80 180 C 160 180, 240 180, 320 180"/>
         <path id="a_load" class="arc" style="stroke:var(--load)"    d="M320 180 C 340 220, 360 250, 400 290"/>
         <!-- centre -->
-        <circle cx="320" cy="180" r="30" fill="#0c2233" stroke="#7cf6b0" stroke-width="2"/>
+        <circle cx="320" cy="180" r="30" style="fill:var(--node);stroke:var(--battery)" stroke-width="2"/>
         <path d="M322 160 l-14 24 h12 l-3 16 15-24 h-12 z" fill="var(--acc2)"/>
 
         <!-- PV (top-left) -->
-        <g id="n_pv">
-          <rect x="150" y="42" width="60" height="40" rx="5" fill="#0c2233" stroke="var(--solar)" stroke-width="1.5"/>
+        <g id="n_pv" class="fnode" data-flow="pv" tabindex="0" role="button" aria-label="Solar details">
+          <rect x="150" y="42" width="60" height="40" rx="5" style="fill:var(--node)" stroke="var(--solar)" stroke-width="1.5"/>
           <path d="M150 56 h60 M150 70 h60 M170 42 v40 M190 42 v40" stroke="var(--solar)" stroke-opacity=".6" stroke-width="1"/>
           <text x="180" y="24" class="node-label" text-anchor="middle">Solar</text>
           <text id="v_pv" x="180" y="102" class="node-val" text-anchor="middle">–</text>
         </g>
         <!-- Grid (top-right) -->
-        <g id="n_grid">
+        <g id="n_grid" class="fnode" data-flow="grid" tabindex="0" role="button" aria-label="Grid details">
           <path d="M445 40 v42 M475 40 v42 M436 50 h48 M436 66 h48 M460 82 l-10 -10 M460 82 l10 -10" stroke="var(--grid)" stroke-width="2" fill="none"/>
           <text x="460" y="24" class="node-label" text-anchor="middle">Grid</text>
           <text id="v_grid" x="460" y="102" class="node-val" text-anchor="middle">–</text>
         </g>
         <!-- Battery (left) -->
-        <g id="n_bat">
-          <rect x="55" y="150" width="44" height="60" rx="7" fill="#0c2233" stroke="var(--battery)" stroke-width="1.5"/>
+        <g id="n_bat" class="fnode" data-flow="bat" tabindex="0" role="button" aria-label="Battery details">
+          <rect x="55" y="150" width="44" height="60" rx="7" style="fill:var(--node)" stroke="var(--battery)" stroke-width="1.5"/>
           <rect x="68" y="142" width="18" height="9" rx="3" fill="var(--battery)"/>
           <rect id="bat_fill" x="58" y="152" width="38" height="0" rx="3" fill="var(--battery)" opacity=".55"/>
           <text x="77" y="140" class="node-label" text-anchor="middle" dy="-4">Battery</text>
@@ -273,22 +417,28 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <text id="v_soc" x="77" y="250" class="node-label" text-anchor="middle">–</text>
         </g>
         <!-- Load (bottom) -->
-        <g id="n_load">
-          <path d="M380 300 l20 -26 l20 26 z" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
-          <rect x="390" y="300" width="20" height="14" rx="2" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
+        <g id="n_load" class="fnode" data-flow="load" tabindex="0" role="button" aria-label="Load details">
+          <path d="M380 300 l20 -26 l20 26 z" style="fill:var(--node)" stroke="var(--load)" stroke-width="1.5"/>
+          <rect x="390" y="300" width="20" height="14" rx="2" style="fill:var(--node)" stroke="var(--load)" stroke-width="1.5"/>
           <text x="400" y="332" class="node-label" text-anchor="middle">Load</text>
           <text id="v_load" x="400" y="352" class="node-val" text-anchor="middle">–</text>
         </g>
         <!-- EV charger (bottom-right); shown only when an EV charger is present -->
-        <g id="n_ev" hidden>
+        <g id="n_ev" class="fnode" data-flow="ev" tabindex="0" role="button" aria-label="EV charging details" hidden>
           <path id="a_ev" class="arc" style="stroke:var(--acc2)" d="M320 180 C 380 200, 470 210, 560 210"/>
-          <rect x="510" y="250" width="52" height="60" rx="8" fill="#0c2233" stroke="var(--acc2)" stroke-width="1.5"/>
+          <rect x="510" y="250" width="52" height="60" rx="8" style="fill:var(--node)" stroke="var(--acc2)" stroke-width="1.5"/>
           <path d="M532 262 l-3 14 h8 l-3 16" fill="none" stroke="var(--acc2)" stroke-width="2"/>
           <text x="536" y="240" class="node-label" text-anchor="middle">EV</text>
           <text id="v_ev" x="536" y="326" class="node-val" text-anchor="middle">–</text>
         </g>
       </svg>
     <svg class="flow-ill" id="flow_ill" viewBox="0 0 1000 660" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Energy flow" hidden></svg>
+    <!-- Experimental: clicking a node of either diagram opens this small
+         popup next to it; app.js fills it from the live state it holds. -->
+    <div id="flow_pop" class="flow-pop" hidden>
+      <div class="flow-pop-h"><span id="flow_pop_t"></span><button type="button" id="flow_pop_x" aria-label="Close details">✕</button></div>
+      <div id="flow_pop_b"></div>
+    </div>
     <div class="soc-bar"><span id="soc_bar" style="width:0%"></span></div>
     <div class="legend" id="flow_legend">
       <span><i style="background:var(--solar)"></i>Solar</span>
@@ -309,6 +459,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div class="card"><h2>Battery</h2><div class="big" id="soc">–</div><div id="soc-sub" class="muted small"></div></div>
     <div class="card"><h2>Power</h2><div id="power"></div></div>
     <div class="card"><h2>Today</h2><div id="today"></div></div>
+    <div class="card" id="savings_card" hidden><h2>Saved today</h2><div class="big" id="sav_big">–</div><div id="sav_sub" class="muted small"></div></div>
     <div class="card"><h2>Connectivity</h2><div id="conn"></div></div>
     <div class="card" data-pane="driver"><h2>Emergency charge</h2>
       <label for="boost_minutes" data-admin>Charge now for</label>
@@ -376,10 +527,25 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       press “Show range” to see older data (only that range is loaded from the
       unit, and it stays in this browser tab until the next reload). Drag on the
       chart to zoom into a period; double-click (or “Fit selection”) to go back.
-      Raw 5-minute samples are kept for the window set in Settings → History
+      Raw 5-minute samples are kept for the window set in Base information → Expert
       (default 30 days); older days are rolled up into one line per day. Everything
       is local — nothing is uploaded.</p>
     <a id="hist-export" class="ghost" href="/api/v1/history/export" download="emaldo-history.jsonl">Download full history (JSONL)</a>
+  </div>
+  <div class="card">
+    <h2>Grid per quarter-hour · last 48 hours</h2>
+    <p class="small" id="gs_now"></p>
+    <p class="small" id="gs_summary">Loading…</p>
+    <p class="muted small">Energy bought and sold inside each quarter-hour, measured at the grid meter
+      with the three phases added up. Where the bill nets bought against sold inside the
+      quarter-hour, only “Net” costs or earns anything. “Followed the house” is the share of the
+      quarter-hour in which the battery was covering the house or storing the solar surplus,
+      so the aim was zero at the meter; what such a quarter-hour still ends with is what
+      Base information → “End each quarter-hour at zero” works on.</p>
+    <button id="gs-refresh" class="ghost">Refresh</button>
+    <div style="max-height:420px; overflow:auto; margin-top:8px">
+      <table id="gs_table"></table>
+    </div>
   </div>
 </section>
 
@@ -388,46 +554,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <div class="card">
     <h2>EV charging <span class="pill" id="ev_pill">…</span></h2>
     <div id="ev_body" class="muted small">no EV charger</div>
-  </div>
-
-  <div class="card" id="ev_ctrl" hidden>
-    <h2>Charge mode</h2>
-    <div class="row">
-      <div>
-        <label class="small">When plugged in</label>
-        <select id="ev_mode">
-          <option value="manual">Manual — only when I press Start</option>
-          <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
-          <option value="cheapest">Cheapest hours — be ready by a time</option>
-        </select>
-      </div>
-      <div id="ev_target_box" style="display:none">
-        <label class="small">Ready by (local time)</label>
-        <input id="ev_ready_by" type="time" value="07:00">
-        <label class="small" style="margin-left:12px">Energy to add (kWh)</label>
-        <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px">
-      </div>
-      <div>
-        <label class="small">Max current cap (A, 0 = charger/fuse)</label>
-        <input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:70px">
-      </div>
-    </div>
-    <p class="small" style="margin:12px 0 6px">PV excess and Cheapest hours start by themselves when their condition is met; Manual only charges after you press Start. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</p>
-    <div class="row" style="margin-top:8px">
-      <div>
-        <label class="small">IoT button (front panel)</label>
-        <select id="ev_iot_button">
-          <option value="off">Off — ignore the button</option>
-          <option value="charge">Start charging on a long press</option>
-        </select>
-      </div>
-      <div>
-        <label class="small">Press time to trigger (s)</label>
-        <input id="ev_iot_hold" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:80px" title="Hold the IoT button at least this long to start charging; a shorter tap is ignored.">
-      </div>
-    </div>
-    <p style="margin:14px 0 0"><button id="ev_save_settings" class="primary">Save</button>
-      <span id="ev_settings_msg" class="small muted"></span></p>
   </div>
 
   <div class="card" id="ev_manual" hidden>
@@ -442,7 +568,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       </div>
     </div>
     <p class="muted small" style="margin:8px 0 0">Main fuse, fuse safety margin and EV phases are in
-      <a href="#" onclick="return false" title="Settings → Battery / hardware">Settings</a>.</p>
+      <a href="#" onclick="return false" title="Base information → Integrations">Base information</a>.</p>
     <p class="muted small" id="ev_msg" style="margin:12px 0 0"></p>
   </div>
 
@@ -465,7 +591,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
     <p class="small" id="c_reason"></p>
     <p class="muted small" id="c_last"></p>
+    <p class="small" id="c_loadfc" hidden></p>
     <p class="muted small" id="c_modehelp"></p>
+    <p class="small" id="plan_override" hidden><span id="plan_override_text"></span>
+      <a href="/schedule/" id="plan_override_link">Schedule tab</a>
+      <button id="plan_override_cancel" class="ghost" data-admin>Cancel override</button></p>
     <details data-adv><summary class="muted small">Technical details</summary>
       <p class="muted small mono" id="c_reason_raw"></p>
       <p class="muted small mono" id="c_last_raw"></p>
@@ -478,13 +608,18 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <span><i style="background:var(--battery)"></i>Charge (up)</span>
         <span><i style="background:var(--load)"></i>Discharge (down)</span>
         <span><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
+        <span><i style="background:#3f9d63"></i>Self-use (house on PV)</span>
+        <span><i style="background:#8a8f98"></i>Idle</span>
+        <span><i style="background:#e0a030"></i>Manual override</span>
         <span><i style="background:#eaf6f1"></i>Battery %</span>
       </div>
       <p id="plan_span">
-        <button class="ghost on" data-days="2">48 hours</button>
+        <button class="ghost on" data-days="2">2 days</button>
+        <button class="ghost" data-days="3">3 days</button>
         <button class="ghost" data-days="4">4 days</button>
         <button class="ghost" data-days="7">7 days</button>
         <button class="ghost" data-days="30">30 days</button>
+        <button class="ghost" id="plan_zoom" title="24 hours on a taller chart">Zoom 24 h</button>
         <button class="ghost" id="plan_now" hidden>Back to now</button>
       </p>
       <svg id="planner" class="chart" viewBox="0 0 720 220" preserveAspectRatio="none"></svg>
@@ -495,29 +630,29 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         adjusting to new information as the day unfolds. Drag the graph to look back; click to read a time.</div>
     </div>
     <div class="row">
-      <div><label>Mode</label>
+      <div style="max-width:360px"><label>Mode</label>
         <select id="p_mode">
           <option value="auto">Auto</option>
           <option value="optimize:greedy">Quick</option>
           <option value="optimize:dp">Optimal</option>
         </select>
       </div>
-      <div><label>Max charge (W)</label><input id="p_charge" type="number" min="0" max="10800" step="100" value="0" placeholder="no limit" title="Whole-bank charge power; the bank is three 3.6 kW inverters, so 10800 W is the physical maximum. 0 means no cap."></div>
-      <div><label>Max discharge (W)</label><input id="p_discharge" type="number" min="0" max="10800" step="100" value="0" placeholder="no limit" title="Whole-bank discharge power; 10800 W is the physical maximum (three 3.6 kW inverters). 0 means no cap."></div>
-      <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
-      <div><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
+      <div hidden><label>Max charge (W)</label><input id="p_charge" type="number" min="0" max="10800" step="100" value="0" placeholder="no limit" title="Whole-bank charge power; the bank is three 3.6 kW inverters, so 10800 W is the physical maximum. 0 means no cap."></div>
+      <div hidden><label>Max discharge (W)</label><input id="p_discharge" type="number" min="0" max="10800" step="100" value="0" placeholder="no limit" title="Whole-bank discharge power; 10800 W is the physical maximum (three 3.6 kW inverters). 0 means no cap."></div>
+      <div hidden><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
+      <div hidden><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
     </div>
     <div class="muted small" id="p_mode_explain">
-      <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
+      <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits and reserve still apply.</p>
+      <p><b>Manual schedule</b> — you decide what the battery does in each quarter-hour, on the Schedule tab. No planner runs; quarter-hours you leave empty follow the battery's own behaviour.</p>
       <p><b>Quick</b><span class="rec" data-planner="greedy"></span> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
-      <p><b>Optimal</b><span class="rec" data-planner="dp"></span> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
+      <p><b>Optimal</b><span class="rec" data-planner="dp"></span> — the Cost optimizer plans the published day-ahead plus an estimated extra day (up to ~72 hours) in one go for the lowest total bill, taking the buy/sell prices, solar and your usage into account. Prices in the estimated tail are dotted. A little more work for the battery, usually saves a bit more.</p>
       <p><b>Simple</b><span class="rec" data-planner="simple"></span> — charges whenever the price is low (the cheapest hours needed to fill the battery, never more than the cheapest 30&nbsp;% of a day) and uses the battery only when the price is above that low price by the losses, wear and your minimum spread. Otherwise the charge is kept, for backup power. Raise <b>Reserve</b> to keep more at all times.</p>
+      <p><b>Patient</b><span class="rec" data-planner="patient"></span> — the same rules as Simple, but it does not spend the battery on a middling price when a clearly higher price comes later in the horizon: it holds that energy back and runs the house from the grid in the meantime, saving the discharge for the peak. Choose it over Simple when you want the battery reserved for the most expensive hours rather than sold as soon as the price clears the losses.</p>
       <div id="p_mode_plugins"></div>
-      <p><b>Max charge</b> and <b>Max discharge</b> cap the battery's power (for a weak grid connection or a quieter battery). <b>0 means no limit</b> — leave them at 0 unless you need a cap.</p>
-      <p><b>Reserve</b> is the SOC the battery never discharges below; <b>absolute min</b> is a hard floor: at or below it the battery is held and the house is bought from the grid, so the reserve above it can be planned with. The planner's own floor is the reserve, or the absolute min minus the margin set in Settings (advanced).</p>
     </div>
-    <label class="cb"><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
-    <div class="muted small" style="margin:0 0 4px">Off by default; the battery only powers the home unless this is ticked.</div>
+    <label class="cb" hidden><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
+    <p class="small" id="p_limits_summary"></p>
     <p data-admin>
       <button id="apply-policy" class="primary">Apply policy</button>
       <button id="undo-change">Undo my last change</button>
@@ -548,22 +683,35 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <!-- ------------------------------------------------------------ schedule -->
 <section id="schedule" hidden>
   <div class="card">
-    <h2>Day schedule (96 quarter-hour slots)</h2>
+    <h2 id="sched-title">Day schedule (96 quarter-hour slots)</h2>
     <p class="muted small" data-pane="bridge">Written to the module as the vendor <code>set_override</code> command (0x1a) — the same
       command Home Assistant's optimizer uses. Slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after
       midnight. A second set of 96 covers the following day, which is what the vendor app does.</p>
-    <p class="muted small" data-pane="driver">A schedule enforced by the policy engine as <b>hard constraints</b>:
-      slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after midnight. By default the table is
-      <b>one-shot</b>: it is valid for 24 h from the moment it is saved — every slot runs exactly once — and is
-      then cleared automatically. Tick <i>Repeat daily</i> to keep it repeating every day instead. In
-      <b>optimize</b> mode the active slot beats the plan, and slots forced to <i>idle</i> are excluded from the
-      optimizer's charge/discharge planning entirely. Discharge slots respect the reserve and absolute-min floors.
-      Slots set to <i>none</i> leave the quarter-hour to the optimizer.</p>
+    <p class="small" data-pane="driver" id="sched-intro-manual" hidden><b>Manual schedule</b> is the Mode on the
+      Plan tab: you decide what the battery does in each quarter-hour. Quarter-hours left at <i>no override</i>
+      follow the battery's own behaviour. Tick <i>Repeat daily</i> to run the same day every day; unticked, the
+      table runs once (24 h from saving) and then clears itself.</p>
+    <div class="advice" data-pane="driver" id="sched-advice" hidden>
+      <b>You normally don't need this.</b> <span class="sched-planner-name2">The planner</span> already charges
+      when power is cheapest and uses the battery when it is dearest, from the prices, the solar forecast and your
+      house's usage, and it replans every quarter-hour. A quarter-hour you fix here takes that choice away and in
+      most cases makes the day more expensive. Use it only for something the planner cannot know: a power cut
+      expected (charge to full), work on the installation (idle), or a test.
+    </div>
+    <p class="small" data-pane="driver" id="sched-intro-override" hidden><b>Manual override.</b> <span id="sched-planner-name">A planner</span>
+      runs the battery (Mode on the Plan tab). Quarter-hours you set here replace the plan <b>once</b>: the
+      override runs for 24 h from saving and then ends by itself, and the planner plans around it. Quarter-hours
+      left at <i>no override</i> stay with the planner. To run the battery from this table every day, choose
+      <i>Manual schedule</i> as the Mode instead.</p>
+    <p class="small" data-pane="driver" id="sched-state" hidden><span id="sched-state-text"></span>
+      <button id="cancel-override" class="ghost" data-admin>Cancel override</button></p>
+    <p class="muted small" data-pane="driver">Slot 0 is 00:00 local; slot <i>n</i> is <i>n</i>·15 minutes after
+      midnight. Discharge slots respect the reserve and absolute-min floors.</p>
     <div class="row">
       <label>High marker % (charge target) <input id="ov-high" type="number" min="0" max="100" value="72"></label>
       <label>Low marker % (discharge target) <input id="ov-low" type="number" min="0" max="100" value="20"></label>
-      <label>Enabled <input id="ov-enable" type="checkbox"></label>
-      <label title="One-shot (unticked): valid 24 h from save, then cleared. Daily (ticked): repeats every day.">Repeat daily <input id="ov-repeat" type="checkbox"></label>
+      <label data-pane="bridge">Enabled <input id="ov-enable" type="checkbox"></label>
+      <label id="ov-repeat-wrap" title="One-shot (unticked): valid 24 h from save, then cleared. Daily (ticked): repeats every day.">Repeat daily <input id="ov-repeat" type="checkbox"></label>
     </div>
     <p class="small" id="sched-days"></p>
     <div class="row" data-admin>
@@ -617,230 +765,458 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <ul id="readonly" class="muted small"></ul>
   </div>
 
-  <div class="card" data-pane="driver">
-    <h2>Settings</h2>
-    <p class="muted small">Changes are written to this installation's config and applied where possible; a few
+  <div class="card" data-pane="driver" id="set_overview_card">
+    <h2>Your setup</h2>
+    <div id="set_overview" class="ov-list"></div>
+    <ul id="set_checks" class="ov-checks"></ul>
+    <p data-admin><button id="wiz-open" class="primary">Run the setup guide</button>
+      <span class="muted small">— a few questions; it fills in the settings below for you</span></p>
+  </div>
+
+  <div class="card" data-pane="driver" id="wiz" hidden>
+    <h2>Setup guide <span class="muted small" id="wiz_step_no"></span></h2>
+    <div class="wiz-step" data-step="1">
+      <h3>Where is the battery?</h3>
+      <p class="muted small">The address sets the location for the solar forecast and suggests your price area,
+        currency and tariff. It is looked up once on OpenStreetMap.</p>
+      <div class="sgrid">
+        <div class="srow"><label for="wz_addr">Address</label><div class="f"><input id="wz_addr" placeholder="Street, city"></div></div>
+        <div class="srow"><label></label><div class="f"><button id="wz_lookup" class="ghost">Look up</button> <span id="wz_found" class="muted small"></span></div></div>
+        <div class="srow"><label for="wz_area">Price area</label><div class="f"><select id="wz_area">
+          <option value="DK1">DK1 — Jutland, Funen</option><option value="DK2">DK2 — Zealand, Bornholm</option>
+          <option value="SE1">SE1 — Luleå</option><option value="SE2">SE2 — Sundsvall</option>
+          <option value="SE3">SE3 — Stockholm</option><option value="SE4">SE4 — Malmö</option>
+          <option value="FI">FI — Finland</option></select></div>
+          <div class="help" id="wz_area_hint">Suggested from the address; change it if your bill says otherwise.</div></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="2" hidden>
+      <h3>Your electricity price</h3>
+      <div id="wz_dk">
+        <p class="muted small">In Denmark the grid company's hourly tariff is public: pick yours from the list (it is
+          on your bill as "netselskab") and it is fetched for you. Taxes and VAT come from the Danish preset.</p>
+      </div>
+      <div class="sgrid">
+        <div class="srow"><label for="wz_owner">Grid company</label><div class="f"><input id="wz_owner" class="pick" autocomplete="off" placeholder="as on your bill — click to pick"></div>
+          <div class="help" id="wz_owner_msg">The owner of the grid you are connected to (nätägare / netselskab) — not the company that sells you the electricity. Pick it from the list or take it from the grid part of your bill.</div></div>
+      </div>
+      <div id="wz_other" hidden>
+        <p class="muted small">There is no public hourly tariff feed here. Take two numbers from your bill: what you pay
+          per kWh on top of the spot price (grid transfer, energy tax, retailer), and the VAT rate.</p>
+        <div class="sgrid">
+          <div class="srow"><label for="wz_markup">On top of the spot price (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="wz_markup" type="number" step="0.001"></div></div>
+          <div class="srow"><label for="wz_vat">VAT rate</label><div class="f"><input id="wz_vat" type="number" step="0.01" value="0.25"></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="3" hidden>
+      <h3>Solar panels?</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="wz_pv">Panels on this battery</label><div class="f"><select id="wz_pv">
+          <option value="yes">Yes</option><option value="no">No</option></select></div></div>
+        <div class="srow wz-pv"><label for="wz_kwp">Size (kWp)</label><div class="f"><input id="wz_kwp" type="number" step="0.1" min="0" value="6"></div>
+          <div class="help">The total of the panels' peak watts, on the installer's papers. A guess is fine: the forecast calibrates itself from the first days.</div></div>
+        <div class="srow wz-pv"><label for="wz_dir">Facing</label><div class="f"><select id="wz_dir">
+          <option value="180">South</option><option value="135">South-east</option><option value="225">South-west</option>
+          <option value="90">East</option><option value="270">West</option><option value="eastwest">East and west (half each)</option></select></div></div>
+        <div class="srow wz-pv"><label for="wz_tilt">Roof pitch (°)</label><div class="f"><input id="wz_tilt" type="number" min="0" max="90" value="30"></div></div>
+        <div class="srow wz-pv"><label for="wz_pv_conn">Connected to</label><div class="f"><select id="wz_pv_conn">
+          <option value="battery">The battery's own solar input</option><option value="own">Their own inverter (a separate box)</option></select></div>
+          <div class="help">With their own inverter, the battery reads it over the network to see what the panels make.</div></div>
+        <div class="srow wz-pv wz-ext"><label for="wz_ext_kind">Inverter make</label><div class="f"><select id="wz_ext_kind">
+          <option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge and most others)</option></select></div></div>
+        <div class="srow wz-pv wz-ext"><label for="wz_ext_host">Inverter address</label><div class="f"><input id="wz_ext_host" placeholder="192.168.1.50"></div>
+          <div class="help">Its IP address on your network; the router's list of devices shows it.</div></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="4" hidden>
+      <h3>What should the battery do?</h3>
+      <div class="sgrid">
+        <div class="srow"><label>Goal</label><div class="f">
+          <label class="cb"><input type="radio" name="wz_goal" value="bill" checked> Lowest bill — <span id="wz_rec_name">the recommended planner</span> plans charging and discharging</label>
+          <label class="cb"><input type="radio" name="wz_goal" value="backup"> Lowest bill, but always keep a backup charge</label>
+          <label class="cb"><input type="radio" name="wz_goal" value="manual"> I make my own schedule</label></div></div>
+        <div class="srow" id="wz_backup_row" hidden><label for="wz_reserve">Backup charge (%)</label><div class="f"><input id="wz_reserve" type="number" min="15" max="90" step="5" value="40"></div>
+          <div class="help">Never used for saving money; kept for a power cut.</div></div>
+        <div class="srow"><label for="wz_savings">Saved today</label><div class="f"><label class="cb"><input id="wz_savings" type="checkbox"> Show on the Overview what the battery saved today</label></div>
+          <div class="help">Today's grid cost against the same day without the battery, in your currency.</div></div>
+        <div class="srow"><label for="wz_sell">Sell battery energy to the grid</label><div class="f"><input id="wz_sell" type="checkbox"></div>
+          <div class="help">Off: the battery only powers the house. On: it may also sell when the price is high enough.</div></div>
+        <div class="srow" id="wz_export_row" hidden><label for="wz_export_fee">Selling fee</label><div class="f"><input id="wz_export_fee" type="number" step="0.01" min="0" style="max-width:110px"> <span id="wz_export_unit">EUR</span> per kWh sold</div>
+          <div class="help">Not a bill: your electricity company pays you the spot price for each kWh you send to the grid, less a small fee it keeps (often a few cents or øre per kWh, in its price list as the fee for sold power). The planner only sells when the price beats that. Not sure? Keep the suggested value.</div></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="5" hidden>
+      <h3>Electric car charger</h3>
+      <div class="sgrid">
+        <div class="srow"><label>Charger</label><div class="f">
+          <label class="cb"><input type="radio" name="wz_ev" value="0"> No charger on this battery</label>
+          <label class="cb"><input type="radio" name="wz_ev" value="1"> 1-phase charger (up to 7.4 kW)</label>
+          <label class="cb"><input type="radio" name="wz_ev" value="3" checked> 3-phase charger (up to 11 kW)</label></div>
+          <div class="help">The type plate or the installer's papers say which. It sets how fast the car can charge.</div></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="6" hidden>
+      <h3>Home Assistant</h3>
+      <p class="muted small" id="wz_ha_msg">Looking for an MQTT broker on your network…</p>
+      <div class="sgrid" id="wz_ha_row" hidden>
+        <div class="srow"><label for="wz_ha">Publish to Home Assistant</label><div class="f"><input id="wz_ha" type="checkbox"></div></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="7" hidden>
+      <h3>This will be set</h3>
+      <ul id="wz_summary" class="small"></ul>
+      <p class="muted small">Everything else keeps its value. You can run the guide again or change any setting under Base information.</p>
+    </div>
+    <p data-admin><button id="wz_back" class="ghost">Back</button> <button id="wz_next" class="primary">Next</button>
+      <button id="wz_cancel" class="ghost">Cancel</button> <span id="wz_msg" class="muted small"></span></p>
+  </div>
+
+</section>
+
+<!-- ------------------------------------------- base information -->
+<section id="base" hidden>
+  <div class="card" data-pane="driver" id="set_card">
+    <h2>Base information</h2>
+    <p class="muted small">Changes are written to this installation's config when you press <b>Save settings</b>; a few
       hardware fields take effect after a restart. Secrets are never shown.</p>
-    <div class="card" style="margin:8px 0">
-      <div class="row">
-        <div><label>Device name</label><input id="cfg_device_name"></div>
-        <div><label>App name</label><input id="cfg_brand" maxlength="24" placeholder="Local Control for Emaldo">
-          <span class="muted small">— shown with the logo on every page and as the browser tab title</span></div>
-        <div><label>Power flow picture</label><select id="cfg_flow_style">
-            <option value="illustrated">Illustrated</option><option value="simple">Simple</option></select>
-          <span class="muted small">— the diagram on the Overview and sign-in pages</span></div>
-        <div><label>Power flow numbers</label><select id="cfg_flow_unit">
-            <option value="watt">Watts</option><option value="ampere">Amperes (at 230 V)</option><option value="cost">Cost per hour</option></select>
-          <span class="muted small">— amps at 230 V; cost uses the current price and its currency (€/h, kr/h)</span></div>
-        <div><label>Power figures before login</label>
-          <label><input id="cfg_live_open" type="checkbox"> Show the diagram on the sign-in page</label>
-          <span class="muted small">— unticked: the figures, and the API behind them, wait behind the login</span></div>
+    <div class="set-tabs" id="set_tabs">
+      <button class="ghost on" data-sec="general">General</button>
+      <button class="ghost" data-sec="prices">Location and prices</button>
+      <button class="ghost" data-sec="battery">Battery and planner</button>
+      <button class="ghost" data-sec="integrations">Integrations</button>
+      <button class="ghost" data-sec="ev">EV charging</button>
+      <button class="ghost" data-sec="expert" data-adv>Expert</button>
+      <button class="ghost" data-sec="limits">Safety limits</button>
+    </div>
+
+    <!-- General -->
+    <div class="set-sec" id="sec_general">
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_device_name">Device name</label><div class="f"><input id="cfg_device_name"></div></div>
+        <div class="srow"><label for="cfg_brand">App name</label><div class="f"><input id="cfg_brand" maxlength="24" placeholder="Local Control for Emaldo"></div>
+          <div class="help">Shown with the logo on every page and as the browser tab title.</div></div>
+      </div>
+      <h3>Overview page</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_show_savings">Saved today</label><div class="f"><label class="cb"><input id="cfg_show_savings" type="checkbox"> Show what the battery saved today</label></div>
+          <div class="help">A card with today's grid cost against the same day without the battery. Unticked: not computed at all.</div></div>
+        <div class="srow"><label for="cfg_flow_style">Power flow picture</label><div class="f"><select id="cfg_flow_style">
+            <option value="illustrated">Illustrated</option><option value="simple">Simple</option></select></div>
+          <div class="help">The diagram on the Overview and sign-in pages.</div></div>
+        <div class="srow"><label for="cfg_flow_unit">Power flow numbers</label><div class="f"><select id="cfg_flow_unit">
+            <option value="watt">Watts</option><option value="ampere">Amperes (at 230 V)</option><option value="cost">Cost per hour</option></select></div>
+          <div class="help">Amps at 230 V; cost uses the current price and its currency.</div></div>
+        <div class="srow"><label for="cfg_theme">Theme</label><div class="f"><select id="cfg_theme">
+            <option value="system">Follow the system</option><option value="dark">Dark</option><option value="light">Light</option></select></div>
+          <div class="help">Follow the system, or force dark/light.</div></div>
+        <div class="srow"><label for="cfg_live_open">Show power figures before login</label><div class="f"><input id="cfg_live_open" type="checkbox"></div>
+          <div class="help">Unticked: the figures, and the API behind them, wait behind the login.</div></div>
+      </div>
+      <h3>Front panel</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_display">Display</label><div class="f"><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_brightness">Brightness (%)</label><div class="f"><input id="cfg_brightness" type="number" min="0" max="100" step="1" value="50"></div></div>
+        <div class="srow"><label for="cfg_bl_timeout">Backlight off after (s)</label><div class="f"><input id="cfg_bl_timeout" type="number" min="0" step="10" value="60"></div>
+          <div class="help">0 = always on.</div></div>
+        <div class="srow"><label for="cfg_ups">UPS / KeepOn installed</label><div class="f"><input id="cfg_ups" type="checkbox"></div>
+          <div class="help">Shows the KeepOn row on the e-ink screen.</div></div>
       </div>
     </div>
-    <h3>MQTT / Home Assistant</h3>
-    <div class="row">
-      <label><input id="cfg_mqtt_on" type="checkbox"> Publish to MQTT</label>
-      <button id="discover-broker" class="ghost" data-admin>Auto-detect broker</button>
-    </div>
-    <div id="cfg_mqtt_box">
-      <div class="row">
-        <div><label>Broker URL</label><input id="cfg_mqtt_url" placeholder="mqtt://192.168.1.10:1883"></div>
-        <div><label>Username (optional)</label><input id="cfg_mqtt_user" autocomplete="off"></div>
-        <div><label>Password (optional)</label><input id="cfg_mqtt_pass" type="password" autocomplete="new-password"></div>
-        <div><label>Topic prefix</label><input id="cfg_mqtt_prefix"></div>
-        <div><label>HA discovery</label><select id="cfg_mqtt_disc"><option value="true">on</option><option value="false">off</option></select></div>
-        <div><label>Discovery prefix</label><input id="cfg_mqtt_dprefix"></div>
+
+    <!-- Location and prices -->
+    <div class="set-sec" id="sec_prices" hidden>
+      <h3>Location</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="geo_addr">Address</label><div class="f"><input id="geo_addr" placeholder="Street, city"> <button id="geo-go" class="ghost">Look up</button></div>
+          <div class="help" id="geo_msg">Sets the coordinates below — used by the solar forecast and the plan's PV numbers — and suggests the price area.</div></div>
+        <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
+        <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div>
+          <div class="help">Where the house stands; the address lookup fills these in.</div></div>
+        <div class="srow"><label>Time zone</label><div class="f"><span id="set_tz_text" class="small"></span></div>
+          <div class="help">Follows the battery's own clock, summer time included. A fixed offset can be set under Expert.</div></div>
       </div>
-      <p class="muted small" id="cfg_mqtt_hint"></p>
+      <h3>Spot prices</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_prices_enabled">Fetch prices</label><div class="f"><select id="cfg_prices_enabled"><option value="true">on</option><option value="false">off</option></select></div>
+          <div class="help">Every planner needs them.</div></div>
+        <div class="srow"><label for="cfg_prices_area">Price area</label><div class="f"><input id="cfg_prices_area" placeholder="DK1"></div>
+          <div class="help" id="set_area_hint">DK1, DK2, SE1–SE4, FI …</div></div>
+        <div class="srow"><label for="cfg_prices_currency">Market currency</label><div class="f"><input id="cfg_prices_currency" placeholder="EUR"></div></div>
+        <div class="srow"><label for="cfg_prices_display">Show prices in</label><div class="f"><select id="cfg_prices_display"><option value="">Automatic (DKK in DK, SEK in SE)</option><option value="DKK">DKK (kr)</option><option value="SEK">SEK (kr)</option><option value="EUR">EUR</option></select></div>
+          <div class="help">Money fields on this page are entered in this currency too.</div></div>
+        <div class="srow"><label for="cfg_prices_forecast">Price forecast</label><div class="f"><select id="cfg_prices_forecast"><option value="">Off (median of the last days)</option><option value="nordpool-predict-fi">Finland: nordpool-predict-fi</option></select></div>
+          <div class="help">For the hours without a published price. Off: the planner assumes a typical day of the past week. The Finnish forecast (area FI only) knows wind, temperature and outages; the battery downloads it from GitHub every few hours and falls back to the median when it cannot. Takes effect after a restart.</div></div>
+      </div>
+      <h3>Tariff (what you pay on top of the spot price)</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_tariff_enabled">Tariff model</label><div class="f"><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_tariff_preset">Country preset</label><div class="f"><select id="cfg_tariff_preset">
+          <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
+          <div class="help">Fills typical values; check them against your bill.</div></div>
+        <div class="srow"><label for="cfg_grid_company">Grid company</label><div class="f"><input id="cfg_grid_company" class="pick" autocomplete="off" placeholder="as on your bill — click to pick"> <button id="eds-fetch" class="ghost" data-admin>Fetch hourly tariff</button></div>
+          <div class="help" id="eds_msg">The owner of the grid you are connected to (nätägare / netselskab) — not the company that sells you the electricity. Pick it from the list or take it from the grid part of your bill.</div></div>
+        <div class="srow"><label for="cfg_tariff_markup">Import markup (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_markup" type="number" step="0.001"></div>
+          <div class="help">Everything charged per kWh on top of the spot price: tax, grid tariff, retailer margin.</div></div>
+        <div class="srow" id="tariff_extra_row"><label for="cfg_tariff_hourly_extra">With the DK hourly tariff: other charges (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div></div>
+        <div class="srow"><label for="cfg_tariff_vat">VAT rate</label><div class="f"><input id="cfg_tariff_vat" type="number" step="0.001"></div>
+          <div class="help">0.25 = 25 %.</div></div>
+        <div class="srow"><label for="cfg_tariff_vat_import">VAT on import</label><div class="f"><input id="cfg_tariff_vat_import" type="checkbox"></div></div>
+        <div class="srow"><label for="cfg_tariff_export_fee">Export fee (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_fee" type="number" step="0.001"></div></div>
+        <div class="srow"><label for="cfg_tariff_export_floor">Export floor (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_floor" type="number" step="0.001"></div></div>
+      </div>
     </div>
-    <h3>Prices</h3>
-    <div class="row">
-      <div><label>Enabled</label><select id="cfg_prices_enabled"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label>Area</label><input id="cfg_prices_area" placeholder="SE4"></div>
-      <div><label>Currency</label><input id="cfg_prices_currency" placeholder="EUR"></div>
-      <div><label>Show prices in</label><select id="cfg_prices_display"><option value="">Automatic (SEK in SE areas)</option><option value="SEK">SEK (kr)</option><option value="EUR">EUR</option></select></div>
-      <div><label>TZ offset (s)</label><input id="cfg_prices_tz" type="number" value="3600"></div>
-      <div><label>Refresh (s)</label><input id="cfg_prices_refresh" type="number" value="21600"></div>
+
+    <!-- Solar -->
+
+    <!-- Battery and planner -->
+    <div class="set-sec" id="sec_battery" hidden>
+      <div class="sgrid">
+        <div class="srow"><label>Planner</label><div class="f"><span id="set_planner_now" class="small"></span>
+            <select id="cfg_planner" hidden><option value="greedy">Quick</option><option value="dp">Optimal</option></select></div>
+          <div class="help">Chosen with <b>Mode</b> on the Plan tab, where you can preview each one.</div></div>
+        <div class="srow"><label for="cfg_reserve">Reserve (%)</label><div class="f"><input id="cfg_reserve" type="number" value="15"></div>
+          <div class="help">The battery never discharges below this to save money.</div></div>
+        <div class="srow"><label for="cfg_absmin">Absolute minimum (%)</label><div class="f"><input id="cfg_absmin" type="number" value="10"></div>
+          <div class="help">Hard floor, always defended: at or below it the battery is held and the house is bought from the grid.</div></div>
+        <div class="srow"><label for="cfg_charge_limit">Max charge power (W)</label><div class="f"><input id="cfg_charge_limit" type="number" min="0" max="10800" step="100" placeholder="no limit"></div>
+          <div class="help">0 = no limit (10800 W is the bank's maximum). For a quieter battery or a weak connection.</div></div>
+        <div class="srow"><label for="cfg_discharge_limit">Max discharge power (W)</label><div class="f"><input id="cfg_discharge_limit" type="number" min="0" max="10800" step="100" placeholder="no limit"></div>
+          <div class="help">0 = no limit.</div></div>
+        <div class="srow"><label for="cfg_sell_from_battery">Sell battery energy to the grid</label><div class="f"><input id="cfg_sell_from_battery" type="checkbox"></div>
+          <div class="help">Off: the battery only powers the house.</div></div>
+        <div class="srow"><label for="cfg_ev_no_discharge">Don't discharge into the car</label><div class="f"><input id="cfg_ev_no_discharge" type="checkbox"></div></div>
+        <div class="srow"><label for="cfg_sleep">Sleep when idle</label><div class="f"><input id="cfg_sleep" type="checkbox"></div>
+          <div class="help">Switches the inverters off in quiet hours, which saves their standby draw.</div></div>
+        <div class="srow"><label for="cfg_rr_on">Reserve recharge</label><div class="f"><input id="cfg_rr_on" type="checkbox"></div>
+          <div class="help">Lets the battery sink just below the reserve, then brings it back at a useful power in a cheap quarter-hour instead of holding it with a trickle.</div></div>
+        <div class="srow"><label for="cfg_emerg">Emergency recharge below the absolute minimum</label><div class="f"><input id="cfg_emerg" type="checkbox"></div>
+          <div class="help">Charges back up to it at any price if the pack ends up below the floor.</div></div>
+        <div class="srow"><label for="cfg_wear">Wear cost (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_wear" type="number" step="0.001"></div>
+          <div class="help">What a kWh through the battery costs in wear; the planner only cycles when it earns more.</div></div>
+        <div class="srow"><label for="cfg_load_margin">Load margin (%)</label><div class="f"><input id="cfg_load_margin" type="number" step="1" min="0"></div>
+          <div class="help">Plan for this much more house load than forecast.</div></div>
+        <div class="srow"><label for="cfg_load_temp_on">House load follows the outdoor temperature</label><div class="f"><input id="cfg_load_temp_on" type="checkbox"></div>
+          <div class="help">Heating: the plan counts on more consumption on cold days and less on mild ones, from the weather forecast for the location under PV array.</div></div>
+        <div class="srow"><label for="cfg_load_temp_w">Extra load per °C (W)</label><div class="f"><input id="cfg_load_temp_w" type="number" step="1" min="0"></div>
+          <div class="help">How many watts more the house uses, as a whole-day average, for every degree the outdoor temperature is below the limit below. 0 switches the term off.</div></div>
+        <div class="srow"><label for="cfg_load_temp_below">Below outdoor temperature (°C)</label><div class="f"><input id="cfg_load_temp_below" type="number" step="0.5"></div>
+          <div class="help">Above this outdoor temperature the house load no longer depends on it (no heating).</div></div>
+      </div>
+      <div class="sgrid" id="cfg_planner_settings" style="display:none"></div>
+      <p><button id="backtest-run" class="ghost" data-admin>Run backtest (no battery vs greedy vs DP)</button></p>
+      <p class="muted small" id="backtest_msg"></p>
+      <h3>Main fuse guard (battery charging)</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_fuseguard_on">Limit charging to keep the main fuses</label><div class="f"><input id="cfg_fuseguard_on" type="checkbox"></div>
+          <div class="help">Lowers the charge power so no grid phase exceeds the chosen share of the main fuse. Needs the grid meter.</div></div>
+        <div class="srow"><label for="cfg_fuseguard_a">Main fuse (A per phase)</label><div class="f"><input id="cfg_fuseguard_a" type="number" min="6" max="125" step="1" value="16"></div></div>
+        <div class="srow"><label for="cfg_fuseguard_pct">Limit at (% of the fuse)</label><div class="f"><input id="cfg_fuseguard_pct" type="number" min="50" max="100" step="1" value="80"></div></div>
+      </div>
+      <p class="muted small" id="fuseguard_status">–</p>
+      <h3>Battery power per phase</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_phasebal_on">Share the battery power by the load on each phase</label><div class="f"><input id="cfg_phasebal_on" type="checkbox"></div>
+          <div class="help">Off: each of the three inverters gets the same third, so with an uneven house load the battery feeds out on one phase what the house takes in on another. On: power is moved between the inverters until the grid meter reads the same on all three phases. Needs the grid meter and all three inverters.</div></div>
+        <div class="srow"><label for="cfg_phasebal_map">Meter phase of inverter 1 / 2 / 3</label><div class="f"><input id="cfg_phasebal_map" type="text" value="1,2,3"></div>
+          <div class="help">Which grid-meter phase (1 = L1, 2 = L2, 3 = L3) each inverter feeds, in the order of the inverter ports. If the phases drift apart instead of levelling out after switching this on, the order is wrong.</div></div>
+      </div>
+      <p class="muted small" id="phasebal_status"></p>
+      <h3>End each quarter-hour at zero</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_slotbal_on">Balance the grid inside each quarter-hour</label><div class="f"><input id="cfg_slotbal_on" type="checkbox"></div>
+          <div class="help">While the battery covers the house or stores the solar surplus, what was bought earlier in the quarter-hour is sold back before it ends (and the other way round), so the quarter-hour ends near zero at the meter. Only useful where the bill nets bought against sold per quarter-hour. Needs the grid meter. History shows the result.</div></div>
+        <div class="srow"><label for="cfg_slotbal_start">Start after (s into the quarter-hour)</label><div class="f"><input id="cfg_slotbal_start" type="number" min="0" max="840" step="10" value="300"></div>
+          <div class="help">Nothing is corrected before this point: early differences often cancel by themselves.</div></div>
+        <div class="srow"><label for="cfg_slotbal_stop">Stop before the end (s)</label><div class="f"><input id="cfg_slotbal_stop" type="number" min="10" max="300" step="5" value="30"></div>
+          <div class="help">The grid company's meter clock is not exactly the unit's clock, so the last seconds are left alone.</div></div>
+        <div class="srow"><label for="cfg_slotbal_max">Largest correction (W)</label><div class="f"><input id="cfg_slotbal_max" type="number" min="100" max="5000" step="100" value="1000"></div>
+          <div class="help">The most the battery power is moved away from what the house needs right now.</div></div>
+      </div>
     </div>
-    <h3>PV array</h3>
-    <div class="row">
-      <div><label>Forecast enabled</label><select id="cfg_solar_enabled"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label>Latitude</label><input id="cfg_solar_lat" type="number" step="0.00001"></div>
-      <div><label>Longitude</label><input id="cfg_solar_lon" type="number" step="0.00001"></div>
-      <div><label>Performance ratio</label><input id="cfg_solar_pr" type="number" step="0.01" value="0.8"></div>
+
+    <!-- Integrations -->
+    <div class="set-sec" id="sec_integrations" hidden>
+      <h3>MQTT / Home Assistant</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_mqtt_on">Publish to MQTT</label><div class="f"><input id="cfg_mqtt_on" type="checkbox"> <button id="discover-broker" class="ghost" data-admin>Auto-detect broker</button></div></div>
+      </div>
+      <div id="cfg_mqtt_box" class="sgrid">
+        <div class="srow"><label for="cfg_mqtt_url">Broker URL</label><div class="f"><input id="cfg_mqtt_url" placeholder="mqtt://192.168.1.10:1883"></div></div>
+        <div class="srow"><label for="cfg_mqtt_user">Username (optional)</label><div class="f"><input id="cfg_mqtt_user" autocomplete="off"></div></div>
+        <div class="srow"><label for="cfg_mqtt_pass">Password (optional)</label><div class="f"><input id="cfg_mqtt_pass" type="password" autocomplete="new-password"></div></div>
+        <div class="srow"><label for="cfg_mqtt_prefix">Topic prefix</label><div class="f"><input id="cfg_mqtt_prefix"></div></div>
+        <div class="srow"><label for="cfg_mqtt_disc">HA discovery</label><div class="f"><select id="cfg_mqtt_disc"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_mqtt_dprefix">Discovery prefix</label><div class="f"><input id="cfg_mqtt_dprefix"></div>
+          <div class="help" id="cfg_mqtt_hint"></div></div>
+      </div>
     </div>
-    <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).</p>
-    <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
-    <button id="add-string" class="ghost" data-admin>+ add panel string</button>
-    <div class="row">
-      <div><label>Find address → set lat/long</label><input id="geo_addr" placeholder="Street, city"></div>
-      <button id="geo-go" class="ghost">Look up</button>
-      <button id="solar-backfill" class="ghost">Calibrate from past days</button>
-      <button id="metno-check" class="ghost">Weather cross-check</button>
+
+    <!-- EV charging -->
+    <div class="set-sec" id="sec_ev" hidden>
+      <h3>EV charger</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_ev_present">EV charger present</label><div class="f"><input id="cfg_ev_present" type="checkbox"></div>
+          <div class="help">Shows the EV tab, adds EV to the overview graph and the e-ink screen, and polls the charger. Off stops polling and hides the charge mode below. Saved with Save settings.</div></div>
+        <div class="srow"><label for="cfg_grid_fuse">Main fuse / grid connection (A)</label><div class="f"><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16" title="Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit."></div>
+          <div class="help">Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit.</div></div>
+        <div class="srow"><label for="cfg_fuse_reserve">Fuse safety margin (A)</label><div class="f"><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2"></div>
+          <div class="help">Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A; lower it if you know your fuse type (e.g. a slow smältsäkring tolerates short overloads).</div></div>
+        <div class="srow"><label for="cfg_ev_phases">EV phases</label><div class="f"><select id="cfg_ev_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div>
+          <div class="help">How many phases the charger uses; it sets how fast the car can charge.</div></div>
+      </div>
+      <div id="ev_charge_cfg" hidden>
+        <h3>Charge mode</h3>
+        <div class="sgrid">
+        <div class="srow"><label for="ev_mode">When plugged in</label><div class="f">
+          <select id="ev_mode">
+            <option value="manual">Manual — only when I press Start</option>
+            <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
+            <option value="cheapest">Cheapest hours — be ready by a time</option>
+          </select></div>
+          <div class="help">Manual charges only after you press Start; PV excess and Cheapest hours start by themselves when their condition is met. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
+        <div class="srow" id="ev_target_box" style="display:none"><label>Ready by (local time)</label><div class="f">
+          <input id="ev_ready_by" type="time" value="07:00">
+          <label class="cb" style="margin-left:12px">Energy to add (kWh) <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px"></label></div>
+          <div class="help">Cheapest hours: be ready by this time with this much energy added to the car.</div></div>
+        <div class="srow"><label for="ev_max_a">Max current cap (A, 0 = charger/fuse)</label><div class="f"><input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:80px"></div>
+          <div class="help">The most the car may draw; 0 lets the charger and the main fuse decide.</div></div>
+        <div class="srow"><label for="ev_iot_button">IoT button (front panel)</label><div class="f">
+          <select id="ev_iot_button">
+            <option value="off">Off — ignore the button</option>
+            <option value="charge">Start charging on a long press</option>
+          </select></div></div>
+        <div class="srow"><label for="ev_iot_hold">Press time to trigger (s)</label><div class="f"><input id="ev_iot_hold" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:80px"></div>
+          <div class="help">Hold the IoT button at least this long to start charging; a shorter tap is ignored.</div></div>
+      </div>
+      <p><button id="ev_save_settings" class="primary">Save charge mode</button>
+        <span id="ev_settings_msg" class="small muted"></span></p>
+      </div>
+
+      <h3>External car charger (OCPP)</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_ocpp_on">Control an external car charger</label><div class="f"><input id="cfg_ocpp_on" type="checkbox"></div>
+          <div class="help">For an external wallbox such as a Zaptec Go/Pro that speaks OCPP 1.6J: this driver becomes the charger's server on the LAN, so charging follows the grid meter, the main fuse and the battery. Off by default; while off no OCPP port is opened. This is for a charger wired on the house side, not the Emaldo's own EV charging gun.</div></div>
+        <div class="srow"><label for="cfg_ocpp_port">OCPP port (ws://, restart to change)</label><div class="f"><input id="cfg_ocpp_port" type="number" min="1024" max="65535" step="1" value="8887"></div></div>
+        <div class="srow"><label for="cfg_ocpp_pw">Charge-point password</label><div class="f"><input id="cfg_ocpp_pw" type="password" autocomplete="off" placeholder="empty: any device on the LAN"></div></div>
+        <div class="srow"><label for="cfg_ocpp_a">Charge speed (A per phase)</label><div class="f"><input id="cfg_ocpp_a" type="number" min="6" max="32" step="1" value="16"></div></div>
+        <div class="srow"><label for="cfg_ocpp_phases">Car phases</label><div class="f"><select id="cfg_ocpp_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div></div>
+        <div class="srow"><label for="cfg_ocpp_prio">Who gets fuse room first</label><div class="f"><select id="cfg_ocpp_prio"><option value="battery">Battery charges first</option><option value="ev">Car charges first</option></select></div></div>
+        <div class="srow"><label for="cfg_ocpp_batdis">Let the car charge while the battery feeds the house</label><div class="f"><input id="cfg_ocpp_batdis" type="checkbox"></div>
+          <div class="help">Unchecked: the car waits while the battery is discharging.</div></div>
+        <div class="srow"><label for="cfg_ocpp_metered">The charger's draw passes the grid meter the battery reads</label><div class="f"><input id="cfg_ocpp_metered" type="checkbox" checked></div>
+          <div class="help">Unchecked if the box sits on a metering point or circuit this meter does not see: the charger's own reported currents are then added to the fuse watch, and its power to the shown grid and house figures.</div></div>
+      </div>
+      <p class="muted small" id="ocpp_status">–</p>
+      <p class="muted small">Point the charger's OCPP server at <code>ws://this-box:8887/ocpp</code>, sub-protocol <code>ocpp1.6</code>; Zaptec appends the serial number itself, so do not put it in the URL. The password goes in as HTTP Basic (security profile 1). Zaptec Go needs OCPP-capable firmware and "Allow OCPP 1.6J" in the Zaptec Portal user group; Pro needs box firmware 7.5.4.0 or later. See docs/EV_CHARGER.md.</p>
     </div>
-    <p class="muted small" id="geo_msg"></p>
-    <h3>Tariffs (buy / sell prices)</h3>
-    <p class="muted small">Denmark: fetch your netselskab's real hourly grid tariff below.
-      Sweden / Finland: there is no open national grid-tariff feed — enter your flat values by hand (rough presets only pre-fill).</p>
-    <div class="row">
-      <div><label>Tariff model</label><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div>
-      <div><label>Preset</label><select id="cfg_tariff_preset">
-        <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
-      <div><label>Import markup (EUR/kWh)</label><input id="cfg_tariff_markup" type="number" step="0.001" title="Everything charged on top of the spot price per kWh: energy tax, grid tariff and the retailer's margin"></div>
-      <div id="tariff_extra_row"><label>With the DK hourly tariff: other charges (EUR/kWh)</label><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div>
-      <div><label>VAT rate (e.g. 0.25)</label><input id="cfg_tariff_vat" type="number" step="0.001"></div>
-      <div><label><input id="cfg_tariff_vat_import" type="checkbox"> VAT on import</label></div>
-      <div><label>Export fee (EUR/kWh)</label><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
-      <div><label>Export floor (EUR/kWh)</label><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
+
+    <!-- Expert -->
+    <div class="set-sec" id="sec_expert" hidden>
+      <p class="muted small">Defaults suit most installations. Change these only for a reason.</p>
+      <h3>Time and prices</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_prices_tz_auto">Follow the system time zone</label><div class="f"><input id="cfg_prices_tz_auto" type="checkbox"></div></div>
+        <div class="srow"><label for="cfg_prices_tz">Fixed UTC offset (s)</label><div class="f"><input id="cfg_prices_tz" type="number" value="3600"></div>
+          <div class="help">Only used with the box above unticked; it does not follow summer time.</div></div>
+        <div class="srow"><label for="cfg_prices_refresh">Price refresh (s)</label><div class="f"><input id="cfg_prices_refresh" type="number" value="21600"></div></div>
+      </div>
+      <h3>Planner tuning</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_opt_spread">Min price spread (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div></div>
+        <div class="srow"><label for="cfg_opt_eta">Round-trip efficiency</label><div class="f"><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div></div>
+        <div class="srow"><label for="cfg_opt_max">Max charge to SOC (%)</label><div class="f"><input id="cfg_opt_max" type="number" value="100"></div></div>
+        <div class="srow"><label for="cfg_opt_margin">Margin from absolute min to plan down to (%)</label><div class="f"><input id="cfg_opt_margin" type="number" step="1" value="0"></div></div>
+      </div>
+      <h3>Reserve and emergency recharge</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_rr_start">Look for a cheap quarter-hour when this far below the reserve (%)</label><div class="f"><input id="cfg_rr_start" type="number" min="0" step="0.5" value="1"></div></div>
+        <div class="srow"><label for="cfg_rr_band">Charge at once when this far below (%)</label><div class="f"><input id="cfg_rr_band" type="number" min="0" step="0.5" value="2"></div></div>
+        <div class="srow"><label for="cfg_rr_power">Recharge power (W, whole bank)</label><div class="f"><input id="cfg_rr_power" type="number" min="0" step="50" value="500"></div></div>
+        <div class="srow"><label for="cfg_rr_window">Longest wait for the cheap quarter-hour (min)</label><div class="f"><input id="cfg_rr_window" type="number" min="15" step="15" value="120"></div></div>
+        <div class="srow"><label for="cfg_emerg_margin">Emergency recharge headroom (%)</label><div class="f"><input id="cfg_emerg_margin" type="number" min="0" step="0.5" value="1"></div></div>
+      </div>
+      <h3>Battery protection</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_derate">Temperature / SOC / cell-voltage derating</label><div class="f"><input id="cfg_derate" type="checkbox"></div></div>
+        <div class="srow"><label for="cfg_d_charge_min">Charge temp min (°C, below = no charge)</label><div class="f"><input id="cfg_d_charge_min" type="number" step="0.5" value="0"></div></div>
+        <div class="srow"><label for="cfg_d_charge_max">Charge temp max (°C, above = no charge)</label><div class="f"><input id="cfg_d_charge_max" type="number" step="0.5" value="55"></div></div>
+        <div class="srow"><label for="cfg_d_charge_lo">Charge derate low band (°C)</label><div class="f"><input id="cfg_d_charge_lo" type="number" step="0.5" value="5"></div></div>
+        <div class="srow"><label for="cfg_d_charge_hi">Charge derate high band (°C)</label><div class="f"><input id="cfg_d_charge_hi" type="number" step="0.5" value="45"></div></div>
+        <div class="srow"><label for="cfg_d_disch_min">Discharge temp min (°C)</label><div class="f"><input id="cfg_d_disch_min" type="number" step="0.5" value="-20"></div></div>
+        <div class="srow"><label for="cfg_d_disch_max">Discharge temp max (°C)</label><div class="f"><input id="cfg_d_disch_max" type="number" step="0.5" value="60"></div></div>
+        <div class="srow"><label for="cfg_d_disch_hi">Discharge derate high band (°C)</label><div class="f"><input id="cfg_d_disch_hi" type="number" step="0.5" value="50"></div></div>
+        <div class="srow"><label for="cfg_d_soc_taper">Charge taper start SOC (%)</label><div class="f"><input id="cfg_d_soc_taper" type="number" step="0.5" value="95"></div></div>
+        <div class="srow"><label for="cfg_d_soc_full">Charge blocked at SOC (%)</label><div class="f"><input id="cfg_d_soc_full" type="number" step="0.5" value="99.5"></div></div>
+        <div class="srow"><label for="cfg_d_soc_dlo">Discharge taper start SOC (%)</label><div class="f"><input id="cfg_d_soc_dlo" type="number" step="0.5" value="10"></div></div>
+        <div class="srow"><label for="cfg_d_soc_empty">Discharge blocked at SOC (%)</label><div class="f"><input id="cfg_d_soc_empty" type="number" step="0.5" value="3"></div></div>
+        <div class="srow"><label for="cfg_d_cell_hi">Cell derate high (mV)</label><div class="f"><input id="cfg_d_cell_hi" type="number" step="10" value="3300"></div></div>
+        <div class="srow"><label for="cfg_d_cell_lo">Cell discharge floor (mV)</label><div class="f"><input id="cfg_d_cell_lo" type="number" step="10" value="2900"></div></div>
+        <div class="srow"><label for="cfg_d_max_charge">Hardware cap: whole-bank charge (W)</label><div class="f"><input id="cfg_d_max_charge" type="number" step="100" value="10800"></div>
+          <div class="help">0 = none. The everyday limit is "Max charge power" under Battery and planner.</div></div>
+        <div class="srow"><label for="cfg_d_max_discharge">Hardware cap: whole-bank discharge (W)</label><div class="f"><input id="cfg_d_max_discharge" type="number" step="100" value="10800"></div></div>
+        <div class="srow"><label for="cfg_d_max_bank_a">Battery current cap: whole bank (A, 0 = none)</label><div class="f"><input id="cfg_d_max_bank_a" type="number" min="0" step="5" value="0"></div>
+          <div class="help">Charge and discharge power held to bank voltage × this.</div></div>
+        <div class="srow"><label for="cfg_d_max_pack_a">Battery current cap: per pack (A, 0 = none)</label><div class="f"><input id="cfg_d_max_pack_a" type="number" min="0" step="5" value="0"></div>
+          <div class="help">Power held so the busiest pack stays under this, from the measured pack currents.</div></div>
+        <div class="srow"><label for="cfg_d_climit">Proactive current limiting</label><div class="f"><input id="cfg_d_climit" type="checkbox"></div>
+          <div class="help">Pack-local cap when the current is high.</div></div>
+        <div class="srow"><label for="cfg_d_climit_trip">Current-limit trip (A)</label><div class="f"><input id="cfg_d_climit_trip" type="number" step="1" value="45"></div></div>
+        <div class="srow"><label for="cfg_d_climit_rel">Current-limit release (A)</label><div class="f"><input id="cfg_d_climit_rel" type="number" step="1" value="25"></div></div>
+        <div class="srow"><label for="cfg_d_climit_hold">Current-limit hold-off (s)</label><div class="f"><input id="cfg_d_climit_hold" type="number" step="1" value="60"></div></div>
+      </div>
+      <h3>Hardware and history</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_profile">Hardware profile</label><div class="f"><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option><option value="powerstore">Power Store (BST)</option></select></div>
+          <div class="help">Ports, baud, slave ids and sysfs paths are fixed by the profile; only change it for a different model.</div></div>
+        <div class="srow"><label for="cfg_inv_family">Inverter register family</label><div class="f"><select id="cfg_inv_family"><option value="auto">Auto-detect (probe at startup)</option><option value="hisolar">HiSolar — Power Core</option><option value="bst">BST — Power Store</option></select></div>
+          <div class="help">The register dialect the phase inverters speak: Power Core 2.0 = HiSolar (read 0x0FA0, setpoint 0x0FD8 via FC16); Power Store = BST (read 0xFE06, setpoint 0xFE1D via FC06, sign-inverted). Auto probes both once at startup (0x0FA0 on slave 1 vs 0xFE06 on slave 255) and sticks to the one that answers; writes wait until it has. Pin a family only if the probe cannot run (e.g. writes tests with the bus quiet).</div></div>
+        <div class="srow"><label for="cfg_deadman">Setpoint dead-man (s)</label><div class="f"><input id="cfg_deadman" type="number" step="1" value="120"></div>
+          <div class="help">If no setpoint decision arrives for this long while a non-zero setpoint is latched, zero it. 0 = off.</div></div>
+        <div class="srow"><label for="cfg_can">CAN listen (BMS)</label><div class="f"><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_can_poll">CAN active poll (takeover)</label><div class="f"><select id="cfg_can_poll"><option value="false">off</option><option value="true">on</option></select></div></div>
+        <div class="srow"><label for="cfg_meter">Grid meter</label><div class="f"><select id="cfg_meter"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_poll">Poll interval (s)</label><div class="f"><input id="cfg_poll" type="number" value="5"></div></div>
+        <div class="srow"><label for="cfg_hist_raw">Keep raw history (days)</label><div class="f"><input id="cfg_hist_raw" type="number" min="1" step="1" value="30"></div>
+          <div class="help">5-minute samples; what the learned forecasts use. About 40 KiB per day.</div></div>
+        <div class="srow"><label for="cfg_hist_rollup">Keep daily roll-up (days)</label><div class="f"><input id="cfg_hist_rollup" type="number" min="0" step="1" value="0"></div>
+          <div class="help">0 = forever. One line per older day; a year is a few hundred KiB.</div></div>
+      </div>
+      <details><summary class="muted small">Raw configuration (read-only)</summary><pre id="s_cfg" class="mono small">–</pre></details>
     </div>
-    <div class="row" id="eds_row" data-dk data-admin>
-      <div><label>DK netselskab (exact name)</label><input id="eds_owner" placeholder="TREFOR El-net Øst A/S"></div>
-      <button id="eds-fetch" class="ghost">Fetch DK grid tariff</button>
-    </div>
-    <p class="muted small" id="eds_msg"></p>
-    <h3>Planner</h3>
-    <div class="row">
-      <div><label>Planner</label><select id="cfg_planner"><option value="greedy">Greedy (default)</option><option value="dp">DP (cost-optimal)</option></select></div>
-      <div><label>Wear cost (EUR/kWh)</label><input id="cfg_wear" type="number" step="0.001"></div>
-      <div><label>Load margin (%)</label><input id="cfg_load_margin" type="number" step="1" min="0" title="Plan for this much more house load than forecast"></div>
-      <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
-      <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label></div>
-    </div>
-    <div class="row" id="cfg_planner_settings" style="display:none"></div>
-    <button id="backtest-run" class="ghost" data-admin>Run backtest (no battery vs greedy vs DP)</button>
-    <p class="muted small" id="backtest_msg"></p>
-    <h3>Battery / hardware</h3>
-    <div class="row">
-      <div><label><input id="cfg_ev_present" type="checkbox"> EV charger present</label>
-        <span class="muted small">— show the EV tab, add EV to the overview graph and the e-ink screen, and poll the charger. Off hides EV everywhere and stops polling.</span></div>
-    </div>
-    <div class="row">
-      <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>
-      <div><label>Main fuse / grid connection (A)</label><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16" title="Your house's main fuse, per phase (e.g. 16 A in Sweden). The house load plus the EV never exceed it — the EV is throttled to the remaining headroom. 0 disables the limit."></div>
-      <div><label>Fuse safety margin (A)</label><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2" title="Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A; lower it if you know your fuse type (e.g. a slow smältsäkring tolerates short overloads)."></div>
-      <div><label>EV phases</label><select id="cfg_ev_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div>
-      <div><label>Reserve (%)</label><input id="cfg_reserve" type="number" value="15"></div>
-      <div><label>Absolute min SOC (%, always defended)</label><input id="cfg_absmin" type="number" value="10"></div>
-      <div><label><input id="cfg_emerg" type="checkbox"> Emergency recharge below the absolute min</label>
-        <span class="muted small">— charges back up to it at any price if the pack ends up below the floor</span></div>
-      <div><label>Emergency recharge headroom (%)</label><input id="cfg_emerg_margin" type="number" min="0" step="0.5" value="1"></div>
-      <div><label><input id="cfg_rr_on" type="checkbox"> Reserve recharge (let the battery sink below the reserve, then bring it back at higher power)</label>
-        <span class="muted small">— avoids holding the level with a trickle: charging below about 150 W mostly feeds the inverters' own losses</span></div>
-      <div><label>Reserve recharge: look for the cheapest quarter-hour when this far below the reserve (%)</label><input id="cfg_rr_start" type="number" min="0" step="0.5" value="1"></div>
-      <div><label>Reserve recharge: charge at once when this far below (%)</label><input id="cfg_rr_band" type="number" min="0" step="0.5" value="2"></div>
-      <div><label>Reserve recharge: power (W, whole bank)</label><input id="cfg_rr_power" type="number" min="0" step="50" value="500"></div>
-      <div><label>Reserve recharge: longest wait for the cheapest quarter-hour (minutes)</label><input id="cfg_rr_window" type="number" min="15" step="15" value="120"></div>
-      <div data-adv><label>Optimizer: margin from absolute min to plan down to (%)</label><input id="cfg_opt_margin" type="number" step="1" value="0"></div>
-      <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle (switches the inverters off in quiet hours — saves the ~170 W standby draw)</label></div>
-      <div data-adv><label>Optimizer: min price spread (EUR/kWh)</label><input id="cfg_opt_spread" type="number" step="0.005" value="0.03"></div>
-      <div data-adv><label>Optimizer: round-trip efficiency</label><input id="cfg_opt_eta" type="number" step="0.01" value="0.9"></div>
-      <div data-adv><label>Optimizer: max charge to SOC (%)</label><input id="cfg_opt_max" type="number" value="100"></div>
-      <div><label><input id="cfg_derate" type="checkbox"> Battery protection (temperature / SOC / cell-voltage derating)</label></div>
-      <div data-adv><label>Charge temp min (°C, below = no charge)</label><input id="cfg_d_charge_min" type="number" step="0.5" value="0"></div>
-      <div data-adv><label>Charge temp max (°C, above = no charge)</label><input id="cfg_d_charge_max" type="number" step="0.5" value="55"></div>
-      <div data-adv><label>Charge derate low band (°C)</label><input id="cfg_d_charge_lo" type="number" step="0.5" value="5"></div>
-      <div data-adv><label>Charge derate high band (°C)</label><input id="cfg_d_charge_hi" type="number" step="0.5" value="45"></div>
-      <div data-adv><label>Discharge temp min (°C)</label><input id="cfg_d_disch_min" type="number" step="0.5" value="-20"></div>
-      <div data-adv><label>Discharge temp max (°C)</label><input id="cfg_d_disch_max" type="number" step="0.5" value="60"></div>
-      <div data-adv><label>Discharge derate high band (°C)</label><input id="cfg_d_disch_hi" type="number" step="0.5" value="50"></div>
-      <div data-adv><label>Charge taper start SOC (%)</label><input id="cfg_d_soc_taper" type="number" step="0.5" value="95"></div>
-      <div data-adv><label>Charge blocked at SOC (%)</label><input id="cfg_d_soc_full" type="number" step="0.5" value="99.5"></div>
-      <div data-adv><label>Discharge taper start SOC (%)</label><input id="cfg_d_soc_dlo" type="number" step="0.5" value="10"></div>
-      <div data-adv><label>Discharge blocked at SOC (%)</label><input id="cfg_d_soc_empty" type="number" step="0.5" value="3"></div>
-      <div data-adv><label>Cell derate high (mV)</label><input id="cfg_d_cell_hi" type="number" step="10" value="3300"></div>
-      <div data-adv><label>Cell discharge floor (mV)</label><input id="cfg_d_cell_lo" type="number" step="10" value="2900"></div>
-      <div data-adv><label>Max whole-bank charge (W, 0 = none)</label><input id="cfg_d_max_charge" type="number" step="100" value="10800"></div>
-      <div data-adv><label>Max whole-bank discharge (W, 0 = none)</label><input id="cfg_d_max_discharge" type="number" step="100" value="10800"></div>
-      <div><label><input id="cfg_d_climit" type="checkbox"> Proactive current limiting (pack-local cap when current is high)</label></div>
-      <div data-adv><label>Current-limit trip (A)</label><input id="cfg_d_climit_trip" type="number" step="1" value="45"></div>
-      <div data-adv><label>Current-limit release (A)</label><input id="cfg_d_climit_rel" type="number" step="1" value="25"></div>
-      <div data-adv><label>Current-limit hold-off (s)</label><input id="cfg_d_climit_hold" type="number" step="1" value="60"></div>
-      <div data-adv><label>Setpoint dead-man (s, 0 = off)</label><input id="cfg_deadman" type="number" step="1" value="120" title="If no setpoint decision arrives for this long while a non-zero setpoint is latched, zero it"></div>
-      <div data-adv><label>CAN listen (BMS)</label><select id="cfg_can"><option value="true">on</option><option value="false">off</option></select></div>
-      <div data-adv><label>CAN active poll (takeover)</label><select id="cfg_can_poll"><option value="false">off</option><option value="true">on</option></select></div>
-      <div data-adv><label>Grid meter</label><select id="cfg_meter"><option value="true">on</option><option value="false">off</option></select></div>
-      <div data-adv><label>Poll interval (s)</label><input id="cfg_poll" type="number" value="5"></div>
-      <div data-adv><label>Keep raw history (days)</label><input id="cfg_hist_raw" type="number" min="1" step="1" value="30" title="5-minute samples; what the learned forecasts use. ~40 KiB per day"></div>
-      <div data-adv><label>Keep daily roll-up (days, 0 = forever)</label><input id="cfg_hist_rollup" type="number" min="0" step="1" value="0" title="One line per older day (means, kWh in/out). A year is a few hundred KiB"></div>
-      <div data-adv><label>Display enabled</label><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div>
-      <div data-adv><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
-      <div data-adv><label>Display brightness (%)</label><input id="cfg_brightness" type="number" min="0" max="100" step="1" value="50"></div>
-      <div data-adv><label>Backlight off after (s, 0 = always on)</label><input id="cfg_bl_timeout" type="number" min="0" step="10" value="60"></div>
-    </div>
-    <h3>Main fuse guard (battery charging)</h3>
-    <div class="row">
-      <div><label><input id="cfg_fuseguard_on" type="checkbox"> Limit charging to keep the main fuses</label>
-        <span class="muted small">— lowers the charge power so no grid phase exceeds the chosen share of the main fuse. Needs the grid meter.</span></div>
-      <div><label>Main fuse (A per phase)</label><input id="cfg_fuseguard_a" type="number" min="6" max="125" step="1" value="16"></div>
-      <div><label>Limit at (% of the fuse)</label><input id="cfg_fuseguard_pct" type="number" min="50" max="100" step="1" value="80"></div>
-    </div>
-    <p class="muted small" id="fuseguard_status">–</p>
-    <h3>External car charger (OCPP)</h3>
-    <div class="row">
-      <div><label><input id="cfg_ocpp_on" type="checkbox"> Control an external car charger</label>
-        <span class="muted small">— for an external wallbox such as a Zaptec Go/Pro that speaks OCPP 1.6J:
-          this driver becomes the charger's server on the LAN, so charging follows the grid meter, the main
-          fuse and the battery. Off by default, and while off no OCPP port is opened. This is for a charger
-          wired on the house side; it is not the Emaldo's own EV charging gun.</span></div>
-      <div><label>OCPP port (ws://, restart to change)</label><input id="cfg_ocpp_port" type="number" min="1024" max="65535" step="1" value="8887"></div>
-      <div><label>Charge-point password</label><input id="cfg_ocpp_pw" type="password" autocomplete="off" placeholder="empty: any device on the LAN"></div>
-      <div><label>Charge speed (A per phase)</label><input id="cfg_ocpp_a" type="number" min="6" max="32" step="1" value="16"></div>
-      <div><label>Car phases</label><select id="cfg_ocpp_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div>
-      <div><label>Who gets fuse room first</label><select id="cfg_ocpp_prio"><option value="battery">Battery charges first</option><option value="ev">Car charges first</option></select></div>
-      <div><label><input id="cfg_ocpp_batdis" type="checkbox"> Let the car charge while the battery feeds the house</label>
-        <span class="muted small">— unchecked: the car waits while the battery is discharging</span></div>
-      <div><label><input id="cfg_ocpp_metered" type="checkbox" checked> The charger's draw passes the grid meter the battery reads</label>
-        <span class="muted small">— unchecked if the box sits on a metering point or circuit this meter does
-          not see: the charger's own reported currents are then added to the fuse watch, and its power to
-          the shown grid and house figures</span></div>
-    </div>
-    <p class="muted small" id="ocpp_status">–</p>
-    <p class="muted small">Point the charger's OCPP server at <code>ws://this-box:8887/ocpp</code>,
-      sub-protocol <code>ocpp1.6</code>; Zaptec appends the serial number itself, so do not put it in the
-      URL. The password goes in as HTTP Basic (security profile 1). Zaptec Go needs OCPP-capable firmware
-      and "Allow OCPP 1.6J" in the Zaptec Portal user group; Pro needs box firmware 7.5.4.0 or later.
-      See docs/EV_CHARGER.md.</p>
-    <h3>External solar inverter</h3>
-    <div class="row">
-      <div><label><input id="cfg_extpv_on" type="checkbox"> Read an external inverter</label>
-        <span class="muted small">— shows the second PV system on the Overview. Read-only (Modbus TCP); off by default.</span></div>
-      <div><label>Make</label><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge etc.)</option></select></div>
-      <div><label>Host / IP</label><input id="cfg_extpv_host" placeholder="192.168.1.50"></div>
-      <div><label>Port</label><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="502"></div>
-      <div><label>Unit id</label><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div>
-    </div>
-    <p class="muted small" id="extpv_status">–</p>
-    <h3>Hard safety limits</h3>
-    <div class="card" data-pane="driver" style="margin:8px 0">
+    <!-- Safety limits -->
+    <div class="set-sec" id="sec_limits" hidden>
       <p class="muted small">Kept in their own file, <code>hardlimits.json</code>. Settings, schedules, remote commands
         and updates cannot go past them. A change needs your password twice and a confirmation code.</p>
       <p id="hl_fault" class="small" style="color:var(--load)" hidden></p>
-      <div class="row">
-        <div><label>Minimum battery level (%)</label><input id="hl_min" type="number" min="5" max="50" step="1"></div>
-        <div><label>Maximum battery level (%)</label><input id="hl_max" type="number" min="50" max="100" step="1"></div>
-        <div><label>Maximum load (% of main fuse)</label><input id="hl_load" type="number" min="50" max="100" step="1"></div>
-        <div><label>Largest main fuse (A per phase)</label><input id="hl_fuse" type="number" min="6" max="125" step="1"></div>
-        <div><label>Maximum power (W, whole bank)</label><input id="hl_power" type="number" min="0" max="10000" step="100"></div>
+      <div class="sgrid">
+        <div class="srow"><label for="hl_min">Minimum battery level (%)</label><div class="f"><input id="hl_min" type="number" min="5" max="50" step="1"></div></div>
+        <div class="srow"><label for="hl_max">Maximum battery level (%)</label><div class="f"><input id="hl_max" type="number" min="50" max="100" step="1"></div></div>
+        <div class="srow"><label for="hl_load">Maximum load (% of main fuse)</label><div class="f"><input id="hl_load" type="number" min="50" max="100" step="1"></div></div>
+        <div class="srow"><label for="hl_fuse">Largest main fuse (A per phase)</label><div class="f"><input id="hl_fuse" type="number" min="6" max="125" step="1"></div></div>
+        <div class="srow"><label for="hl_power">Maximum power (W, whole bank)</label><div class="f"><input id="hl_power" type="number" min="0" max="10000" step="100"></div></div>
+        <div class="srow" data-admin><label for="hl_pw">Password</label><div class="f"><input id="hl_pw" type="password" autocomplete="off"></div></div>
       </div>
-      <label data-admin>Password <input id="hl_pw" type="password" autocomplete="off"></label>
       <p data-admin><button id="hl_review">Review change</button> <span id="hl_msg" class="muted small"></span></p>
       <div id="hl_confirm" hidden>
         <p id="hl_changes" class="small"></p>
         <p class="small">To confirm, type the code <b id="hl_code" class="mono"></b> and your password again.</p>
-        <div class="row">
-          <div><label>Confirmation code</label><input id="hl_code_in" inputmode="numeric" autocomplete="off"></div>
-          <div><label>Password again</label><input id="hl_pw2" type="password" autocomplete="off"></div>
+        <div class="sgrid">
+          <div class="srow"><label for="hl_code_in">Confirmation code</label><div class="f"><input id="hl_code_in" inputmode="numeric" autocomplete="off"></div></div>
+          <div class="srow"><label for="hl_pw2">Password again</label><div class="f"><input id="hl_pw2" type="password" autocomplete="off"></div></div>
         </div>
         <p><button id="hl_apply" class="primary">Confirm change</button> <button id="hl_cancel">Cancel</button></p>
       </div>
     </div>
-    <p class="muted small" data-adv>Ports, baud, slave ids and sysfs paths are fixed by the profile; only change the profile
-      for a different model.</p>
-    <p data-admin><button id="save-settings" class="primary">Save settings</button>
+
+    <p data-admin id="set_save_row"><button id="save-settings" class="primary">Save settings</button>
       <button id="reload-config">Reload</button> <span id="cfg_msg" class="muted small"></span></p>
-    <details data-adv><summary class="muted small">Raw configuration (read-only)</summary><pre id="s_cfg" class="mono small">–</pre></details>
   </div>
 
+</section>
+
+<!-- ------------------------------------------- authentication -->
+<section id="authentication" hidden>
   <div class="card">
     <h2>Password</h2>
     <label>Current <input id="pw-cur" type="password" autocomplete="current-password"></label>
@@ -862,6 +1238,44 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label>Access</label><select id="user_access"><option value="viewer">viewer</option><option value="admin">admin</option></select></div>
     </div>
     <p><button id="user_add">Add user</button> <span id="users_msg" class="muted small"></span></p>
+  </div>
+</section>
+
+<!-- ------------------------------------------------------------ solar -->
+<section id="solar" hidden>
+  <div class="card">
+    <h2>Solar &amp; PV</h2>
+    <p class="muted small">Panels and the forecast model. The coordinates come from the address lookup
+      under Base information → Location and prices.</p>
+    <div id="sec_solar">
+      <h3>Panels</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_solar_enabled">Solar forecast</label><div class="f"><select id="cfg_solar_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
+        <div class="srow"><label for="cfg_solar_mppts">Battery MPPT inputs used</label><div class="f"><input id="cfg_solar_mppts" placeholder="1,2"></div>
+          <div class="help">Which of the battery's own MPPT inputs carry panels (informational). Comma-separated, empty = none.</div></div>
+        <div class="srow"><label for="cfg_solar_pr">Performance ratio</label><div class="f"><input id="cfg_solar_pr" type="number" step="0.01" value="0.8"></div>
+          <div class="help">Losses in cables, inverter and heat; 0.8 is typical.</div></div>
+      </div>
+      <p class="muted small">One row per string (panels × Wp, tilt°, azimuth° 90=E/180=S/270=W, bifacial).
+        <span id="pv_kwp_summary" class="small"></span></p>
+      <table id="cfg_solar_strings"><tr><th>name</th><th>panels</th><th>Wp</th><th>tilt°</th><th>az°</th><th>bifacial</th><th></th></tr></table>
+      <p><button id="add-string" class="ghost" data-admin>+ add panel string</button>
+        <button id="metno-check" class="ghost">Check the weather at your address (yr.no)</button></p>
+      <p class="muted small">The forecast corrects itself from what your panels actually produce, every time the plan is recalculated.</p>
+      <div data-pane="driver">
+        <h3>External solar inverter</h3>
+        <div class="sgrid">
+          <div class="srow"><label for="cfg_extpv_on">Read an external inverter</label><div class="f"><input id="cfg_extpv_on" type="checkbox"></div>
+            <div class="help">Shows the second PV system on the Overview. Read-only (Modbus TCP).</div></div>
+          <div class="srow"><label for="cfg_extpv_kind">Make</label><div class="f"><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge etc.)</option></select></div></div>
+          <div class="srow"><label for="cfg_extpv_host">Host / IP</label><div class="f"><input id="cfg_extpv_host" placeholder="192.168.1.50"></div></div>
+          <div class="srow"><label for="cfg_extpv_port">Port</label><div class="f"><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="502"></div></div>
+          <div class="srow"><label for="cfg_extpv_unit">Unit id</label><div class="f"><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div></div>
+        </div>
+        <p class="muted small" id="extpv_status">–</p>
+      </div>
+    </div>
+    <p data-admin><button id="save-solar" class="primary">Save settings</button> <span id="solar_msg" class="muted small"></span></p>
   </div>
 </section>
 
@@ -927,11 +1341,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <p><button id="mk-backup">Create backup</button></p>
     <table id="backups"><tr><th>name</th><th>bytes</th><th>when</th><th></th></tr></table>
   </div>
-  <div class="card">
+  <div class="card" data-pane="bridge">
     <h2>Configuration</h2>
     <div id="config"></div>
     <p><button id="save-config">Save</button> <span id="cfg-msg2" class="muted small"></span></p>
-    <p class="muted small" data-pane="bridge">Home Assistant connects to <code id="ha-info"></code> and must trust
+    <p class="muted small">Home Assistant connects to <code id="ha-info"></code> and must trust
       <a href="/ca.pem">/ca.pem</a> (set <code>ca_file</code> in the <code>emaldo_local</code> entry to that
       certificate).</p>
   </div>

@@ -194,12 +194,17 @@ pub fn resolve_settings(specs: &[SettingSpec], stored: Option<&Settings>) -> Set
                 Some(SettingValue::Number(x))
             }
             (SettingKind::Bool, Some(SettingValue::Bool(b))) => Some(SettingValue::Bool(*b)),
-            (SettingKind::Choice, Some(SettingValue::Text(t))) if spec.options.iter().any(|o| &o.value == t) => {
+            (SettingKind::Choice, Some(SettingValue::Text(t)))
+                if spec.options.iter().any(|o| &o.value == t) =>
+            {
                 Some(SettingValue::Text(t.clone()))
             }
             _ => None,
         };
-        out.insert(spec.key.clone(), checked.unwrap_or_else(|| spec.default.clone()));
+        out.insert(
+            spec.key.clone(),
+            checked.unwrap_or_else(|| spec.default.clone()),
+        );
     }
     out
 }
@@ -245,6 +250,12 @@ pub struct PlannerInput {
     pub pv_routing: bool,
     /// Slot starts the schedule pins to idle (hard constraint).
     pub forced_idle: Vec<i64>,
+    /// Slot starts the schedule pins to "charge to N %" (byte 1..=100) or
+    /// "discharge to N %" (byte 129..=255). The host runs these at full power
+    /// until the target whatever the plan says; a planner that simulates the
+    /// pack can plan the other slots around them.
+    #[serde(default)]
+    pub forced: Vec<(i64, u8)>,
     /// Slot starts where the car is charging (no battery discharge).
     pub ev_slots: Vec<i64>,
 
@@ -402,6 +413,7 @@ mod tests {
             sell_from_battery: false,
             pv_routing: false,
             forced_idle: vec![],
+            forced: vec![],
             ev_slots: vec![],
             now: 0,
             slot_secs: 900,
@@ -432,19 +444,31 @@ mod tests {
 
     #[test]
     fn ordered_within_limits_is_ok() {
-        let p = Plan { slots: vec![slot(0, 3000.0), slot(900, -3000.0)], ..Default::default() };
+        let p = Plan {
+            slots: vec![slot(0, 3000.0), slot(900, -3000.0)],
+            ..Default::default()
+        };
         assert!(validate(&p, &input()).is_ok());
     }
 
     #[test]
     fn over_limit_is_rejected() {
-        let p = Plan { slots: vec![slot(0, 9000.0)], ..Default::default() };
-        assert!(matches!(validate(&p, &input()), Err(PlanError::OverLimit { .. })));
+        let p = Plan {
+            slots: vec![slot(0, 9000.0)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate(&p, &input()),
+            Err(PlanError::OverLimit { .. })
+        ));
     }
 
     #[test]
     fn unordered_is_rejected() {
-        let p = Plan { slots: vec![slot(900, 0.0), slot(0, 0.0)], ..Default::default() };
+        let p = Plan {
+            slots: vec![slot(900, 0.0), slot(0, 0.0)],
+            ..Default::default()
+        };
         assert_eq!(validate(&p, &input()), Err(PlanError::Unordered));
     }
 
@@ -454,7 +478,14 @@ mod tests {
         // state_dir existed must keep working.
         let mut v = serde_json::to_value(input()).unwrap();
         let o = v.as_object_mut().unwrap();
-        for k in ["estimated_from", "pv_raw", "site", "state_dir", "history", "settings"] {
+        for k in [
+            "estimated_from",
+            "pv_raw",
+            "site",
+            "state_dir",
+            "history",
+            "settings",
+        ] {
             o.remove(k);
         }
         let back: PlannerInput = serde_json::from_value(v).unwrap();
@@ -502,8 +533,14 @@ mod tests {
                 max: None,
                 step: None,
                 options: vec![
-                    SettingOption { value: "auto".into(), label: "Automatic".into() },
-                    SettingOption { value: "winter".into(), label: "Winter".into() },
+                    SettingOption {
+                        value: "auto".into(),
+                        label: "Automatic".into(),
+                    },
+                    SettingOption {
+                        value: "winter".into(),
+                        label: "Winter".into(),
+                    },
                 ],
                 advanced: false,
             },
@@ -526,14 +563,23 @@ mod tests {
         )
         .unwrap();
         let r = resolve_settings(&specs(), Some(&stored));
-        assert_eq!(r["terminal_value"], SettingValue::Number(2.0), "clamped to max");
+        assert_eq!(
+            r["terminal_value"],
+            SettingValue::Number(2.0),
+            "clamped to max"
+        );
         assert_eq!(r["learn"], SettingValue::Bool(true), "wrong kind: default");
         assert_eq!(r["season"], SettingValue::Text("winter".into()));
         assert!(!r.contains_key("old_key"), "undeclared keys are dropped");
 
-        let stored: Settings = serde_json::from_str(r#"{"season": "summer", "learn": false}"#).unwrap();
+        let stored: Settings =
+            serde_json::from_str(r#"{"season": "summer", "learn": false}"#).unwrap();
         let r = resolve_settings(&specs(), Some(&stored));
-        assert_eq!(r["season"], SettingValue::Text("auto".into()), "not an option: default");
+        assert_eq!(
+            r["season"],
+            SettingValue::Text("auto".into()),
+            "not an option: default"
+        );
         assert_eq!(r["learn"], SettingValue::Bool(false));
     }
 
@@ -554,7 +600,11 @@ mod tests {
         i.site = Some(Site {
             latitude: 55.34,
             longitude: 10.27,
-            pv_strings: vec![PvString { kwp: 8.75, tilt_deg: 27.0, azimuth_deg: 173.0 }],
+            pv_strings: vec![PvString {
+                kwp: 8.75,
+                tilt_deg: 27.0,
+                azimuth_deg: 173.0,
+            }],
         });
         let back: PlannerInput = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
         assert_eq!(back.site.unwrap().pv_strings[0].azimuth_deg, 173.0);

@@ -117,7 +117,11 @@ fn envelope(status: i64, result: String, iv: Option<&str>) -> Value {
 pub fn answer_gm2(rsp: &Value, iv: Option<&str>) -> Vec<u8> {
     let iv = iv.map(|s| s.to_string()).unwrap_or_else(|| rand_alnum(16));
     let plain = serde_json::to_string(rsp).unwrap_or_else(|_| "{}".into());
-    let res = b64_encode(&aes_cbc_encrypt(APP_SECRET, iv.as_bytes(), plain.as_bytes()));
+    let res = b64_encode(&aes_cbc_encrypt(
+        APP_SECRET,
+        iv.as_bytes(),
+        plain.as_bytes(),
+    ));
     serde_json::to_vec(&envelope(1, res, None)).unwrap()
 }
 
@@ -144,11 +148,7 @@ pub fn gm1_body(json: &Value, token: Option<&str>) -> String {
     let j = encode_field(1, None, &serde_json::to_string(json).unwrap());
     match token {
         Some(t) => {
-            let tk = encode_field(
-                1,
-                None,
-                &format!("{}_{}", t, gmtime()),
-            );
+            let tk = encode_field(1, None, &format!("{}_{}", t, gmtime()));
             format!("gm=1&json={j}&token={tk}")
         }
         None => format!("gm=1&json={j}"),
@@ -187,7 +187,10 @@ mod tests {
         let req = parse_request(body.as_bytes());
         assert_eq!(req.gm, 2);
         assert_eq!(req.iv.as_deref(), Some(iv.as_str()));
-        assert_eq!(req.json.as_deref().unwrap(), serde_json::to_string(&inner).unwrap());
+        assert_eq!(
+            req.json.as_deref().unwrap(),
+            serde_json::to_string(&inner).unwrap()
+        );
 
         let ans = answer_gm2(&serde_json::json!({"end_id": "abc"}), req.iv.as_deref());
         let env: Value = serde_json::from_slice(&ans).unwrap();

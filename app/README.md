@@ -114,6 +114,41 @@ HiSolar 0x0FA0×43 / 0x0FAF×18 blocks through 0x1012, then prints JSON.
 queues (it sends no user frames). `--can-probe` passively reassembles DIN
 pages and decodes the BAK battery TLV.
 
+**Recovering a stuck battery module (`lce probe mcu-reset`):** a pack that
+enumerates on CAN but never reports basic data (flagged as `stuck` by the CAN
+poller) can be soft-reset through the housekeeping MCU with the vendor's
+`0x000b ResetModule` (`docs/BMTPSDK_WIRE_FORMAT.md` §8b):
+
+```bash
+lce probe mcu-reset <INDEX>   # 0-based Bmtp pack index: CAN seat 1..3 -> 0..2
+lce probe mcu-reset mcu       # housekeeping MCU itself ([0x00, 0x00])
+```
+
+It sends `[0x01, INDEX]` and waits for the empty `ResetModuleRsp` ACK (a single
+`0x00` status byte is also accepted; anything else fails). It refuses to run
+while the vendor app or `lce-driver.service` owns the MCU UART — stop the owner
+first (`systemctl stop monitor-dog.service monitor.service`, or
+`systemctl stop lce-driver.service`), run the reset, then start it again.
+
+**Non-Bmtp seat recovery (`lce probe can-reset`):** on live sidecars where the
+Bmtp server is silent (`probe mcu` times out on `0x1000–0x1012`), `mcu-reset`
+cannot get an ACK. The vendor's other reset path power-cycles the cabinet seat
+directly over CAN type 2 (`dinSetBatteryStatus`):
+
+```bash
+lce probe can-reset 1 2   # cabinet 1, seat 2 (1-based): OFF 5 s → ON 7 s → 7C 01 poll
+```
+
+It checks type-5 discovery first (refusing to power-cycle an absent seat),
+sends `[0x00, mask]` then `[mask, mask]` (`mask = 0x80 >> (seat-1)`) to
+`0x85010010`, verifies the cabinet's `[0x01]` ACKs, and polls `7C 01` to report
+whether the pack actually resumed reporting (`reporting_after`). Requires
+`control.writes_enabled` (honors `--read-only`) and refuses to run while the
+vendor app, `/root/bin/cabinet` (`canapp`), or `lce-driver.service` is running.
+Note that packs open their charge MOS on power cycle (re-closed automatically
+by the driver when writes are armed), and seat power cuts can leave pack
+contactors open on some hardware (`docs/BMTPSDK_WIRE_FORMAT.md` §8c).
+
 First boot: open `https://<device-ip>:4443/`, set the admin password and
 MQTT broker in the setup wizard. The TLS cert is self-generated on first
 start and persisted next to the config (`web-cert.pem` / `web-key.pem`,
@@ -206,7 +241,7 @@ example:
 ### Tariffs (buy/sell prices, keyless)
 
 - **Denmark** is the only country with an open hourly grid-tariff feed
-  (Energi Data Service). With a DK price area, the Settings → Tariffs card can
+  (Energi Data Service). With a DK price area, the Setup → Tariffs card can
   fetch it by netselskab name; it is stored as the hourly `hourly_grid_eur`
   overlay and only applies while the area stays `DK*` (it is cleared when you
   switch to another area).
@@ -313,7 +348,11 @@ the REST API (`set_mode`, `set_reserve`, `set_charge_limit`,
 the command's JSON object (or the bare scalar for the number/select
 entities). Every command answers on **`<prefix>/resp/<command>`** (QoS 1,
 not retained) with `{"ok": true, "result": ...}` or `{"ok": false,
-"error": ...}`. For safe external steering:
+"error": ...}`. With `mqtt.command_token` set (empty by default), every
+command must also carry `"token": "<secret>"` in its payload or it is
+refused — an app-level gate for brokers without ACLs; with an open broker
+and no token, anyone who can publish can steer the battery. For safe
+external steering:
 
 - `<prefix>/role` (retained) says which role is publishing (`driver` /
   `bridge`); the discovery device carries `sw_version`. The availability

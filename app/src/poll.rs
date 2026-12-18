@@ -48,7 +48,15 @@ pub struct Poller {
     /// ...) have been read. They never change while running, so they are read
     /// once at startup and the per-tick path only touches the live signals.
     mcu_full_read: std::sync::atomic::AtomicBool,
+    /// Inverter register family detected by the auto-probe
+    /// (`hardware.inverter_family = "auto"`): Some("hisolar") / Some("bst")
+    /// once one dialect answered. Probed once at startup, then sticky for
+    /// the process lifetime — the dialect cannot change while the box runs.
+    family: Mutex<Option<&'static str>>,
 }
+
+/// How often a port that was silent at connect time is probed again.
+const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Poller {
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>, bus: Arc<Bus>) -> Arc<Poller> {
@@ -62,6 +70,7 @@ impl Poller {
             mcu_gate: Mutex::new(None),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
+            family: Mutex::new(None),
         });
         let p2 = p.clone();
         std::thread::Builder::new()
@@ -138,56 +147,14 @@ impl Poller {
             let mut opened: Vec<SerialPort> = Vec::new();
             let mut dead: Vec<String> = Vec::new();
             for path in &port_list {
-                match SerialPort::open(path, cfg.hardware.serial_baud) {
-                    Ok(mut port) => {
-                        let probe = crate::modbus::read_registers(
-                            &mut port,
-                            crate::modbus::FC_READ_HOLDING,
-                            cfg.hardware.inverter_slave_id,
-                            0x0FD8,
-                            6,
-                            Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
-                        );
-                        let alive = match &probe {
-                            Ok(_) => true,
-                            Err(crate::modbus::ModbusError::Exception(_)) => {
-                                me.telem.add_event(
-                                    "info",
-                                    "hermes",
-                                    format!("probe {path}: slave answered with an exception"),
-                                );
-                                true
-                            }
-                            _ => false,
-                        };
-                        if alive {
-                            opened.push(port);
-                        } else {
-                            // Say why: open failure and a silent read look the
-                            // same in the summary line.
-                            let why = probe
-                                .err()
-                                .map(|e| e.to_string())
-                                .unwrap_or_else(|| "no Modbus answer".into());
-                            me.telem.add_event(
-                                "warn",
-                                "hermes",
-                                format!("probe {path}: opened, {why}"),
-                            );
-                            dead.push(path.clone());
-                        }
-                    }
-                    Err(e) => {
+                match me.probe_port(path, &cfg) {
+                    Ok(port) => opened.push(port),
+                    Err(why) => {
+                        // Say why: open failure and a silent read look the
+                        // same in the summary line.
                         me.telem
-                            .add_event("warn", "hermes", format!("probe {path}: {e}"));
+                            .add_event("warn", "hermes", format!("probe {path}: {why}"));
                         dead.push(path.clone());
-                        if opened.is_empty() {
-                            me.telem.add_event(
-                                "warn",
-                                "hermes",
-                                format!("serial open {path}: {e} (retrying in 30s)"),
-                            );
-                        }
                     }
                 }
             }
@@ -222,7 +189,7 @@ impl Poller {
             if cfg.hardware.mcu_protocol {
                 me.poll_mcu_tick(&rx);
             }
-            if let Err(e) = me.poll_loop(&rx) {
+            if let Err(e) = me.poll_loop(&rx, dead) {
                 me.telem
                     .add_event("warn", "hermes", format!("serial lost: {e} (reconnecting)"));
             }
@@ -640,6 +607,7 @@ impl Poller {
                         running: i.status != 0,
                         mode: format!("mcu status {}", i.status),
                         faults,
+                        fan_raw: Some(i.fan_status),
                         ..Default::default()
                     });
                 }
@@ -693,9 +661,88 @@ impl Poller {
         });
     }
 
-    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>) -> Result<(), String> {
+    /// Open one inverter port and check that a Modbus slave answers on it.
+    /// The handle that was probed is the one returned (see the note on the
+    /// CH9344 in `run`); a port that stays silent is closed again.
+    ///
+    /// The probe is family-agnostic: it tries the HiSolar setpoint block
+    /// (`0x0FD8`, the Power Core dialect) on the configured slave, then the
+    /// BST telemetry block (`0xFE06`, the Power Store dialect) on the
+    /// configured slave and again on 0xFF (a Store's slave id, so a user who
+    /// left the Core default `1` configured still attaches). Any Modbus
+    /// answer — including an exception, which a ghost node never produces —
+    /// means a real slave is listening, so the family auto-probe and the
+    /// correct read/write path can take it from there. On a Store the HiSolar
+    /// read gets no answer (the block is not mapped), so without the BST
+    /// fallback the port would look silent and never attach — which is
+    /// exactly why a Store's policy found no inverter ports to actuate (Store
+    /// field report).
+    fn probe_port(&self, path: &str, cfg: &crate::config::Config) -> Result<SerialPort, String> {
+        let mut port =
+            SerialPort::open(path, cfg.hardware.serial_baud).map_err(|e| e.to_string())?;
+        let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.max(400));
+        let slave = cfg.hardware.inverter_slave_id;
+        // (slave, addr, count): HiSolar first on the configured slave, then
+        // the Store block on the configured slave and on the Store's 0xFF.
+        let probes = [
+            (slave, 0x0FD8u16, 6u16),
+            (slave, regs::BST_BLOCK_ADDR, 2u16),
+            (0xFF, regs::BST_BLOCK_ADDR, 2u16),
+        ];
+        let mut last_err = String::new();
+        for (sl, addr, count) in probes {
+            match crate::modbus::read_registers(
+                &mut port,
+                crate::modbus::FC_READ_HOLDING,
+                sl,
+                addr,
+                count,
+                timeout,
+            ) {
+                Ok(_) => return Ok(port),
+                Err(crate::modbus::ModbusError::Exception(_)) => {
+                    self.telem.add_event(
+                        "info",
+                        "hermes",
+                        format!("probe {path}: slave answered with an exception"),
+                    );
+                    return Ok(port);
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(format!("opened, {last_err}"))
+    }
+
+    /// Ports that were silent when the bus was attached are tried again here.
+    /// An inverter that is switched off (sleep) does not answer Modbus, so a
+    /// driver started while the unit sleeps may find only some of the ports;
+    /// without this the missing inverters stayed off the bus until the next
+    /// restart and every setpoint reached only the ones found at start.
+    fn poll_loop(
+        &self,
+        rx: &std::sync::mpsc::Receiver<Cmd>,
+        mut silent: Vec<String>,
+    ) -> Result<(), String> {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
+        let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
         loop {
+            if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
+                next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
+                let cfg = self.cfg.get();
+                silent.retain(|path| match self.probe_port(path, &cfg) {
+                    Ok(port) => {
+                        let n = self.bus.attach_more(port);
+                        self.telem.add_event(
+                            "info",
+                            "hermes",
+                            format!("serial {path} answers now: attached, {n} port(s)"),
+                        );
+                        false
+                    }
+                    Err(_) => true,
+                });
+            }
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Cmd::WalkSlaves(ids) => self.do_walk(&ids),
@@ -719,6 +766,63 @@ impl Poller {
     /// filled when hardware.map_unvalidated is set (bench); otherwise the
     /// raw windows are exposed as-is.
     fn read_once(&self) -> Result<(), String> {
+        let cfg = self.cfg.get();
+        let cfg_fam = cfg.hardware.inverter_family.as_str();
+        if cfg_fam == "bst" {
+            return self.read_once_bst();
+        }
+        if cfg_fam != "auto" {
+            return self.read_once_hisolar();
+        }
+        // Auto: one probe at startup (reads only), then sticky for the
+        // process lifetime — the inverter dialect cannot change while the
+        // box runs. A silent bus afterwards errors the cycle like any
+        // other read failure; a restart probes again.
+        let fam = match *self.family.lock().unwrap() {
+            Some(f) => f,
+            None => match self.probe_family() {
+                Some(f) => {
+                    self.telem.add_event(
+                        "info",
+                        "hermes",
+                        format!("inverter family detected: {f} (auto-probe)"),
+                    );
+                    self.telem.update(|s| s.inverter_family = f.to_string());
+                    *self.family.lock().unwrap() = Some(f);
+                    f
+                }
+                None => {
+                    self.telem.update(|s| s.inverter_family = String::new());
+                    return Err("inverter family auto-probe: neither hisolar (0x0FA0 slave 1) nor bst (0xFE06 slave 255) answered".into());
+                }
+            },
+        };
+        if fam == "bst" {
+            self.read_once_bst()
+        } else {
+            self.read_once_hisolar()
+        }
+    }
+
+    /// One probe per dialect, reads only: HiSolar answers FC03 0x0FA0 on
+    /// slave 1, BST answers FC03 0xFE06 on slave 255. Two registers, not
+    /// one (a one-register FC03 is refused client-side, see do_walk).
+    fn probe_family(&self) -> Option<&'static str> {
+        let t = Duration::from_millis(self.cfg.get().control.inverter_timeout_ms.max(600));
+        if self.bus.read_holding(1, regs::HS_BLOCK_ADDR, 2, t).is_ok() {
+            return Some("hisolar");
+        }
+        if self
+            .bus
+            .read_holding(0xFF, regs::BST_BLOCK_ADDR, 2, t)
+            .is_ok()
+        {
+            return Some("bst");
+        }
+        None
+    }
+
+    fn read_once_hisolar(&self) -> Result<(), String> {
         let cfg = self.cfg.get();
         let slave = cfg.hardware.inverter_slave_id;
         let timeout = Duration::from_millis(2000);
@@ -773,15 +877,81 @@ impl Poller {
                     }
                 }
             }
+            // Each inverter reports its own share: the battery power it
+            // moves (0x0FB6, + = charge) and its grid frequency (0x0FBD),
+            // both confirmed on real hardware (docs/REGISTERS.md), so they
+            // are read like the line output above. The temperature value's
+            // scale is not confirmed and stays behind `map_unvalidated`.
             s.inverters = reads
                 .iter()
                 .enumerate()
-                .map(|(i, _)| crate::telemetry::InverterState {
-                    index: i as u32,
-                    running: true,
-                    ..Default::default()
+                .map(|(i, (slow_hex, _))| {
+                    let m = parse_inverter_block(&hex_to_bytes(slow_hex));
+                    crate::telemetry::InverterState {
+                        index: i as u32,
+                        running: true,
+                        power_w: m.battery_w,
+                        frequency_hz: m.grid_freq,
+                        dc_temp_c: if map { m.dc_temp } else { 0.0 },
+                        fan_raw: m.fan_raw,
+                        ..Default::default()
+                    }
                 })
                 .collect();
+        });
+        Ok(())
+    }
+
+    /// BST read cycle: FC03 0xFE06 x24 raw (regs.rs; recovered from the
+    /// vendor binary's inverters/bst package). The field decode inside the
+    /// block is not mapped yet, so this exposes the raw windows and marks
+    /// the inverters running without named power fields; the steering
+    /// surface (setpoint 0xFE1D) lives in control.rs, and the grid/power
+    /// truth on a Store comes from the battery CAN until the block (or the
+    /// BST AC unit at 0xDF58/0xDF5A) is decoded against live dumps.
+    fn read_once_bst(&self) -> Result<(), String> {
+        let cfg = self.cfg.get();
+        let slave = cfg.hardware.inverter_slave_id;
+        let timeout = Duration::from_millis(2000);
+        let (reads, errs) = self.bus.read_all_inverters(
+            slave,
+            (regs::BST_BLOCK_ADDR, regs::BST_BLOCK_COUNT),
+            (0, 0),
+            timeout,
+        );
+        if reads.is_empty() {
+            let e = errs
+                .first()
+                .map(|(i, e)| format!("inverter {i}: {e}"))
+                .unwrap_or_else(|| "no inverter ports".into());
+            return Err(format!("bst block: {e}"));
+        }
+        self.telem.update(|s| {
+            s.raw.retain(|k, _| !k.starts_with("0xfe06"));
+            let mut invs: Vec<InverterState> = Vec::new();
+            for (i, (block_hex, _)) in reads.iter().enumerate() {
+                let tag = if reads.len() > 1 {
+                    format!(":inv{i}")
+                } else {
+                    String::new()
+                };
+                s.raw.insert(
+                    format!("{:#06x}{tag}", regs::BST_BLOCK_ADDR),
+                    block_hex.clone(),
+                );
+                let v = parse_bst_block(&hex_to_bytes(block_hex));
+                // A block that answers means the inverter is up; named power
+                // fields are left at 0 until a measured (vs commanded) register
+                // is confirmed on hardware — the pack truth is the CAN BMS.
+                invs.push(InverterState {
+                    index: i as u32,
+                    running: true,
+                    frequency_hz: v.frequency_hz,
+                    voltage_v: v.voltage_v,
+                    ..Default::default()
+                });
+            }
+            s.inverters = invs;
         });
         Ok(())
     }
@@ -826,6 +996,10 @@ pub(crate) struct ParsedBlock {
     pub battery_w: f64,
     pub grid_freq: f64,
     pub dc_temp: f64,
+    /// Fan status, register 0x0FC9 low byte (block byte 0x53): 0 = stopped,
+    /// 1 = running. The vendor `parseSlowFromCache` copies exactly this byte
+    /// into the inverter's FanStatus (served as "Fans Pack 0N" in the app).
+    pub fan_raw: Option<u8>,
 }
 
 /// Map the HiSolar 0x0FA0 block onto state fields. Offsets and names are
@@ -835,7 +1009,9 @@ pub(crate) struct ParsedBlock {
 ///   0x0FB4 (0x28) battery V x10, 0x0FB5 (0x2A) battery A x10 (+charge),
 ///   0x0FB6 (0x2C) battery W (+charge; vendor negates internally),
 ///   0x0FBD (0x3A) grid Hz x100, 0x0FBF (0x3E) line out W (see keepon_w),
-///   0x0FBE (0x3C) temperature-ish value, scale TODO(validate).
+///   0x0FBE (0x3C) temperature-ish value, scale TODO(validate),
+///   0x0FC9 (0x53, low byte) fan status (vendor parseSlowFromCache,
+///   v2.36.8: `ldrb [buf,#0x53]` -> FanStatus; 0 stop, 1 running).
 /// Grid/PV power is NOT in this block on this model: grid comes from the
 /// b-sensor (meter.rs), PV from MPPT hardware not present here.
 pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
@@ -856,6 +1032,7 @@ pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
         battery_w: s16be(0x2C),
         grid_freq: u16be(0x3A) / 100.0,
         dc_temp: s16be(0x3C), // TODO(validate scale)
+        fan_raw: b.get(0x53).copied(),
     }
 }
 
@@ -869,7 +1046,31 @@ fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
     }
     s.inverters[0].frequency_hz = m.grid_freq;
     s.inverters[0].dc_temp_c = m.dc_temp;
+    s.inverters[0].fan_raw = m.fan_raw;
     s.inverters[0].running = m.setpoint_w > 1.0 || m.battery_w.abs() > 1.0;
+}
+
+pub(crate) struct BstParsed {
+    pub frequency_hz: f64,
+    pub voltage_v: f64,
+}
+
+/// Decode the confirmed BST `0xFE06` telemetry fields (live Store captures,
+/// 2026-12-14). Only the frequency and phase voltage are mapped as
+/// trustworthy measured values; the power registers read close to the
+/// commanded setpoint (see `regs::bst_field` notes) and are left unmapped.
+pub(crate) fn parse_bst_block(b: &[u8]) -> BstParsed {
+    let reg = |idx: usize| -> i16 {
+        let off = idx * 2;
+        if off + 2 > b.len() {
+            return 0;
+        }
+        i16::from_be_bytes([b[off], b[off + 1]])
+    };
+    BstParsed {
+        frequency_hz: reg(regs::bst_field::GRID_FREQ) as f64 / 100.0,
+        voltage_v: reg(regs::bst_field::V_PHASE) as f64 / 10.0,
+    }
 }
 
 /// Line/backup output power ("KeepOn" channel): u16 W at register 0x0FBF,
@@ -897,10 +1098,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bst_block_decodes_frequency_and_phase_voltage() {
+        // A Store idle block, one port, FC03 0xFE06 x24 (regs.rs bst_field).
+        let data = "00020001000100af015500000000000000000000000008ba000413820007fff908be00000000020a0000000000010000";
+        let bytes: Vec<u8> = (0..data.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap())
+            .collect();
+        let p = parse_bst_block(&bytes);
+        // 0xFE11 = 0x08ba = 2234 -> 223.4 V; 0xFE13 = 0x1382 = 4994 -> 49.94 Hz.
+        assert!((p.voltage_v - 223.4).abs() < 1e-6, "{}", p.voltage_v);
+        assert!((p.frequency_hz - 49.94).abs() < 1e-6, "{}", p.frequency_hz);
+    }
+
+    #[test]
+    fn inverter_block_gives_each_inverter_its_own_power() {
+        // Bytes as read from a discharging inverter: 0x2C = -1772 W,
+        // 0x3A = 49.95 Hz.
+        let mut b = vec![0u8; 0x56];
+        b[0x2C..0x2E].copy_from_slice(&(-1772i16).to_be_bytes());
+        b[0x3A..0x3C].copy_from_slice(&4995u16.to_be_bytes());
+        let m = parse_inverter_block(&b);
+        assert_eq!(m.battery_w, -1772.0);
+        assert!((m.grid_freq - 49.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fan_status_is_register_0fc9_low_byte() {
+        // Full 43-register block: 0x0FC9 is byte 0x52..0x54, status in 0x53.
+        let mut b = vec![0u8; 0x56];
+        b[0x52..0x54].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(parse_inverter_block(&b).fan_raw, Some(1));
+        b[0x53] = 0;
+        assert_eq!(parse_inverter_block(&b).fan_raw, Some(0));
+        // A short read never invents a fan state.
+        assert_eq!(parse_inverter_block(&b[..0x53]).fan_raw, None);
+    }
+
+    #[test]
     fn line_out_reads_register_0fbf() {
         let mut b = vec![0u8; 0x56];
         b[0x3E..0x40].copy_from_slice(&230u16.to_be_bytes());
         assert_eq!(line_out_w(&b), 230.0);
         assert_eq!(line_out_w(&b[..0x3F]), 0.0); // truncated block
+    }
+
+    /// A Poller wired to a temp-dir config, without spawning the poll
+    /// thread (only the probe path is exercised, on a PTY, no hardware).
+    fn probe_poller(tag: &str) -> (Arc<ConfigStore>, Poller) {
+        let dir = std::env::temp_dir().join(format!("emaldo-probe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let (tx, _rx) = channel();
+        let poller = Poller {
+            cfg: cfg.clone(),
+            telem: TelemStore::new(),
+            bus: Bus::new(),
+            cmd_tx: tx,
+            mcu: Mutex::new(None),
+            mcu_gate: Mutex::new(None),
+            mcu_started: std::sync::atomic::AtomicBool::new(false),
+            mcu_full_read: std::sync::atomic::AtomicBool::new(false),
+            family: Mutex::new(None),
+        };
+        (cfg, poller)
+    }
+
+    #[test]
+    fn silent_ports_are_reprobed_every_thirty_seconds() {
+        assert_eq!(REPROBE_INTERVAL, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_probe_is_a_read_only_holding_request_on_0fd8() {
+        let (cfg, poller) = probe_poller("read");
+        let (master, slave_path) = crate::ptytest::open_pty();
+        let slave_id = cfg.get().hardware.inverter_slave_id;
+        // The fake slave returns the master so the caller keeps it open:
+        // closing it discards pending slave input (see ptytest.rs).
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut m = master;
+            let mut req = [0u8; 8];
+            m.read_exact(&mut req).expect("probe request");
+            assert_eq!(
+                crate::modbus::crc16(&req[..6]),
+                [req[6], req[7]],
+                "request crc"
+            );
+            assert_eq!(req[0], slave_id);
+            // Read-only: the probe must never write to a possibly foreign
+            // slave — only the read-holding window the controller itself
+            // uses for live verification.
+            assert_eq!(req[1], crate::modbus::FC_READ_HOLDING);
+            assert_eq!(u16::from_be_bytes([req[2], req[3]]), 0x0FD8);
+            assert_eq!(u16::from_be_bytes([req[4], req[5]]), 6);
+            let mut resp = vec![slave_id, crate::modbus::FC_READ_HOLDING, 12];
+            resp.extend_from_slice(&[0u8; 12]);
+            resp.extend_from_slice(&crate::modbus::crc16(&resp));
+            m.write_all(&resp).expect("probe answer");
+            m
+        });
+        // A slave that answers keeps the opened handle: it is attached and
+        // leaves the silent list (the retain in poll_loop drops it).
+        let _port = poller
+            .probe_port(&slave_path, &cfg.get())
+            .expect("answering slave is attached");
+        let master = server.join().unwrap();
+        drop(master); // now the master can close
+    }
+
+    #[test]
+    fn a_silent_port_stays_a_reprobe_candidate() {
+        let (cfg, poller) = probe_poller("silent");
+        let (_master, slave_path) = crate::ptytest::open_pty();
+        // Nobody answers on the master side: the port is closed again and
+        // stays in the silent list for the next 30 s re-probe round.
+        assert!(poller.probe_port(&slave_path, &cfg.get()).is_err());
     }
 }

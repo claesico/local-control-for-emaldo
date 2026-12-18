@@ -118,24 +118,26 @@ pub struct ServerConfig {
 pub fn spawn(config: ServerConfig, link: SharedLink, events: Events) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", config.port))?;
     let port = listener.local_addr()?.port();
-    thread::Builder::new().name("ocpp-accept".into()).spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let link = Arc::clone(&link);
-                    let password = config.password.clone();
-                    let events = Arc::clone(&events);
-                    let spawned = thread::Builder::new()
-                        .name("ocpp-session".into())
-                        .spawn(move || serve(stream, &link, password.as_deref(), &events));
-                    if let Err(e) = spawned {
-                        eprintln!("ocpp: cannot start a session thread: {e}");
+    thread::Builder::new()
+        .name("ocpp-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        let link = Arc::clone(&link);
+                        let password = config.password.clone();
+                        let events = Arc::clone(&events);
+                        let spawned = thread::Builder::new()
+                            .name("ocpp-session".into())
+                            .spawn(move || serve(stream, &link, password.as_deref(), &events));
+                        if let Err(e) = spawned {
+                            eprintln!("ocpp: cannot start a session thread: {e}");
+                        }
                     }
+                    Err(e) => eprintln!("ocpp: accept failed: {e}"),
                 }
-                Err(e) => eprintln!("ocpp: accept failed: {e}"),
             }
-        }
-    })?;
+        })?;
     Ok(port)
 }
 
@@ -148,7 +150,10 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
     }) {
         Ok(ws) => ws,
         Err(e) => {
-            events("warn", &format!("charge point from {peer}: handshake failed: {e}"));
+            events(
+                "warn",
+                &format!("charge point from {peer}: handshake failed: {e}"),
+            );
             eprintln!("ocpp: handshake refused: {e}");
             return;
         }
@@ -182,7 +187,8 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
-            Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(WsError::Io(e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => {
                 eprintln!("ocpp: connection ended: {e}");
                 break;
@@ -202,7 +208,11 @@ fn handle_text(
     events: &Events,
 ) -> bool {
     match ocpp::parse_frame(text) {
-        Ok(Frame::Call { id, action, payload }) => {
+        Ok(Frame::Call {
+            id,
+            action,
+            payload,
+        }) => {
             let (reply, booted) = {
                 let mut link = lock(link);
                 let now = now_rfc3339();
@@ -223,8 +233,14 @@ fn handle_text(
                 // sample: without these the fuse watch and the power figures
                 // have nothing to work from during a session.
                 let mut link = lock(link);
-                link.command(ocpp::change_configuration(METER_SAMPLE_INTERVAL.0, METER_SAMPLE_INTERVAL.1));
-                link.command(ocpp::change_configuration(METER_SAMPLED_DATA.0, METER_SAMPLED_DATA.1));
+                link.command(ocpp::change_configuration(
+                    METER_SAMPLE_INTERVAL.0,
+                    METER_SAMPLE_INTERVAL.1,
+                ));
+                link.command(ocpp::change_configuration(
+                    METER_SAMPLED_DATA.0,
+                    METER_SAMPLED_DATA.1,
+                ));
             }
             true
         }
@@ -241,9 +257,18 @@ fn handle_text(
             }
             true
         }
-        Ok(Frame::Error { id, code, description }) => {
-            let action = lock(link).take_pending(&id).unwrap_or_else(|| "call".into());
-            events("warn", &format!("charge point rejected {action} ({id}): {code} {description}"));
+        Ok(Frame::Error {
+            id,
+            code,
+            description,
+        }) => {
+            let action = lock(link)
+                .take_pending(&id)
+                .unwrap_or_else(|| "call".into());
+            events(
+                "warn",
+                &format!("charge point rejected {action} ({id}): {code} {description}"),
+            );
             true
         }
         Err(_) => {
@@ -281,9 +306,16 @@ fn handshake(
         .iter()
         .any(|list| list.split(',').any(|p| p.trim() == SUBPROTOCOL));
     if offers_ocpp {
-        resp.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().expect("valid header"));
+        resp.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            SUBPROTOCOL.parse().expect("valid header"),
+        );
     } else {
-        let shown = if offered.is_empty() { "nothing".to_string() } else { offered.join(", ") };
+        let shown = if offered.is_empty() {
+            "nothing".to_string()
+        } else {
+            offered.join(", ")
+        };
         events(
             "warn",
             &format!("charge point from {peer} did not offer {SUBPROTOCOL} (offered: {shown}); accepted anyway"),
@@ -296,7 +328,10 @@ fn handshake(
             .and_then(|v| v.to_str().ok())
             .and_then(basic_password);
         if presented.as_deref() != Some(expected) {
-            events("warn", &format!("charge point from {peer} sent the wrong password; refused"));
+            events(
+                "warn",
+                &format!("charge point from {peer} sent the wrong password; refused"),
+            );
             return Err(reject(StatusCode::UNAUTHORIZED));
         }
     }
@@ -314,7 +349,9 @@ fn reject(status: StatusCode) -> ErrorResponse {
 fn basic_password(header: &str) -> Option<String> {
     let encoded = header.strip_prefix("Basic ")?.trim();
     let decoded = String::from_utf8(base64_decode(encoded)?).ok()?;
-    decoded.split_once(':').map(|(_, password)| password.to_string())
+    decoded
+        .split_once(':')
+        .map(|(_, password)| password.to_string())
 }
 
 /// Standard base64 with padding. Returns None on any character outside the alphabet.
@@ -352,7 +389,10 @@ mod tests {
     #[test]
     fn basic_auth_password_is_read_from_the_header() {
         // "charger:secret" in base64
-        assert_eq!(basic_password("Basic Y2hhcmdlcjpzZWNyZXQ=").as_deref(), Some("secret"));
+        assert_eq!(
+            basic_password("Basic Y2hhcmdlcjpzZWNyZXQ=").as_deref(),
+            Some("secret")
+        );
         assert_eq!(basic_password("Bearer abc"), None);
         assert_eq!(basic_password("Basic !!!"), None);
         // No colon: there is no password to compare.
@@ -372,12 +412,17 @@ mod tests {
         use tungstenite::client::IntoClientRequest;
         let link: SharedLink = Arc::new(Mutex::new(Link::default()));
         let port = spawn(
-            ServerConfig { port: 0, password: Some("secret".into()) },
+            ServerConfig {
+                port: 0,
+                password: Some("secret".into()),
+            },
             Arc::clone(&link),
             silent(),
         )
         .expect("bind a free port");
-        let mut request = format!("ws://127.0.0.1:{port}/CP1").into_client_request().unwrap();
+        let mut request = format!("ws://127.0.0.1:{port}/CP1")
+            .into_client_request()
+            .unwrap();
         request
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().unwrap());
@@ -385,11 +430,16 @@ mod tests {
             .headers_mut()
             .insert(AUTHORIZATION, "Basic Y2hhcmdlcjpzZWNyZXQ=".parse().unwrap());
         let (mut client, response) = tungstenite::connect(request).expect("handshake accepted");
-        assert_eq!(response.headers().get(SEC_WEBSOCKET_PROTOCOL).unwrap(), SUBPROTOCOL);
+        assert_eq!(
+            response.headers().get(SEC_WEBSOCKET_PROTOCOL).unwrap(),
+            SUBPROTOCOL
+        );
 
         let boot = r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go 2"}]"#;
         client.send(Message::Text(boot.into())).unwrap();
-        let Message::Text(reply) = client.read().unwrap() else { panic!("expected text") };
+        let Message::Text(reply) = client.read().unwrap() else {
+            panic!("expected text")
+        };
         let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
         assert_eq!(reply[0], 3);
         assert_eq!(reply[2]["status"], "Accepted");
@@ -399,21 +449,39 @@ mod tests {
         // An accepted boot is followed by the sampling the charge point needs.
         let mut asked = Vec::new();
         for _ in 0..2 {
-            let Message::Text(cfg) = client.read().unwrap() else { panic!("expected text") };
+            let Message::Text(cfg) = client.read().unwrap() else {
+                panic!("expected text")
+            };
             asked.push(cfg.to_string());
         }
-        assert!(asked.iter().any(|m| m.contains("MeterValueSampleInterval")), "{asked:?}");
-        assert!(asked.iter().any(|m| m.contains("MeterValuesSampledData")), "{asked:?}");
+        assert!(
+            asked.iter().any(|m| m.contains("MeterValueSampleInterval")),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|m| m.contains("MeterValuesSampledData")),
+            "{asked:?}"
+        );
 
         // A command from the control loop reaches the charge point.
         assert!(lock(&link).command(crate::ocpp::set_charging_profile(1, 10, 3, 1)));
-        let Message::Text(command) = client.read().unwrap() else { panic!("expected text") };
-        assert!(command.as_str().contains("SetChargingProfile"), "{}", command.as_str());
+        let Message::Text(command) = client.read().unwrap() else {
+            panic!("expected text")
+        };
+        assert!(
+            command.as_str().contains("SetChargingProfile"),
+            "{}",
+            command.as_str()
+        );
 
         // A wrong password is refused before the upgrade.
-        let mut bad = format!("ws://127.0.0.1:{port}/CP1").into_client_request().unwrap();
-        bad.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().unwrap());
-        bad.headers_mut().insert(AUTHORIZATION, "Basic Y2hhcmdlcjp3cm9uZw==".parse().unwrap());
+        let mut bad = format!("ws://127.0.0.1:{port}/CP1")
+            .into_client_request()
+            .unwrap();
+        bad.headers_mut()
+            .insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().unwrap());
+        bad.headers_mut()
+            .insert(AUTHORIZATION, "Basic Y2hhcmdlcjp3cm9uZw==".parse().unwrap());
         assert!(tungstenite::connect(bad).is_err());
 
         client.close(None).ok();
@@ -428,32 +496,52 @@ mod tests {
         let link: SharedLink = Arc::new(Mutex::new(Link::default()));
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&log);
-        let events: Events =
-            Arc::new(move |level: &str, message: &str| sink.lock().unwrap().push(format!("{level} {message}")));
-        let port = spawn(ServerConfig { port: 0, password: None }, Arc::clone(&link), events)
-            .expect("bind a free port");
+        let events: Events = Arc::new(move |level: &str, message: &str| {
+            sink.lock().unwrap().push(format!("{level} {message}"))
+        });
+        let port = spawn(
+            ServerConfig {
+                port: 0,
+                password: None,
+            },
+            Arc::clone(&link),
+            events,
+        )
+        .expect("bind a free port");
         use tungstenite::client::IntoClientRequest;
-        let (mut client, _) =
-            tungstenite::connect(format!("ws://127.0.0.1:{port}/CP").into_client_request().unwrap())
-                .expect("handshake accepted");
-        let boot = r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go"}]"#;
+        let (mut client, _) = tungstenite::connect(
+            format!("ws://127.0.0.1:{port}/CP")
+                .into_client_request()
+                .unwrap(),
+        )
+        .expect("handshake accepted");
+        let boot =
+            r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go"}]"#;
         client.send(Message::Text(boot.into())).unwrap();
         client.read().unwrap(); // boot reply
         client.read().unwrap(); // boot-queued ChangeConfiguration
         client.read().unwrap(); // boot-queued ChangeConfiguration
         assert!(lock(&link).command(crate::ocpp::set_charging_profile(1, 10, 3, 1)));
-        let Message::Text(command) = client.read().unwrap() else { panic!("expected text") };
-        let id = serde_json::from_str::<Value>(command.as_str())
-            .unwrap()[1]
+        let Message::Text(command) = client.read().unwrap() else {
+            panic!("expected text")
+        };
+        let id = serde_json::from_str::<Value>(command.as_str()).unwrap()[1]
             .as_str()
             .unwrap()
             .to_string();
         client
-            .send(Message::Text(format!(r#"[3,"{id}",{{"status":"Rejected"}}]"#).into()))
+            .send(Message::Text(
+                format!(r#"[3,"{id}",{{"status":"Rejected"}}]"#).into(),
+            ))
             .unwrap();
         let mut refused = false;
         for _ in 0..50 {
-            if log.lock().unwrap().iter().any(|m| m.contains("SetChargingProfile: Rejected")) {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("SetChargingProfile: Rejected"))
+            {
                 refused = true;
                 break;
             }
@@ -464,16 +552,29 @@ mod tests {
     }
 
     #[test]
-    fn a_charge_point_that_offers_no_subprotocol_is_still_accepted() {        let link: SharedLink = Arc::new(Mutex::new(Link::default()));
-        let port = spawn(ServerConfig { port: 0, password: None }, Arc::clone(&link), silent())
-            .expect("bind a free port");
+    fn a_charge_point_that_offers_no_subprotocol_is_still_accepted() {
+        let link: SharedLink = Arc::new(Mutex::new(Link::default()));
+        let port = spawn(
+            ServerConfig {
+                port: 0,
+                password: None,
+            },
+            Arc::clone(&link),
+            silent(),
+        )
+        .expect("bind a free port");
         use tungstenite::client::IntoClientRequest;
-        let request = format!("ws://127.0.0.1:{port}/zaptec-go").into_client_request().unwrap();
+        let request = format!("ws://127.0.0.1:{port}/zaptec-go")
+            .into_client_request()
+            .unwrap();
         let (mut client, response) = tungstenite::connect(request).expect("handshake accepted");
         assert!(response.headers().get(SEC_WEBSOCKET_PROTOCOL).is_none());
-        let boot = r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go"}]"#;
+        let boot =
+            r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go"}]"#;
         client.send(Message::Text(boot.into())).unwrap();
-        let Message::Text(reply) = client.read().unwrap() else { panic!("expected text") };
+        let Message::Text(reply) = client.read().unwrap() else {
+            panic!("expected text")
+        };
         assert!(reply.as_str().starts_with("[3,"), "{}", reply.as_str());
         assert!(lock(&link).connected());
         client.close(None).ok();
@@ -487,7 +588,10 @@ mod tests {
         let session = link.attach(tx);
         assert!(link.command(crate::ocpp::remote_stop(1)));
         let sent = rx.try_recv().expect("queued");
-        assert!(sent.starts_with("[2,\"1\",\"RemoteStopTransaction\""), "{sent}");
+        assert!(
+            sent.starts_with("[2,\"1\",\"RemoteStopTransaction\""),
+            "{sent}"
+        );
         // A stale session cannot detach a newer one.
         link.detach(session + 1);
         assert!(link.connected());

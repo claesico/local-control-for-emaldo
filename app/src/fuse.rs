@@ -43,6 +43,24 @@ pub struct FuseGuard {
 }
 
 impl FuseGuard {
+    pub(crate) fn policy_limit(
+        &mut self,
+        policy: &crate::config::PolicyConfig,
+        st: &State,
+        wanted_w: i32,
+        now: u64,
+    ) -> (i32, FuseStatus) {
+        let result = self.limit(&policy.fuse_guard, st, wanted_w, now);
+        if wanted_w > 0 && policy.derate.enabled && st.battery.charge_blocked {
+            // The MOS veto follows this guard. Forget the unused grant but
+            // keep sample_at so only a new meter sample can restart charging.
+            self.cap_w = 0;
+            self.granted_w = 0;
+            self.raised_at = 0;
+        }
+        result
+    }
+
     /// Return the setpoint to use instead of `wanted_w` (+ = charge) and what
     /// to show the user. Non-charging setpoints pass through unchanged.
     pub fn limit(
@@ -160,9 +178,12 @@ impl ChargeRoom {
 pub fn overloaded(cfg: &FuseGuardConfig, st: &State, now: u64) -> bool {
     cfg.enabled
         && meter_usable(st, now)
-        && st.meter.current_a.iter().zip(st.meter.power_w).any(|(amps, watts)| {
-            watts > 0 && *amps > cfg.limit_a()
-        })
+        && st
+            .meter
+            .current_a
+            .iter()
+            .zip(st.meter.power_w)
+            .any(|(amps, watts)| watts > 0 && *amps > cfg.limit_a())
 }
 
 /// True when the grid meter reading is fresh and its voltages are plausible.
@@ -202,7 +223,11 @@ mod tests {
     const NOW: u64 = 1_000_000;
 
     fn cfg() -> FuseGuardConfig {
-        FuseGuardConfig { enabled: true, main_fuse_a: 20, limit_percent: 80 }
+        FuseGuardConfig {
+            enabled: true,
+            main_fuse_a: 20,
+            limit_percent: 80,
+        }
     }
 
     /// 230 V on all phases with the given currents, all importing.
@@ -234,7 +259,10 @@ mod tests {
     #[test]
     fn headroom_is_known_while_idle_and_while_charging() {
         // Limit 16 A, fullest phase 10 A: 6 A x 3 x 230 V.
-        assert_eq!(headroom_w(&cfg(), &state([2.0, 10.0, 3.0], NOW), NOW), Some(4140));
+        assert_eq!(
+            headroom_w(&cfg(), &state([2.0, 10.0, 3.0], NOW), NOW),
+            Some(4140)
+        );
         // The battery's own 3 kW is part of the measured current and counts as room.
         let mut charging = state([2.0, 10.0, 3.0], NOW);
         charging.battery.power_w = 3000.0;
@@ -274,6 +302,61 @@ mod tests {
         // Samples 5 s apart, one step per 10 s: 1 kW at 0 s, 2 kW at 10 s ...
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 3).0, 2000);
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 10).0, 5000);
+    }
+
+    #[test]
+    fn charge_reconnection_starts_a_fresh_ramp() {
+        let mut guard = FuseGuard::default();
+        let wanted = 7586;
+        let policy = crate::config::PolicyConfig {
+            fuse_guard: cfg(),
+            ..Default::default()
+        };
+        let mut previous = 0;
+        let mut tick = |offset, mos_open| {
+            let t = NOW + offset;
+            let mut st = state([1.0 + f64::from(previous) / 3.0 / 230.0; 3], t);
+            st.battery.power_w = f64::from(previous);
+            st.battery.charge_blocked = mos_open;
+            let grant = guard.policy_limit(&policy, &st, wanted, t).0;
+            let verdict = crate::derate::apply(
+                &policy.derate,
+                grant,
+                50.0,
+                20.0,
+                25.0,
+                3300,
+                st.battery.charge_blocked,
+                &crate::derate::DerateSource::Policy,
+            );
+            previous = crate::derate::apply_current_caps(&policy.derate, verdict, &st, t).watts;
+            previous
+        };
+        for step in 0..15 {
+            tick(5 * step, false);
+        }
+        assert_eq!(tick(75, false), wanted);
+        assert_eq!(tick(80, true), 0);
+        assert_eq!(tick(85, true), 0);
+        assert_eq!(tick(90, false), 1000);
+        assert_eq!(tick(95, false), 1000);
+        assert_eq!(tick(100, false), 2000);
+    }
+
+    #[test]
+    fn mos_restart_waits_for_a_new_meter_sample() {
+        let policy = crate::config::PolicyConfig {
+            fuse_guard: cfg(),
+            ..Default::default()
+        };
+        let mut guard = FuseGuard::default();
+        let mut st = state([1.0; 3], NOW);
+        st.battery.charge_blocked = true;
+        guard.policy_limit(&policy, &st, 5000, NOW);
+        st.battery.charge_blocked = false;
+        assert_eq!(guard.policy_limit(&policy, &st, 5000, NOW + 5).0, 0);
+        st.meter.updated_at = NOW + 10;
+        assert_eq!(guard.policy_limit(&policy, &st, 5000, NOW + 10).0, 1000);
     }
 
     #[test]
@@ -336,7 +419,10 @@ mod tests {
 
     #[test]
     fn disabled_guard_changes_nothing() {
-        let off = FuseGuardConfig { enabled: false, ..cfg() };
+        let off = FuseGuardConfig {
+            enabled: false,
+            ..cfg()
+        };
         let mut guard = FuseGuard::default();
         assert_eq!(guard.limit(&off, &State::default(), 9000, NOW).0, 9000);
     }

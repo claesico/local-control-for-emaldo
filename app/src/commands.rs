@@ -23,18 +23,21 @@ pub struct CmdCtx {
 /// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
 /// command handlers read a named field. Wrap a scalar into the field that
 /// command expects so both callers work unchanged.
-/// Map "quick"/"optimal" to (mode, planner); pass plain modes through.
+/// Map "quick"/"optimal"/"simple" to (mode, planner); pass plain modes
+/// through.
 fn mode_and_planner(mode: &str) -> Result<(&'static str, Option<&'static str>), String> {
     match mode {
         "quick" => Ok(("optimize", Some("greedy"))),
         "optimal" => Ok(("optimize", Some("dp"))),
+        "simple" => Ok(("optimize", Some("simple"))),
+        "patient" => Ok(("optimize", Some("patient"))),
         "auto" => Ok(("auto", None)),
         "idle" => Ok(("idle", None)),
         "charge" => Ok(("charge", None)),
         "discharge" => Ok(("discharge", None)),
         "optimize" => Ok(("optimize", None)),
         other => Err(format!(
-            "invalid mode {other:?} (auto|quick|optimal|idle|charge|discharge|optimize)"
+            "invalid mode {other:?} (auto|quick|simple|patient|optimal|idle|charge|discharge|optimize)"
         )),
     }
 }
@@ -95,26 +98,53 @@ fn override_deadline(
     }
 }
 
+/// MQTT command gate (app-level hardening on top of the broker's ACLs):
+/// when a `command_token` is configured, a command must present it as its
+/// `"token"` field. With no token configured every command is accepted —
+/// that is the historical behaviour and keeps existing automations working.
+pub fn authorize_mqtt_command(args: &serde_json::Value, secret: &str) -> Result<(), String> {
+    if secret.is_empty() {
+        return Ok(());
+    }
+    match args.get("token").and_then(|t| t.as_str()) {
+        Some(t) if t == secret => Ok(()),
+        _ => Err(
+            "unauthorized: mqtt.command_token is set and the command does not carry it as \"token\""
+                .into(),
+        ),
+    }
+}
+
 pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<String, String> {
     let args = &scalar_arg(cmd, args);
-    ctx.telem
-        .add_event("info", "cmd", format!("{cmd} {}", truncate(&args.to_string(), 120)));
+    ctx.telem.add_event(
+        "info",
+        "cmd",
+        format!("{cmd} {}", truncate(&args.to_string(), 120)),
+    );
     match cmd {
         "set_mode" => {
             let mode = args["mode"].as_str().ok_or("missing mode")?;
-            // "quick" / "optimal" are the two Cost-optimizer planners; they map
-            // to mode=optimize + the matching planner, so an HA select whose
-            // state is the modes topic (auto|quick|optimal|idle|…) round-trips.
-            // `planner` (an explicit {"mode":"optimize","planner":"dp"}) names
-            // the model directly — the web UI sends it because the scalar
+            // "quick" / "simple" / "optimal" are the three Cost-optimizer
+            // planners; they map to mode=optimize + the matching planner, so
+            // an HA select whose state is the modes topic
+            // (auto|quick|simple|optimal|idle|…) round-trips. `planner` (an
+            // explicit {"mode":"optimize","planner":"dp"}) names the model
+            // directly — the web UI sends it because the scalar
             // {"mode":"optimize"} would otherwise leave the planner untouched.
             let (mode, mut planner) = mode_and_planner(mode)?;
             if mode == "optimize" {
                 if let Some(p) = args["planner"].as_str() {
                     planner = match p {
                         "greedy" | "quick" => Some("greedy"),
+                        "simple" => Some("simple"),
+                        "patient" => Some("patient"),
                         "dp" | "optimal" => Some("dp"),
-                        other => return Err(format!("invalid planner {other:?} (greedy|dp)")),
+                        other => {
+                            return Err(format!(
+                                "invalid planner {other:?} (greedy|simple|patient|dp)"
+                            ))
+                        }
                     };
                 }
             }
@@ -126,6 +156,8 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             })?;
             let label = match planner {
                 Some("dp") => "optimal",
+                Some("simple") => "simple",
+                Some("patient") => "patient",
                 Some(_) => "quick",
                 None => mode,
             };
@@ -173,7 +205,13 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 return Err("missing amps".into());
             }
             let wait = std::time::Duration::from_millis(
-                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+                ctx.cfg
+                    .get()
+                    .hardware
+                    .ev_timeout_ms
+                    .max(100)
+                    .saturating_mul(4)
+                    + 2000,
             );
             hub.request(action, amps, ctx.source, wait)
         }
@@ -188,17 +226,29 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 other => return Err(format!("invalid ev switch payload {other:?}")),
             };
             let wait = std::time::Duration::from_millis(
-                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+                ctx.cfg
+                    .get()
+                    .hardware
+                    .ev_timeout_ms
+                    .max(100)
+                    .saturating_mul(4)
+                    + 2000,
             );
             hub.request(action, 0, ctx.source, wait)
         }
         "ev_mode" => {
-            let mode = args["mode"].as_str().ok_or("missing mode (manual|pv_excess|cheapest)")?;
+            let mode = args["mode"]
+                .as_str()
+                .ok_or("missing mode (manual|pv_excess|cheapest)")?;
             let normalized = match mode {
                 "auto" | "pv_excess" | "surplus" => "pv_excess",
                 "manual" => "manual",
                 "cheapest" => "cheapest",
-                other => return Err(format!("invalid ev mode {other:?} (manual|pv_excess|cheapest)")),
+                other => {
+                    return Err(format!(
+                        "invalid ev mode {other:?} (manual|pv_excess|cheapest)"
+                    ))
+                }
             };
             update_config(ctx, |c| c.hardware.ev_charge_mode = normalized.to_string())?;
             Ok(format!("ev mode set to {normalized}"))
@@ -215,7 +265,11 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             let slots: Vec<u8> = match args["slots"].as_array() {
                 Some(arr) => arr
                     .iter()
-                    .map(|v| v.as_u64().map(|n| n as u8).ok_or("slot not a byte".to_string()))
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|n| n as u8)
+                            .ok_or("slot not a byte".to_string())
+                    })
                     .collect::<Result<_, _>>()?,
                 None => Vec::new(),
             };
@@ -276,6 +330,16 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                     }
                     c.policy.override_repeat = repeat;
                     c.policy.override_until = until;
+                    c.policy.override_set_by = if n == 0 {
+                        String::new()
+                    } else {
+                        "mqtt/api".into()
+                    };
+                    c.policy.override_set_at = if n == 0 {
+                        0
+                    } else {
+                        crate::telemetry::now_unix()
+                    };
                 })?;
             }
             if n == 0 {
@@ -311,7 +375,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 .or_else(|| args["default"].as_u64())
                 .ok_or("missing value")? as u8;
             if !matches!(v, 0x80 | 0x00 | 101) {
-                return Err("override_default must be 0x80 (idle), 0x00 or 101 (cover house)".into());
+                return Err(
+                    "override_default must be 0x80 (idle), 0x00 or 101 (cover house)".into(),
+                );
             }
             update_config(ctx, |c| c.policy.override_default = v)?;
             Ok(format!("override_default set to {v:#04x}"))
@@ -324,7 +390,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             // A setpoint write to 0x0FD8 also passes the protection derating
             // (temperature/cell-voltage/SOC), like any policy setpoint.
             if reg == crate::regs::hs_control::MAX_POWER {
-                let v = ctx.ctrl.request_system_derated(value, "api", "api write_register");
+                let v = ctx
+                    .ctrl
+                    .request_system_derated(value, "api", "api write_register");
                 if v.clamped {
                     return Ok(format!(
                         "{reg:#06x}={value} derated to {} W ({}) and queued (gated by control)",
@@ -335,7 +403,9 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             } else {
                 ctx.ctrl.request(reg, value, "api", "api write_register");
             }
-            Ok(format!("write {reg:#06x}={value} queued (gated by control)"))
+            Ok(format!(
+                "write {reg:#06x}={value} queued (gated by control)"
+            ))
         }
         // Read-only holding-register read (fc 0x03) for window validation.
         "read_register" => {
@@ -392,9 +462,18 @@ mod scalar_payload {
     // HA writes a bare value on cmd_t; the handlers read a named field.
     #[test]
     fn bare_numbers_map_to_their_field() {
-        assert_eq!(scalar_arg("set_reserve", &serde_json::json!(20)), serde_json::json!({"percent": 20}));
-        assert_eq!(scalar_arg("set_charge_limit", &serde_json::json!(1500)), serde_json::json!({"watts": 1500}));
-        assert_eq!(scalar_arg("set_mode", &serde_json::json!("auto")), serde_json::json!({"mode": "auto"}));
+        assert_eq!(
+            scalar_arg("set_reserve", &serde_json::json!(20)),
+            serde_json::json!({"percent": 20})
+        );
+        assert_eq!(
+            scalar_arg("set_charge_limit", &serde_json::json!(1500)),
+            serde_json::json!({"watts": 1500})
+        );
+        assert_eq!(
+            scalar_arg("set_mode", &serde_json::json!("auto")),
+            serde_json::json!({"mode": "auto"})
+        );
     }
 
     // An object is passed through untouched, so the REST/JSON callers and
@@ -414,7 +493,10 @@ mod override_deadlines {
 
     #[test]
     fn default_is_24h() {
-        assert_eq!(override_deadline(&serde_json::json!({}), false, false, NOW), Ok(NOW + 24 * 3600));
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), false, false, NOW),
+            Ok(NOW + 24 * 3600)
+        );
     }
 
     #[test]
@@ -432,22 +514,39 @@ mod override_deadlines {
     #[test]
     fn bad_deadlines_are_refused() {
         assert!(override_deadline(&serde_json::json!({"until": NOW}), false, false, NOW).is_err());
-        assert!(override_deadline(&serde_json::json!({"until": NOW - 5}), false, false, NOW).is_err());
-        assert!(override_deadline(&serde_json::json!({"expires_in": 0}), false, false, NOW).is_err());
         assert!(
-            override_deadline(&serde_json::json!({"until": NOW + 900, "expires_in": 900}), false, false, NOW)
-                .is_err()
+            override_deadline(&serde_json::json!({"until": NOW - 5}), false, false, NOW).is_err()
         );
+        assert!(
+            override_deadline(&serde_json::json!({"expires_in": 0}), false, false, NOW).is_err()
+        );
+        assert!(override_deadline(
+            &serde_json::json!({"until": NOW + 900, "expires_in": 900}),
+            false,
+            false,
+            NOW
+        )
+        .is_err());
         // A repeating table has no deadline.
-        assert!(override_deadline(&serde_json::json!({"until": NOW + 900}), true, false, NOW).is_err());
+        assert!(
+            override_deadline(&serde_json::json!({"until": NOW + 900}), true, false, NOW).is_err()
+        );
         // ... and neither does a clear.
-        assert!(override_deadline(&serde_json::json!({"expires_in": 900}), false, true, NOW).is_err());
+        assert!(
+            override_deadline(&serde_json::json!({"expires_in": 900}), false, true, NOW).is_err()
+        );
     }
 
     #[test]
     fn repeating_and_clearing_have_no_deadline() {
-        assert_eq!(override_deadline(&serde_json::json!({}), true, false, NOW), Ok(0));
-        assert_eq!(override_deadline(&serde_json::json!({}), false, true, NOW), Ok(0));
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), true, false, NOW),
+            Ok(0)
+        );
+        assert_eq!(
+            override_deadline(&serde_json::json!({}), false, true, NOW),
+            Ok(0)
+        );
     }
 }
 
@@ -462,6 +561,17 @@ mod mode_mapping {
     }
 
     #[test]
+    fn simple_and_patient_select_the_simple_family() {
+        // The HA "Work mode" select sends these bare labels to cmd/set_mode;
+        // both map to mode=optimize with the matching planner.
+        assert_eq!(mode_and_planner("simple"), Ok(("optimize", Some("simple"))));
+        assert_eq!(
+            mode_and_planner("patient"),
+            Ok(("optimize", Some("patient")))
+        );
+    }
+
+    #[test]
     fn explicit_planner_overrides_the_mode() {
         // The web UI sends {"mode":"optimize","planner":"dp"}; the scalar
         // "optimize" alone leaves the planner untouched, which is how Apply
@@ -469,7 +579,10 @@ mod mode_mapping {
         let a = serde_json::json!({ "mode": "optimize", "planner": "dp" });
         let (m, mut planner) = mode_and_planner(a["mode"].as_str().unwrap()).unwrap();
         assert_eq!((m, planner), ("optimize", None));
-        planner = match a["planner"].as_str().unwrap() { "dp" | "optimal" => Some("dp"), _ => None };
+        planner = match a["planner"].as_str().unwrap() {
+            "dp" | "optimal" => Some("dp"),
+            _ => None,
+        };
         assert_eq!(planner, Some("dp"));
     }
 
@@ -478,5 +591,29 @@ mod mode_mapping {
         assert_eq!(mode_and_planner("auto"), Ok(("auto", None)));
         assert_eq!(mode_and_planner("optimize"), Ok(("optimize", None)));
         assert!(mode_and_planner("bogus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mqtt_token {
+    use super::authorize_mqtt_command;
+
+    #[test]
+    fn without_a_configured_token_every_command_is_accepted() {
+        assert!(authorize_mqtt_command(&serde_json::json!({"mode": "auto"}), "").is_ok());
+        assert!(authorize_mqtt_command(&serde_json::Value::Null, "").is_ok());
+    }
+
+    #[test]
+    fn with_a_configured_token_the_command_must_carry_it() {
+        let good = serde_json::json!({"mode": "auto", "token": "s3cret"});
+        assert!(authorize_mqtt_command(&good, "s3cret").is_ok());
+        let missing = authorize_mqtt_command(&serde_json::json!({"mode": "auto"}), "s3cret");
+        let wrong = authorize_mqtt_command(&serde_json::json!({"token": "nope"}), "s3cret");
+        let non_string = authorize_mqtt_command(&serde_json::json!({"token": 5}), "s3cret");
+        assert!(missing.is_err() && wrong.is_err() && non_string.is_err());
+        // The refusal must not quote the configured secret.
+        assert!(!missing.unwrap_err().contains("s3cret"));
+        assert!(!wrong.unwrap_err().contains("s3cret"));
     }
 }

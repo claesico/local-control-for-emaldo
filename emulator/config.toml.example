@@ -1,5 +1,7 @@
 # /root/config.toml for the emulator.
 enable_pprof = true                      # pprof on :16061
+reboot_bluetooth = false                 # cloud command allowlist: Bluetooth module reboot
+reboot_batteries = false                 # cloud/MQTT command allowlist: battery-module reboot
 
 # The app leaves its "Unconfigured" wizard state - and only then starts the
 # cabinet/battery/inverter side (hermes) - once these five are non-empty.

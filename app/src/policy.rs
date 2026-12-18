@@ -74,6 +74,10 @@ pub trait PolicySource: Send + Sync {
 pub struct PlannerContext {
     pub history_dir: Option<std::path::PathBuf>,
     pub site: Option<lce_planner_api::Site>,
+    /// Setpoint the current slot already runs on (the previous plan of the
+    /// same slot), so a replan inside the slot does not flip it on a near
+    /// tie (dp::Inputs::running_w). None for previews.
+    pub running_w: Option<i32>,
 }
 
 /// Site for external planners, from the solar section (None while PV is off).
@@ -118,7 +122,13 @@ fn planner_history(dir: &std::path::Path) -> Vec<lce_planner_api::Sample> {
 fn planner_state_dir(dir: &std::path::Path, id: &str) -> Option<String> {
     let safe: String = id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let p = dir.join("planners").join(safe);
     std::fs::create_dir_all(&p).ok()?;
@@ -139,7 +149,12 @@ impl Engine {
         act: Arc<dyn Actuator>,
         sleep: Option<Arc<crate::sleep::SleepController>>,
     ) -> Arc<Engine> {
-        let e = Arc::new(Engine { src, telem, act, sleep });
+        let e = Arc::new(Engine {
+            src,
+            telem,
+            act,
+            sleep,
+        });
         let e2 = e.clone();
         std::thread::Builder::new()
             .name("policy".into())
@@ -153,7 +168,9 @@ impl Engine {
         let mut ticks_since_send: u32 = u32::MAX;
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
-        let mut bleed_ema: f64 = 0.0;
+        let mut bleed = BleedEstimator::default();
+        // Damped house-following for the slots that aim the grid at zero.
+        let mut follower = HouseFollower::default();
         // Main fuse guard: last word on any positive setpoint (fuse.rs;
         // ported from Hannes Westman's fork).
         let mut fuse_guard = crate::fuse::FuseGuard::default();
@@ -179,6 +196,10 @@ impl Engine {
         // (Ported from Hannes Westman's fork.) Hysteresis around the reserve:
         // let the pack sink a little, then bring it back at higher power.
         let mut reserve_recharge = crate::reserve::ReserveRecharge::default();
+        // Per-phase split of the setpoint (phasebal.rs) and the split last
+        // written.
+        let mut phases = crate::phasebal::PhaseBalancer::default();
+        let mut last_split: Option<[i32; 3]> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -196,8 +217,10 @@ impl Engine {
             charge_room.note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
             // A setpoint stays latched in the inverters, so this runs even
             // when the policy is off, asleep or hands-off.
-            if limits.is_some_and(|l| l.current().breached(&st, now)) {
-                self.act.apply_safety(0, "hard limit: battery level limit reached");
+            let latched_w = self.act.status().confirmed_w;
+            if limits.is_some_and(|l| l.current().breached(&st, now, latched_w)) {
+                self.act
+                    .apply_safety(0, "hard limit: battery level limit reached");
                 last_sent = None;
             }
 
@@ -222,7 +245,8 @@ impl Engine {
                 // active action (e.g. 101 cover-the-house), the next tick
                 // simply drives that instead, so no stop is needed.
                 if cfg.mode == "auto" && cfg.override_default == 0x80 {
-                    self.act.apply(0, "one-shot override expired: stop setpoint");
+                    self.act
+                        .apply(0, "one-shot override expired: stop setpoint");
                     last_sent = None;
                 }
             }
@@ -258,9 +282,15 @@ impl Engine {
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
             if stale && (cfg.mode != "auto" || boosting) {
-                self.telem.add_event("error", "policy", format!(
-                    "watchdog: telemetry stale {}s with mode={} — setpoint 0",
-                    now.saturating_sub(st.updated_at), cfg.mode));
+                self.telem.add_event(
+                    "error",
+                    "policy",
+                    format!(
+                        "watchdog: telemetry stale {}s with mode={} — setpoint 0",
+                        now.saturating_sub(st.updated_at),
+                        cfg.mode
+                    ),
+                );
                 if last_sent != Some(0) {
                     last_sent = Some(0);
                     ticks_since_send = 0;
@@ -298,25 +328,16 @@ impl Engine {
             //     is undersized (low-power conversion losses make the true
             //     zero-crossing higher than the setpoint-0 bleed).
             // Upward corrections weigh more so an undersized hold heals fast.
+            // A sample also waits until the battery has settled after a
+            // wake-up or a setpoint change (BleedEstimator).
             let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            if !sleeping && st.battery.modules > 0 {
-                let sample = match last_sent {
-                    Some(0) => Some(-st.battery.power_w),
-                    Some(h) if h > 0 && h <= 600 => Some(h as f64 - st.battery.power_w),
-                    _ => None,
-                };
-                if let Some(bleed) = sample {
-                    if (0.0..1500.0).contains(&bleed) {
-                        bleed_ema = if bleed_ema <= 0.0 {
-                            bleed
-                        } else if bleed > bleed_ema {
-                            bleed_ema * 0.7 + bleed * 0.3
-                        } else {
-                            bleed_ema * 0.95 + bleed * 0.05
-                        };
-                    }
-                }
-            }
+            bleed.tick(
+                now as i64,
+                sleeping || st.battery.modules == 0,
+                last_sent,
+                st.battery.power_w,
+            );
+            let bleed_ema = bleed.ema;
 
             let setpoint_w;
             let reason;
@@ -335,6 +356,9 @@ impl Engine {
             let mut wake_soon = false;
             // A schedule override is a hard constraint and keeps the unit awake.
             let mut override_active = false;
+            // Whether this tick follows the house, and the within-slot
+            // balancing offset in its setpoint.
+            let mut balance;
             if cfg.mode == "optimize" {
                 // Don't act until we have a real SOC (CAN/battery present);
                 // otherwise the optimizer sees 0% and only wants to charge.
@@ -345,16 +369,29 @@ impl Engine {
                     continue;
                 }
                 let key = PlanKey::new(&cfg, &st, now);
+                // What the slot runs on now, when this is a replan inside it.
+                let running_w = plan_cache
+                    .as_ref()
+                    .filter(|(k, _)| k.slot == key.slot)
+                    .map(|(_, p)| p.now_power_w);
                 let plan = match &plan_cache {
                     Some((k, p)) if *k == key => p.clone(),
                     _ => {
                         // Learned load profile and PV calibration for the DP
                         // planner, rebuilt only when the plan itself recomputes
                         // (not per tick).
-                        let forecast = self
-                            .src
-                            .history_dir()
-                            .map(|d| crate::loadforecast::from_dir(&d));
+                        let forecast = self.src.history_dir().map(|d| {
+                            crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp)
+                        });
+                        if let Some(f) = &forecast {
+                            let info = crate::loadforecast::summarize(
+                                f,
+                                now as i64,
+                                planning_load_w(&st),
+                                1.0 + cfg.optimizer.load_margin_percent.max(0.0) / 100.0,
+                            );
+                            self.telem.update(|s| s.policy.load_forecast = info);
+                        }
                         let solar_cal = self
                             .src
                             .history_dir()
@@ -362,6 +399,7 @@ impl Engine {
                         let ctx = PlannerContext {
                             history_dir: self.src.history_dir(),
                             site: self.src.site(),
+                            running_w,
                         };
                         let (_, _, p) = compute_optimized_with_load(
                             &cfg,
@@ -374,7 +412,8 @@ impl Engine {
                         p
                     }
                 };
-                let (w, r) = current_action(&plan, &cfg, &st);
+                let (w, r, b) = current_action(&plan, &cfg, &st, &mut follower);
+                balance = b;
                 let now_i = now as i64;
                 opt_now = plan
                     .slots
@@ -388,7 +427,10 @@ impl Engine {
                 let (w, r) = match schedule_slot(&cfg, now as i64)
                     .and_then(|s| override_setpoint(&cfg, &st, s))
                 {
-                    Some((ow, or)) => (ow, or),
+                    Some((ow, or)) => {
+                        balance = Balance::default();
+                        (ow, or)
+                    }
                     None => (w, r),
                 };
                 // Sleep: only the plan's sleep slots qualify. An active
@@ -401,7 +443,10 @@ impl Engine {
                 // only runs in awake slots.
                 if self.sleep.is_some() && cfg.sleep.enabled {
                     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                    let cur = plan.slots.iter().find(|s| s.start <= now_i && s.start + 900 > now_i);
+                    let cur = plan
+                        .slots
+                        .iter()
+                        .find(|s| s.start <= now_i && s.start + 900 > now_i);
                     let mut prewake = false;
                     if let Some(c) = cur {
                         let end = c.start + 900;
@@ -424,7 +469,9 @@ impl Engine {
                 sun_up = self
                     .src
                     .site()
-                    .map(|s| crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0)
+                    .map(|s| {
+                        crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0
+                    })
                     .unwrap_or(false);
                 // The daylight gate needs the same boot lead time before a
                 // non-sleep slot as a planned sleep does.
@@ -435,13 +482,21 @@ impl Engine {
                 });
                 setpoint_w = w;
                 reason = r;
+                // Sell or keep: taken from the quarter's first plan and
+                // held until the next quarter.
+                if st.policy.sell.slot != key.slot * 900 {
+                    let advice = sell_advice(key.slot * 900, &plan);
+                    self.telem.update(|s| s.policy.sell = advice);
+                }
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
                 plan_cache = None;
-                let (w, r) = compute_setpoint(&cfg, &st);
+                let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
+                balance = b;
                 setpoint_w = w;
                 reason = r;
             }
+            let followed_w = setpoint_w;
             // Absolute-minimum defence, applied to whatever the mode/plan
             // produced. Mode "auto" is hands-off (no writes at all); the
             // watchdog above still wins with setpoint 0.
@@ -456,8 +511,12 @@ impl Engine {
             // Let the battery sink a little below the reserve, then bring it back
             // in the cheapest quarter-hours (or at once) instead of trickling.
             // (Ported from Hannes Westman's fork.)
-            let reserve_prices: Vec<(u64, f64)> =
-                st.prices.next_slots.iter().map(|s| (s.start, s.eur_kwh)).collect();
+            let reserve_prices: Vec<(u64, f64)> = st
+                .prices
+                .next_slots
+                .iter()
+                .map(|s| (s.start, s.eur_kwh))
+                .collect();
             let reserve_charge = if cfg.mode == "auto" {
                 None
             } else {
@@ -465,7 +524,7 @@ impl Engine {
                     &cfg.reserve_recharge,
                     &crate::reserve::Inputs {
                         reserve_percent: cfg.reserve_percent,
-                        charge_limit_w: cfg.charge_limit_w,
+                        charge_limit_w: cfg.charge_limit(),
                         soc_percent: st.battery.soc_percent,
                         capacity_wh: st.battery.capacity_wh,
                         prices: &reserve_prices,
@@ -510,6 +569,7 @@ impl Engine {
                 now,
             ) {
                 Gate::Run(why) => {
+                    balance = Balance::default();
                     want_sleep = false;
                     setpoint_w = wake_setpoint(&cfg, &st);
                     reason = why;
@@ -531,7 +591,7 @@ impl Engine {
             // Last word on the setpoint: the main fuses. Only ever lowers
             // charging; non-charging setpoints pass through unchanged.
             let wanted_w = setpoint_w;
-            let (setpoint_w, mut fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+            let (setpoint_w, mut fuse) = fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
             fuse.planning_charge_w = charge_room.planning_w();
             let reason = if setpoint_w < wanted_w {
                 format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
@@ -543,7 +603,10 @@ impl Engine {
                 Some(limits) => {
                     let soc = crate::hardlimits::usable_soc(&st, now);
                     match limits.gate(setpoint_w, soc) {
-                        (w, Some(why)) => (w, format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}")),
+                        (w, Some(why)) => (
+                            w,
+                            format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
+                        ),
                         (w, None) => (w, reason),
                     }
                 }
@@ -554,7 +617,14 @@ impl Engine {
             }
             let cs = self.act.status();
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
+            // Anything that replaced the followed setpoint (forced charge,
+            // sleep, fuse or hard limit) ends the zero aim for this tick.
+            if recharging || boosting || reserving || want_sleep || setpoint_w != followed_w {
+                balance = Balance::default();
+            }
             self.telem.update(|s| {
+                s.policy.zero_aim = balance.aim;
+                s.policy.slot_balance_w = balance.offset_w;
                 s.policy.mode = cfg.mode.clone();
                 s.policy.planner = cfg.optimizer.planner.clone();
                 s.policy.setpoint_w = setpoint_w;
@@ -579,6 +649,10 @@ impl Engine {
             if want_sleep {
                 // No setpoint writes against powered-down inverters; the
                 // cleared last_sent makes the first awake tick re-send.
+                // Sleep is a decision too: beat the dead-man, or it zeroes
+                // the setpoint latched before the sleep against inverters
+                // that are off (a failing write every 2 s, all night).
+                self.act.poke();
                 last_sent = None;
                 continue;
             }
@@ -596,12 +670,15 @@ impl Engine {
                 st.battery.charge_blocked,
                 &crate::derate::DerateSource::Policy,
             );
+            let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
             let applied = verdict.watts;
             self.telem.update(|s| {
                 s.derate.enabled = cfg.derate.enabled;
                 s.derate.level = verdict.level_percent();
-                s.derate.charge_percent = (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
-                s.derate.discharge_percent = (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.charge_percent =
+                    (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.discharge_percent =
+                    (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
                 s.derate.charge_blocked = verdict.charge_blocked;
                 s.derate.discharge_blocked = verdict.discharge_blocked;
                 s.derate.requested_w = reg;
@@ -632,10 +709,44 @@ impl Engine {
             let verified = cs.confirmed_w == Some(reg);
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
+            // How the total is shared over the phases; None = equal thirds.
+            // The map is configured in hardware.inverter_ports order; re-key
+            // it onto the bus's attach order first — a port re-attached by
+            // the re-probe lands last, and an unre-keyed map would drive the
+            // phases apart until a restart.
+            let mut split_cfg = cfg.phase_balance;
+            split_cfg.inverter_phases = self
+                .act
+                .resolve_phase_map(&cfg.phase_balance.inverter_phases);
+            let split = phases.step(&split_cfg, &st.meter, reg, now);
+            let split_moved = match (split, last_split) {
+                (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
+                (None, None) => false,
+                _ => true,
+            };
+            self.telem.update(|s| {
+                s.policy.phase_setpoints_w = match split {
+                    Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
+                    None => Vec::new(),
+                };
+            });
+            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved
+            {
                 last_sent = Some(reg);
+                last_split = split;
                 ticks_since_send = 0;
-                self.act.apply(reg, &reason);
+                match split {
+                    Some(offsets) => {
+                        self.act.apply_split(reg, offsets, &reason);
+                        // Only a changed share needs time to show at the
+                        // meter: a new total moves all phases alike, which
+                        // the balancer does not look at.
+                        if split_moved {
+                            phases.wrote(now);
+                        }
+                    }
+                    None => self.act.apply(reg, &reason),
+                }
             }
         }
     }
@@ -652,6 +763,69 @@ impl Engine {
 /// change the plan has moved. SOC is bucketed to 2 % so normal drift inside
 /// a slot does not churn the setpoint; the per-tick reserve clamp in
 /// `current_action` still protects the floor between replans.
+/// Seconds the battery power is left out of the bleed estimate after the
+/// inverters wake up: their own start-up draw reads as a 150-300 W loss for
+/// the first ~10 s of telemetry (seen live), which is not the standing bleed.
+const BLEED_SETTLE_WAKE_SECS: i64 = 60;
+/// Seconds left out after the setpoint changes: the battery is still ramping
+/// to the new setpoint, so its power is not the loss at that setpoint.
+const BLEED_SETTLE_SETPOINT_SECS: i64 = 30;
+
+/// Measured housekeeping bleed: an EMA of what the battery loses while the
+/// inverters are awake at setpoint 0 or at a small hold. Upward corrections
+/// weigh more so an undersized hold heals fast.
+#[derive(Default)]
+struct BleedEstimator {
+    ema: f64,
+    /// No sample is taken before this time (settling).
+    settle_until: i64,
+    /// Last tick's state, to see a wake-up or a setpoint change. `None` on
+    /// the first tick, which counts as a wake-up.
+    prev: Option<(bool, Option<i32>)>,
+}
+
+impl BleedEstimator {
+    /// One policy tick. `off` = no usable battery reading (inverters asleep
+    /// or no modules): a powered-down inverter loses nothing, and 0-samples
+    /// would drag the EMA toward zero.
+    fn tick(&mut self, now: i64, off: bool, last_sent: Option<i32>, battery_w: f64) {
+        let prev = self.prev.replace((off, last_sent));
+        let woke = !off && prev.is_none_or(|(was_off, _)| was_off);
+        if woke {
+            self.settle_until = self.settle_until.max(now + BLEED_SETTLE_WAKE_SECS);
+        }
+        // A hold follows the EMA by a few watts per sample; only a real
+        // step counts.
+        let stepped = |a: Option<i32>, b: Option<i32>| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() > 100,
+            (None, None) => false,
+            _ => true,
+        };
+        if prev.is_some_and(|(_, sent)| stepped(sent, last_sent)) {
+            self.settle_until = self.settle_until.max(now + BLEED_SETTLE_SETPOINT_SECS);
+        }
+        if off || now < self.settle_until {
+            return;
+        }
+        // setpoint 0: whatever the battery loses is the bleed; a hold
+        // (0 < h <= 600 W): the setpoint that would zero the battery.
+        let sample = match last_sent {
+            Some(0) => -battery_w,
+            Some(h) if h > 0 && h <= 600 => h as f64 - battery_w,
+            _ => return,
+        };
+        if (0.0..1500.0).contains(&sample) {
+            self.ema = if self.ema <= 0.0 {
+                sample
+            } else if sample > self.ema {
+                self.ema * 0.7 + sample * 0.3
+            } else {
+                self.ema * 0.95 + sample * 0.05
+            };
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct PlanKey {
     slot: i64,
@@ -663,6 +837,9 @@ struct PlanKey {
     reserve_milli: i32,
     sleep_min: u32,
     balancing: bool,
+    /// Outdoor-temperature term of the load forecast: its settings and the
+    /// age of the temperature forecast.
+    load_temp: (bool, i64, i64, u64),
 }
 
 impl PlanKey {
@@ -676,7 +853,11 @@ impl PlanKey {
             charge_limit_w: planning_charge_limit_w(cfg, st),
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
-            sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
+            sleep_min: if cfg.sleep.enabled {
+                cfg.sleep.min_slots
+            } else {
+                0
+            },
             balancing: full_charge_window(
                 cfg.optimizer.full_charge_interval_days,
                 cfg.optimizer.full_charge_last,
@@ -684,6 +865,19 @@ impl PlanKey {
                 st.battery.soc_percent,
             )
             .0,
+            load_temp: {
+                let t = &cfg.optimizer.load_temp;
+                (
+                    t.enabled,
+                    (t.w_per_degree * 10.0) as i64,
+                    (t.below_c * 10.0) as i64,
+                    if t.enabled {
+                        crate::outtemp::updated_at()
+                    } else {
+                        0
+                    },
+                )
+            },
         }
     }
 }
@@ -764,9 +958,15 @@ fn override_setpoint(
         1..=100 => {
             let n = slot as f64;
             if soc < n {
-                Some((p.charge_limit_w.max(0), format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)")))
+                Some((
+                    p.charge_limit(),
+                    format!("schedule override: charge to {n:.0}% (soc {soc:.0}%)"),
+                ))
             } else {
-                Some((0, format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)")))
+                Some((
+                    0,
+                    format!("schedule override: charge target {n:.0}% reached (soc {soc:.0}%)"),
+                ))
             }
         }
         101..=127 => None,
@@ -774,11 +974,14 @@ fn override_setpoint(
             let target = (256 - slot as u32) as f64;
             if soc > target && soc > discharge_floor(p) {
                 Some((
-                    -p.discharge_limit_w.max(0),
+                    -p.discharge_limit(),
                     format!("schedule override: discharge to {target:.0}% (soc {soc:.0}%)"),
                 ))
             } else {
-                Some((0, format!("schedule override: discharge target {target:.0}% (soc {soc:.0}%)")))
+                Some((
+                    0,
+                    format!("schedule override: discharge target {target:.0}% (soc {soc:.0}%)"),
+                ))
             }
         }
     }
@@ -820,7 +1023,12 @@ fn hold_power_w(p: &crate::config::PolicyConfig, bleed_ema: f64) -> i32 {
     } else {
         bleed_ema
     };
-    (if bleed > 0.0 { bleed.ceil() as i32 } else { 200 }).max(50)
+    (if bleed > 0.0 {
+        bleed.ceil() as i32
+    } else {
+        200
+    })
+    .max(50)
 }
 
 /// SoC an emergency recharge runs up to.
@@ -859,7 +1067,7 @@ fn emergency_recharge(
     let soc = st.battery.soc_percent;
     let target = recharge_target_percent(p);
     let need_wh = (target - soc).max(0.0) / 100.0 * st.battery.capacity_wh;
-    let cap_w = if p.charge_limit_w > 0 { p.charge_limit_w } else { 3000 };
+    let cap_w = p.charge_limit();
     // Close the gap within one 0.25 h slot, on top of the bleed: without it
     // the last steps would be smaller than the drain and never arrive.
     let step_w = ((need_wh * 4.0).ceil() as i32)
@@ -932,7 +1140,10 @@ fn plain_summary(
     }
     if reason.starts_with("manual charge") {
         return if setpoint_w > 0 {
-            format!("Emergency charge: charging at {} until the time is up, then back to normal.", power(setpoint_w))
+            format!(
+                "Emergency charge: charging at {} until the time is up, then back to normal.",
+                power(setpoint_w)
+            )
         } else {
             "Emergency charge: the battery is not taking more right now; it rests until the time is up.".into()
         };
@@ -947,14 +1158,22 @@ fn plain_summary(
         if rest == "idle" {
             return "Your schedule says: keep the battery idle in this quarter-hour.".into();
         }
-        if let Some(n) = rest.strip_prefix("charge to ").and_then(|r| r.split('%').next()) {
+        if let Some(n) = rest
+            .strip_prefix("charge to ")
+            .and_then(|r| r.split('%').next())
+        {
             return if setpoint_w > 0 {
                 format!("Your schedule says: charge the battery to {n}% (now at {soc:.0}%), charging at {}.", power(setpoint_w))
             } else {
-                format!("Your schedule's charge target ({n}%) is already reached — the battery rests.")
+                format!(
+                    "Your schedule's charge target ({n}%) is already reached — the battery rests."
+                )
             };
         }
-        if let Some(n) = rest.strip_prefix("discharge to ").and_then(|r| r.split('%').next()) {
+        if let Some(n) = rest
+            .strip_prefix("discharge to ")
+            .and_then(|r| r.split('%').next())
+        {
             return if setpoint_w < 0 {
                 format!("Your schedule says: use stored energy until the battery reaches {n}% (now at {soc:.0}%).")
             } else {
@@ -1009,7 +1228,6 @@ fn plain_summary(
     }
 }
 
-
 /// Battery discharge (W, positive number) to cover a grid-import spike during
 /// EV charging so house + EV stays under `fuse_limit_a − fuse_margin_a`. Zero
 /// unless the assist is on, the car is charging, import exceeds the budget and
@@ -1031,7 +1249,7 @@ fn ev_fuse_assist(policy: &crate::config::PolicyConfig, st: &crate::telemetry::S
     if excess_w <= 0.0 {
         return 0;
     }
-    (excess_w.round() as i32).min(policy.discharge_limit_w.max(0))
+    (excess_w.round() as i32).min(policy.discharge_limit())
 }
 
 /// The cached plan's action for the current slot, with the reserve clamp
@@ -1041,27 +1259,155 @@ fn current_action(
     plan: &crate::optimizer::Plan,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
-) -> (i32, String) {
+    follower: &mut HouseFollower,
+) -> (i32, String, Balance) {
     let now = crate::telemetry::now_unix() as i64;
     let cur = plan
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let (w, intent) = match cur {
-        Some(s) => (s.power_w as i32, s.intent),
-        None => (plan.now_power_w, plan.now_intent),
+    let (w, intent, sell_w) = match cur {
+        Some(s) => (s.power_w as i32, s.intent, s.sell_w),
+        None => (plan.now_power_w, plan.now_intent, None),
     };
-    let mut w = follow_house(intent, w, policy, st);
+    let range = zero_aim_range(intent, w, sell_w, policy, st);
+    let mut w = follow_house(intent, w, sell_w, policy, st);
+    // Where the slot follows the house, approach it in damped steps.
+    match range {
+        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w, lo, hi),
+        None => follower.reset(),
+    }
+    // Within-slot balancing, only where the slot follows the house.
+    let mut balance = Balance::default();
+    if let Some((lo, hi)) = range {
+        balance.aim = true;
+        let corrected =
+            (w + slot_balance_w(&policy.slot_balance, &st.meter, now as u64)).clamp(lo, hi);
+        balance.offset_w = corrected - w;
+        w = corrected;
+    }
     // EV transient fuse assist: cover a spike from the battery so the house
     // stays under the main fuse while the EV ramps down.
     let assist = ev_fuse_assist(policy, st);
     if assist > 0 {
         w = w.min(-assist);
+        balance = Balance::default();
     }
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
-    (w, plan.reason.clone())
+    (w, plan.reason.clone(), balance)
+}
+
+/// What the within-slot balancing did to a setpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Balance {
+    /// The setpoint follows the house (grid steered toward zero).
+    pub aim: bool,
+    /// Offset the balancing added, W (+ = charge more / discharge less).
+    pub offset_w: i32,
+}
+
+/// Within-slot balancing (`SlotBalanceConfig`): the setpoint offset that
+/// spreads the running slot's net grid energy over the time left in it.
+/// A positive net (bought so far) gives a negative offset: discharge more, or store
+/// less, so the slot sells the same amount back before it ends. 0 outside
+/// the window, without a fresh meter, or when the table is not on this slot.
+fn slot_balance_w(
+    cfg: &crate::config::SlotBalanceConfig,
+    meter: &crate::telemetry::MeterState,
+    now: u64,
+) -> i32 {
+    if !cfg.enabled || !meter.available || now.saturating_sub(meter.updated_at) > 30 {
+        return 0;
+    }
+    let start = crate::slotnet::slot_start(now as i64);
+    if meter.slot_start != start {
+        return 0;
+    }
+    let elapsed = now as i64 - start;
+    let left = crate::slotnet::SLOT_SECS - elapsed;
+    if elapsed < cfg.start_after_secs as i64 || left <= cfg.stop_before_secs as i64 || left <= 0 {
+        return 0;
+    }
+    let max = cfg.max_correction_w as f64;
+    let w = -meter.slot_net_wh * 3600.0 / left as f64;
+    w.clamp(-max, max).round() as i32
+}
+
+/// The setpoint range the balancing may use in a slot that follows the house
+/// (`follow_house`), or None where the slot's setpoint is not aimed at zero
+/// grid: planned charging, selling, idle, hold.
+fn zero_aim_range(
+    intent: crate::optimizer::Intent,
+    w: i32,
+    sell_w: Option<f64>,
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> Option<(i32, i32)> {
+    use crate::optimizer::Intent;
+    match intent {
+        // Covering the house: more or less discharge, never charging.
+        Intent::Discharge if w < 0 && covers_house(sell_w, policy) => {
+            if st.battery.soc_percent <= discharge_floor(policy) {
+                return None;
+            }
+            Some((-policy.discharge_limit(), 0))
+        }
+        Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => None,
+        // Storing the surplus: more or less charging, never discharging.
+        Intent::SelfUse => {
+            if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
+                return None;
+            }
+            Some((0, policy.charge_limit()))
+        }
+        _ => None,
+    }
+}
+
+/// The sell-or-keep comparison of a plan's current slot, for display.
+fn sell_advice(slot: i64, plan: &crate::optimizer::Plan) -> crate::telemetry::SellAdvice {
+    let (sell, keep) = (plan.sell_eur_kwh, plan.keep_eur_kwh);
+    if keep <= 0.0 {
+        // The planner gave no figures (not the DP planner).
+        return crate::telemetry::SellAdvice {
+            slot,
+            ..Default::default()
+        };
+    }
+    let good = sell > keep;
+    let text = if good {
+        format!(
+            "Selling pays this quarter: a kWh sold earns {:.1} c, kept it is worth {:.1} c.",
+            sell * 100.0,
+            keep * 100.0
+        )
+    } else {
+        format!(
+            "Keeping pays this quarter: a kWh sold earns {:.1} c, kept it is worth {:.1} c.",
+            sell * 100.0,
+            keep * 100.0
+        )
+    };
+    crate::telemetry::SellAdvice {
+        slot,
+        sell_eur_kwh: sell,
+        keep_eur_kwh: keep,
+        good,
+        text,
+    }
+}
+
+/// A planned discharge covers the house (and so follows the measured house
+/// load) when selling is off, or when the planner marked the slot as sized
+/// to the house (`PlanSlot::sell_w` = Some(0)). With selling on, only a slot
+/// the planner marked as a sale keeps its planned power: a house-sized slot
+/// held at the forecast power exported whatever the house did not use
+/// (seen live: 1.6-2.3 kW sold at spot in quarters planned to cover the
+/// house). A planner that does not mark its slots keeps the old rule.
+fn covers_house(sell_w: Option<f64>, policy: &crate::config::PolicyConfig) -> bool {
+    !policy.optimizer.sell_from_battery || sell_w.is_some_and(|w| w <= 0.0)
 }
 
 /// Execute the current slot against what the house does now, not only the
@@ -1084,14 +1430,15 @@ fn current_action(
 fn follow_house(
     intent: crate::optimizer::Intent,
     w: i32,
+    sell_w: Option<f64>,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> i32 {
     use crate::optimizer::Intent;
     let house = st.grid.net_w - st.battery.power_w;
     match intent {
-        Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
-            -((house.max(0.0).round() as i32).min(policy.discharge_limit_w.max(0)))
+        Intent::Discharge if w < 0 && covers_house(sell_w, policy) => {
+            -((house.max(0.0).round() as i32).min(policy.discharge_limit()))
         }
         Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
         Intent::SelfUse => {
@@ -1099,11 +1446,73 @@ fn follow_house(
                 return 0;
             }
             let surplus = (-house).max(0.0).round() as i32;
-            surplus.min(policy.charge_limit_w.max(0))
+            surplus.min(policy.charge_limit())
         }
         _ => w,
     }
 }
+
+/// Share of the measured grid power a following slot corrects per tick.
+/// Below 1 on purpose: the setpoint takes one or more ticks to show in the
+/// meter (inverter ramp, write interval, reading age), and a full correction
+/// on every tick then overshoots both ways. 0.3 stays stable with up to four
+/// ticks of delay (an integrator with n ticks of delay is stable below
+/// 2*sin(pi / (2*(2n+1))): 0.35 at n = 4).
+const FOLLOW_GAIN: f64 = 0.3;
+/// A following slot that has not stepped for this long starts over from the
+/// direct estimate (the slot before was not a following one).
+const FOLLOW_STALE_SECS: i64 = 20;
+
+/// Damped house-following. `follow_house` gives the direct estimate
+/// (house = grid - battery reading), which is exact only when both readings
+/// are of the same moment and the battery reading is AC power. Neither holds
+/// on the unit: the battery reading is DC and trails the meter, so setting
+/// the estimate outright on every tick swung the grid between 1.7 kW import
+/// and 3.7 kW export (seen live). The estimate is used once, as the starting
+/// point; after that each tick moves the last setpoint by a share of what
+/// the meter still shows, which also ends at zero grid instead of the
+/// estimate's DC/AC offset.
+#[derive(Default)]
+struct HouseFollower {
+    /// Last setpoint this follower asked for, W (+ = charge).
+    cmd: Option<f64>,
+    at: i64,
+}
+
+impl HouseFollower {
+    fn reset(&mut self) {
+        self.cmd = None;
+    }
+
+    /// One tick: `estimate` = the direct `follow_house` setpoint, `grid_w` =
+    /// measured net grid power (+ = import), `lo..=hi` = the slot's range.
+    fn step(&mut self, now: i64, estimate: i32, grid_w: f64, lo: i32, hi: i32) -> i32 {
+        self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi)
+    }
+
+    fn step_with(
+        &mut self,
+        gain: f64,
+        now: i64,
+        estimate: i32,
+        grid_w: f64,
+        lo: i32,
+        hi: i32,
+    ) -> i32 {
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let next = match self.cmd {
+            Some(cmd) if now - self.at <= FOLLOW_STALE_SECS => cmd - gain * grid_w,
+            _ => f64::from(estimate),
+        }
+        .clamp(lo, hi);
+        self.cmd = Some(next);
+        self.at = now;
+        next.round() as i32
+    }
+}
+
+/// A per-phase split is rewritten when a phase moved at least this far, W.
+const SPLIT_STEP_W: i32 = 25;
 
 /// What a tick knows about the world, for the daylight gate.
 #[derive(Debug, Clone, Copy)]
@@ -1285,7 +1694,9 @@ impl DaylightGate {
         if ctx.planned_sleep {
             Gate::Abstain
         } else {
-            Gate::Doze(format!("doze: PV {pv_w:.0} W under the inverters' overhead"))
+            Gate::Doze(format!(
+                "doze: PV {pv_w:.0} W under the inverters' overhead"
+            ))
         }
     }
 }
@@ -1294,7 +1705,7 @@ fn wake_setpoint(policy: &crate::config::PolicyConfig, st: &crate::telemetry::St
         return 0;
     }
     let house = st.grid.net_w - st.battery.power_w;
-    ((-house).max(0.0).round() as i32).min(policy.charge_limit_w.max(0))
+    ((-house).max(0.0).round() as i32).min(policy.charge_limit())
 }
 
 /// Run the cost-aware optimizer and return (setpoint W, reason, plan).
@@ -1339,11 +1750,26 @@ pub fn preview_plan_with_inputs(
 
 /// The charge power a plan may count on: the configured limit, or less when
 /// the main fuses have not been leaving that much room.
-fn planning_charge_limit_w(policy: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> i32 {
-    let configured = if policy.charge_limit_w > 0 { policy.charge_limit_w } else { 3000 };
+fn planning_charge_limit_w(
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> i32 {
+    let configured = policy.charge_limit();
     match st.policy.fuse.planning_charge_w {
         Some(room) if policy.fuse_guard.enabled => configured.min(room),
         _ => configured,
+    }
+}
+
+/// The house load right now, which planners hold flat until a profile has
+/// been learned from the history.
+fn planning_load_w(st: &crate::telemetry::State) -> f64 {
+    if st.load.net_w > 0.0 {
+        st.load.net_w
+    } else if st.meter.available {
+        st.meter.import_w
+    } else {
+        0.0
     }
 }
 
@@ -1361,8 +1787,12 @@ fn compute_plan(
     // A balancing window raises the cap to 100% so the BMS balances at the
     // top; the phantom-charge fix keeps the unreachable last percent from
     // gluing a token charge onto the current slot.
-    let (balancing, _) =
-        full_charge_window(o.full_charge_interval_days, o.full_charge_last, now, st.battery.soc_percent);
+    let (balancing, _) = full_charge_window(
+        o.full_charge_interval_days,
+        o.full_charge_last,
+        now,
+        st.battery.soc_percent,
+    );
     // The planner reasons over the price the house actually pays to import a
     // kWh (spot + tariff + VAT) when the tariff model is enabled; otherwise
     // this is the raw spot. Export pricing is handled where sales are planned.
@@ -1372,27 +1802,86 @@ fn compute_plan(
         .prices
         .next_slots
         .iter()
-        .map(|s| (s.start as i64, o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64)))))
+        .map(|s| {
+            (
+                s.start as i64,
+                o.tariff
+                    .import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+            )
+        })
         .collect();
-    // Import/export triples for the DP planner.
-    let price_triples: Vec<(i64, f64, f64)> = st
+    // Import/export triples for the DP planner, with a flag per slot for
+    // "estimated" (day-ahead not yet published — today's curve mirrored).
+    let (base_triples, estimated_flags): (Vec<(i64, f64, f64)>, Vec<bool>) = st
         .prices
         .next_slots
         .iter()
         .map(|s| {
             (
-                s.start as i64,
-                o.tariff.import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
-                o.tariff.export_price(s.eur_kwh),
+                (
+                    s.start as i64,
+                    o.tariff
+                        .import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+                    o.tariff.export_price(s.eur_kwh),
+                ),
+                s.estimated,
             )
         })
-        .collect();
+        .unzip();
+    // Price-profile planning: unpublished quarters are filled from the median
+    // spot profile of the last N complete published days (instead of today's
+    // curve repeated), and the horizon is extended past the last known price
+    // so the planner can hold a charge for a cheaper day after tomorrow.
+    // Validated in a shadow comparison over 48 winter days against a
+    // planning model built around exactly this longer price horizon.
+    let profile: &[f64] = if o.price_profile_days > 0 {
+        &st.prices.price_profile
+    } else {
+        &[]
+    };
+    // The rolling day-after profile is used only by Optimal (dp) and Quick
+    // (greedy); Simple/Patient and external planners keep the previous
+    // shift-adjusted horizon extension.
+    let day_after: &[f64] = if o.price_profile_days > 0 && st.prices.price_day_after.len() == 96 {
+        &st.prices.price_day_after
+    } else {
+        &[]
+    };
+    // An optional price forecast (`prices.forecast`) replaces both for the
+    // quarters it covers. Empty when off, not fetched yet or too old.
+    let price_forecast: &[(i64, f64)] = &st.prices.price_forecast;
+    let extend_slots = o.price_extend_hours.min(48) as usize * 4;
+    let (price_triples, profile_estimated_from) = profile_price_triples(
+        base_triples.clone(),
+        &estimated_flags,
+        profile,
+        &[],
+        price_forecast,
+        &o.tariff,
+        extend_slots,
+        local_quarter,
+    );
+    let (planner_triples, _planner_estimated_from) = profile_price_triples(
+        base_triples,
+        &estimated_flags,
+        profile,
+        day_after,
+        price_forecast,
+        &o.tariff,
+        extend_slots,
+        local_quarter,
+    );
+    // Quick (greedy) reasons on the import price of the same series the
+    // Optimal planner uses, so its estimated tomorrow matches Optimal's.
+    let greedy_prices: Vec<(i64, f64)> = planner_triples.iter().map(|(s, i, _)| (*s, *i)).collect();
     let pv_raw: Vec<(i64, f64)> = st
         .solar
         .next_hours
         .iter()
         .map(|s| {
-            let demo = std::env::var("EMALDO_DEV_PV_AT").ok().and_then(|v| v.parse::<i64>().ok());
+            let demo = std::env::var("EMALDO_DEV_PV_AT")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok());
             let w = match demo {
                 Some(t) if (s.start as i64 - t).abs() < 450 => 6000.0,
                 Some(_) => 0.0,
@@ -1406,13 +1895,7 @@ fn compute_plan(
         .iter()
         .map(|&(t, w)| (t, solar_cal.map(|c| c.apply(t, w)).unwrap_or(w)))
         .collect();
-    let load_w = if st.load.net_w > 0.0 {
-        st.load.net_w
-    } else if st.meter.available {
-        st.meter.import_w
-    } else {
-        0.0
-    };
+    let load_w = planning_load_w(st);
     // Plan for more load than forecast (`load_margin_percent`).
     let load_scale = 1.0 + o.load_margin_percent.max(0.0) / 100.0;
     let capacity_wh = if o.capacity_wh > 0.0 {
@@ -1426,6 +1909,15 @@ fn compute_plan(
         .iter()
         .map(|(s, _)| *s)
         .filter(|s| schedule_slot(policy, *s) == Some(0x00))
+        .collect();
+    // Charge-to / discharge-to overrides: the host runs them whatever the
+    // plan says, so planners that can should plan around them.
+    let forced_actions: Vec<(i64, u8)> = prices
+        .iter()
+        .filter_map(|(s, _)| match schedule_slot(policy, *s) {
+            Some(c @ (1..=100 | 129..=255)) => Some((*s, c)),
+            _ => None,
+        })
         .collect();
     // The reserve the planners plan against. Their discharge floor sits
     // `reserve_margin` below it. With the reserve recharge enabled, dipping
@@ -1441,11 +1933,7 @@ fn compute_plan(
     .max(policy.absolute_min_percent - o.reserve_margin_percent);
     let max_soc_percent = if balancing { 100.0 } else { o.max_soc_percent };
     let charge_limit_w = f64::from(planning_charge_limit_w(policy, st));
-    let discharge_limit_w = if policy.discharge_limit_w > 0 {
-        policy.discharge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let discharge_limit_w = f64::from(policy.discharge_limit());
     let self_consumption_w = if o.self_consumption_w > 0.0 {
         o.self_consumption_w
     } else {
@@ -1456,12 +1944,16 @@ fn compute_plan(
         .next_slots
         .iter()
         .find(|s| s.estimated)
-        .map(|s| s.start as i64);
+        .map(|s| s.start as i64)
+        .or(profile_estimated_from);
 
     // Only trust a forecast that actually learned something from the
     // history; otherwise both planners fall back to the current load.
     let load_series: Vec<(i64, f64)> = match forecast {
-        Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s) * load_scale)).collect(),
+        Some(f) if f.learned => prices
+            .iter()
+            .map(|(s, _)| (*s, f.at(*s) * load_scale))
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -1477,7 +1969,10 @@ fn compute_plan(
         && (crate::planners::is_registered(planner) || crate::planners::is_sidecar(planner))
     {
         let load_series: Vec<(i64, f64)> = match forecast {
-            Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s) * load_scale)).collect(),
+            Some(f) if f.learned => prices
+                .iter()
+                .map(|(s, _)| (*s, f.at(*s) * load_scale))
+                .collect(),
             _ => Vec::new(),
         };
         let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
@@ -1489,7 +1984,9 @@ fn compute_plan(
             prices: price_triples.clone(),
             pv: pv.clone(),
             load: load_series,
-            load_now_w: load_w,
+            // Scaled like the forecast and like the built-ins' load_w, so
+            // a plugin gets the load margin on the current load too.
+            load_now_w: load_w * load_scale,
             soc: st.battery.soc_percent,
             capacity_wh,
             reserve_percent: floor_percent,
@@ -1506,22 +2003,40 @@ fn compute_plan(
             // switch (follow-house change); until then PV surplus is stored.
             pv_routing: false,
             forced_idle: forced_idle.clone(),
+            forced: forced_actions.clone(),
             ev_slots,
             now,
             slot_secs: 900,
-            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+            sleep_min_slots: if policy.sleep.enabled {
+                policy.sleep.min_slots
+            } else {
+                0
+            },
             idle_cost_w: policy.sleep.doze_pv_w,
-            history: ctx.history_dir.as_deref().map(planner_history).unwrap_or_default(),
+            history: ctx
+                .history_dir
+                .as_deref()
+                .map(planner_history)
+                .unwrap_or_default(),
             estimated_from,
             pv_raw: pv_raw.clone(),
             site: ctx.site.clone(),
-            state_dir: ctx.history_dir.as_deref().and_then(|d| planner_state_dir(d, planner)),
+            state_dir: ctx
+                .history_dir
+                .as_deref()
+                .and_then(|d| planner_state_dir(d, planner)),
             settings: lce_planner_api::resolve_settings(
                 &crate::planners::settings_for(planner),
                 o.planner_settings.get(planner),
             ),
         };
-        let (plan, used) = crate::planners::run(planner, &pin);
+        let (mut plan, used) = crate::planners::run(planner, &pin);
+        overlay_forced(
+            &mut plan,
+            &forced_actions,
+            charge_limit_w,
+            discharge_limit_w,
+        );
         if !plan.slots.is_empty() {
             let mut w = plan.now_power_w;
             if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
@@ -1541,7 +2056,7 @@ fn compute_plan(
             Vec::new()
         };
         let dp_in = crate::dp::Inputs {
-            prices: &price_triples,
+            prices: &planner_triples,
             pv: &pv,
             load: &load_series,
             load_w: load_w * load_scale,
@@ -1557,13 +2072,19 @@ fn compute_plan(
             wear_eur_per_kwh: o.wear_eur_per_kwh,
             self_consumption_w,
             forced_idle: &forced_idle,
+            forced: &forced_actions,
             ev_slots: &ev_slots,
             sell_from_battery: o.sell_from_battery,
             estimated_from,
             now,
             slot_secs: 900,
-            sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+            sleep_min_slots: if policy.sleep.enabled {
+                policy.sleep.min_slots
+            } else {
+                0
+            },
             idle_cost_w: policy.sleep.doze_pv_w,
+            running_w: ctx.running_w,
         };
         if let Some(plan) = crate::dp::plan(&dp_in) {
             let mut w = plan.now_power_w;
@@ -1575,12 +2096,12 @@ fn compute_plan(
     }
 
     let inputs = crate::optimizer::Inputs {
-        prices: &prices,
+        prices: &greedy_prices,
         pv: &pv,
         load: &load_series,
         load_w: load_w * load_scale,
         soc: st.battery.soc_percent,
-        capacity_wh,        // The planner's floor (reserve + margin) must never sit below the
+        capacity_wh, // The planner's floor (reserve + margin) must never sit below the
         // defended absolute minimum, or the plan would schedule discharges
         // the per-tick defence then refuses.
         // The planner's floor (reserve + margin) must never sit below the
@@ -1597,11 +2118,7 @@ fn compute_plan(
         reserve_margin_percent: o.reserve_margin_percent,
         max_soc_percent: if balancing { 100.0 } else { o.max_soc_percent },
         charge_limit_w,
-        discharge_limit_w: if policy.discharge_limit_w > 0 {
-            policy.discharge_limit_w as f64
-        } else {
-            3000.0
-        },
+        discharge_limit_w: f64::from(policy.discharge_limit()),
         round_trip_eff: o.round_trip_eff,
         min_spread: o.min_spread_eur_kwh,
         self_consumption_w: if o.self_consumption_w > 0.0 {
@@ -1614,14 +2131,14 @@ fn compute_plan(
         // are enforced live per tick instead — they depend on the SOC at
         // the time, which the plan cannot know).
         forced_idle: &forced_idle,
-        estimated_from: st
-            .prices
-            .next_slots
-            .iter()
-            .find(|s| s.estimated)
-            .map(|s| s.start as i64),
+        forced: &forced_actions,
+        estimated_from,
         sell_from_battery: o.sell_from_battery,
-        sleep_min_slots: if policy.sleep.enabled { policy.sleep.min_slots } else { 0 },
+        sleep_min_slots: if policy.sleep.enabled {
+            policy.sleep.min_slots
+        } else {
+            0
+        },
         now,
         slot_secs: 900,
     };
@@ -1632,6 +2149,41 @@ fn compute_plan(
         w = 0;
     }
     (w, plan.reason.clone(), plan)
+}
+
+/// The built-in planners simulate the charge-to / discharge-to override
+/// slots (`PlannerInput::forced`), and a plugin may. A plugin that ignores them plans
+/// its own action there; where that action goes the wrong way, show what the
+/// host will really do (full power towards the target). An idle slot is left
+/// alone: it is also what a planner shows for a target already reached.
+fn overlay_forced(
+    plan: &mut crate::optimizer::Plan,
+    forced: &[(i64, u8)],
+    charge_w: f64,
+    discharge_w: f64,
+) {
+    use crate::optimizer::Intent;
+    for s in plan.slots.iter_mut() {
+        if let Some((_, c)) = forced.iter().find(|(t, _)| *t == s.start) {
+            let up = (1..=100).contains(c);
+            let agrees = match s.intent {
+                Intent::Idle => true,
+                Intent::Charge | Intent::SelfUse => up,
+                Intent::Discharge => !up,
+                _ => false,
+            };
+            if agrees {
+                continue;
+            }
+            if up {
+                s.intent = crate::optimizer::Intent::Charge;
+                s.power_w = charge_w;
+            } else {
+                s.intent = crate::optimizer::Intent::Discharge;
+                s.power_w = -discharge_w;
+            }
+        }
+    }
 }
 
 /// Map an override slot code to the action string for `compute_setpoint`.
@@ -1646,15 +2198,36 @@ fn action_for_slot(p: &crate::config::PolicyConfig, slot: u8, soc: f64) -> Strin
         102..=127 => p.mode.clone(), // invalid per spec
         _ => {
             let target = 256 - slot as u32;
-            if soc > target as f64 { "discharge" } else { "idle" }.into()
+            if soc > target as f64 {
+                "discharge"
+            } else {
+                "idle"
+            }
+            .into()
         }
     }
 }
 
 /// Compute the desired battery power setpoint in watts (+ = charge).
 /// Returns (setpoint, human-readable reason).
-pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> (i32, String) {
+#[cfg(test)]
+pub fn compute_setpoint(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> (i32, String) {
+    let (w, reason, _) = compute_setpoint_balanced(p, st, 0);
+    (w, reason)
+}
+
+/// `compute_setpoint` with the within-slot balancing applied to the
+/// cover-the-house action. `now = 0` leaves the balancing out.
+fn compute_setpoint_balanced(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now: u64,
+) -> (i32, String, Balance) {
     let soc = st.battery.soc_percent;
+    let mut balance = Balance::default();
 
     // Resolve the effective action: override slot beats the static mode.
     let mut action = p.mode.clone();
@@ -1676,7 +2249,11 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
                 }
                 0x00 => action = "idle".into(),
                 1..=100 => {
-                    action = if soc < slot as f64 { "charge".into() } else { "idle".into() };
+                    action = if soc < slot as f64 {
+                        "charge".into()
+                    } else {
+                        "idle".into()
+                    };
                 }
                 // 101 = "cover the house" (local extension, outside the
                 // vendor's 1..=100/129..=255 space): discharge what the
@@ -1685,7 +2262,11 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
                 102..=127 => {} // invalid per spec: keep mode
                 _ => {
                     let target = 256 - slot as u32;
-                    action = if soc > target as f64 { "discharge".into() } else { "idle".into() };
+                    action = if soc > target as f64 {
+                        "discharge".into()
+                    } else {
+                        "idle".into()
+                    };
                 }
             }
         }
@@ -1701,14 +2282,14 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             if soc >= p.override_high as f64 {
                 0
             } else {
-                p.charge_limit_w.max(0)
+                p.charge_limit()
             }
         }
         "discharge" => {
             if soc <= discharge_floor(p) {
                 0
             } else {
-                -p.discharge_limit_w.max(0)
+                -p.discharge_limit()
             }
         }
         "selfuse" => {
@@ -1722,12 +2303,25 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             //   battery_power = −house = battery.power_w − grid.net_w
             let house = st.grid.net_w - st.battery.power_w;
             let want = -house.round() as i32;
-            want.clamp(-p.discharge_limit_w.max(0), p.charge_limit_w.max(0))
+            let (lo, hi) = (-p.discharge_limit(), p.charge_limit());
+            let plain = want.clamp(lo, hi);
+            let offset = if now > 0 {
+                slot_balance_w(&p.slot_balance, &st.meter, now)
+            } else {
+                0
+            };
+            let w = (plain + offset).clamp(lo, hi);
+            balance = Balance {
+                aim: true,
+                offset_w: w - plain,
+            };
+            w
         }
         "idle" => 0,
         _ => 0, // auto handled by caller
     };
 
+    let before_clamps = w;
     // Reserve clamp applies to any discharge.
     if w < 0 && soc <= discharge_floor(p) {
         w = 0;
@@ -1745,7 +2339,14 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             w = (w + excess).min(0);
         }
     }
-    (w, format!("mode={action};{slot_note} soc={soc:.1}%"))
+    if w != before_clamps {
+        balance = Balance::default();
+    }
+    (
+        w,
+        format!("mode={action};{slot_note} soc={soc:.1}%"),
+        balance,
+    )
 }
 
 fn local_hour_min() -> (u32, u32) {
@@ -1765,6 +2366,151 @@ pub fn local_hour(ts: i64) -> usize {
         libc::localtime_r(&t, &mut tm);
         tm.tm_hour.clamp(0, 23) as usize
     }
+}
+
+/// Local quarter of day (0..95) of a UNIX timestamp, on the same clock as
+/// `local_hour` (so a profile hour and its tariff hour agree).
+pub fn local_quarter(ts: i64) -> usize {
+    unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (tm.tm_hour.clamp(0, 23) as usize) * 4 + (tm.tm_min as usize) / 15
+    }
+}
+
+/// Price-profile planning for the DP horizon (`profile` is the median spot
+/// price in EUR/kWh per local quarter, 96 entries).
+///
+/// 1. Unpublished quarters of the horizon (the mirrored-curve tail) get the
+///    profile's value for their quarter of the day, instead of repeating
+///    today's curve. A median of recent days tracks the usual daily shape;
+///    the mirror repeats whatever today happened to do.
+/// 2. Up to `extend_slots` quarters beyond the last known price are planned
+///    from the same profile, shifted so the extension's mean price equals the
+///    known horizon's mean. The DP can then hold a charge for a cheaper day
+///    after tomorrow: its end-of-horizon credit still values stored energy at
+///    the mean import price, but the shape of the extension decides *when*
+///    that energy is bought.
+///
+/// 3. With a price forecast (`forecast`: hour start and spot EUR/kWh, from
+///    `prices.forecast`, off by default) every unpublished quarter it covers
+///    takes the forecast's price instead, in the horizon and in the
+///    extension; the profiles fill what it does not cover.
+///
+/// `quarter_of` maps a slot start to its local quarter (injected so tests can
+/// pin the clock). Returns the triples and the first extension slot's start —
+/// its prices are estimates and must be flagged as such.
+#[allow(clippy::too_many_arguments)]
+fn profile_price_triples(
+    mut triples: Vec<(i64, f64, f64)>,
+    estimated: &[bool],
+    profile: &[f64],
+    day_after: &[f64],
+    forecast: &[(i64, f64)],
+    tariff: &crate::tariff::TariffConfig,
+    extend_slots: usize,
+    quarter_of: impl Fn(i64) -> usize,
+) -> (Vec<(i64, f64, f64)>, Option<i64>) {
+    let has_profile = profile.len() == 96;
+    if (!has_profile && forecast.is_empty()) || triples.is_empty() {
+        return (triples, None);
+    }
+    // A price forecast (`prices.forecast`, off by default) comes first for
+    // every unpublished quarter it covers; the profiles fill the rest.
+    let forecast_at = |start: i64| crate::price_forecast::spot_at(forecast, start);
+    let priced = |spot: f64, q: usize| {
+        (
+            tariff.import_price_at(spot, Some(q / 4)),
+            tariff.export_price(spot),
+        )
+    };
+    for (k, (start, imp, exp)) in triples.iter_mut().enumerate() {
+        if !estimated.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        let q = quarter_of(*start);
+        if q >= 96 {
+            continue;
+        }
+        let Some(spot) = forecast_at(*start).or(has_profile.then(|| profile[q])) else {
+            continue;
+        };
+        (*imp, *exp) = priced(spot, q);
+    }
+    let first_ext = match triples.last() {
+        Some(&(start, ..)) => start + 900,
+        None => return (triples, None),
+    };
+    if extend_slots > 0 {
+        // Optimal (dp) and Quick (greedy) extend the horizon with the rolling
+        // day-after profile, so a far day stays near the recent median. When
+        // it is not present (too few cached days, or a planner we leave as it
+        // was) fall back to the level-adjusted profile: mean(known horizon) -
+        // mean(raw profile), applied to both price directions, so the
+        // extension neither inflates nor deflates carried energy.
+        if day_after.len() == 96 {
+            // Only calculate up to 2 days into the future. The first
+            // extension slot lands on the day after tomorrow, so the
+            // rolling day-after fills at most the rest of that local day —
+            // a configured longer `price_extend_hours` does not push the
+            // estimate into a third day. A forecast is not a guess from the
+            // past, so where it reaches further the extension follows it,
+            // up to `extend_slots`.
+            let first_q = quarter_of(first_ext).min(95);
+            let cap = 96 - first_q;
+            for k in 0..extend_slots {
+                let start = first_ext + k as i64 * 900;
+                let q = quarter_of(start).min(95);
+                let spot = match forecast_at(start) {
+                    Some(spot) => spot,
+                    None if k < cap => day_after[q],
+                    None => break,
+                };
+                let (imp, exp) = priced(spot, q);
+                triples.push((start, imp, exp));
+            }
+            return (triples, Some(first_ext));
+        }
+        if !has_profile {
+            // Forecast only (too few cached days for a profile): extend as
+            // far as it reaches.
+            let before = triples.len();
+            for k in 0..extend_slots {
+                let start = first_ext + k as i64 * 900;
+                let Some(spot) = forecast_at(start) else {
+                    break;
+                };
+                let (imp, exp) = priced(spot, quarter_of(start).min(95));
+                triples.push((start, imp, exp));
+            }
+            let extended = triples.len() > before;
+            return (triples, extended.then_some(first_ext));
+        }
+        let n = triples.len() as f64;
+        let mean_imp = triples.iter().map(|(_, i, _)| i).sum::<f64>() / n;
+        let mean_exp = triples.iter().map(|(_, _, e)| e).sum::<f64>() / n;
+        let prof_imp = profile.iter().sum::<f64>() / 96.0;
+        let shift_imp = mean_imp - prof_imp;
+        let shift_exp = mean_exp - prof_imp;
+        for k in 0..extend_slots {
+            let start = first_ext + k as i64 * 900;
+            let q = quarter_of(start).min(95);
+            if let Some(spot) = forecast_at(start) {
+                let (imp, exp) = priced(spot, q);
+                triples.push((start, imp, exp));
+                continue;
+            }
+            let spot = profile[q];
+            triples.push((
+                start,
+                tariff.import_price_at(spot + shift_imp, Some(q / 4)),
+                tariff.export_price(spot + shift_exp),
+            ));
+        }
+        return (triples, Some(first_ext));
+    }
+    (triples, None)
 }
 
 #[cfg(test)]
@@ -1787,6 +2533,269 @@ mod tests {
         let mut s = State::default();
         s.battery.soc_percent = soc;
         s
+    }
+
+    #[test]
+    fn profile_fills_unpublished_quarters_and_extends_the_horizon() {
+        let tariff = crate::tariff::TariffConfig::default();
+        // A whole number of days: quarter k of the local day has index k.
+        let day = 86_400 * 19_000;
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        // 16 published quarters, then 8 the day-ahead has not published yet.
+        let triples: Vec<(i64, f64, f64)> = (0..24)
+            .map(|k| (day + k * 900, 0.10 + k as f64 * 0.01, 0.05))
+            .collect();
+        let estimated: Vec<bool> = (0..24).map(|k| k >= 16).collect();
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+
+        let (out, first_ext) =
+            profile_price_triples(triples, &estimated, &profile, &[], &[], &tariff, 8, q_of);
+        assert_eq!(out.len(), 32);
+        assert_eq!(first_ext, Some(day + 24 * 900));
+        // Published quarters keep their prices.
+        assert_eq!(out[0], (day, 0.10, 0.05));
+        assert_eq!(out[15], (day + 15 * 900, 0.10 + 15.0 * 0.01, 0.05));
+        // Unpublished quarters take the profile's price for their quarter.
+        for (k, row) in out.iter().enumerate().take(24).skip(16) {
+            let q = q_of(day + k as i64 * 900);
+            assert_eq!(
+                row,
+                &(day + k as i64 * 900, 0.01 * q as f64, 0.01 * q as f64)
+            );
+        }
+        // The extension is the level-adjusted profile: its mean equals the
+        // known horizon's mean *after* the substitution above, so the
+        // end-of-horizon value of stored energy is unchanged and only the
+        // extension's shape moves the plan.
+        let known_mean = ((0..16).map(|k| 0.10 + k as f64 * 0.01).sum::<f64>()
+            + (16..24).map(|k| 0.01 * k as f64).sum::<f64>())
+            / 24.0;
+        let prof_mean = (0..96).map(|q| 0.01 * q as f64).sum::<f64>() / 96.0;
+        let shift_imp = known_mean - prof_mean;
+        // The substitution replaced the estimated quarters' export prices with
+        // profile-derived ones too, so the export mean accounts for them.
+        let known_mean_exp = (16.0 * 0.05 + (16..24).map(|k| 0.01 * k as f64).sum::<f64>()) / 24.0;
+        let shift_exp = known_mean_exp - prof_mean;
+        for k in 0..8 {
+            let q = q_of(day + (24 + k) as i64 * 900);
+            let (imp, exp) = (out[24 + k].1, out[24 + k].2);
+            assert!(
+                (imp - (0.01 * q as f64 + shift_imp)).abs() < 1e-9,
+                "imp {imp}"
+            );
+            assert!(
+                (exp - (0.01 * q as f64 + shift_exp)).abs() < 1e-9,
+                "exp {exp}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_off_means_unchanged_triples() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let triples = vec![(1000, 0.10, 0.05), (1900, 0.20, 0.05)];
+        let estimated = vec![false, true];
+        // Wrong profile length (feature off or not warmed up) → untouched.
+        let (out, ext) = profile_price_triples(
+            triples.clone(),
+            &estimated,
+            &[0.1; 10],
+            &[],
+            &[],
+            &tariff,
+            8,
+            q_of,
+        );
+        assert_eq!(out, triples);
+        assert_eq!(ext, None);
+        // Substitution without extension leaves the length alone too.
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+        let (out, ext) =
+            profile_price_triples(triples, &estimated, &profile, &[], &[], &tariff, 0, q_of);
+        assert_eq!(out.len(), 2);
+        assert_eq!(ext, None);
+        assert_eq!(out[1].1, profile[q_of(1900)]);
+    }
+
+    #[test]
+    fn day_after_extension_uses_the_rolling_profile() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 100 * 86_400;
+        // One real slot then one estimated (tomorrow) slot.
+        let triples = vec![(day, 0.10, 0.05), (day + 900, 0.30, 0.05)];
+        let estimated = vec![false, true];
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+        // A day-after profile clearly distinct from the median profile.
+        let day_after: Vec<f64> = (0..96).map(|q| 0.02 * q as f64).collect();
+        let (out, ext) = profile_price_triples(
+            triples,
+            &estimated,
+            &profile,
+            &day_after,
+            &[],
+            &tariff,
+            4,
+            q_of,
+        );
+        // Estimated tomorrow quarter is still the raw median profile (rule 1
+        // is untouched); only the far extension switches to the rolling shape.
+        assert!(
+            (out[1].1 - profile[q_of(day + 900)]).abs() < 1e-9,
+            "{}",
+            out[1].1
+        );
+        assert_eq!(ext, Some(day + 2 * 900));
+        // The four extension slots use day_after[q] with NO horizon-mean shift.
+        for k in 0..4 {
+            let q = q_of(day + (2 + k) as i64 * 900);
+            assert!(
+                (out[2 + k].1 - day_after[q]).abs() < 1e-9,
+                "imp {}",
+                out[2 + k].1
+            );
+            assert!(
+                (out[2 + k].2 - day_after[q]).abs() < 1e-9,
+                "exp {}",
+                out[2 + k].2
+            );
+        }
+    }
+
+    #[test]
+    fn day_after_extension_capped_at_the_end_of_the_far_day() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 300 * 86_400;
+        // The last known slot sits mid-local-day, so the first extension
+        // slot is at local quarter 41 and the two-days-ahead cap is 96-41.
+        let triples = vec![(day + 39 * 900, 0.10, 0.05), (day + 40 * 900, 0.30, 0.05)];
+        let estimated = vec![false, true];
+        let profile: Vec<f64> = vec![0.1; 96];
+        let day_after: Vec<f64> = vec![0.2; 96];
+        let (out, ext) = profile_price_triples(
+            triples,
+            &estimated,
+            &profile,
+            &day_after,
+            &[],
+            &tariff,
+            200,
+            q_of,
+        );
+        assert_eq!(ext, Some(day + 41 * 900));
+        // Stops at the end of that local day (quarters 41..=95), not 200.
+        assert_eq!(out.len(), 2 + (96 - 41));
+        assert_eq!(q_of(out[out.len() - 1].0), 95);
+    }
+
+    #[test]
+    fn a_price_forecast_replaces_the_profiles_where_it_reaches() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 300 * 86_400;
+        // Known until local quarter 40; the last two quarters are the
+        // mirrored (estimated) tail. The forecast covers the hour of
+        // quarters 40..=43 and all of the next day, but not the hours
+        // between.
+        let triples = vec![
+            (day + 38 * 900, 0.10, 0.05),
+            (day + 39 * 900, 0.30, 0.05),
+            (day + 40 * 900, 0.30, 0.05),
+        ];
+        let estimated = vec![false, true, true];
+        let profile: Vec<f64> = vec![0.10; 96];
+        let day_after: Vec<f64> = vec![0.20; 96];
+        let mut forecast: Vec<(i64, f64)> = vec![(day + 10 * 3600, 0.50)];
+        forecast.extend((0..24).map(|h| (day + 86_400 + h * 3600, 0.70)));
+        let (out, ext) = profile_price_triples(
+            triples, &estimated, &profile, &day_after, &forecast, &tariff, 300, q_of,
+        );
+        let spot = |want: f64| tariff.export_price(want);
+        // Published quarter untouched; an estimated quarter outside the
+        // forecast keeps the profile; one inside it takes the forecast.
+        assert_eq!(out[0], (day + 38 * 900, 0.10, 0.05));
+        assert!((out[1].2 - spot(0.10)).abs() < 1e-9, "{:?}", out[1]);
+        assert!((out[2].2 - spot(0.50)).abs() < 1e-9, "{:?}", out[2]);
+        assert_eq!(ext, Some(day + 41 * 900));
+        // Extension: the rest of the forecast hour, then the day-after
+        // profile to the end of that day, then the forecast again for the
+        // whole next day, which the profile alone would not reach.
+        let at = |start: i64| out.iter().find(|t| t.0 == start).map(|t| t.2);
+        assert_eq!(at(day + 43 * 900), Some(spot(0.50)));
+        assert_eq!(at(day + 44 * 900), Some(spot(0.20)));
+        assert_eq!(at(day + 95 * 900), Some(spot(0.20)));
+        assert_eq!(at(day + 96 * 900), Some(spot(0.70)));
+        assert_eq!(at(day + 191 * 900), Some(spot(0.70)));
+        // It ends where the forecast does, not at `extend_slots`.
+        assert_eq!(out.last().unwrap().0, day + 191 * 900);
+        assert_eq!(out.len(), 3 + (192 - 41));
+        // The import side goes through the tariff like any other spot price.
+        assert!(
+            (out[2].1 - tariff.import_price_at(0.50, Some(10))).abs() < 1e-9,
+            "{:?}",
+            out[2]
+        );
+    }
+
+    #[test]
+    fn a_price_forecast_works_without_a_profile_and_empty_changes_nothing() {
+        let tariff = crate::tariff::TariffConfig::default();
+        let q_of = |ts: i64| (ts.rem_euclid(86_400) / 900) as usize;
+        let day = 300 * 86_400;
+        let triples = vec![(day, 0.10, 0.05), (day + 900, 0.30, 0.05)];
+        let estimated = vec![false, true];
+        // A new unit: no cached days yet, so no profile, but a forecast.
+        let forecast: Vec<(i64, f64)> = (0..3).map(|h| (day + h * 3600, 0.40)).collect();
+        let (out, ext) = profile_price_triples(
+            triples.clone(),
+            &estimated,
+            &[],
+            &[],
+            &forecast,
+            &tariff,
+            96,
+            q_of,
+        );
+        assert_eq!(out[0], triples[0]);
+        assert!((out[1].2 - tariff.export_price(0.40)).abs() < 1e-9);
+        assert_eq!(ext, Some(day + 2 * 900));
+        assert_eq!(
+            out.last().unwrap().0,
+            day + 11 * 900,
+            "three forecast hours"
+        );
+        // No forecast for the tail and no profile: the tail stays as it was
+        // and nothing is appended.
+        let late: Vec<(i64, f64)> = vec![(day + 86_400, 0.40)];
+        let (out, ext) = profile_price_triples(
+            triples.clone(),
+            &estimated,
+            &[],
+            &[],
+            &late,
+            &tariff,
+            96,
+            q_of,
+        );
+        assert_eq!(out, triples);
+        assert_eq!(ext, None);
+        // Off (the default): exactly the result without the argument.
+        let profile: Vec<f64> = (0..96).map(|q| 0.01 * q as f64).collect();
+        let day_after: Vec<f64> = vec![0.2; 96];
+        let with_empty = profile_price_triples(
+            triples.clone(),
+            &estimated,
+            &profile,
+            &day_after,
+            &[],
+            &tariff,
+            200,
+            q_of,
+        );
+        assert_eq!(with_empty.0.len(), 2 + (96 - 2));
+        assert!((with_empty.0[1].2 - tariff.export_price(profile[1])).abs() < 1e-9);
     }
 
     #[test]
@@ -1815,12 +2824,18 @@ mod tests {
 
     #[test]
     fn site_is_only_offered_with_pv_configured() {
-        let mut s = crate::config::SolarConfig { enabled: false, ..Default::default() };
+        let mut s = crate::config::SolarConfig {
+            enabled: false,
+            ..Default::default()
+        };
         assert!(site_of(&s).is_none());
         s.enabled = true;
         let site = site_of(&s).unwrap();
         assert_eq!(site.latitude, s.latitude);
-        assert_eq!(site.pv_strings.len(), s.strings.iter().filter(|x| x.kwp() > 0.0).count());
+        assert_eq!(
+            site.pv_strings.len(),
+            s.strings.iter().filter(|x| x.kwp() > 0.0).count()
+        );
     }
 
     #[test]
@@ -1829,9 +2844,24 @@ mod tests {
         let mut c = cfg_with("optimize");
         let s = state_with_battery(50.0);
         // optimize intents
-        let sum = plain_summary(&c, &s, 2000, "optimize: soc=50% ...", Some((Intent::Charge, 0.05)));
-        assert!(sum.contains("charging") && sum.contains("cheap") && sum.contains("0.05"), "{sum}");
-        let sum = plain_summary(&c, &s, -1500, "optimize: ...", Some((Intent::Discharge, 0.42)));
+        let sum = plain_summary(
+            &c,
+            &s,
+            2000,
+            "optimize: soc=50% ...",
+            Some((Intent::Charge, 0.05)),
+        );
+        assert!(
+            sum.contains("charging") && sum.contains("cheap") && sum.contains("0.05"),
+            "{sum}"
+        );
+        let sum = plain_summary(
+            &c,
+            &s,
+            -1500,
+            "optimize: ...",
+            Some((Intent::Discharge, 0.42)),
+        );
         assert!(sum.contains("expensive") && sum.contains("0.42"), "{sum}");
         let sum = plain_summary(&c, &s, 200, "optimize: ...", Some((Intent::Hold, 0.10)));
         assert!(sum.contains("standby drain"), "{sum}");
@@ -1839,12 +2869,24 @@ mod tests {
         let sum = plain_summary(&c, &s, 0, "optimize: ...", Some((Intent::Discharge, 0.42)));
         assert!(sum.contains("paused"), "{sum}");
         // schedule override beats the mode
-        let sum = plain_summary(&c, &s, 2000, "schedule override: charge to 80% (soc 50%)", None);
+        let sum = plain_summary(
+            &c,
+            &s,
+            2000,
+            "schedule override: charge to 80% (soc 50%)",
+            None,
+        );
         assert!(sum.contains("schedule") && sum.contains("80%"), "{sum}");
         let sum = plain_summary(&c, &s, 0, "schedule override: idle", None);
         assert!(sum.contains("idle"), "{sum}");
         // absolute-min defence and watchdog
-        let sum = plain_summary(&c, &s, 200, "absolute-min defence: soc=19.0% <= 20%, hold +200W (was: idle)", None);
+        let sum = plain_summary(
+            &c,
+            &s,
+            200,
+            "absolute-min defence: soc=19.0% <= 20%, hold +200W (was: idle)",
+            None,
+        );
         assert!(sum.contains("protected minimum"), "{sum}");
         let sum = plain_summary(&c, &s, 0, "watchdog: stale telemetry", None);
         assert!(sum.contains("Safety stop"), "{sum}");
@@ -1852,22 +2894,38 @@ mod tests {
         c.mode = "auto".into();
         assert!(plain_summary(&c, &s, 0, "mode=auto; soc=50.0%", None).contains("not steering"));
         c.mode = "idle".into();
-        assert!(plain_summary(&c, &s, 0, "mode=idle; soc=50.0%", None).contains("neither charging nor discharging"));
+        assert!(plain_summary(&c, &s, 0, "mode=idle; soc=50.0%", None)
+            .contains("neither charging nor discharging"));
         c.mode = "charge".into();
         assert!(plain_summary(&c, &s, 2000, "mode=charge; soc=50.0%", None).contains("72%"));
     }
 
     #[test]
     fn modes() {
-        assert_eq!(compute_setpoint(&cfg_with("idle"), &state_with_soc(50.0)).0, 0);
-        assert_eq!(compute_setpoint(&cfg_with("charge"), &state_with_soc(50.0)).0, 2000);
-        assert_eq!(compute_setpoint(&cfg_with("discharge"), &state_with_soc(50.0)).0, -1500);
+        assert_eq!(
+            compute_setpoint(&cfg_with("idle"), &state_with_soc(50.0)).0,
+            0
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("charge"), &state_with_soc(50.0)).0,
+            2000
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("discharge"), &state_with_soc(50.0)).0,
+            -1500
+        );
     }
 
     #[test]
     fn reserve_and_high_clamps() {
-        assert_eq!(compute_setpoint(&cfg_with("discharge"), &state_with_soc(15.0)).0, 0);
-        assert_eq!(compute_setpoint(&cfg_with("charge"), &state_with_soc(80.0)).0, 0); // high=72
+        assert_eq!(
+            compute_setpoint(&cfg_with("discharge"), &state_with_soc(15.0)).0,
+            0
+        );
+        assert_eq!(
+            compute_setpoint(&cfg_with("charge"), &state_with_soc(80.0)).0,
+            0
+        ); // high=72
     }
 
     #[test]
@@ -1876,7 +2934,7 @@ mod tests {
         c.override_slots = vec![0x80; 96];
         // force slot 0 by testing the slot logic via a full-day table:
         c.override_slots[0] = 60; // charge when soc < 60
-        // slot index depends on local time; test all slots instead:
+                                  // slot index depends on local time; test all slots instead:
         c.override_slots = vec![60; 96];
         assert_eq!(compute_setpoint(&c, &state_with_soc(50.0)).0, 2000);
         assert_eq!(compute_setpoint(&c, &state_with_soc(70.0)).0, 0);
@@ -1909,27 +2967,45 @@ mod tests {
     #[test]
     fn absolute_min_defends_with_hold() {
         let c = cfg_with("idle"); // absolute_min defaults to 10
-        // Below the floor an idle setpoint becomes a hold at the measured bleed.
+                                  // Below the floor an idle setpoint becomes a hold at the measured bleed.
         let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 0, "idle".into());
         assert_eq!(w, 170);
         assert!(r.contains("absolute-min defence"), "{r}");
         // A discharge setpoint is raised too (clamp zeroes it, defence holds).
-        let (w, _) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, -1500, "discharge".into());
+        let (w, _) = defend_absolute_min(
+            &c,
+            &state_with_battery(8.0),
+            170.0,
+            -1500,
+            "discharge".into(),
+        );
         assert_eq!(w, 170);
         // Between absolute min (10) and the reserve (15) only the reserve
         // applies: no defence hold.
-        assert_eq!(defend_absolute_min(&c, &state_with_battery(12.0), 170.0, 0, "idle".into()).0, 0);
+        assert_eq!(
+            defend_absolute_min(&c, &state_with_battery(12.0), 170.0, 0, "idle".into()).0,
+            0
+        );
         // Bleed not yet measured: conservative fallback.
-        assert_eq!(defend_absolute_min(&c, &state_with_battery(8.0), 0.0, 0, "idle".into()).0, 200);
+        assert_eq!(
+            defend_absolute_min(&c, &state_with_battery(8.0), 0.0, 0, "idle".into()).0,
+            200
+        );
         // Config override beats the EMA.
         let mut c2 = cfg_with("idle");
         c2.optimizer.self_consumption_w = 250.0;
-        assert_eq!(defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0, 250);
+        assert_eq!(
+            defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0,
+            250
+        );
     }
 
     /// absolute_min 10, margin 1, charge cap 2000, 15 kWh.
     fn recharge_cfg() -> PolicyConfig {
-        PolicyConfig { emergency_charge_enabled: true, ..cfg_with("idle") }
+        PolicyConfig {
+            emergency_charge_enabled: true,
+            ..cfg_with("idle")
+        }
     }
 
     #[test]
@@ -1946,8 +3022,15 @@ mod tests {
     fn emergency_recharge_is_opt_in_and_needs_battery_data() {
         let off = cfg_with("idle");
         assert!(!recharge_wanted(true, &off, &state_with_battery(6.0)));
-        assert!(!recharge_wanted(false, &recharge_cfg(), &state_with_soc(0.0)));
-        let no_floor = PolicyConfig { absolute_min_percent: 0.0, ..recharge_cfg() };
+        assert!(!recharge_wanted(
+            false,
+            &recharge_cfg(),
+            &state_with_soc(0.0)
+        ));
+        let no_floor = PolicyConfig {
+            absolute_min_percent: 0.0,
+            ..recharge_cfg()
+        };
         assert!(!recharge_wanted(false, &no_floor, &state_with_battery(0.0)));
     }
 
@@ -1967,7 +3050,13 @@ mod tests {
     #[test]
     fn emergency_recharge_step_always_exceeds_the_bleed() {
         // 0.1 % of 15 kWh = 15 Wh = 60 W over a slot, plus the 170 W bleed.
-        let (w, _) = emergency_recharge(&recharge_cfg(), &state_with_battery(10.9), 170.0, 0, "idle".into());
+        let (w, _) = emergency_recharge(
+            &recharge_cfg(),
+            &state_with_battery(10.9),
+            170.0,
+            0,
+            "idle".into(),
+        );
         assert!((230..=231).contains(&w), "w={w}");
     }
 
@@ -1975,7 +3064,8 @@ mod tests {
     fn absolute_min_leaves_charge_and_above_floor_alone() {
         let c = cfg_with("idle");
         // Charging setpoints pass through untouched.
-        let (w, r) = defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 3000, "charge".into());
+        let (w, r) =
+            defend_absolute_min(&c, &state_with_battery(8.0), 170.0, 3000, "charge".into());
         assert_eq!((w, r.as_str()), (3000, "charge"));
         // Above the floor nothing changes.
         let (w, r) = defend_absolute_min(&c, &state_with_battery(50.0), 170.0, 0, "idle".into());
@@ -1986,7 +3076,10 @@ mod tests {
         // Floor 0 disables the defence.
         let mut c3 = cfg_with("idle");
         c3.absolute_min_percent = 0.0;
-        assert_eq!(defend_absolute_min(&c3, &state_with_battery(0.0), 170.0, 0, "idle".into()).0, 0);
+        assert_eq!(
+            defend_absolute_min(&c3, &state_with_battery(0.0), 170.0, 0, "idle".into()).0,
+            0
+        );
     }
 
     #[test]
@@ -2037,16 +3130,34 @@ mod tests {
         assert_eq!(full_charge_window(14, 0, 1_000_000, 50.0), (false, true));
         let last = 1_000_000;
         // Before the interval is over: idle.
-        assert_eq!(full_charge_window(14, last, last + 13 * day, 50.0), (false, false));
+        assert_eq!(
+            full_charge_window(14, last, last + 13 * day, 50.0),
+            (false, false)
+        );
         // Window open: active, no stamp.
-        assert_eq!(full_charge_window(14, last, last + 14 * day, 96.0), (true, false));
-        assert_eq!(full_charge_window(14, last, last + 14 * day + day - 1, 96.0), (true, false));
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day, 96.0),
+            (true, false)
+        );
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day + day - 1, 96.0),
+            (true, false)
+        );
         // Target reached inside the window: close and stamp.
-        assert_eq!(full_charge_window(14, last, last + 14 * day + 3600, 99.0), (false, true));
+        assert_eq!(
+            full_charge_window(14, last, last + 14 * day + 3600, 99.0),
+            (false, true)
+        );
         // 24 h over without reaching the target: close and stamp anyway.
-        assert_eq!(full_charge_window(14, last, last + 15 * day, 97.5), (false, true));
+        assert_eq!(
+            full_charge_window(14, last, last + 15 * day, 97.5),
+            (false, true)
+        );
         // After the stamp the cycle restarts from the new last.
-        assert_eq!(full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0), (false, false));
+        assert_eq!(
+            full_charge_window(14, last + 15 * day, last + 15 * day + day, 96.0),
+            (false, false)
+        );
     }
 
     #[test]
@@ -2100,6 +3211,132 @@ mod tests {
         assert_eq!(ev_fuse_assist(&c, &s), 0);
     }
 
+    fn balance_cfg() -> crate::config::SlotBalanceConfig {
+        crate::config::SlotBalanceConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Meter state `elapsed` seconds into a slot with `net_wh` so far.
+    fn meter_in_slot(elapsed: u64, net_wh: f64) -> (crate::telemetry::MeterState, u64) {
+        let start = 1_800_000_000u64;
+        let now = start + elapsed;
+        let m = crate::telemetry::MeterState {
+            available: true,
+            updated_at: now,
+            slot_start: start as i64,
+            slot_net_wh: net_wh,
+            ..Default::default()
+        };
+        (m, now)
+    }
+
+    #[test]
+    fn slot_balance_spreads_the_net_over_the_time_left() {
+        let c = balance_cfg();
+        // 50 Wh bought, 7.5 min left: 400 W more discharge.
+        let (m, now) = meter_in_slot(450, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), -400);
+        // 20 Wh sold, 10 min left: 120 W less discharge.
+        let (m, now) = meter_in_slot(300, -20.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 120);
+        // Capped.
+        let (m, now) = meter_in_slot(840, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), -1000);
+        let (m, now) = meter_in_slot(840, -50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 1000);
+    }
+
+    #[test]
+    fn slot_balance_keeps_to_its_window_and_needs_fresh_data() {
+        let c = balance_cfg();
+        // Before 5 min into the slot, and in the last 30 s: nothing.
+        let (m, now) = meter_in_slot(299, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 0);
+        let (m, now) = meter_in_slot(870, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 0);
+        let (m, now) = meter_in_slot(869, 50.0);
+        assert_ne!(slot_balance_w(&c, &m, now), 0);
+        // Off, stale meter, or a table still on the previous slot.
+        let (m, now) = meter_in_slot(450, 50.0);
+        assert_eq!(
+            slot_balance_w(&crate::config::SlotBalanceConfig::default(), &m, now),
+            0
+        );
+        let mut stale = m.clone();
+        stale.updated_at = now - 31;
+        assert_eq!(slot_balance_w(&c, &stale, now), 0);
+        let mut old = m.clone();
+        old.slot_start -= 900;
+        assert_eq!(slot_balance_w(&c, &old, now), 0);
+        let mut gone = m.clone();
+        gone.available = false;
+        assert_eq!(slot_balance_w(&c, &gone, now), 0);
+    }
+
+    #[test]
+    fn zero_aim_only_where_the_slot_follows_the_house() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 3000;
+        c.charge_limit_w = 2000;
+        let s = state_with_battery(50.0);
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &s),
+            Some((-3000, 0))
+        );
+        assert_eq!(
+            zero_aim_range(Intent::SelfUse, 0, None, &c, &s),
+            Some((0, 2000))
+        );
+        assert_eq!(zero_aim_range(Intent::Charge, 2000, None, &c, &s), None);
+        assert_eq!(zero_aim_range(Intent::Idle, 0, None, &c, &s), None);
+        // Selling keeps the planned power; at the floor nothing discharges.
+        let mut sell = c.clone();
+        sell.optimizer.sell_from_battery = true;
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &sell, &s),
+            None
+        );
+        let low = state_with_battery(discharge_floor(&c));
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &low),
+            None
+        );
+        let mut routing = c.clone();
+        routing.optimizer.pv_routing = true;
+        assert_eq!(zero_aim_range(Intent::SelfUse, 0, None, &routing, &s), None);
+    }
+
+    #[test]
+    fn cover_the_house_mode_gets_the_slot_offset() {
+        let mut c = cfg_with("selfuse");
+        c.discharge_limit_w = 3000;
+        c.charge_limit_w = 2000;
+        c.slot_balance = balance_cfg();
+        let mut s = state_with_battery(50.0);
+        let (m, now) = meter_in_slot(450, 50.0);
+        s.meter = m;
+        s.grid.net_w = 800.0; // house 800 W, battery idle
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        assert_eq!(w, -1200);
+        assert_eq!(
+            b,
+            Balance {
+                aim: true,
+                offset_w: -400
+            }
+        );
+        // The discharge limit still holds.
+        s.grid.net_w = 2900.0;
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        assert_eq!(w, -3000);
+        assert_eq!(b.offset_w, -100);
+        // Without a time the plain setpoint comes back.
+        assert_eq!(compute_setpoint(&c, &s).0, -2900);
+    }
+
     #[test]
     fn follow_house_discharge_covers_the_house_only() {
         use crate::optimizer::Intent;
@@ -2107,25 +3344,186 @@ mod tests {
         let mut s = state_with_soc(60.0);
         // Planned -1200 W, the house draws 400 W (battery idle): cover 400.
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
         // Already discharging 400 W, grid at 0: stays at -400 (no feedback).
         s.grid.net_w = 0.0;
         s.battery.power_w = -400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
         // The house draws more than planned: covered, up to the limit (1500).
         s.grid.net_w = 1400.0;
         s.battery.power_w = 0.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -1400);
         s.grid.net_w = 2500.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -1500);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -1500);
         // PV covers the house: nothing to discharge.
         s.grid.net_w = -300.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), 0);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), 0);
         // Selling on: the planned setpoint stands.
         let mut sell = cfg_with("optimize");
         sell.optimizer.sell_from_battery = true;
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &sell, &s), -1200);
+        assert_eq!(
+            follow_house(Intent::Discharge, -1200, None, &sell, &s),
+            -1200
+        );
+    }
+
+    #[test]
+    fn bleed_estimate_ignores_the_wake_up_and_setpoint_ramps() {
+        // Seen live: 78 W estimate, inverters wake, the battery reads -311,
+        // -215, -160 W for a few seconds and the estimate went to 150 W.
+        let mut b = BleedEstimator::default();
+        let mut t = 1_000_000;
+        // Awake and settled at setpoint 0, losing 80 W.
+        for _ in 0..40 {
+            b.tick(t, false, Some(0), -80.0);
+            t += 5;
+        }
+        assert!((b.ema - 80.0).abs() < 1.0, "{}", b.ema);
+        // Asleep: nothing is sampled, the estimate stays.
+        for _ in 0..100 {
+            b.tick(t, true, Some(0), 0.0);
+            t += 5;
+        }
+        assert!((b.ema - 80.0).abs() < 1.0);
+        // Wake-up transient.
+        for w in [-311.0, -215.0, -160.0, -120.0] {
+            b.tick(t, false, Some(0), w);
+            t += 5;
+        }
+        assert!(
+            (b.ema - 80.0).abs() < 1.0,
+            "wake transient ignored: {}",
+            b.ema
+        );
+        // After the settle time the samples count again.
+        t += BLEED_SETTLE_WAKE_SECS;
+        for _ in 0..40 {
+            b.tick(t, false, Some(0), -120.0);
+            t += 5;
+        }
+        assert!(b.ema > 110.0, "{}", b.ema);
+
+        // A discharge ends: the battery ramps down through the sample range
+        // while the setpoint is already 0.
+        let before = b.ema;
+        b.tick(t, false, Some(-4000), -4000.0);
+        t += 5;
+        for w in [-1400.0, -900.0, -400.0] {
+            b.tick(t, false, Some(0), w);
+            t += 5;
+        }
+        assert_eq!(b.ema, before, "ramp ignored");
+
+        // A hold that follows the estimate by a few watts keeps sampling.
+        let mut b = BleedEstimator::default();
+        let mut t = 2_000_000;
+        b.tick(t, false, Some(150), 0.0);
+        t += BLEED_SETTLE_WAKE_SECS;
+        for h in [150, 152, 155, 157, 160] {
+            b.tick(t, false, Some(h), -40.0);
+            t += 5;
+        }
+        assert!(b.ema > 150.0, "hold samples taken: {}", b.ema);
+    }
+
+    #[test]
+    fn with_selling_on_only_a_planned_sale_keeps_its_power() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        c.optimizer.sell_from_battery = true;
+        let mut s = state_with_soc(60.0);
+        // The house draws 1.5 kW; the slot was planned at 4.2 kW on forecast.
+        s.grid.net_w = 1500.0;
+        s.battery.power_w = 0.0;
+        // Sized to the house by the planner: follow the house, do not
+        // export the other 2.7 kW.
+        assert_eq!(
+            follow_house(Intent::Discharge, -4200, Some(0.0), &c, &s),
+            -1500
+        );
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -4200, Some(0.0), &c, &s),
+            Some((-10000, 0))
+        );
+        // A planned sale: the planned power stands.
+        assert_eq!(
+            follow_house(Intent::Discharge, -10000, Some(5800.0), &c, &s),
+            -10000
+        );
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -10000, Some(5800.0), &c, &s),
+            None
+        );
+        // A planner that does not mark its slots: as before.
+        assert_eq!(follow_house(Intent::Discharge, -4200, None, &c, &s), -4200);
+        // Selling off: always the house.
+        c.optimizer.sell_from_battery = false;
+        assert_eq!(follow_house(Intent::Discharge, -4200, None, &c, &s), -1500);
+        assert_eq!(
+            follow_house(Intent::Discharge, -4200, Some(5800.0), &c, &s),
+            -1500
+        );
+    }
+
+    #[test]
+    fn sell_advice_states_the_comparison() {
+        let mut p = crate::optimizer::Plan {
+            sell_eur_kwh: 0.36,
+            keep_eur_kwh: 0.45,
+            ..Default::default()
+        };
+        let a = sell_advice(900, &p);
+        assert!(!a.good && a.slot == 900);
+        assert_eq!(
+            a.text,
+            "Keeping pays this quarter: a kWh sold earns 36.0 c, kept it is worth 45.0 c."
+        );
+        p.keep_eur_kwh = 0.22;
+        assert!(sell_advice(900, &p).good);
+        // No figures from the planner: no advice, no claim.
+        p.keep_eur_kwh = 0.0;
+        let a = sell_advice(900, &p);
+        assert!(!a.good && a.text.is_empty());
+    }
+
+    #[test]
+    fn a_zero_power_limit_means_no_limit_in_both_directions() {
+        // 0 is the default and "no limit". Without hard limits (bridge role)
+        // nothing rewrote it, the planners read it as 3000 W and the code
+        // that runs a slot read it as 0 W: a planned discharge delivered
+        // nothing and a SelfUse slot stored nothing.
+        use crate::optimizer::Intent;
+        let max = crate::config::MAX_BATTERY_POWER_W;
+        let mut c = cfg_with("optimize");
+        c.charge_limit_w = 0;
+        c.discharge_limit_w = 0;
+        assert_eq!(c.charge_limit(), max);
+        assert_eq!(c.discharge_limit(), max);
+        let mut s = state_with_soc(60.0);
+        // Discharge slot: the house is covered, up to the hardware maximum.
+        s.grid.net_w = 2500.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -2500);
+        s.grid.net_w = 25_000.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -max);
+        assert_eq!(
+            zero_aim_range(Intent::Discharge, -1200, None, &c, &s),
+            Some((-max, 0))
+        );
+        // SelfUse slot: the surplus is stored.
+        s.grid.net_w = -1800.0;
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 1800);
+        assert_eq!(
+            zero_aim_range(Intent::SelfUse, 0, None, &c, &s),
+            Some((0, max))
+        );
+        // The planner plans with the same figure.
+        assert_eq!(planning_charge_limit_w(&c, &s), max);
+        // A set limit is used as it is.
+        c.charge_limit_w = 2000;
+        c.discharge_limit_w = 1500;
+        assert_eq!((c.charge_limit(), c.discharge_limit()), (2000, 1500));
     }
 
     // Daylight gate: one thermostat for the inverter switches. The contexts
@@ -2134,7 +3532,12 @@ mod tests {
     const T0: u64 = 1_780_000_000 - 1_780_000_000 % 3600; // top of an hour
 
     fn asleep_ctx() -> GateCtx {
-        GateCtx { sun_up: true, planned_sleep: true, wake_soon: false, idle: true }
+        GateCtx {
+            sun_up: true,
+            planned_sleep: true,
+            wake_soon: false,
+            idle: true,
+        }
     }
 
     #[test]
@@ -2144,25 +3547,52 @@ mod tests {
         let t = T0;
         let ctx = asleep_ctx();
         // Night: no gate opinion.
-        let night = GateCtx { sun_up: false, ..asleep_ctx() };
-        assert!(matches!(g.decide(&cfg, &night, 0.0, t), Gate::Abstain), "night");
+        let night = GateCtx {
+            sun_up: false,
+            ..asleep_ctx()
+        };
+        assert!(
+            matches!(g.decide(&cfg, &night, 0.0, t), Gate::Abstain),
+            "night"
+        );
         // Daylight sleep: the hour's probe wakes for probe_secs, then sleeps.
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t), Gate::Run(_)), "probe starts");
-        assert!(matches!(g.decide(&cfg, &ctx, 100.0, t + 60), Gate::Run(_)), "probing");
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 125), Gate::Abstain), "probe over");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t), Gate::Run(_)),
+            "probe starts"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 100.0, t + 60), Gate::Run(_)),
+            "probing"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t + 125), Gate::Abstain),
+            "probe over"
+        );
         assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 1800), Gate::Abstain));
         // Next hour: PV found during the probe keeps it awake past the probe.
         let t2 = t + 3600;
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t2), Gate::Run(_)), "next probe");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 0.0, t2), Gate::Run(_)),
+            "next probe"
+        );
         match g.decide(&cfg, &ctx, 800.0, t2 + 30) {
             Gate::Run(why) => assert!(why.contains("PV 800 W"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
         }
         // Still above the release threshold (150 W): stays awake.
-        assert!(matches!(g.decide(&cfg, &ctx, 200.0, t2 + 900), Gate::Run(_)), "latched");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 200.0, t2 + 900), Gate::Run(_)),
+            "latched"
+        );
         // Below the release threshold: back to sleep until the next probe.
-        assert!(matches!(g.decide(&cfg, &ctx, 100.0, t2 + 1200), Gate::Abstain), "released");
-        assert!(matches!(g.decide(&cfg, &ctx, 0.0, t2 + 1300), Gate::Abstain));
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 100.0, t2 + 1200), Gate::Abstain),
+            "released"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &ctx, 0.0, t2 + 1300),
+            Gate::Abstain
+        ));
     }
 
     #[test]
@@ -2177,12 +3607,21 @@ mod tests {
         }
         assert!(matches!(g.decide(&cfg, &ctx, 0.0, T0 + 1900), Gate::Run(_)));
         cfg.daylight = "sleep".into();
-        assert!(matches!(g.decide(&cfg, &ctx, 5000.0, T0), Gate::Abstain), "daylight sleep");
+        assert!(
+            matches!(g.decide(&cfg, &ctx, 5000.0, T0), Gate::Abstain),
+            "daylight sleep"
+        );
         // "awake" also forbids the doze on the idle side.
         let mut g2 = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         cfg.daylight = "awake".into();
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, T0), Gate::Run(_)), "no doze when awake mode");
+        assert!(
+            matches!(g2.decide(&cfg, &idle, 0.0, T0), Gate::Run(_)),
+            "no doze when awake mode"
+        );
     }
 
     #[test]
@@ -2192,28 +3631,52 @@ mod tests {
         // Night, upcoming slot, or work to do: no doze. (A fresh gate on a
         // planned sleep probes once — that path has its own test.)
         for ctx in [
-            GateCtx { sun_up: false, ..asleep_ctx() },
-            GateCtx { wake_soon: true, ..asleep_ctx() },
-            GateCtx { idle: false, ..asleep_ctx() },
+            GateCtx {
+                sun_up: false,
+                ..asleep_ctx()
+            },
+            GateCtx {
+                wake_soon: true,
+                ..asleep_ctx()
+            },
+            GateCtx {
+                idle: false,
+                ..asleep_ctx()
+            },
         ] {
             let mut g = DaylightGate::default();
-            assert!(matches!(g.decide(&cfg, &ctx, 0.0, t + 3730), Gate::Abstain), "{ctx:?}");
+            assert!(
+                matches!(g.decide(&cfg, &ctx, 0.0, t + 3730), Gate::Abstain),
+                "{ctx:?}"
+            );
         }
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         // PV above the doze threshold: no arming.
         assert!(matches!(g.decide(&cfg, &idle, 200.0, t), Gate::Abstain));
         // Below the threshold but not for long enough: still awake.
         assert!(matches!(g.decide(&cfg, &idle, 100.0, t), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 100.0, t + 299), Gate::Abstain));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 100.0, t + 299),
+            Gate::Abstain
+        ));
         // Five minutes of underrun: doze.
         match g.decide(&cfg, &idle, 100.0, t + 300) {
             Gate::Doze(why) => assert!(why.contains("doze"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 360), Gate::Doze(_)), "keeps dozing");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 0.0, t + 360), Gate::Doze(_)),
+            "keeps dozing"
+        );
         // A job appears: wake and disarm; arming then restarts from scratch.
-        let busy = GateCtx { idle: false, ..asleep_ctx() };
+        let busy = GateCtx {
+            idle: false,
+            ..asleep_ctx()
+        };
         assert!(matches!(g.decide(&cfg, &busy, 0.0, t + 400), Gate::Abstain));
         assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 401), Gate::Abstain));
     }
@@ -2225,37 +3688,83 @@ mod tests {
         // PV-underrun doze during the day — but without ever probing.
         let cfg = crate::config::SleepConfig::default(); // 150 W doze, 300 s
         let mut g = DaylightGate::default();
-        let night_idle = GateCtx { sun_up: false, planned_sleep: false, wake_soon: false, idle: true };
+        let night_idle = GateCtx {
+            sun_up: false,
+            planned_sleep: false,
+            wake_soon: false,
+            idle: true,
+        };
         let t = T0;
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 299), Gate::Abstain));
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t), Gate::Abstain),
+            "arming"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &night_idle, 0.0, t + 299),
+            Gate::Abstain
+        ));
         match g.decide(&cfg, &night_idle, 0.0, t + 300) {
             Gate::Doze(why) => assert!(why.contains("night idle"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
         // An hour boundary at night is not a probe: it keeps dozing.
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 900), Gate::Doze(_)));
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 3700), Gate::Doze(_)), "no night probe");
+        assert!(matches!(
+            g.decide(&cfg, &night_idle, 0.0, t + 900),
+            Gate::Doze(_)
+        ));
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 3700), Gate::Doze(_)),
+            "no night probe"
+        );
         // Work appears (e.g. a reserve-recharge quarter starts): hand back
         // to the plan and re-arm from scratch once it is over.
-        let busy = GateCtx { idle: false, ..night_idle };
-        assert!(matches!(g.decide(&cfg, &busy, 0.0, t + 3800), Gate::Abstain), "work wakes it");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 3801), Gate::Abstain), "re-arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, t + 4101), Gate::Doze(_)), "dozes again");
+        let busy = GateCtx {
+            idle: false,
+            ..night_idle
+        };
+        assert!(
+            matches!(g.decide(&cfg, &busy, 0.0, t + 3800), Gate::Abstain),
+            "work wakes it"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 3801), Gate::Abstain),
+            "re-arming"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, t + 4101), Gate::Doze(_)),
+            "dozes again"
+        );
     }
 
     #[test]
     fn gate_awake_mode_still_dozes_after_dark() {
         // `daylight = "awake"` only forbids daytime dozing — the mode's own
         // promise is "sleep only after dark".
-        let cfg = crate::config::SleepConfig { daylight: "awake".into(), ..Default::default() };
+        let cfg = crate::config::SleepConfig {
+            daylight: "awake".into(),
+            ..Default::default()
+        };
         let mut g = DaylightGate::default();
-        let night_idle = GateCtx { sun_up: false, planned_sleep: false, wake_soon: false, idle: true };
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, T0), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &night_idle, 0.0, T0 + 300), Gate::Doze(_)), "night doze");
+        let night_idle = GateCtx {
+            sun_up: false,
+            planned_sleep: false,
+            wake_soon: false,
+            idle: true,
+        };
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, T0), Gate::Abstain),
+            "arming"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &night_idle, 0.0, T0 + 300), Gate::Doze(_)),
+            "night doze"
+        );
         // By day the same mode still refuses the doze.
         let mut g2 = DaylightGate::default();
-        let day_idle = GateCtx { sun_up: true, ..night_idle };
+        let day_idle = GateCtx {
+            sun_up: true,
+            ..night_idle
+        };
         match g2.decide(&cfg, &day_idle, 0.0, T0) {
             Gate::Run(why) => assert!(why.contains("sun up"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
@@ -2266,57 +3775,105 @@ mod tests {
     fn gate_probes_hourly_in_a_doze_and_wakes_on_recovery() {
         let cfg = crate::config::SleepConfig::default(); // probe 120 s
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         let t = T0;
         assert!(matches!(g.decide(&cfg, &idle, 100.0, t), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 100.0, t + 300), Gate::Doze(_)));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 100.0, t + 300),
+            Gate::Doze(_)
+        ));
         // Steady doze until the next hour's probe.
         assert!(matches!(g.decide(&cfg, &idle, 0.0, t + 900), Gate::Doze(_)));
         // Next hour: wake for the probe window.
         let t2 = t + 3600;
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, t2), Gate::Run(_)), "probe wake");
-        assert!(matches!(g.decide(&cfg, &idle, 400.0, t2 + 60), Gate::Run(_)), "measuring");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 0.0, t2), Gate::Run(_)),
+            "probe wake"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &idle, 400.0, t2 + 60), Gate::Run(_)),
+            "measuring"
+        );
         // Probe ends with PV at/above the wake threshold: stay awake on the latch.
         match g.decide(&cfg, &idle, 400.0, t2 + 125) {
             Gate::Run(why) => assert!(why.contains("PV 400 W"), "{why}"),
             other => panic!("expected Run, got {other:?}"),
         }
-        assert!(matches!(g.decide(&cfg, &idle, 400.0, t2 + 200), Gate::Run(_)), "harvesting");
+        assert!(
+            matches!(g.decide(&cfg, &idle, 400.0, t2 + 200), Gate::Run(_)),
+            "harvesting"
+        );
         // Re-arm a doze: probe ends still dark: back to sleep.
         let mut g2 = DaylightGate::default();
         assert!(matches!(g2.decide(&cfg, &idle, 50.0, t2), Gate::Abstain));
-        assert!(matches!(g2.decide(&cfg, &idle, 50.0, t2 + 300), Gate::Doze(_)));
+        assert!(matches!(
+            g2.decide(&cfg, &idle, 50.0, t2 + 300),
+            Gate::Doze(_)
+        ));
         let t3 = t2 + 3600;
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, t3), Gate::Run(_)), "probe wake");
+        assert!(
+            matches!(g2.decide(&cfg, &idle, 0.0, t3), Gate::Run(_)),
+            "probe wake"
+        );
         match g2.decide(&cfg, &idle, 180.0, t3 + 125) {
             Gate::Doze(why) => assert!(why.contains("doze"), "{why}"),
             other => panic!("expected Doze, got {other:?}"),
         }
-        assert!(matches!(g2.decide(&cfg, &idle, 0.0, t3 + 200), Gate::Doze(_)));
+        assert!(matches!(
+            g2.decide(&cfg, &idle, 0.0, t3 + 200),
+            Gate::Doze(_)
+        ));
     }
 
     #[test]
     fn gate_doze_disabled_by_master_switch() {
-        let cfg = crate::config::SleepConfig { enabled: false, ..Default::default() };
+        let cfg = crate::config::SleepConfig {
+            enabled: false,
+            ..Default::default()
+        };
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         assert!(matches!(g.decide(&cfg, &idle, 0.0, T0), Gate::Abstain));
-        assert!(matches!(g.decide(&cfg, &idle, 0.0, T0 + 3600), Gate::Abstain));
+        assert!(matches!(
+            g.decide(&cfg, &idle, 0.0, T0 + 3600),
+            Gate::Abstain
+        ));
     }
 
     #[test]
     fn gate_hands_back_to_the_plan_at_a_planned_sleep_boundary() {
         let cfg = crate::config::SleepConfig::default();
         let mut g = DaylightGate::default();
-        let idle = GateCtx { planned_sleep: false, ..asleep_ctx() };
+        let idle = GateCtx {
+            planned_sleep: false,
+            ..asleep_ctx()
+        };
         let t = T0;
         // Doze by day...
-        assert!(matches!(g.decide(&cfg, &idle, 50.0, t), Gate::Abstain), "arming");
-        assert!(matches!(g.decide(&cfg, &idle, 50.0, t + 300), Gate::Doze(_)));
+        assert!(
+            matches!(g.decide(&cfg, &idle, 50.0, t), Gate::Abstain),
+            "arming"
+        );
+        assert!(matches!(
+            g.decide(&cfg, &idle, 50.0, t + 300),
+            Gate::Doze(_)
+        ));
         // ...the night's planned sleep takes over seamlessly (no state flip).
         let asleep = asleep_ctx();
-        assert!(matches!(g.decide(&cfg, &asleep, 0.0, t + 3600), Gate::Run(_)), "probe continues");
-        assert!(matches!(g.decide(&cfg, &asleep, 0.0, t + 3800), Gate::Abstain), "planned sleep owns it");
+        assert!(
+            matches!(g.decide(&cfg, &asleep, 0.0, t + 3600), Gate::Run(_)),
+            "probe continues"
+        );
+        assert!(
+            matches!(g.decide(&cfg, &asleep, 0.0, t + 3800), Gate::Abstain),
+            "planned sleep owns it"
+        );
     }
 
     #[test]
@@ -2334,6 +3891,363 @@ mod tests {
         assert_eq!(wake_setpoint(&c, &full), 0);
     }
 
+    /// A small model of the unit around a following slot, one step per 5 s
+    /// policy tick: the inverters ramp toward the setpoint, the meter and the
+    /// battery reading arrive late, and the battery reading is DC power
+    /// (about 10 % above the AC output when discharging).
+    struct FollowSim {
+        /// AC battery output now, W (+ = charge).
+        ac_w: f64,
+        /// Inverter ramp, W per tick.
+        ramp_w: f64,
+        /// Age of the meter / battery readings, in ticks.
+        meter_lag: usize,
+        battery_lag: usize,
+        grid_hist: Vec<f64>,
+        batt_hist: Vec<f64>,
+    }
+
+    impl FollowSim {
+        fn new(ramp_w: f64, meter_lag: usize, battery_lag: usize) -> Self {
+            FollowSim {
+                ac_w: 0.0,
+                ramp_w,
+                meter_lag,
+                battery_lag,
+                grid_hist: vec![],
+                batt_hist: vec![],
+            }
+        }
+
+        /// Apply `setpoint` for one tick against `house` W; returns the true
+        /// grid power at the end of it.
+        fn tick(&mut self, setpoint: i32, house: f64) -> f64 {
+            let d = (f64::from(setpoint) - self.ac_w).clamp(-self.ramp_w, self.ramp_w);
+            self.ac_w += d;
+            let grid = house + self.ac_w;
+            self.grid_hist.push(grid);
+            self.batt_hist.push(if self.ac_w < 0.0 {
+                self.ac_w / 0.9
+            } else {
+                self.ac_w * 0.9
+            });
+            grid
+        }
+
+        /// What the driver reads: (grid, battery), each as old as its lag.
+        fn readings(&self) -> (f64, f64) {
+            let old = |h: &Vec<f64>, lag: usize| {
+                if h.len() > lag {
+                    h[h.len() - 1 - lag]
+                } else {
+                    h.first().copied().unwrap_or(0.0)
+                }
+            };
+            (
+                old(&self.grid_hist, self.meter_lag),
+                old(&self.batt_hist, self.battery_lag),
+            )
+        }
+    }
+
+    /// Run a following Discharge slot for `ticks` on a house load that steps
+    /// 1.5 kW -> 4 kW -> 800 W. `damped` = with the HouseFollower, else the
+    /// direct estimate on every tick (the old behaviour). Returns the true
+    /// grid power per tick.
+    fn run_follow(sim: &mut FollowSim, damped: bool, ticks: usize) -> Vec<f64> {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        let mut st = state_with_soc(60.0);
+        let mut f = HouseFollower::default();
+        let mut out = Vec::new();
+        for n in 0..ticks {
+            let house = match n {
+                0..=39 => 1500.0,
+                40..=79 => 4000.0,
+                _ => 800.0,
+            };
+            let (grid, batt) = if n == 0 { (house, 0.0) } else { sim.readings() };
+            st.grid.net_w = grid;
+            st.battery.power_w = batt;
+            let est = follow_house(Intent::Discharge, -1000, None, &c, &st);
+            let w = if damped {
+                f.step(n as i64 * 5, est, grid, -10000, 0)
+            } else {
+                est
+            };
+            out.push(sim.tick(w, house));
+        }
+        out
+    }
+
+    /// Three-phase model of the unit for a following Discharge slot: one
+    /// inverter per phase (3.6 kW each, ramping), the real phase balancer
+    /// sharing the follower's total, a meter that reads each phase. `house`
+    /// gives the load per phase for a tick. Returns the true grid power per
+    /// phase for every tick.
+    fn run_phases(
+        gain: f64,
+        ramp_w: f64,
+        meter_lag: usize,
+        ticks: usize,
+        house: &dyn Fn(usize) -> [f64; 3],
+    ) -> Vec<[f64; 3]> {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 10000;
+        let pb_cfg = crate::config::PhaseBalanceConfig {
+            enabled: true,
+            inverter_phases: [0, 1, 2],
+            gain: 0.7,
+        };
+        let mut pb = crate::phasebal::PhaseBalancer::default();
+        let mut st = state_with_soc(60.0);
+        let mut f = HouseFollower::default();
+        let mut ac = [0.0_f64; 3];
+        let mut batt_hist: Vec<f64> = vec![0.0];
+        let mut grid = house(0);
+        let mut out: Vec<[f64; 3]> = Vec::new();
+        for n in 0..ticks {
+            let now = 1_000_000 + n as u64 * 5;
+            // Readings: the meter is a second old plus `meter_lag` ticks,
+            // the battery reading is a tick old and is DC power.
+            let seen = if out.len() > meter_lag {
+                out[out.len() - 1 - meter_lag]
+            } else {
+                house(0)
+            };
+            st.grid.net_w = seen.iter().sum();
+            st.meter.available = true;
+            st.meter.updated_at = now - 1 - 5 * meter_lag as u64;
+            st.meter.power_w = [seen[0] as i32, seen[1] as i32, seen[2] as i32];
+            st.battery.power_w = batt_hist[batt_hist.len().saturating_sub(2)];
+            let est = follow_house(Intent::Discharge, -1000, None, &c, &st);
+            let total = f.step_with(gain, now as i64, est, st.grid.net_w, -10000, 0);
+            let offsets = pb.step(&pb_cfg, &st.meter, total, now).unwrap_or([0; 3]);
+            pb.wrote(now);
+            let h = house(n);
+            for i in 0..3 {
+                let sp = f64::from(total / 3 + offsets[i]).clamp(-3600.0, 0.0);
+                ac[i] += (sp - ac[i]).clamp(-ramp_w, ramp_w);
+                grid[i] = h[i] + ac[i];
+            }
+            batt_hist.push(ac.iter().sum::<f64>() / 0.9);
+            out.push(grid);
+        }
+        out
+    }
+
+    /// Energy bought and sold over a run, Wh, summed per phase (what a
+    /// meter that counts each phase by itself would bill).
+    fn exchanged_wh(grid: &[[f64; 3]]) -> (f64, f64) {
+        let mut imp = 0.0;
+        let mut exp = 0.0;
+        for g in grid {
+            for v in g {
+                if *v > 0.0 {
+                    imp += v * 5.0 / 3600.0;
+                } else {
+                    exp += -v * 5.0 / 3600.0;
+                }
+            }
+        }
+        (imp, exp)
+    }
+
+    fn car(n: usize) -> [f64; 3] {
+        // 3 x 3 A, then +1 A per phase every 5 s up to 3 x 16 A, on the
+        // same base; back to nothing at tick 60.
+        let amps = if !(12..60).contains(&n) {
+            0.0
+        } else {
+            (3.0 + (n - 12) as f64).min(16.0)
+        };
+        [
+            500.0 + amps * 230.0,
+            400.0 + amps * 230.0,
+            300.0 + amps * 230.0,
+        ]
+    }
+
+    /// 3 kW on L1 switching every `half` ticks, on a 1.2 kW base.
+    fn cycling(half: usize) -> impl Fn(usize) -> [f64; 3] {
+        move |n| {
+            let on = n >= 12 && ((n - 12) / half).is_multiple_of(2);
+            [500.0 + if on { 3000.0 } else { 0.0 }, 400.0, 300.0]
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn report_follow_gains() {
+        for gain in [0.3, 0.4, 0.5, 0.7, 1.0] {
+            for lag in 0..=2 {
+                let mut line = format!("gain {gain} meter lag {lag}:");
+                for half in [1, 2, 3, 6, 12, 24] {
+                    let g = run_phases(gain, 1500.0, lag, 156, &cycling(half));
+                    let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                    let early = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                    let late = tot[108..156].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                    line += &format!("  half {half}: {early:.0}/{late:.0}");
+                }
+                let g = run_phases(gain, 1500.0, lag, 96, &car);
+                let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                let ramp = tot[12..26].iter().fold(0.0_f64, |m, v| m.max(*v));
+                let over = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(-*v));
+                let after = tot[72..96].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let (imp, exp) = exchanged_wh(&g);
+                println!("{line}  | car ramp import {ramp:.0} W, export while on {over:.0} W, 60 s after stop {after:.0} W, {imp:.0}/{exp:.0} Wh");
+            }
+        }
+    }
+
+    #[test]
+    fn house_following_does_not_resonate_with_a_cycling_load() {
+        // A 3 kW element on one phase switching on and off (toaster, oven
+        // thermostat), at every period from 5 s to 2 min, with the meter up
+        // to two ticks late. The follower lags a fast load, which is fine;
+        // what it must not do is add to it or build up.
+        for lag in 0..=2 {
+            for half in [1, 2, 3, 6, 12, 24] {
+                let g = run_phases(FOLLOW_GAIN, 1500.0, lag, 156, &cycling(half));
+                let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+                let early = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let late = tot[108..156].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let what = format!("meter lag {lag}, switching every {} s", half * 5);
+                assert!(
+                    late <= early + 50.0,
+                    "{what}: builds up, {early:.0} -> {late:.0} W"
+                );
+                // Never more on the grid than the load step itself; with
+                // a 10 s old meter the worst period adds a third.
+                let bound = if lag < 2 { 3000.0 * 1.05 } else { 3000.0 * 1.4 };
+                assert!(
+                    early.max(late) <= bound,
+                    "{what}: {:.0} W on the grid",
+                    early.max(late)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn house_following_tracks_a_car_ramp_without_overshoot() {
+        // A car on the house side: 3 x 3 A, +1 A per phase every 5 s up to
+        // 3 x 16 A (11 kW, more than the 10 kW the battery gives), then off.
+        for lag in 0..=2 {
+            let g = run_phases(FOLLOW_GAIN, 1500.0, lag, 96, &car);
+            let tot: Vec<f64> = g.iter().map(|p| p.iter().sum::<f64>()).collect();
+            let what = format!("meter lag {lag}");
+            // Behind the ramp, never ahead of it: no export while the car
+            // is on, and the import stays bounded.
+            let export_on = tot[12..60].iter().fold(0.0_f64, |m, v| m.max(-*v));
+            assert!(
+                export_on < 50.0,
+                "{what}: exports {export_on:.0} W into the ramp"
+            );
+            let import_ramp = tot[12..26].iter().fold(0.0_f64, |m, v| m.max(*v));
+            assert!(
+                import_ramp < 3600.0,
+                "{what}: {import_ramp:.0} W behind the ramp"
+            );
+            // At 16 A the battery is at its limit and the rest is bought.
+            assert!(
+                (tot[55] - 2240.0).abs() < 100.0,
+                "{what}: {:.0} W at full charge",
+                tot[55]
+            );
+            // The car stops: back at zero grid within a minute.
+            let after = tot[72..96].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(
+                after < 350.0,
+                "{what}: {after:.0} W a minute after the car stopped"
+            );
+        }
+    }
+
+    #[test]
+    fn house_following_settles_with_late_readings_and_slow_inverters() {
+        // Seen live with selling off: setpoints -2651, 0, -3626, 0, -3880 W on
+        // successive ticks, the grid swinging between import and export.
+        for ramp in [20_000.0, 5_000.0, 1_500.0] {
+            for meter_lag in 0..=2 {
+                for battery_lag in 0..=3 {
+                    let mut sim = FollowSim::new(ramp, meter_lag, battery_lag);
+                    let grid = run_follow(&mut sim, true, 120);
+                    let what = format!(
+                        "ramp {ramp} W/tick, meter lag {meter_lag}, battery lag {battery_lag}"
+                    );
+                    // Each load level lasts 40 ticks (200 s): the last 10 of
+                    // each are at zero grid, within 60 W.
+                    for end in [40, 80, 120] {
+                        let worst = grid[end - 10..end]
+                            .iter()
+                            .fold(0.0_f64, |m, g| m.max(g.abs()));
+                        assert!(
+                            worst < 60.0,
+                            "{what}: not settled before tick {end}: {worst:.0} W"
+                        );
+                    }
+                    // And it gets there without swinging: after a load step
+                    // the grid error changes sign at most twice by more than
+                    // 300 W.
+                    for start in [0, 40, 80] {
+                        let seg: Vec<f64> = grid[start..start + 40]
+                            .iter()
+                            .copied()
+                            .filter(|g| g.abs() > 300.0)
+                            .collect();
+                        let flips = seg
+                            .windows(2)
+                            .filter(|w| w[0].signum() != w[1].signum())
+                            .count();
+                        assert!(
+                            flips <= 2,
+                            "{what}: {flips} swings after tick {start}: {:?}",
+                            &grid[start..start + 12]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_direct_estimate_swings_in_the_same_model() {
+        // The model reproduces the live fault: with the battery reading one
+        // tick behind the meter, setting the direct estimate on every tick
+        // never settles after a load step.
+        let mut sim = FollowSim::new(20_000.0, 0, 1);
+        let grid = run_follow(&mut sim, false, 120);
+        let swing = grid[60..80].iter().fold(0.0_f64, |m, g| m.max(g.abs()));
+        assert!(
+            swing > 500.0,
+            "expected a standing swing, got {swing:.0} W: {:?}",
+            &grid[60..80]
+        );
+        // With same-moment readings it only keeps the DC/AC offset: a steady
+        // export of about a tenth of the load.
+        let mut sim = FollowSim::new(20_000.0, 0, 0);
+        let grid = run_follow(&mut sim, false, 120);
+        assert!(grid[75] < -300.0 && grid[75] > -700.0, "{}", grid[75]);
+    }
+
+    #[test]
+    fn house_follower_starts_over_after_a_gap_and_respects_the_range() {
+        let mut f = HouseFollower::default();
+        // First tick: the direct estimate.
+        assert_eq!(f.step(1000, -2000, 2000.0, -10000, 0), -2000);
+        // Importing 1000 W: a share of it more.
+        assert_eq!(f.step(1005, -3000, 1000.0, -10000, 0), -2300);
+        // Exporting: less, never past the range (no charging in a discharge).
+        assert_eq!(f.step(1010, 0, -9000.0, -10000, 0), 0);
+        // A gap (another kind of slot ran): start from the estimate again.
+        assert_eq!(f.step(1100, -1500, 0.0, -10000, 0), -1500);
+        f.reset();
+        assert_eq!(f.step(1105, -700, 5000.0, -10000, 0), -700);
+    }
+
     #[test]
     fn follow_house_selfuse_stores_the_measured_surplus() {
         use crate::optimizer::Intent;
@@ -2341,28 +4255,28 @@ mod tests {
         let mut s = state_with_soc(60.0);
         // Exporting 900 W with the battery idle: store it, even at 0 W planned.
         s.grid.net_w = -900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 900);
         // Already storing 900 W, grid at 0: stays (no feedback).
         s.grid.net_w = 0.0;
         s.battery.power_w = 900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 900);
         // Less sun than planned: store what there is, never import the rest.
-        assert_eq!(follow_house(Intent::SelfUse, 1500, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 1500, None, &c, &s), 900);
         // More sun than the charge limit: capped.
         s.grid.net_w = -3000.0;
         s.battery.power_w = 0.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 2000);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 2000);
         // Importing: SelfUse never discharges.
         s.grid.net_w = 700.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 0);
         // At the SOC cap: nothing.
         let mut full = state_with_soc(c.optimizer.max_soc_percent);
         full.grid.net_w = -900.0;
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &full), 0);
-        assert_eq!(follow_house(Intent::SelfUse, 800, &c, &full), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &full), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 800, None, &c, &full), 0);
         // Other intents are untouched.
-        assert_eq!(follow_house(Intent::Charge, 2000, &c, &s), 2000);
-        assert_eq!(follow_house(Intent::Idle, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::Charge, 2000, None, &c, &s), 2000);
+        assert_eq!(follow_house(Intent::Idle, 0, None, &c, &s), 0);
     }
 
     #[test]
@@ -2373,12 +4287,12 @@ mod tests {
         let mut s = state_with_soc(60.0);
         s.grid.net_w = -900.0;
         // Planned 0 W: the plan keeps the room for later PV; export now.
-        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        assert_eq!(follow_house(Intent::SelfUse, 0, None, &c, &s), 0);
         // Planned to store: follow the measured surplus as before.
-        assert_eq!(follow_house(Intent::SelfUse, 500, &c, &s), 900);
+        assert_eq!(follow_house(Intent::SelfUse, 500, None, &c, &s), 900);
         // Discharge still covers the house.
         s.grid.net_w = 400.0;
-        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
+        assert_eq!(follow_house(Intent::Discharge, -1200, None, &c, &s), -400);
     }
 
     #[test]
@@ -2455,7 +4369,13 @@ mod opt_tests {
             .map(|i| PriceSlot {
                 start: (now + i * 900) as u64,
                 local_hhmm: String::new(),
-                eur_kwh: if i < 32 { 0.10 } else if i < 64 { 0.35 } else { 0.12 },
+                eur_kwh: if i < 32 {
+                    0.10
+                } else if i < 64 {
+                    0.35
+                } else {
+                    0.12
+                },
                 estimated: false,
             })
             .collect();
@@ -2478,12 +4398,23 @@ mod opt_tests {
         let s = st_with(50.0);
         let ctx = PlannerContext::default();
         let mut c = cfg_opt();
-        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
-        assert_eq!(plan.reason, "terminal_value=Some(Number(1.0))", "default when nothing is stored");
-        let stored: lce_planner_api::Settings = serde_json::from_str(r#"{"terminal_value": 5}"#).unwrap();
-        c.optimizer.planner_settings.insert("test-settings".into(), stored);
-        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
-        assert_eq!(plan.reason, "terminal_value=Some(Number(2.0))", "clamped to the declared max");
+        let plan =
+            preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(
+            plan.reason, "terminal_value=Some(Number(1.0))",
+            "default when nothing is stored"
+        );
+        let stored: lce_planner_api::Settings =
+            serde_json::from_str(r#"{"terminal_value": 5}"#).unwrap();
+        c.optimizer
+            .planner_settings
+            .insert("test-settings".into(), stored);
+        let plan =
+            preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(
+            plan.reason, "terminal_value=Some(Number(2.0))",
+            "clamped to the declared max"
+        );
     }
 
     #[test]
@@ -2506,12 +4437,19 @@ mod opt_tests {
         }
         let est = s.prices.next_slots[48].start as i64;
         let pv_t = s.prices.next_slots[0].start;
-        s.solar.next_hours =
-            vec![crate::telemetry::SolarSlot { start: pv_t, local_hhmm: String::new(), power_w: 2000.0 }];
+        s.solar.next_hours = vec![crate::telemetry::SolarSlot {
+            start: pv_t,
+            local_hhmm: String::new(),
+            power_w: 2000.0,
+        }];
         let site = lce_planner_api::Site {
             latitude: 55.3,
             longitude: 10.3,
-            pv_strings: vec![lce_planner_api::PvString { kwp: 8.75, tilt_deg: 27.0, azimuth_deg: 173.0 }],
+            pv_strings: vec![lce_planner_api::PvString {
+                kwp: 8.75,
+                tilt_deg: 27.0,
+                azimuth_deg: 173.0,
+            }],
         };
 
         // A stub sidecar: capture the request body, answer 500 so the host
@@ -2535,25 +4473,35 @@ mod opt_tests {
             }
             let mut body = vec![0u8; len];
             r.read_exact(&mut body).unwrap();
-            let _ = r.get_mut().write_all(b"HTTP/1.1 500 stub
+            let _ = r.get_mut().write_all(
+                b"HTTP/1.1 500 stub
 Content-Length: 0
 Connection: close
 
-");
+",
+            );
             String::from_utf8(body).unwrap()
         });
-        let ctx = PlannerContext { history_dir: Some(dir.clone()), site: Some(site.clone()) };
+        let ctx = PlannerContext {
+            history_dir: Some(dir.clone()),
+            site: Some(site.clone()),
+            running_w: None,
+        };
         let plan = preview_plan_with_inputs(&cfg_opt(), &s, &url, None, None, &ctx);
         assert!(plan.is_some(), "the greedy fallback still plans");
         let body = server.join().unwrap();
-        let pin: lce_planner_api::PlannerInput = serde_json::from_str(&body).expect("PlannerInput json");
+        let pin: lce_planner_api::PlannerInput =
+            serde_json::from_str(&body).expect("PlannerInput json");
         assert_eq!(pin.history.len(), 1);
         assert_eq!(pin.history[0].load, 400.0);
         assert_eq!(pin.estimated_from, Some(est));
         assert_eq!(pin.pv_raw, vec![(pv_t as i64, 2000.0)]);
         assert_eq!(pin.site, Some(site));
         let sd = pin.state_dir.expect("state_dir");
-        assert!(std::path::Path::new(&sd).is_dir() && sd.contains("planners"), "{sd}");
+        assert!(
+            std::path::Path::new(&sd).is_dir() && sd.contains("planners"),
+            "{sd}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2566,9 +4514,18 @@ Connection: close
         let s = st_with(50.0);
         let (w, reason, plan) = compute_optimized(&c, &s);
         assert!(!plan.slots.is_empty(), "plan empty: {reason}");
-        let has_charge = plan.slots.iter().any(|x| x.intent == crate::optimizer::Intent::Charge);
-        let has_discharge = plan.slots.iter().any(|x| x.intent == crate::optimizer::Intent::Discharge);
-        assert!(has_charge && has_discharge, "charge={has_charge} discharge={has_discharge}");
+        let has_charge = plan
+            .slots
+            .iter()
+            .any(|x| x.intent == crate::optimizer::Intent::Charge);
+        let has_discharge = plan
+            .slots
+            .iter()
+            .any(|x| x.intent == crate::optimizer::Intent::Discharge);
+        assert!(
+            has_charge && has_discharge,
+            "charge={has_charge} discharge={has_discharge}"
+        );
         // reason mentions optimize
         assert!(reason.contains("optimize"));
         let _ = w;
@@ -2598,30 +4555,48 @@ Connection: close
     #[test]
     fn both_planners_charge_on_cheap_non_solar_slots() {
         let mut c = cfg_opt();
-        c.sleep.enabled = true;    // default on: sleep is allowed in the test
+        c.sleep.enabled = true; // default on: sleep is allowed in the test
         let mut s = st_with(40.0); // room below the 95% cap
-        s.pv.power_w = 0.0;        // no solar in the forecast
+        s.pv.power_w = 0.0; // no solar in the forecast
         for planner in ["greedy", "dp"] {
-            let plan = preview_plan_with_inputs(&c, &s, planner, None, None, &PlannerContext::default())
-                .unwrap_or_else(|| panic!("{planner}: no plan"));
+            let plan =
+                preview_plan_with_inputs(&c, &s, planner, None, None, &PlannerContext::default())
+                    .unwrap_or_else(|| panic!("{planner}: no plan"));
             let charge: f64 = plan
                 .slots
                 .iter()
-                .filter(|x| matches!(x.intent, crate::optimizer::Intent::Charge | crate::optimizer::Intent::SelfUse))
+                .filter(|x| {
+                    matches!(
+                        x.intent,
+                        crate::optimizer::Intent::Charge | crate::optimizer::Intent::SelfUse
+                    )
+                })
                 .map(|x| x.power_w.max(0.0) * 0.25)
                 .sum();
-            assert!(charge > 100.0, "{planner}: only {charge:.0} Wh planned to charge; slots={:?}", plan.slots.iter().map(|x| (x.price, x.intent)).take(40).collect::<Vec<_>>());
+            assert!(
+                charge > 100.0,
+                "{planner}: only {charge:.0} Wh planned to charge; slots={:?}",
+                plan.slots
+                    .iter()
+                    .map(|x| (x.price, x.intent))
+                    .take(40)
+                    .collect::<Vec<_>>()
+            );
             // And charging is not swallowed by the sleep pass: the plan must
             // contain a charge slot, not only idle/hold/sleep (what a user
             // reads as "it never charges, it only sleeps").
-            let kinds: Vec<&str> = plan.slots.iter().map(|x| match x.intent {
-                crate::optimizer::Intent::Charge => "charge",
-                crate::optimizer::Intent::SelfUse => "selfuse",
-                crate::optimizer::Intent::Discharge => "discharge",
-                crate::optimizer::Intent::Hold => "hold",
-                crate::optimizer::Intent::Sleep => "sleep",
-                crate::optimizer::Intent::Idle => "idle",
-            }).collect();
+            let kinds: Vec<&str> = plan
+                .slots
+                .iter()
+                .map(|x| match x.intent {
+                    crate::optimizer::Intent::Charge => "charge",
+                    crate::optimizer::Intent::SelfUse => "selfuse",
+                    crate::optimizer::Intent::Discharge => "discharge",
+                    crate::optimizer::Intent::Hold => "hold",
+                    crate::optimizer::Intent::Sleep => "sleep",
+                    crate::optimizer::Intent::Idle => "idle",
+                })
+                .collect();
             assert!(
                 kinds.iter().any(|k| *k == "charge" || *k == "selfuse"),
                 "{planner}: plan has no charge slot at all ({:?})",
@@ -2636,8 +4611,10 @@ Connection: close
         // applying anything (config is untouched).
         let c = cfg_opt();
         let s = st_with(50.0);
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy plan");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp plan");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default())
+            .expect("greedy plan");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+            .expect("dp plan");
         assert!(!g.slots.is_empty() && !d.slots.is_empty());
         assert!(g.reason.contains("optimize"), "greedy reason: {}", g.reason);
         assert!(d.reason.starts_with("dp"), "dp reason: {}", d.reason);
@@ -2663,14 +4640,24 @@ Connection: close
                     152..=167 => 0.70, // evening peak (best)
                     _ => 0.30,
                 };
-                PriceSlot { start: (now + i * 900) as u64, local_hhmm: String::new(), eur_kwh: p, estimated: false }
+                PriceSlot {
+                    start: (now + i * 900) as u64,
+                    local_hhmm: String::new(),
+                    eur_kwh: p,
+                    estimated: false,
+                }
             })
             .collect();
         let c = cfg_opt();
-        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default()).expect("greedy");
-        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp");
+        let g = preview_plan_with_inputs(&c, &s, "greedy", None, None, &PlannerContext::default())
+            .expect("greedy");
+        let d = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+            .expect("dp");
         let sig = |p: &crate::optimizer::Plan| -> Vec<(i64, i32)> {
-            p.slots.iter().map(|s| (s.start, s.power_w as i32)).collect()
+            p.slots
+                .iter()
+                .map(|s| (s.start, s.power_w as i32))
+                .collect()
         };
         assert_ne!(sig(&g), sig(&d), "greedy and dp produced identical plans");
     }
@@ -2687,17 +4674,52 @@ Connection: close
         s.prices.next_slots = (0..96)
             .map(|i| {
                 let p = if (40..56).contains(&i) { 0.60 } else { 0.10 };
-                PriceSlot { start: (now + i * 900) as u64, local_hhmm: String::new(), eur_kwh: p, estimated: false }
+                PriceSlot {
+                    start: (now + i * 900) as u64,
+                    local_hhmm: String::new(),
+                    eur_kwh: p,
+                    estimated: false,
+                }
             })
             .collect();
         let max_dis = |margin: f64| -> f64 {
             let mut c = cfg_opt();
             c.optimizer.load_margin_percent = margin;
-            let p = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default()).expect("dp");
+            let p = preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+                .expect("dp");
             p.slots.iter().map(|s| -s.power_w).fold(0.0, f64::max)
         };
         let (base, more) = (max_dis(0.0), max_dis(50.0));
         assert!(base > 400.0 && base < 600.0, "base discharge {base}");
-        assert!(more > base * 1.35, "margin did not raise the discharge: {base} -> {more}");
+        assert!(
+            more > base * 1.35,
+            "margin did not raise the discharge: {base} -> {more}"
+        );
+    }
+
+    #[test]
+    fn plugin_planner_gets_the_load_margin_on_the_current_load_too() {
+        // Like the built-ins, a registered plugin must see the current load
+        // scaled by `load_margin_percent` in `load_now_w` (it used to get the
+        // raw load while greedy/dp planned for the margined one).
+        let mut s = st_with(50.0);
+        s.load.net_w = 2000.0;
+        let ctx = PlannerContext::default();
+        let mut c = cfg_opt();
+        c.optimizer.load_margin_percent = 0.0;
+        preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx).expect("plan");
+        let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
+        assert_eq!(rec.load_now_w, 2000.0);
+        assert!(
+            rec.load.is_empty(),
+            "no learned forecast: the current load is the load input"
+        );
+        c.optimizer.load_margin_percent = 20.0;
+        preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx).expect("plan");
+        let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
+        assert_eq!(
+            rec.load_now_w, 2400.0,
+            "20 % load margin on the plugin's load_now_w"
+        );
     }
 }

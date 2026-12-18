@@ -40,6 +40,14 @@ pub struct MqttConfig {
     /// Skip TLS certificate verification for mqtts (LAN brokers).
     #[serde(default)]
     pub tls_insecure: bool,
+    /// Optional shared secret for the `cmd/#` topics: when set, every command
+    /// must carry `"token": "<secret>"` in its JSON payload or it is refused
+    /// (the refusal is answered on `resp/<cmd>` and logged to Events). Empty
+    /// = accept, in which case the broker's ACLs are the only gate — on an
+    /// open broker anyone who can publish can steer the battery (`set_mode`,
+    /// limits, overrides).
+    #[serde(default)]
+    pub command_token: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +97,17 @@ pub struct WebConfig {
     /// shown currency). Served without a login, like `flow_style`.
     #[serde(default = "default_flow_unit")]
     pub flow_unit: String,
+    /// Colour scheme: "system" (follow the OS's prefers-color-scheme, the
+    /// default), "dark" or "light" (forced). Served without a login, like
+    /// `brand_name` — the sign-in page follows the theme too.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Overview card "Saved today": what the house paid for grid power since
+    /// local midnight against what it would have paid without the battery.
+    /// Off by default; while off the page never asks for it and the unit
+    /// never computes it. Served without a login, like `flow_style`.
+    #[serde(default)]
+    pub show_savings: bool,
     /// Planner id the Plan tab marks "(recommended)", e.g. "dp" (default) or
     /// a plugin's id. Chosen by whoever builds or runs the unit, not by the
     /// planner itself. Empty, or an id that is not registered: no mark.
@@ -108,6 +127,10 @@ fn default_flow_unit() -> String {
     "watt".into()
 }
 
+fn default_theme() -> String {
+    "system".into()
+}
+
 fn default_recommended_planner() -> String {
     "dp".into()
 }
@@ -121,10 +144,19 @@ pub struct HardwareConfig {
     /// Hardware profile supplying the fixed ports/baud/slaves/sysfs for a
     /// known model. "powercore2" (default) = the live HiSolar unit:
     /// inverters USB3/USB0/USB2 @9600 slave 1, b-sensor USB1 @9600 slave 1,
-    /// MCU sysfs /sys/class/mcu/mcu1, CAN can0. Explicit fields below still
-    /// override the profile.
+    /// MCU sysfs /sys/class/mcu/mcu1, CAN can0. "powerstore" = the BST Power
+    /// Store: inverters USB0/USB2/USB3 @9600 slave 0xFF, family pinned to
+    /// "bst", b-sensor meter on, CAN_BMS polling on (battery truth is the CAN
+    /// bus). Explicit fields below still override the profile.
     #[serde(default = "default_profile")]
     pub profile: String,
+    /// Inverter register family: "auto" (default — one probe at startup
+    /// picks HiSolar or BST), "hisolar" (Power Core: 0x0FA0 telemetry,
+    /// 0x0FD8 setpoint via FC16) or "bst" (Power Store: 0xFE06 telemetry,
+    /// 0xFE1D setpoint via FC06, sign-inverted; see regs.rs). Anything else
+    /// is normalized to "auto" on load.
+    #[serde(default = "default_inv_family")]
+    pub inverter_family: String,
     #[serde(default = "default_serial_port")]
     pub serial_port: String,
     #[serde(default = "default_baud")]
@@ -392,7 +424,13 @@ pub struct ReserveRechargeConfig {
 
 impl Default for ReserveRechargeConfig {
     fn default() -> Self {
-        Self { enabled: true, start_percent: 1.0, band_percent: 2.0, power_w: 500, window_minutes: 120 }
+        Self {
+            enabled: true,
+            start_percent: 1.0,
+            band_percent: 2.0,
+            power_w: 500,
+            window_minutes: 120,
+        }
     }
 }
 
@@ -486,6 +524,17 @@ pub struct PolicyConfig {
     /// table. Applied only in auto mode; otherwise the mode decides.
     #[serde(default = "default_override_default")]
     pub override_default: u8,
+    /// The UI's "Manual schedule" choice: auto mode where the override table
+    /// is the plan. Only tells the page which choice to show; the engine
+    /// runs it as auto mode.
+    #[serde(default)]
+    pub manual_schedule: bool,
+    /// Who wrote the current override table ("web", "mqtt/api"; "" = unknown
+    /// or no table), and when (unix). Shown on the Schedule and Plan tabs.
+    #[serde(default)]
+    pub override_set_by: String,
+    #[serde(default)]
+    pub override_set_at: u64,
     /// Cost-aware optimizer settings (used when mode = "optimize").
     #[serde(default)]
     pub optimizer: OptimizerConfig,
@@ -510,6 +559,74 @@ pub struct PolicyConfig {
     /// default; while off, no OCPP port is opened at all.
     #[serde(default)]
     pub ocpp_charger: OcppChargerConfig,
+    /// Share the setpoint over the phases by where the load is (see
+    /// `PhaseBalanceConfig`, phasebal.rs).
+    #[serde(default)]
+    pub phase_balance: PhaseBalanceConfig,
+    /// End each settlement slot near zero at the grid meter (see
+    /// `SlotBalanceConfig`).
+    #[serde(default)]
+    pub slot_balance: SlotBalanceConfig,
+}
+
+/// Per-phase split of the setpoint (phasebal.rs). Off by default: the three
+/// inverters then get the same third each, as the vendor writes it. With it
+/// on, power is shifted between the inverters until the grid meter reads the
+/// same on all three phases. Needs the grid meter and all three inverters.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PhaseBalanceConfig {
+    pub enabled: bool,
+    /// The meter phase (0 = L1, 1 = L2, 2 = L3) each inverter port feeds,
+    /// in the order of `hardware.inverter_ports`.
+    pub inverter_phases: [u8; 3],
+    /// Share of the measured imbalance corrected per meter sample (0.05..1).
+    pub gain: f64,
+}
+
+impl Default for PhaseBalanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inverter_phases: [0, 1, 2],
+            gain: 0.7,
+        }
+    }
+}
+
+/// Within-slot balancing. Where import and export inside one settlement
+/// period (quarter-hour) are netted on the bill, only the net of the slot
+/// costs anything. While the policy steers the grid toward zero (covering the
+/// house, or storing the PV surplus), a load step is imported for the few
+/// seconds the battery needs to follow, and that import stays on the bill
+/// unless the same slot exports as much. With this on, the setpoint gets a
+/// small offset that spreads the slot's net energy so far over the time left
+/// in it: `-net_wh / hours_left`, limited to `max_correction_w`. It acts
+/// from `start_after_secs` into the slot (early errors often cancel by
+/// themselves) until `stop_before_secs` before its end (the grid company's
+/// meter clock is not ours, and the divisor gets small). Off by default:
+/// it only pays where the settlement nets per quarter-hour.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SlotBalanceConfig {
+    pub enabled: bool,
+    /// Seconds into the slot before the correction starts.
+    pub start_after_secs: u32,
+    /// Seconds before the end of the slot at which it stops.
+    pub stop_before_secs: u32,
+    /// Largest offset added to the setpoint, W (either direction).
+    pub max_correction_w: u32,
+}
+
+impl Default for SlotBalanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_after_secs: 300,
+            stop_before_secs: 30,
+            max_correction_w: 1000,
+        }
+    }
 }
 
 pub const MAIN_FUSE_A_RANGE: std::ops::RangeInclusive<u32> = 6..=125;
@@ -535,7 +652,11 @@ pub struct FuseGuardConfig {
 
 impl Default for FuseGuardConfig {
     fn default() -> Self {
-        FuseGuardConfig { enabled: true, main_fuse_a: 16, limit_percent: 80 }
+        FuseGuardConfig {
+            enabled: true,
+            main_fuse_a: 16,
+            limit_percent: 80,
+        }
     }
 }
 
@@ -551,10 +672,13 @@ impl FuseGuardConfig {
     }
 
     pub fn clamp(&mut self) {
-        self.main_fuse_a = self.main_fuse_a.clamp(*MAIN_FUSE_A_RANGE.start(), *MAIN_FUSE_A_RANGE.end());
-        self.limit_percent = self
-            .limit_percent
-            .clamp(*FUSE_LIMIT_PERCENT_RANGE.start(), *FUSE_LIMIT_PERCENT_RANGE.end());
+        self.main_fuse_a = self
+            .main_fuse_a
+            .clamp(*MAIN_FUSE_A_RANGE.start(), *MAIN_FUSE_A_RANGE.end());
+        self.limit_percent = self.limit_percent.clamp(
+            *FUSE_LIMIT_PERCENT_RANGE.start(),
+            *FUSE_LIMIT_PERCENT_RANGE.end(),
+        );
     }
 }
 
@@ -610,9 +734,10 @@ impl Default for OcppChargerConfig {
 impl OcppChargerConfig {
     /// Keep the numbers the charger can take; a value outside is pulled in, not rejected.
     fn clamp(&mut self) {
-        self.max_current_a = self
-            .max_current_a
-            .clamp(crate::ev_control::MIN_CURRENT_A, crate::ev_control::MAX_CURRENT_A);
+        self.max_current_a = self.max_current_a.clamp(
+            crate::ev_control::MIN_CURRENT_A,
+            crate::ev_control::MAX_CURRENT_A,
+        );
         if self.phases != 1 {
             self.phases = 3;
         }
@@ -683,6 +808,13 @@ pub struct DerateConfig {
     /// Hold the limiter on this many seconds after the current falls
     /// below the release threshold before asking for it off.
     pub current_limit_holdoff_s: u64,
+    /// Whole-bank battery current ceiling (A, 0 = none), both directions:
+    /// the setpoint is capped at bank voltage x this.
+    pub max_bank_current_a: f64,
+    /// Per-pack battery current ceiling (A, 0 = none). The setpoint is capped
+    /// so the busiest pack stays under it: from the measured share of the
+    /// busiest pack while current flows, else assuming an even share.
+    pub max_pack_current_a: f64,
 }
 
 impl Default for DerateConfig {
@@ -702,7 +834,11 @@ impl Default for DerateConfig {
             soc_hard_stop_percent: 99.5,
             soc_taper_discharge_start_percent: 10.0,
             soc_empty_percent: 3.0,
-            cell_derate_high_mv: 3300,
+            // LFP cells sit at 3.20-3.25 V under a few kW of load even
+            // when nearly full, so a 3300 mV start cut every discharge
+            // (seen live: 88 % at 92 % SoC). Below 3.10 V the cell is on
+            // the knee near empty, which is what this protects.
+            cell_derate_high_mv: 3100,
             cell_empty_mv: 2900,
             // Three inverters at 3.6 kW each: the whole-bank ceiling.
             max_charge_w: 10800,
@@ -711,6 +847,8 @@ impl Default for DerateConfig {
             current_limit_trip_a: 45.0,
             current_limit_release_a: 25.0,
             current_limit_holdoff_s: 60,
+            max_bank_current_a: 0.0,
+            max_pack_current_a: 0.0,
         }
     }
 }
@@ -855,15 +993,66 @@ pub struct OptimizerConfig {
     /// pays above that. Use 0 to ignore wear.
     #[serde(default)]
     pub wear_eur_per_kwh: f64,
+    /// Median spot-price profile from the last N complete published delivery
+    /// days, used for the planning horizon's not-yet-published quarters (in
+    /// place of today's curve mirrored +24 h) and, level-adjusted to the
+    /// horizon's mean, for up to `price_extend_hours` beyond the last known
+    /// price. 0 disables both. Needs the per-day price cache (`price_cache_days`
+    /// retention, always ≥ 31 days); with fewer than three cached days the
+    /// planner falls back to the mirrored curve.
+    #[serde(default = "default_price_profile_days")]
+    pub price_profile_days: u32,
+    /// Hours of profile-estimated price horizon planned beyond the last
+    /// published/estimated slot, so the DP can hold a charge for a cheaper
+    /// day after tomorrow. 0 keeps the horizon at the published prices.
+    #[serde(default = "default_price_extend_hours")]
+    pub price_extend_hours: u32,
     /// Plan for this many percent more house load than forecast (0 = plan on
     /// the forecast). Running short in the evening peak costs more than
     /// energy left over, which keeps its value for the next day.
     #[serde(default)]
     pub load_margin_percent: f64,
+    /// Outdoor-temperature term of the house-load forecast (heating).
+    #[serde(default)]
+    pub load_temp: LoadTempConfig,
     /// Values of the settings planners declare (`Planner::settings`), per
     /// planner id. The planner gets them checked against its declaration.
     #[serde(default)]
     pub planner_settings: std::collections::BTreeMap<String, lce_planner_api::Settings>,
+}
+
+/// How the house load follows the outdoor temperature: `w_per_degree` watts
+/// more for every degree the outdoor air is below `below_c`, nothing above it.
+/// With it on, the learned weekday profile is built from the recorded load
+/// with that heating share taken out, and the forecast temperature of each
+/// planned quarter-hour puts it back in — so a cold snap raises tomorrow's
+/// planned load and a mild spell lowers it. Off by default: a house without
+/// electric heating has nothing to gain. The location is `solar.latitude` /
+/// `solar.longitude` (used whether or not the PV forecast is enabled).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LoadTempConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Extra house load per degree below `below_c` (W/°C, whole-day average).
+    #[serde(default)]
+    pub w_per_degree: f64,
+    /// Outdoor temperature above which the load no longer depends on it (°C).
+    #[serde(default = "default_load_temp_below")]
+    pub below_c: f64,
+}
+
+fn default_load_temp_below() -> f64 {
+    15.0
+}
+
+impl Default for LoadTempConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            w_per_degree: 0.0,
+            below_c: default_load_temp_below(),
+        }
+    }
 }
 
 fn default_planner() -> String {
@@ -888,10 +1077,21 @@ impl Default for OptimizerConfig {
             sell_from_battery: false,
             pv_routing: false,
             wear_eur_per_kwh: 0.013,
+            price_profile_days: default_price_profile_days(),
+            price_extend_hours: default_price_extend_hours(),
             load_margin_percent: 0.0,
+            load_temp: LoadTempConfig::default(),
             planner_settings: Default::default(),
         }
     }
+}
+
+fn default_price_profile_days() -> u32 {
+    7
+}
+
+fn default_price_extend_hours() -> u32 {
+    24
 }
 
 fn default_full_charge_interval() -> u32 {
@@ -960,7 +1160,6 @@ fn default_inverter_timeout_ms() -> u64 {
     1500
 }
 
-
 fn default_mode() -> String {
     "auto".into()
 }
@@ -1026,11 +1225,16 @@ impl Default for PolicyConfig {
             override_high: default_marker_high(),
             override_low: default_marker_low(),
             override_default: default_override_default(),
+            manual_schedule: false,
+            override_set_by: String::new(),
+            override_set_at: 0,
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
             derate: DerateConfig::default(),
             fuse_guard: FuseGuardConfig::default(),
             ocpp_charger: OcppChargerConfig::default(),
+            phase_balance: PhaseBalanceConfig::default(),
+            slot_balance: SlotBalanceConfig::default(),
         }
     }
 }
@@ -1052,6 +1256,14 @@ impl Default for ControlConfig {
     }
 }
 
+fn effective_power_limit(watts: i32) -> i32 {
+    if watts <= 0 {
+        MAX_BATTERY_POWER_W
+    } else {
+        watts.min(MAX_BATTERY_POWER_W)
+    }
+}
+
 impl PolicyConfig {
     /// Keep both power limits within what the hardware can handle (0 stays
     /// "no limit"). Applied on load and save, so no source can exceed it.
@@ -1060,6 +1272,19 @@ impl PolicyConfig {
         self.discharge_limit_w = self.discharge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
         self.fuse_guard.clamp();
         self.ocpp_charger.clamp();
+    }
+
+    /// The charge power limit in force, W. 0 in the settings means "no
+    /// limit", which is the most the hardware takes; every reader goes
+    /// through here so that 0 means the same to the planners and to the
+    /// code that runs a slot.
+    pub fn charge_limit(&self) -> i32 {
+        effective_power_limit(self.charge_limit_w)
+    }
+
+    /// The discharge power limit in force, W (0 = no limit, as for charge).
+    pub fn discharge_limit(&self) -> i32 {
+        effective_power_limit(self.discharge_limit_w)
     }
 
     pub fn power_limits_valid(&self) -> bool {
@@ -1081,9 +1306,20 @@ pub struct PricesConfig {
     #[serde(default)]
     pub display_currency: String,
     /// Local UTC offset in seconds used to key delivery days (+3600 = CET/WET+1).
+    /// Only used with `tz_auto` off.
     pub tz_offset_secs: i64,
+    /// Follow the system time zone, summer time included (the same clock the
+    /// schedule's quarter-hours use) instead of the fixed `tz_offset_secs`.
+    #[serde(default = "default_true")]
+    pub tz_auto: bool,
     /// Background refresh interval (seconds); day-ahead changes once a day.
     pub refresh_secs: u64,
+    /// Price forecast for the quarters the day-ahead auction has not
+    /// published yet. Empty = none: the planner uses the median of the last
+    /// days. "nordpool-predict-fi" = the open Finnish forecast (area FI
+    /// only; fetched from GitHub every few hours). See `price_forecast`.
+    #[serde(default)]
+    pub forecast: String,
 }
 
 impl PricesConfig {
@@ -1094,8 +1330,20 @@ impl PricesConfig {
         }
         match self.display_currency.as_str() {
             "SEK" => "SEK",
+            "DKK" => "DKK",
             "" if self.area.starts_with("SE") => "SEK",
+            "" if self.area.starts_with("DK") => "DKK",
             _ => "EUR",
+        }
+    }
+
+    /// The local UTC offset now: the system's (summer time included) unless
+    /// `tz_auto` is off.
+    pub fn tz_offset_now(&self) -> i64 {
+        if self.tz_auto {
+            crate::timectl::local_offset_secs(crate::timectl::now_unix())
+        } else {
+            self.tz_offset_secs
         }
     }
 }
@@ -1108,7 +1356,9 @@ impl Default for PricesConfig {
             currency: "EUR".into(),
             display_currency: String::new(),
             tz_offset_secs: 3600,
+            tz_auto: true,
             refresh_secs: 6 * 3600,
+            forecast: String::new(),
         }
     }
 }
@@ -1119,6 +1369,9 @@ impl Default for PricesConfig {
 #[serde(default)]
 pub struct SolarConfig {
     pub enabled: bool,
+    /// The street address the setup guide geocoded — kept so the guide and
+    /// the location fields pre-fill themselves on later visits.
+    pub address: String,
     pub latitude: f64,
     pub longitude: f64,
     /// System performance ratio (0..1). 0.8 is a safe default before tuning.
@@ -1166,6 +1419,7 @@ impl Default for SolarConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            address: String::new(),
             latitude: 55.72486,
             longitude: 13.17030,
             performance_ratio: 0.8,
@@ -1208,7 +1462,10 @@ pub struct PathsConfig {
 
 impl Default for PathsConfig {
     fn default() -> Self {
-        Self { state_dir: String::new(), price_cache_days: 3 }
+        Self {
+            state_dir: String::new(),
+            price_cache_days: 3,
+        }
     }
 }
 
@@ -1229,7 +1486,10 @@ pub struct HistoryConfig {
 
 impl Default for HistoryConfig {
     fn default() -> Self {
-        Self { raw_days: 30, rollup_days: 0 }
+        Self {
+            raw_days: 30,
+            rollup_days: 0,
+        }
     }
 }
 
@@ -1279,7 +1539,9 @@ impl ExternalPvConfig {
     pub fn valid(&self) -> bool {
         let host = self.host.trim();
         let host_ok = host.len() <= 253
-            && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
         host_ok && self.port > 0 && (1..=247).contains(&self.unit_id)
     }
 }
@@ -1311,6 +1573,37 @@ pub struct Config {
     pub history: HistoryConfig,
     #[serde(default)]
     pub external_pv: ExternalPvConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Remote log shipping over OTLP (logship.rs).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// OpenTelemetry collector base URL (OTLP/HTTP, JSON), e.g.
+    /// `http://collector:4318`; logs go to `<url>/v1/logs`. Empty = off.
+    pub otlp_url: String,
+    /// Extra request headers as `k=v,k2=v2` (the OTEL_EXPORTER_OTLP_HEADERS
+    /// form), e.g. `Authorization=Basic <base64>` or an ingestion key.
+    pub otlp_headers: String,
+    /// Resource attributes added to (or replacing) the built-in
+    /// service.name/service.version/host.name, as `k=v,k2=v2`, e.g.
+    /// `deployment.environment=home`.
+    pub otlp_resource_attributes: String,
+    /// Lowest level shipped over OTLP: debug, info, warn or error.
+    pub otlp_min_level: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            otlp_url: String::new(),
+            otlp_headers: String::new(),
+            otlp_resource_attributes: String::new(),
+            otlp_min_level: "info".into(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -1338,7 +1631,10 @@ pub fn ch9344_ports() -> Vec<String> {
     if let Ok(dir) = std::fs::read_dir("/dev") {
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name.strip_prefix("ttyCH9344USB").and_then(|n| n.parse::<u32>().ok()) {
+            if let Some(n) = name
+                .strip_prefix("ttyCH9344USB")
+                .and_then(|n| n.parse::<u32>().ok())
+            {
                 out.push((n, format!("/dev/{name}")));
             }
         }
@@ -1439,6 +1735,7 @@ impl Default for MqttConfig {
             discovery_prefix: default_discovery_prefix(),
             unique_prefix: default_unique_prefix(),
             tls_insecure: false,
+            command_token: String::new(),
         }
     }
 }
@@ -1454,6 +1751,8 @@ impl Default for WebConfig {
             brand_name: default_brand_name(),
             flow_style: default_flow_style(),
             flow_unit: default_flow_unit(),
+            theme: default_theme(),
+            show_savings: false,
             recommended_planner: default_recommended_planner(),
             tls_cert: String::new(),
             tls_key: String::new(),
@@ -1477,6 +1776,34 @@ fn profile_fixed(profile: &str) -> Option<ProfileFixed> {
             meter_baud: 9600,
             meter_slave: 1,
             can_iface: "can0".into(),
+            family: "auto",
+            can_poll: false,
+            meter_enabled: false,
+        }),
+        // Power Store (BST family): inverters on USB0/USB2/USB3 at slave 0xFF,
+        // b-sensor grid meter on USB1 slave 1, battery truth over the CAN BMS
+        // (no MCU sysfs on this unit). Pin the family to `bst` so a Store needs
+        // no expert config to "just work"; explicit fields still win. The three
+        // ports are listed positionally (port i -> phase i via the default
+        // inverter_phases [0,1,2]); the Store's physical phase wiring is not
+        // yet confirmed on a live unit, so a mismatch is corrected with
+        // policy.phase_balance.inverter_phases, not by editing this list.
+        "powerstore" => Some(ProfileFixed {
+            inverter_ports: vec![
+                "/dev/ttyCH9344USB0".into(), // L1 (phase 0)
+                "/dev/ttyCH9344USB2".into(), // L2 (phase 1)
+                "/dev/ttyCH9344USB3".into(), // L3 (phase 2)
+            ],
+            baud: 9600,
+            inv_slave: 0xFF,
+            mcu_sysfs: "/sys/class/mcu/mcu1".into(),
+            meter_port: "/dev/ttyCH9344USB1".into(),
+            meter_baud: 9600,
+            meter_slave: 1,
+            can_iface: "can0".into(),
+            family: "bst",
+            can_poll: true,
+            meter_enabled: true,
         }),
         _ => None,
     }
@@ -1491,6 +1818,13 @@ pub struct ProfileFixed {
     pub meter_baud: u32,
     pub meter_slave: u8,
     pub can_iface: String,
+    /// Register family to pin when the user left `inverter_family` at the
+    /// "auto" default ("" / "auto" = leave auto-detect on).
+    pub family: &'static str,
+    /// Turn CAN_BMS polling on for models whose battery truth is the CAN bus.
+    pub can_poll: bool,
+    /// Turn b-sensor grid-meter sampling on for models that ship one wired.
+    pub meter_enabled: bool,
 }
 
 impl HardwareConfig {
@@ -1514,7 +1848,8 @@ impl HardwareConfig {
         let present = ch9344_ports();
         if !present.is_empty() {
             let missing = |ps: &Vec<String>| ps.iter().any(|p| !std::path::Path::new(p).exists());
-            let remap = missing(&self.inverter_ports) || !std::path::Path::new(&self.meter_port).exists();
+            let remap =
+                missing(&self.inverter_ports) || !std::path::Path::new(&self.meter_port).exists();
             if remap {
                 let n_inv = self.inverter_ports.len().max(1).min(present.len());
                 let split = present.len().saturating_sub(n_inv);
@@ -1548,6 +1883,16 @@ impl HardwareConfig {
         if self.inverter_slave_id == default_inv_slave() {
             self.inverter_slave_id = fx.inv_slave;
         }
+        // Unknown family strings fall back to auto-detect (the probe then
+        // picks hisolar on a Core, bst on a Store). A profile may pin the
+        // family for its model, but only when the user left it at the "auto"
+        // default — an explicit family always wins.
+        if self.inverter_family == default_inv_family() && fx.family != "auto" {
+            self.inverter_family = fx.family.to_string();
+        }
+        if self.inverter_family != "bst" && self.inverter_family != "auto" {
+            self.inverter_family = "auto".into();
+        }
         if self.mcu_sysfs == default_mcu_sysfs() {
             self.mcu_sysfs = fx.mcu_sysfs;
         }
@@ -1563,6 +1908,15 @@ impl HardwareConfig {
         if self.can_iface == default_can_iface() {
             self.can_iface = fx.can_iface;
         }
+        // Turn on the features a model needs by default; an explicit false is
+        // never seen (serde default is false, indistinguishable from unset), so
+        // this only flips a field up, never down.
+        if fx.can_poll {
+            self.can_poll = true;
+        }
+        if fx.meter_enabled {
+            self.meter_enabled = true;
+        }
     }
 }
 
@@ -1570,10 +1924,15 @@ fn default_profile() -> String {
     "powercore2".into()
 }
 
+fn default_inv_family() -> String {
+    "auto".into()
+}
+
 impl Default for HardwareConfig {
     fn default() -> Self {
         let mut hw = HardwareConfig {
             profile: default_profile(),
+            inverter_family: default_inv_family(),
             serial_port: default_serial_port(),
             serial_baud: default_baud(),
             inverter_slave_id: default_inv_slave(),
@@ -1704,7 +2063,9 @@ pub mod shared {
                 out.push(c);
             } else if c == '/' && chars.peek() == Some(&'/') {
                 while let Some(&n) = chars.peek() {
-                    if n == '\n' { break; }
+                    if n == '\n' {
+                        break;
+                    }
                     chars.next();
                 }
             } else {
@@ -1727,23 +2088,38 @@ pub mod shared {
     /// file can never reach disk.
     pub fn rewrite_owned(base: &str, new: &Value) -> String {
         let fallback = || serde_json::to_string_pretty(new).unwrap_or_else(|_| "{}".into());
-        let Some(new_obj) = new.as_object() else { return fallback() };
+        let Some(new_obj) = new.as_object() else {
+            return fallback();
+        };
         // The root object starts at the first `{` that is outside comments and
         // strings: scanning the raw text would anchor on `{` inside a comment.
         let chars: Vec<char> = strip_comments(base).chars().collect();
-        let Some(spans) = top_level_spans(&chars) else { return fallback() };
+        let Some(spans) = top_level_spans(&chars) else {
+            return fallback();
+        };
         // (start of value, end of value) in byte offsets, from char offsets.
-        let byte_at = |i: usize| chars[..i.min(chars.len())].iter().map(|c| c.len_utf8()).sum::<usize>();
+        let byte_at = |i: usize| {
+            chars[..i.min(chars.len())]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
+        };
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut seen: Vec<&String> = Vec::new();
         for sp in &spans {
-            let Some(v) = new_obj.get(&sp.key) else { continue };
+            let Some(v) = new_obj.get(&sp.key) else {
+                continue;
+            };
             seen.push(&sp.key);
             if sp.start == sp.end {
                 // A key whose value is absent cannot occur in valid JSON.
                 return fallback();
             }
-            edits.push((byte_at(sp.start), byte_at(sp.end), render_value(v, sp.indent)));
+            edits.push((
+                byte_at(sp.start),
+                byte_at(sp.end),
+                render_value(v, sp.indent),
+            ));
         }
         // Any key of `new` that the file does not have yet is appended.
         let missing: Vec<&String> = new_obj.keys().filter(|k| !seen.contains(k)).collect();
@@ -1752,9 +2128,19 @@ pub mod shared {
             let insert_at = byte_at(root_close(&chars));
             let mut tail = String::new();
             for (k, v) in new_obj {
-                if seen.contains(&k) { continue; }
-                let comma = if spans.is_empty() && tail.is_empty() { "" } else { "," };
-                tail.push_str(&format!("{comma}\n  \"{}\": {}", escape_key(k), render_value(v, 2)));
+                if seen.contains(&k) {
+                    continue;
+                }
+                let comma = if spans.is_empty() && tail.is_empty() {
+                    ""
+                } else {
+                    ","
+                };
+                tail.push_str(&format!(
+                    "{comma}\n  \"{}\": {}",
+                    escape_key(k),
+                    render_value(v, 2)
+                ));
             }
             if !tail.is_empty() {
                 edits.push((insert_at, insert_at, tail));
@@ -1770,7 +2156,9 @@ pub mod shared {
             let (Some(oa), Some(ob)) = (strip_offset(base, a), strip_offset(base, b)) else {
                 return fallback();
             };
-            if oa < at || ob < oa || ob > plain.len() { return fallback(); }
+            if oa < at || ob < oa || ob > plain.len() {
+                return fallback();
+            }
             out.push_str(&plain[at..oa]);
             out.push_str(&text);
             at = ob;
@@ -1815,13 +2203,19 @@ pub mod shared {
                 i += 1;
             } else if rest.starts_with("//") {
                 // Skip the comment and its line break: neither is produced.
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             } else {
                 produced += c.len_utf8();
                 i += c.len_utf8();
             }
         }
-        if produced == target { Some(bytes.len()) } else { None }
+        if produced == target {
+            Some(bytes.len())
+        } else {
+            None
+        }
     }
 
     struct Span {
@@ -1833,11 +2227,13 @@ pub mod shared {
     }
 
     fn escape_key(k: &str) -> String {
-        k.chars().map(|c| match c {
-            '"' => "\\\"".to_string(),
-            '\\' => "\\\\".to_string(),
-            c => c.to_string(),
-        }).collect()
+        k.chars()
+            .map(|c| match c {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            })
+            .collect()
     }
 
     fn render_value(v: &Value, indent: usize) -> String {
@@ -1854,7 +2250,13 @@ pub mod shared {
         let mut escaped = false;
         for (i, &c) in chars.iter().enumerate() {
             if in_string {
-                if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { in_string = false }
+                if escaped {
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == '"' {
+                    in_string = false
+                }
                 continue;
             }
             match c {
@@ -1862,7 +2264,9 @@ pub mod shared {
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
-                    if depth == 0 { return i; }
+                    if depth == 0 {
+                        return i;
+                    }
                 }
                 _ => {}
             }
@@ -1872,14 +2276,23 @@ pub mod shared {
 
     /// End char offset (exclusive) of the JSON value starting at `i`.
     fn skip_value(chars: &[char], mut i: usize, close: usize) -> usize {
-        while i < close && chars[i].is_whitespace() { i += 1; }
-        if i >= close { return i; }
+        while i < close && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= close {
+            return i;
+        }
         match chars[i] {
             '"' => {
                 i += 1;
                 while i < close {
-                    if chars[i] == '\\' { i += 2; continue; }
-                    if chars[i] == '"' { return i + 1; }
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        return i + 1;
+                    }
                     i += 1;
                 }
                 i
@@ -1891,15 +2304,22 @@ pub mod shared {
                         '"' => {
                             i += 1;
                             while i < close {
-                                if chars[i] == '\\' { i += 1; continue; }
-                                if chars[i] == '"' { break; }
+                                if chars[i] == '\\' {
+                                    i += 1;
+                                    continue;
+                                }
+                                if chars[i] == '"' {
+                                    break;
+                                }
                                 i += 1;
                             }
                         }
                         '{' | '[' => depth += 1,
                         '}' | ']' => {
                             depth -= 1;
-                            if depth == 0 { return i + 1; }
+                            if depth == 0 {
+                                return i + 1;
+                            }
                         }
                         _ => {}
                     }
@@ -1908,7 +2328,9 @@ pub mod shared {
                 i
             }
             _ => {
-                while i < close && chars[i] != ',' { i += 1; }
+                while i < close && chars[i] != ',' {
+                    i += 1;
+                }
                 i
             }
         }
@@ -1923,17 +2345,27 @@ pub mod shared {
         let mut end_root = None;
         for (i, &c) in chars.iter().enumerate() {
             if in_string {
-                if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { in_string = false }
+                if escaped {
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == '"' {
+                    in_string = false
+                }
                 continue;
             }
             match c {
                 '"' => in_string = true,
                 '{' => {
                     depth += 1;
-                    if depth == 1 { start_root = Some(i); }
+                    if depth == 1 {
+                        start_root = Some(i);
+                    }
                 }
                 '}' => {
-                    if depth == 1 { end_root = Some(i); }
+                    if depth == 1 {
+                        end_root = Some(i);
+                    }
                     depth -= 1;
                 }
                 _ => {}
@@ -1944,29 +2376,57 @@ pub mod shared {
         let mut i = open + 1;
         while i < close {
             // A top-level key starts at depth 1.
-            while i < close && chars[i].is_whitespace() { i += 1; }
-            if i >= close || chars[i] != '"' { break; }
+            while i < close && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= close || chars[i] != '"' {
+                break;
+            }
             let key_start = i + 1;
             let mut j = key_start;
             while j < close {
-                if chars[j] == '\\' { j += 2; continue; }
-                if chars[j] == '"' { break; }
+                if chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '"' {
+                    break;
+                }
                 j += 1;
             }
             let key: String = chars[key_start..j].iter().collect();
             let mut k = j + 1;
-            while k < close && chars[k].is_whitespace() { k += 1; }
-            if k >= close || chars[k] != ':' { return None; }
+            while k < close && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= close || chars[k] != ':' {
+                return None;
+            }
             let mut v = k + 1;
-            while v < close && chars[v].is_whitespace() { v += 1; }
+            while v < close && chars[v].is_whitespace() {
+                v += 1;
+            }
             let vend = skip_value(chars, v, close);
             // Indentation of the value's own line (its column).
-            let line_start = chars[..v].iter().rposition(|c| *c == '\n').map(|p| p + 1).unwrap_or(0);
+            let line_start = chars[..v]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map(|p| p + 1)
+                .unwrap_or(0);
             let indent = v.saturating_sub(line_start);
-            out.push(Span { key, start: v, end: vend, indent });
+            out.push(Span {
+                key,
+                start: v,
+                end: vend,
+                indent,
+            });
             i = vend;
-            while i < close && chars[i].is_whitespace() { i += 1; }
-            if i < close && chars[i] == ',' { i += 1; }
+            while i < close && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < close && chars[i] == ',' {
+                i += 1;
+            }
         }
         Some(out)
     }
@@ -1984,7 +2444,9 @@ pub mod shared {
                 Err(_) => Value::Object(Default::default()),
             }
         };
-        let obj = doc.as_object_mut().ok_or("config document is not an object")?;
+        let obj = doc
+            .as_object_mut()
+            .ok_or("config document is not an object")?;
         obj.insert(
             "driver".into(),
             serde_json::to_value(cfg).map_err(|e| e.to_string())?,
@@ -2054,6 +2516,32 @@ mod profile_tests {
     }
 
     #[test]
+    fn a_config_saved_before_theme_follows_the_system() {
+        let mut old = serde_json::to_value(WebConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("theme");
+        let web: WebConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(web.theme, "system");
+    }
+
+    #[test]
+    fn a_forced_theme_round_trips() {
+        let web = WebConfig {
+            theme: "light".into(),
+            ..WebConfig::default()
+        };
+        let back: WebConfig = serde_json::from_value(serde_json::to_value(&web).unwrap()).unwrap();
+        assert_eq!(back.theme, "light");
+    }
+
+    #[test]
+    fn a_config_saved_before_show_savings_does_not_load_the_savings_card() {
+        let mut old = serde_json::to_value(WebConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("show_savings");
+        let web: WebConfig = serde_json::from_value(old).unwrap();
+        assert!(!web.show_savings);
+    }
+
+    #[test]
     fn a_config_saved_before_live_without_login_still_shows_the_signin_figures() {
         let mut old = serde_json::to_value(WebConfig::default()).unwrap();
         old.as_object_mut().unwrap().remove("live_without_login");
@@ -2075,7 +2563,11 @@ mod profile_tests {
         assert_eq!(hw.profile, "powercore2");
         assert_eq!(
             hw.inverter_ports,
-            vec!["/dev/ttyCH9344USB3", "/dev/ttyCH9344USB0", "/dev/ttyCH9344USB2"]
+            vec![
+                "/dev/ttyCH9344USB3",
+                "/dev/ttyCH9344USB0",
+                "/dev/ttyCH9344USB2"
+            ]
         );
         assert_eq!(hw.serial_baud, 9600);
         assert_eq!(hw.inverter_slave_id, 1);
@@ -2088,7 +2580,9 @@ mod profile_tests {
         // 0-3 on one boot, 4-7 after a re-plug: the layout is positional, so
         // both must produce three inverters and one meter from what exists.
         for base in [0u32, 4] {
-            let nodes: Vec<String> = (base..base + 4).map(|i| format!("/dev/ttyCH9344USB{i}")).collect();
+            let nodes: Vec<String> = (base..base + 4)
+                .map(|i| format!("/dev/ttyCH9344USB{i}"))
+                .collect();
             let mut hw = HardwareConfig {
                 inverter_ports: nodes[..3].to_vec(),
                 meter_port: nodes[3].clone(),
@@ -2114,7 +2608,11 @@ mod profile_tests {
         // exist the mapping is re-derived from what is present.
         let present = std::path::Path::new("/dev/ttyCH9344USB3").exists();
         if !present {
-            assert_eq!(hw.inverter_ports.len(), 2, "no ports on this host: config untouched");
+            assert_eq!(
+                hw.inverter_ports.len(),
+                2,
+                "no ports on this host: config untouched"
+            );
         } else {
             assert!(std::path::Path::new(&hw.inverter_ports[0]).exists());
         }
@@ -2128,6 +2626,59 @@ mod profile_tests {
         };
         hw.resolve(); // must not clobber the explicit single-port bench setup
         assert_eq!(hw.inverter_ports, vec!["/tmp/ttyW"]);
+    }
+
+    #[test]
+    fn each_profile_supplies_one_port_per_phase() {
+        // `phase_balance.inverter_phases` is indexed positionally by
+        // `hardware.inverter_ports`, and its default [0, 1, 2] means port i
+        // drives phase i (L1/L2/L3). Every known profile must therefore list
+        // exactly three ports in that order; reordering a profile's ports
+        // would silently re-assign phases.
+        for profile in ["powercore2", "powerstore"] {
+            let fx = profile_fixed(profile).expect("known profile");
+            assert_eq!(fx.inverter_ports.len(), 3, "{profile}: one port per phase");
+            let default_phases = PhaseBalanceConfig::default().inverter_phases;
+            assert_eq!(default_phases, [0, 1, 2], "{profile}: port index == phase");
+        }
+    }
+
+    #[test]
+    fn powerstore_profile_pins_bst_and_enables_can_and_meter() {
+        let mut hw = HardwareConfig {
+            profile: "powerstore".into(),
+            ..Default::default()
+        };
+        hw.resolve();
+        assert_eq!(hw.inverter_family, "bst");
+        assert_eq!(hw.inverter_slave_id, 0xFF);
+        assert!(hw.can_poll, "Store battery truth is the CAN BMS");
+        assert!(hw.meter_enabled, "Store ships a wired grid CT");
+    }
+
+    #[test]
+    fn powerstore_profile_still_lets_explicit_fields_win() {
+        let mut hw = HardwareConfig {
+            profile: "powerstore".into(),
+            inverter_slave_id: 7,
+            ..Default::default()
+        };
+        hw.resolve();
+        // The profile pins family/slave only where the user left defaults.
+        assert_eq!(hw.inverter_family, "bst");
+        assert_eq!(hw.inverter_slave_id, 7, "an explicit slave wins over 0xFF");
+    }
+
+    #[test]
+    fn powercore2_profile_leaves_can_and_meter_off_by_default() {
+        let mut hw = HardwareConfig {
+            profile: "powercore2".into(),
+            ..Default::default()
+        };
+        hw.resolve();
+        assert_eq!(hw.inverter_family, "auto");
+        assert!(!hw.can_poll);
+        assert!(!hw.meter_enabled);
     }
 
     #[test]
@@ -2165,14 +2716,19 @@ impl Store {
             inner: RwLock::new(cfg),
             path: path.to_path_buf(),
             boost: crate::boost::BoostStore::load(path.parent().unwrap_or_else(|| Path::new("."))),
-            limits: crate::hardlimits::LimitStore::load(path.parent().unwrap_or_else(|| Path::new("."))),
+            limits: crate::hardlimits::LimitStore::load(
+                path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
             save_lock: std::sync::Mutex::new(()),
         }))
     }
 
     /// Directory holding the config (and our state files: journal, history).
     pub fn dir(&self) -> std::path::PathBuf {
-        self.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+        self.path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
     pub fn get(&self) -> Config {
@@ -2258,6 +2814,9 @@ impl Store {
         if !m.policy.ocpp_charger.ocpp_password.is_empty() {
             m.policy.ocpp_charger.ocpp_password = "********".into();
         }
+        if !m.logging.otlp_headers.is_empty() {
+            m.logging.otlp_headers = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -2271,6 +2830,9 @@ impl Store {
         }
         if cfg.policy.ocpp_charger.ocpp_password == "********" {
             cfg.policy.ocpp_charger.ocpp_password = cur.policy.ocpp_charger.ocpp_password.clone();
+        }
+        if cfg.logging.otlp_headers == "********" {
+            cfg.logging.otlp_headers = cur.logging.otlp_headers.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }
@@ -2297,9 +2859,18 @@ mod shared_doc_tests {
         assert_eq!(after, doc, "every value must survive the rewrite: {text}");
         assert!(text.contains("new name"));
         // The operator's notes survive a save; only values change.
-        assert!(text.contains("// shared config"), "header comment lost: {text}");
-        assert!(text.contains("// cloud leg off"), "inline comment lost: {text}");
-        assert!(text.contains("\"ui_port\": 4443"), "untouched value rewritten: {text}");
+        assert!(
+            text.contains("// shared config"),
+            "header comment lost: {text}"
+        );
+        assert!(
+            text.contains("// cloud leg off"),
+            "inline comment lost: {text}"
+        );
+        assert!(
+            text.contains("\"ui_port\": 4443"),
+            "untouched value rewritten: {text}"
+        );
         assert_eq!(text.matches("\"mode\"").count(), 1, "duplicate key: {text}");
     }
 
@@ -2338,7 +2909,11 @@ mod shared_doc_tests {
         // The driver owns the hardware it runs on; the bridge leaves the
         // register path to the vendor app.
         assert!(ControlConfig::default().writes_enabled);
-        assert!(!crate::bridge::config::Config::default().control.writes_enabled);
+        assert!(
+            !crate::bridge::config::Config::default()
+                .control
+                .writes_enabled
+        );
     }
 
     #[test]
@@ -2355,7 +2930,8 @@ mod shared_doc_tests {
         assert!(!p.derate.enabled);
         assert_eq!(p.derate.max_charge_w, 5000);
         assert_eq!(p.derate.max_discharge_w, 10800);
-        let c: ControlConfig = serde_json::from_value(serde_json::json!({"deadman_secs": 30})).unwrap();
+        let c: ControlConfig =
+            serde_json::from_value(serde_json::json!({"deadman_secs": 30})).unwrap();
         assert_eq!(c.deadman_secs, 30);
         assert_eq!(ControlConfig::default().deadman_secs, 120);
     }
@@ -2363,7 +2939,8 @@ mod shared_doc_tests {
     #[test]
     fn optimizer_planner_defaults_to_greedy_and_parses_dp() {
         assert_eq!(OptimizerConfig::default().planner, "greedy");
-        let o: OptimizerConfig = serde_json::from_value(serde_json::json!({"planner": "dp"})).unwrap();
+        let o: OptimizerConfig =
+            serde_json::from_value(serde_json::json!({"planner": "dp"})).unwrap();
         assert_eq!(o.planner, "dp");
         let o: OptimizerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(o.planner, "greedy");
@@ -2375,8 +2952,13 @@ mod shared_doc_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"control": {"writes_enabled": true, "power_scale": 10}}"#).unwrap();
-        let store = crate::bridge::config::Store::<crate::bridge::config::Config>::load(&path).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"control": {"writes_enabled": true, "power_scale": 10}}"#,
+        )
+        .unwrap();
+        let store =
+            crate::bridge::config::Store::<crate::bridge::config::Config>::load(&path).unwrap();
         assert!(store.get().control.writes_enabled, "the file said true");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2426,8 +3008,14 @@ mod shared_doc_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let doc = shared::parse(&text).unwrap();
         assert_eq!(doc["mode"], serde_json::json!("local"));
-        assert_eq!(doc["driver"]["policy"]["reserve_percent"], serde_json::json!(44.0));
-        assert!(text.contains("// bridge keys"), "the operator's note must survive the save: {text}");
+        assert_eq!(
+            doc["driver"]["policy"]["reserve_percent"],
+            serde_json::json!(44.0)
+        );
+        assert!(
+            text.contains("// bridge keys"),
+            "the operator's note must survive the save: {text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2436,7 +3024,11 @@ mod shared_doc_tests {
         let dir = std::env::temp_dir().join(format!("emaldo-shared-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"mode":"local","users":{"op":{"salt":"s","hash":"h","iterations":1}}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mode":"local","users":{"op":{"salt":"s","hash":"h","iterations":1}}}"#,
+        )
+        .unwrap();
 
         let store = Store::load(&path).unwrap();
         let mut cfg = store.get();
@@ -2444,16 +3036,46 @@ mod shared_doc_tests {
         cfg.policy.reserve_percent = 27.0;
         store.save(&cfg).unwrap();
 
-        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["mode"], serde_json::json!("local"));
         assert_eq!(doc["users"]["op"]["hash"], serde_json::json!("h"));
-        assert_eq!(doc["driver"]["device"]["name"], serde_json::json!("Power Core"));
+        assert_eq!(
+            doc["driver"]["device"]["name"],
+            serde_json::json!("Power Core")
+        );
 
         // Round trip: what we wrote is what the next start reads.
         let again = Store::load(&path).unwrap().get();
         assert_eq!(again.device.name, "Power Core");
         assert_eq!(again.policy.reserve_percent, 27.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tz_offset_now_honours_the_follow_system_zone_switch() {
+        let saved = crate::timectl::tests::saved_tz();
+        let _g = crate::timectl::tests::TZ_LOCK.lock().unwrap();
+        let mut p = PricesConfig {
+            tz_offset_secs: 7200,
+            ..Default::default()
+        };
+        // tz_auto off: the configured fixed offset, whatever the system zone.
+        p.tz_auto = false;
+        assert_eq!(p.tz_offset_now(), 7200);
+        // tz_auto on: the system's offset, so it follows summer time too.
+        p.tz_auto = true;
+        crate::timectl::tests::set_tz(Some("UTC"));
+        assert_eq!(p.tz_offset_now(), 0);
+        crate::timectl::tests::set_tz(Some("Europe/Stockholm"));
+        assert_eq!(
+            p.tz_offset_now(),
+            crate::timectl::local_offset_secs(crate::timectl::now_unix())
+        );
+        match saved {
+            Some(z) => crate::timectl::tests::set_tz(Some(&z)),
+            None => crate::timectl::tests::set_tz(None),
+        }
     }
 }
 
@@ -2484,5 +3106,39 @@ mod driver_config_shape {
         }"#;
         let t = shared::driver_table(text).expect("object");
         assert_eq!(t["hardware"]["mcu_port"], serde_json::json!("/dev/inner"));
+    }
+}
+
+#[cfg(test)]
+mod solar_address_tests {
+    use super::*;
+
+    /// Configs written before `solar.address` existed (everything up to
+    /// v0.24.1) must parse with the field defaulting to empty.
+    #[test]
+    fn legacy_solar_config_parses_without_an_address() {
+        let legacy = r#"{
+            "enabled": true,
+            "latitude": 55.72486,
+            "longitude": 13.1703,
+            "performance_ratio": 0.8,
+            "connected_mppts": [1, 2],
+            "strings": []
+        }"#;
+        let so: SolarConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(so.address, "");
+        assert!(so.enabled);
+    }
+
+    /// A stored address survives the serialize/deserialize round trip.
+    #[test]
+    fn solar_address_round_trips() {
+        let addr = "Harpasset 2, Nöbbelöv, 226 52 Lund";
+        let so = SolarConfig {
+            address: addr.into(),
+            ..Default::default()
+        };
+        let back: SolarConfig = serde_json::from_str(&serde_json::to_string(&so).unwrap()).unwrap();
+        assert_eq!(back.address, addr);
     }
 }

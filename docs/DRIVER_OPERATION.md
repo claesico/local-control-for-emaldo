@@ -44,6 +44,12 @@ Verify:
     pgrep -f "lce run"                     # nothing: bridge is down
     timeout 4 candump can0 | wc -l                  # >0 once can_poll is on
 
+No vendor app version blocks this switch: the driver runs on every version
+seen in the field (v2.31.1 through v2.36.8) and none of them prevent
+switching to the driver. The version constraint is on the **bridge** role,
+not here — see
+[`../app/BRIDGE.md`](../app/BRIDGE.md#vendor-app-version-compatibility).
+
 ## Switching back to the vendor stack
 
     emaldo-mode vendor
@@ -141,6 +147,51 @@ A top-level `hardware` block is ignored by the driver role: a config
 with only top-level keys silently leaves MCU polling (and everything
 else in that block) off.
 
+## Remote logging (OpenTelemetry)
+
+Every event the driver logs (the lines of `driver-stderr.log` and the web
+UI's Events) can also be shipped to an OpenTelemetry collector over OTLP,
+which adds what the local log lacks: timestamps, and search by level and
+subsystem from anywhere. Any OpenTelemetry Collector works, as do the
+backends that take OTLP directly (SigNoz, Grafana Alloy/Loki, Elastic, ...).
+A self-hosted SigNoz (community edition, free) is a single Docker Compose
+stack. Off by default; set it in the `driver` sub-object of `config.json`:
+
+    "driver": {
+      "logging": {
+        "otlp_url": "http://collector.lan:4318",
+        "otlp_headers": "Authorization=Basic <base64>",
+        "otlp_resource_attributes": "deployment.environment=home",
+        "otlp_min_level": "info"
+      }
+    }
+
+- `otlp_url`: the collector's base URL (`http://` or `https://`, port,
+  optional sub-path); logs go to `<otlp_url>/v1/logs` as OTLP/HTTP with JSON
+  encoding. Empty = off.
+- `otlp_headers`: extra request headers as `k=v,k2=v2`, the same form as
+  `OTEL_EXPORTER_OTLP_HEADERS` (an `Authorization` header, an ingestion key).
+  The config API masks the whole value.
+- `otlp_resource_attributes`: resource attributes as `k=v,...`, added to the
+  built-in `service.name = emaldo-lce`, `service.version` and `host.name`
+  (the device name); a key given here replaces the built-in one.
+- `otlp_min_level`: lowest level shipped: `debug`, `info` (default), `warn`
+  or `error`.
+
+The settings are re-read continuously, so a change takes effect without a
+restart. Each log record has the time, `severityNumber`/`severityText`
+(INFO 9, WARN 13, ERROR 17), the body `[source] message` (the same text as
+the local log) and a `source` attribute (`control`, `sleep`, `can`, ...). In
+SigNoz, filter on `service.name = emaldo-lce` and `source`.
+
+Shipping never holds up the driver: `emit` is a non-blocking send into a
+bounded queue (2000 lines); batches go out every 3 s or at 500 lines, and
+while the collector is unreachable up to 5000 lines are kept and retried with
+a backoff of 5 s doubling to 5 min, the oldest dropped first. A failed post
+is reported once in the local log (`warn [otlp] post to … failed`) and again
+when shipping resumes. Lines printed directly rather than through
+`add_event` (the startup banner, `ev:`, `can listener:`) stay local only.
+
 ## Capability: driver versus vendor app + bridge
 
 "Vendor + bridge" is the shop configuration: the vendor app owns the hardware
@@ -194,6 +245,14 @@ An unchanged setpoint is re-sent only every `control.keepalive_secs`
 (default 300), and the optimizer plan is recomputed per 15-min slot /
 input change instead of every policy tick.
 
+**Uneven split (`policy.phase_balance`, off by default).** With it on the
+total is still what the policy asked for, but the three registers differ:
+`phasebal.rs` shifts power between the inverters until the grid meter's
+three phases read the same. `policy.phase_balance.inverter_phases` lists
+the meter phase (0..2) each port in `hardware.inverter_ports` feeds; with
+a wrong order the phases drift apart instead of levelling, bounded by the
+total and the per-phase limit.
+
 ## Battery protection: derating and the dead-man
 
 Whoever controls the inverter is responsible for not pushing the packs
@@ -225,7 +284,7 @@ outside their safe envelope. The two roles split that differently:
   floor and may sit below them.
 
   Every field of `policy.derate` and `control.deadman_secs` is editable in
-  **Settings → Battery / hardware** (the derating and proactive-current
+  **Setup → Battery / hardware** (the derating and proactive-current
   rows; the band fields are under the advanced toggle), and there is a
   master checkbox for the whole derating block. A pack-local current cap
   runs alongside (see "Proactive current limiting" below).
@@ -253,7 +312,7 @@ counts on a cautious figure from the recent headroom, so a house load
 that has been leaving little room shortens the planned charge power
 rather than missing the target SOC. It is a software aid that reacts
 within seconds — not a replacement for the fuses or a certified load
-balancer. Settings → **Main fuse guard**. (The separate
+balancer. Setup → **Main fuse guard**. (The separate
 `hardware.ev_grid_fuse_a` setting is the EV-side limiter and is
 unchanged.)
 
@@ -264,7 +323,7 @@ show a second, external PV inverter on the Overview — make, status, AC
 power and lifetime energy. Only read function codes (FC03/FC04) are ever
 sent. **Growatt** (input registers; the standard and TL-X maps are
 auto-detected) and **SunSpec / SolarEdge** are supported today; further
-brands plug in behind `ExternalPvKind`. Settings → **External solar
+brands plug in behind `ExternalPvKind`. Setup → **External solar
 inverter** (`external_pv`: enabled, kind, host, port, unit id).
 
 ## Hard safety limits
@@ -280,18 +339,18 @@ to the setpoint registers (a violating setpoint is lowered, never refused,
 so nothing unsafe stays latched; every other register is locked, and a
 broken limits file blocks all charging/discharging rather than falling
 back to looser defaults). Changing a limit takes the admin password twice
-plus a confirmation code (Settings → *Hard safety limits*); saves that
+plus a confirmation code (Setup → *Hard safety limits*); saves that
 would loosen a limit are refused with the reason.
 
 ## Software update and accounts
 
-Settings → *Software update* (`app/src/update.rs`) installs newer releases
+Setup → *Software update* (`app/src/update.rs`) installs newer releases
 of this repository's `lce` binary from GitHub: checksum-verified, test-run
 before the swap, and a systemd timer rolls back to the kept previous
 version after 3 minutes unless the new program reports itself healthy
 (60 s uptime with live telemetry). A read-only GitHub token
 (`update-token`, 0600) is stored on the device; the repository name is
-fixed in the code. Settings → *User accounts* (`app/src/accounts.rs`)
+fixed in the code. Setup → *User accounts* (`app/src/accounts.rs`)
 adds admin/viewer accounts in their own `users.json`; viewers can look at
 everything but change nothing except their own password, and removing or
 demoting a user takes effect at once. Both, like the hard limits, re-ask

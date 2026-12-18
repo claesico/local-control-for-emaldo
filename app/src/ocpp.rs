@@ -22,9 +22,20 @@ pub const HEARTBEAT_INTERVAL_S: u64 = 120;
 /// [3, id, payload] for a result, [4, id, code, description, details] for an error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
-    Call { id: String, action: String, payload: Value },
-    Result { id: String, payload: Value },
-    Error { id: String, code: String, description: String },
+    Call {
+        id: String,
+        action: String,
+        payload: Value,
+    },
+    Result {
+        id: String,
+        payload: Value,
+    },
+    Error {
+        id: String,
+        code: String,
+        description: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -36,14 +47,21 @@ pub enum ParseError {
 pub fn parse_frame(text: &str) -> Result<Frame, ParseError> {
     let v: Value = serde_json::from_str(text).map_err(|_| ParseError::NotJson)?;
     let arr = v.as_array().ok_or(ParseError::NotAFrame)?;
-    let id = arr.get(1).and_then(Value::as_str).ok_or(ParseError::NotAFrame)?.to_string();
+    let id = arr
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or(ParseError::NotAFrame)?
+        .to_string();
     match (arr.first().and_then(Value::as_u64), arr.len()) {
         (Some(2), 4) => Ok(Frame::Call {
             id,
             action: arr[2].as_str().ok_or(ParseError::NotAFrame)?.to_string(),
             payload: arr[3].clone(),
         }),
-        (Some(3), 3) => Ok(Frame::Result { id, payload: arr[2].clone() }),
+        (Some(3), 3) => Ok(Frame::Result {
+            id,
+            payload: arr[2].clone(),
+        }),
         (Some(4), 4..=5) => Ok(Frame::Error {
             id,
             code: arr[2].as_str().unwrap_or("GenericError").to_string(),
@@ -104,7 +122,12 @@ pub struct Meter {
 impl ChargePoint {
     /// Answer a request from the charge point. `now_rfc3339` is the current
     /// UTC time, passed in so the logic stays testable.
-    pub fn handle(&mut self, action: &str, payload: &Value, now_rfc3339: &str) -> Result<Value, CallError> {
+    pub fn handle(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        now_rfc3339: &str,
+    ) -> Result<Value, CallError> {
         match action {
             "BootNotification" => {
                 self.vendor = str_field(payload, "chargePointVendor");
@@ -120,7 +143,10 @@ impl ChargePoint {
             "StatusNotification" => {
                 // Connector 0 is the box itself (Zaptec sends both); keep its
                 // status apart so it cannot mask the charging connector's.
-                let connector = payload.get("connectorId").and_then(Value::as_u64).unwrap_or(1);
+                let connector = payload
+                    .get("connectorId")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
                 let status = str_field(payload, "status");
                 if connector == 0 {
                     self.main_status = status;
@@ -222,7 +248,11 @@ impl ChargePoint {
 }
 
 fn str_field(payload: &Value, key: &str) -> String {
-    payload.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 /// `L1-N`, `L2-N`, `L3-N` (or plain `L1`..`L3`) to an index 0..=2.
@@ -260,7 +290,12 @@ fn to_kwh(value: f64, unit: Option<&str>) -> Option<f64> {
 /// Command to the charge point: a limit on the current per phase, in A.
 /// `TxDefaultProfile` applies without a transaction and is what Zaptec's
 /// own documentation and evcc use; the limit holds until replaced.
-pub fn set_charging_profile(connector_id: u32, limit_a: u32, phases: u32, profile_id: i32) -> (String, Value) {
+pub fn set_charging_profile(
+    connector_id: u32,
+    limit_a: u32,
+    phases: u32,
+    profile_id: i32,
+) -> (String, Value) {
     (
         "SetChargingProfile".into(),
         json!({
@@ -290,21 +325,30 @@ pub fn remote_start(connector_id: u32, id_tag: &str) -> (String, Value) {
 
 /// Stops the session the central system knows about, if any.
 pub fn remote_stop(transaction_id: i64) -> (String, Value) {
-    ("RemoteStopTransaction".into(), json!({ "transactionId": transaction_id }))
+    (
+        "RemoteStopTransaction".into(),
+        json!({ "transactionId": transaction_id }),
+    )
 }
 
 /// Sets one OCPP configuration key (Core profile). Zaptec's Go defaults
 /// `MeterValueSampleInterval` to 0: nothing but transaction events arrives
 /// unless the central system asks for a sample interval.
 pub fn change_configuration(key: &str, value: &str) -> (String, Value) {
-    ("ChangeConfiguration".into(), json!({ "key": key, "value": value }))
+    (
+        "ChangeConfiguration".into(),
+        json!({ "key": key, "value": value }),
+    )
 }
 
 /// Asks the charge point to send one message now (RemoteTrigger profile,
 /// which the Zaptec Go/Go2 and Pro support). Used to pull fresh
 /// `MeterValues` while a session runs.
 pub fn trigger_message(connector_id: u32, message: &str) -> (String, Value) {
-    ("TriggerMessage".into(), json!({ "connectorId": connector_id, "requestedMessage": message }))
+    (
+        "TriggerMessage".into(),
+        json!({ "connectorId": connector_id, "requestedMessage": message }),
+    )
 }
 
 #[cfg(test)]
@@ -318,11 +362,18 @@ mod tests {
         let call = parse_frame(r#"[2,"42","Heartbeat",{}]"#).unwrap();
         assert_eq!(
             call,
-            Frame::Call { id: "42".into(), action: "Heartbeat".into(), payload: json!({}) }
+            Frame::Call {
+                id: "42".into(),
+                action: "Heartbeat".into(),
+                payload: json!({})
+            }
         );
         assert_eq!(
             parse_frame(r#"[3,"42",{"currentTime":"x"}]"#).unwrap(),
-            Frame::Result { id: "42".into(), payload: json!({ "currentTime": "x" }) }
+            Frame::Result {
+                id: "42".into(),
+                payload: json!({ "currentTime": "x" })
+            }
         );
         assert_eq!(
             parse_frame(r#"[4,"42","NotImplemented","nope",{}]"#).unwrap(),
@@ -372,15 +423,21 @@ mod tests {
     #[test]
     fn transactions_get_increasing_ids_and_stop_only_the_known_one() {
         let mut cp = ChargePoint::default();
-        let first = cp.handle("StartTransaction", &json!({ "connectorId": 1 }), NOW).unwrap();
+        let first = cp
+            .handle("StartTransaction", &json!({ "connectorId": 1 }), NOW)
+            .unwrap();
         assert_eq!(first["transactionId"], 1);
         assert_eq!(cp.transaction_id, Some(1));
         // A stop for another transaction leaves this one running.
-        cp.handle("StopTransaction", &json!({ "transactionId": 99 }), NOW).unwrap();
+        cp.handle("StopTransaction", &json!({ "transactionId": 99 }), NOW)
+            .unwrap();
         assert_eq!(cp.transaction_id, Some(1));
-        cp.handle("StopTransaction", &json!({ "transactionId": 1 }), NOW).unwrap();
+        cp.handle("StopTransaction", &json!({ "transactionId": 1 }), NOW)
+            .unwrap();
         assert_eq!(cp.transaction_id, None);
-        let second = cp.handle("StartTransaction", &json!({ "connectorId": 1 }), NOW).unwrap();
+        let second = cp
+            .handle("StartTransaction", &json!({ "connectorId": 1 }), NOW)
+            .unwrap();
         assert_eq!(second["transactionId"], 2);
     }
 
@@ -421,7 +478,8 @@ mod tests {
         let sample = json!({ "value": "5", "measurand": "Power.Active.Import", "unit": "Wh" });
         cp.apply_sample(&sample);
         assert_eq!(cp.meter.power_w, None);
-        let sample = json!({ "value": "5", "measurand": "Current.Import", "phase": "L1-N", "unit": "kA" });
+        let sample =
+            json!({ "value": "5", "measurand": "Current.Import", "phase": "L1-N", "unit": "kA" });
         cp.apply_sample(&sample);
         assert_eq!(cp.meter.current_a, [None, None, None]);
     }
@@ -429,10 +487,18 @@ mod tests {
     #[test]
     fn connector_zero_status_does_not_mask_the_charging_connector() {
         let mut cp = ChargePoint::default();
-        cp.handle("StatusNotification", &json!({ "connectorId": 1, "status": "Charging" }), NOW)
-            .unwrap();
-        cp.handle("StatusNotification", &json!({ "connectorId": 0, "status": "Available" }), NOW)
-            .unwrap();
+        cp.handle(
+            "StatusNotification",
+            &json!({ "connectorId": 1, "status": "Charging" }),
+            NOW,
+        )
+        .unwrap();
+        cp.handle(
+            "StatusNotification",
+            &json!({ "connectorId": 0, "status": "Available" }),
+            NOW,
+        )
+        .unwrap();
         assert_eq!(cp.connector_status, "Charging");
         assert_eq!(cp.main_status, "Available");
     }
@@ -452,12 +518,18 @@ mod tests {
         assert_eq!(schedule["chargingRateUnit"], "A");
         assert_eq!(schedule["chargingSchedulePeriod"][0]["limit"], 10);
         assert_eq!(schedule["chargingSchedulePeriod"][0]["numberPhases"], 3);
-        assert_eq!(payload["csChargingProfiles"]["chargingProfilePurpose"], "TxDefaultProfile");
+        assert_eq!(
+            payload["csChargingProfiles"]["chargingProfilePurpose"],
+            "TxDefaultProfile"
+        );
     }
 
     #[test]
     fn remote_commands_carry_their_ids() {
-        assert_eq!(remote_start(1, "tag").1, json!({ "connectorId": 1, "idTag": "tag" }));
+        assert_eq!(
+            remote_start(1, "tag").1,
+            json!({ "connectorId": 1, "idTag": "tag" })
+        );
         assert_eq!(remote_stop(4).1, json!({ "transactionId": 4 }));
     }
 }

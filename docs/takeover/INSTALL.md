@@ -274,7 +274,7 @@ not):
   tilt, azimuth) if you have PV.
 - **MQTT** (Settings): broker URL plus username/password if your broker needs
   them (both editable in the GUI; the password is stored masked).
-- **EV charger present** (Settings → Battery / hardware): on by default; turn
+- **EV charger present** (Setup → Battery / hardware): on by default; turn
   it off if you have no charger so the EV tab and polling stay away.
 - **Planner** (Plan page): pick Quick, Optimal or Simple and apply.
 

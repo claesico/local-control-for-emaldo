@@ -79,14 +79,50 @@ pub fn rfc3339_utc(ts: i64) -> String {
 }
 
 /// Local (offset-shifted) clock `±HH:MM` for a UTC instant, for display.
+/// The system's UTC offset (s) at `ts`, summer time included.
+pub fn local_offset_secs(ts: i64) -> i64 {
+    // SAFETY: localtime_r writes only into the zeroed tm it is given.
+    unsafe {
+        let tt = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&tt, &mut tm);
+        tm.tm_gmtoff as i64
+    }
+}
+
 pub fn local_hhmm(ts: i64, local_offset_secs: i64) -> String {
     let sod = (ts + local_offset_secs).rem_euclid(86400);
     format!("{:02}:{:02}", sod / 3600, (sod % 3600) / 60)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// TZ is process-global, so the tests that set it (here and in
+    /// config.rs) share this lock and never flip the zone under each other.
+    pub(crate) static TZ_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The TZ the process was started with, for tests to restore.
+    pub(crate) fn saved_tz() -> Option<String> {
+        std::env::var("TZ").ok()
+    }
+
+    /// Point the process at `tz` (None clears it) and refresh the libc zone
+    /// cache: `localtime_r` specifically does NOT re-read the TZ variable.
+    pub(crate) fn set_tz(tz: Option<&str>) {
+        match tz {
+            Some(z) => std::env::set_var("TZ", z),
+            None => std::env::remove_var("TZ"),
+        }
+        extern "C" {
+            fn tzset();
+        }
+        unsafe {
+            tzset();
+        }
+    }
 
     #[test]
     fn known_epoch_dates() {
@@ -117,5 +153,24 @@ mod tests {
         assert_eq!(date_string(1795564800 - 1800, 3600), "2026-11-25");
         assert_eq!(date_string(1795564800 + 86400 - 60, 3600), "2026-11-26");
         assert_eq!(local_hhmm(1795564800, 3600), "01:00");
+    }
+
+    #[test]
+    fn local_offset_follows_the_system_time_zone() {
+        let saved = saved_tz();
+        let _g = TZ_LOCK.lock().unwrap();
+        // Fixed instants: noon UTC on a winter and a summer day.
+        let jan = ymd_to_unix_days(2026, 1, 15) * 86400 + 12 * 3600;
+        let jul = ymd_to_unix_days(2026, 7, 15) * 86400 + 12 * 3600;
+        set_tz(Some("Europe/Stockholm"));
+        assert_eq!(local_offset_secs(jan), 3600, "CET winter");
+        assert_eq!(local_offset_secs(jul), 7200, "CEST summer");
+        set_tz(Some("UTC"));
+        assert_eq!(local_offset_secs(jan), 0);
+        assert_eq!(local_offset_secs(jul), 0);
+        match saved {
+            Some(z) => set_tz(Some(&z)),
+            None => set_tz(None),
+        }
     }
 }

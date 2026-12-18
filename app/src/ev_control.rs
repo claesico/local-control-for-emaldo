@@ -145,26 +145,48 @@ pub struct EvController;
 
 impl EvController {
     pub fn decide(&self, settings: &EvSettings, inputs: &Inputs) -> Decision {
-        let stop = |reason| Decision { action: Action::Stop, reason };
-        let hold = |reason| Decision { action: Action::Hold, reason };
+        let stop = |reason| Decision {
+            action: Action::Stop,
+            reason,
+        };
+        let hold = |reason| Decision {
+            action: Action::Hold,
+            reason,
+        };
 
         if !settings.enabled {
-            return if inputs.charging { stop(Reason::Disabled) } else { hold(Reason::Disabled) };
+            return if inputs.charging {
+                stop(Reason::Disabled)
+            } else {
+                hold(Reason::Disabled)
+            };
         }
         if settings.paused {
-            return if inputs.charging { stop(Reason::Paused) } else { hold(Reason::Paused) };
+            return if inputs.charging {
+                stop(Reason::Paused)
+            } else {
+                hold(Reason::Paused)
+            };
         }
         if !inputs.connected {
             return hold(Reason::NotConnected);
         }
         if !inputs.meter_ok {
-            return if inputs.charging { stop(Reason::NoMeter) } else { hold(Reason::NoMeter) };
+            return if inputs.charging {
+                stop(Reason::NoMeter)
+            } else {
+                hold(Reason::NoMeter)
+            };
         }
         if inputs.fuse_exceeded {
             return stop(Reason::FuseExceeded);
         }
         if inputs.battery_w < DISCHARGE_W && !settings.charge_from_battery_discharge {
-            return if inputs.charging { stop(Reason::BatteryDischarging) } else { hold(Reason::BatteryDischarging) };
+            return if inputs.charging {
+                stop(Reason::BatteryDischarging)
+            } else {
+                hold(Reason::BatteryDischarging)
+            };
         }
 
         let budget_w = room_for_car(settings, inputs);
@@ -173,18 +195,32 @@ impl EvController {
         let target_a = (target_w / (f64::from(settings.phases) * NOMINAL_VOLTS)).floor() as u32;
 
         if target_a < MIN_CURRENT_A {
-            return if inputs.charging { stop(Reason::NoRoom) } else { hold(Reason::NoRoom) };
+            return if inputs.charging {
+                stop(Reason::NoRoom)
+            } else {
+                hold(Reason::NoRoom)
+            };
         }
         if !inputs.charging {
-            return Decision { action: Action::Start { current_a: target_a }, reason: Reason::Idle };
+            return Decision {
+                action: Action::Start {
+                    current_a: target_a,
+                },
+                reason: Reason::Idle,
+            };
         }
         // Only send a new limit when it differs from the one in force.
         let action = if inputs.offered_a == Some(target_a) {
             Action::Hold
         } else {
-            Action::SetCurrent { current_a: target_a }
+            Action::SetCurrent {
+                current_a: target_a,
+            }
         };
-        Decision { action, reason: Reason::Charging }
+        Decision {
+            action,
+            reason: Reason::Charging,
+        }
     }
 }
 
@@ -227,22 +263,40 @@ mod tests {
     }
 
     fn on() -> EvSettings {
-        EvSettings { enabled: true, ..EvSettings::default() }
+        EvSettings {
+            enabled: true,
+            ..EvSettings::default()
+        }
     }
 
     #[test]
     fn off_stops_a_running_charge_and_holds_an_idle_one() {
         let ctl = EvController;
-        let running = Inputs { charging: true, ..inputs() };
-        assert_eq!(ctl.decide(&EvSettings::default(), &running).action, Action::Stop);
-        assert_eq!(ctl.decide(&EvSettings::default(), &inputs()).action, Action::Hold);
+        let running = Inputs {
+            charging: true,
+            ..inputs()
+        };
+        assert_eq!(
+            ctl.decide(&EvSettings::default(), &running).action,
+            Action::Stop
+        );
+        assert_eq!(
+            ctl.decide(&EvSettings::default(), &inputs()).action,
+            Action::Hold
+        );
     }
 
     #[test]
     fn pause_stops_the_car_until_resumed() {
         let ctl = EvController;
-        let paused = EvSettings { paused: true, ..on() };
-        let running = Inputs { charging: true, ..inputs() };
+        let paused = EvSettings {
+            paused: true,
+            ..on()
+        };
+        let running = Inputs {
+            charging: true,
+            ..inputs()
+        };
         let d = ctl.decide(&paused, &running);
         assert_eq!(d.action, Action::Stop);
         assert_eq!(d.reason, Reason::Paused);
@@ -256,14 +310,22 @@ mod tests {
     #[test]
     fn no_charge_point_means_no_commands() {
         let ctl = EvController;
-        let gone = Inputs { connected: false, charging: true, ..inputs() };
+        let gone = Inputs {
+            connected: false,
+            charging: true,
+            ..inputs()
+        };
         assert_eq!(ctl.decide(&on(), &gone).action, Action::Hold);
     }
 
     #[test]
     fn a_stale_meter_stops_the_car() {
         let ctl = EvController;
-        let blind = Inputs { charging: true, meter_ok: false, ..inputs() };
+        let blind = Inputs {
+            charging: true,
+            meter_ok: false,
+            ..inputs()
+        };
         let d = ctl.decide(&on(), &blind);
         assert_eq!(d.action, Action::Stop);
         assert_eq!(d.reason, Reason::NoMeter);
@@ -272,7 +334,11 @@ mod tests {
     #[test]
     fn fuse_limit_stops_at_once() {
         let ctl = EvController;
-        let over = Inputs { charging: true, fuse_exceeded: true, ..inputs() };
+        let over = Inputs {
+            charging: true,
+            fuse_exceeded: true,
+            ..inputs()
+        };
         let d = ctl.decide(&on(), &over);
         assert_eq!(d.action, Action::Stop);
         assert_eq!(d.reason, Reason::FuseExceeded);
@@ -281,12 +347,22 @@ mod tests {
     #[test]
     fn battery_discharge_pauses_the_car_unless_allowed() {
         let ctl = EvController;
-        let discharging = Inputs { battery_w: -800.0, charging: true, ..inputs() };
+        let discharging = Inputs {
+            battery_w: -800.0,
+            charging: true,
+            ..inputs()
+        };
         let d = ctl.decide(&on(), &discharging);
         assert_eq!(d.action, Action::Stop);
         assert_eq!(d.reason, Reason::BatteryDischarging);
-        let allowed = EvSettings { charge_from_battery_discharge: true, ..on() };
-        assert!(!matches!(ctl.decide(&allowed, &discharging).action, Action::Stop));
+        let allowed = EvSettings {
+            charge_from_battery_discharge: true,
+            ..on()
+        };
+        assert!(!matches!(
+            ctl.decide(&allowed, &discharging).action,
+            Action::Stop
+        ));
     }
 
     #[test]
@@ -294,7 +370,10 @@ mod tests {
         let ctl = EvController;
         // Room 11040 W, house 2000 W, battery charging from the grid 3000 W:
         // 6040 W left, which is 8 A on 3 x 230 V.
-        let busy = Inputs { battery_grid_w: 3000.0, ..inputs() };
+        let busy = Inputs {
+            battery_grid_w: 3000.0,
+            ..inputs()
+        };
         let d = ctl.decide(&on(), &busy);
         assert_eq!(d.action, Action::Start { current_a: 8 });
     }
@@ -302,8 +381,14 @@ mod tests {
     #[test]
     fn ev_priority_takes_room_first_and_reserves_it() {
         let ctl = EvController;
-        let ev_first = EvSettings { priority: Priority::Ev, ..on() };
-        let busy = Inputs { battery_grid_w: 3000.0, ..inputs() };
+        let ev_first = EvSettings {
+            priority: Priority::Ev,
+            ..on()
+        };
+        let busy = Inputs {
+            battery_grid_w: 3000.0,
+            ..inputs()
+        };
         let d = ctl.decide(&ev_first, &busy);
         // Room 9040 W: 13 A. The battery's share is cut by the fuse guard once
         // the car draws, since the guard measures the car on the main meter.
@@ -317,16 +402,32 @@ mod tests {
         // separate metering point. Room is 11040 - 2000 = 9040 W: 13 A. The
         // metered wiring would wrongly see a house of -1000 W and grant the
         // car its full configured speed (16 A).
-        let outside = Inputs { ev_w: 3000.0, meter_includes_ev: false, ..inputs() };
-        assert_eq!(ctl.decide(&on(), &outside).action, Action::Start { current_a: 13 });
-        let inside = Inputs { ev_w: 3000.0, ..inputs() };
-        assert_eq!(ctl.decide(&on(), &inside).action, Action::Start { current_a: 16 });
+        let outside = Inputs {
+            ev_w: 3000.0,
+            meter_includes_ev: false,
+            ..inputs()
+        };
+        assert_eq!(
+            ctl.decide(&on(), &outside).action,
+            Action::Start { current_a: 13 }
+        );
+        let inside = Inputs {
+            ev_w: 3000.0,
+            ..inputs()
+        };
+        assert_eq!(
+            ctl.decide(&on(), &inside).action,
+            Action::Start { current_a: 16 }
+        );
     }
 
     #[test]
     fn charge_speed_caps_the_current() {
         let ctl = EvController;
-        let slow = EvSettings { max_current_a: 10, ..on() };
+        let slow = EvSettings {
+            max_current_a: 10,
+            ..on()
+        };
         let d = ctl.decide(&slow, &inputs());
         assert_eq!(d.action, Action::Start { current_a: 10 });
     }
@@ -334,9 +435,15 @@ mod tests {
     #[test]
     fn below_six_amps_there_is_no_charge() {
         let ctl = EvController;
-        let tight = Inputs { grid_w: 9500.0, ..inputs() }; // 1540 W room, 2 A
+        let tight = Inputs {
+            grid_w: 9500.0,
+            ..inputs()
+        }; // 1540 W room, 2 A
         assert_eq!(ctl.decide(&on(), &tight).action, Action::Hold);
-        let running = Inputs { charging: true, ..tight };
+        let running = Inputs {
+            charging: true,
+            ..tight
+        };
         assert_eq!(ctl.decide(&on(), &running).action, Action::Stop);
     }
 
@@ -344,10 +451,19 @@ mod tests {
     fn current_is_sent_only_when_it_changes() {
         let ctl = EvController;
         // Room 9040 W gives 13 A; the charge point already offers 13 A.
-        let running = Inputs { charging: true, offered_a: Some(13), ..inputs() };
+        let running = Inputs {
+            charging: true,
+            offered_a: Some(13),
+            ..inputs()
+        };
         assert_eq!(ctl.decide(&on(), &running).action, Action::Hold);
         // More house load: room 6040 W gives 8 A, so the limit is lowered.
-        let squeezed = Inputs { charging: true, offered_a: Some(13), grid_w: 5000.0, ..inputs() };
+        let squeezed = Inputs {
+            charging: true,
+            offered_a: Some(13),
+            grid_w: 5000.0,
+            ..inputs()
+        };
         assert_eq!(
             ctl.decide(&on(), &squeezed).action,
             Action::SetCurrent { current_a: 8 }
@@ -358,8 +474,18 @@ mod tests {
     fn the_car_does_not_count_against_itself() {
         // 4 kW of car power is part of the grid import; the house draws 2 kW.
         let ctl = EvController;
-        let charging = Inputs { charging: true, offered_a: Some(13), ev_w: 4000.0, grid_w: 6000.0, ..inputs() };
+        let charging = Inputs {
+            charging: true,
+            offered_a: Some(13),
+            ev_w: 4000.0,
+            grid_w: 6000.0,
+            ..inputs()
+        };
         let d = ctl.decide(&on(), &charging);
-        assert_eq!(d.action, Action::Hold, "room is 9040 W, car already holds 4000 W of it");
+        assert_eq!(
+            d.action,
+            Action::Hold,
+            "room is 9040 W, car already holds 4000 W of it"
+        );
     }
 }

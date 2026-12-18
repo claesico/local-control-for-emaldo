@@ -33,6 +33,15 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
    one of `lce.service` (bridge) / `lce-driver.service` is
    enabled at a time (they `Conflicts=` with each other).
 
+Choosing the role has one version constraint: the bridge needs a vendor app
+up to the **v2.35.x line** (v2.35.7 changed how the app reaches its gateway
+and breaks the bridge — see
+[`BRIDGE.md`](BRIDGE.md#vendor-app-version-compatibility)); the driver runs
+on all versions seen (v2.31.1 … v2.36.8). User reports have Danish units
+still on v2.31.1 (bridge works) and Finnish/Swedish units pushed to
+v2.36.8 (driver only), so on those units the driver is not just the default
+but the only working role.
+
 Layout: `/root/emaldo-local/{lce,config.json,state,logs,backups}`.
 Nothing outside that directory is touched, except the managed blocks described
 under "Mode switch".

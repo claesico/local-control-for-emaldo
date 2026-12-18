@@ -130,7 +130,6 @@ mod tests {
             "/api/v1/walk",
             "/api/v1/geocode",
             "/api/v1/tariff/dk",
-            "/api/v1/solar/backfill",
             "/api/v1/setup",
             "/api/v1/users",
             "/api/v1/hardlimits/propose",

@@ -127,6 +127,7 @@ function renderHero(pv, grid, bat, load, soc, meta) {
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
   if (FLOW_STYLE === "illustrated") renderIllustrated(pv, grid, bat, load, soc);
+  flowPopRefresh();
 }
 
 // ---------------------------------------------------------------- illustrated hero
@@ -142,8 +143,10 @@ let HERO_LAST = null;                               // last renderHero figures
 const FI = {};                                      // element refs once built
 
 const FI_HUB = { x: 500, y: 350 };
-const FI_AT = { solar: { x: 500, y: 190 }, grid: { x: 828, y: 274 }, battery: { x: 254, y: 290 },
-  ev: { x: 220, y: 550 }, load: { x: 780, y: 550 } };
+// Grid and house sit as far from the right edge as the battery from the left;
+// the EV lines up with the battery's left edge and the house's lower edge.
+const FI_AT = { solar: { x: 500, y: 190 }, grid: { x: 776, y: 274 }, battery: { x: 254, y: 290 },
+  ev: { x: 272, y: 516 }, load: { x: 728, y: 550 } };
 // [id, from, to, bend, colour]
 const FI_PATHS = [
   ["sol_in", "solar", "hub", 0, "#FACC15"],
@@ -192,7 +195,8 @@ function buildIllustrated(svg) {
     return `<g id="fi_g_${id}"><path d="${d}" ${track}/><path id="fi_${id}" class="plasma" d="${d}" stroke="${col}"
       style="filter:drop-shadow(0 0 5px ${col}) drop-shadow(0 0 2px ${col})" display="none"/></g>`;
   }).join("");
-  const img = (id, file, x, y, w, h) => `<image id="${id}" href="/flow/${file}.webp" x="${x}" y="${y}" width="${w}" height="${h}"
+  const img = (id, file, x, y, w, h, flow) => `<image id="${id}" class="fnode" data-flow="${flow}" tabindex="0" role="button"
+    aria-label="${FLOW_POP_TITLES[flow] || flow} details" href="/flow/${file}.webp" x="${x}" y="${y}" width="${w}" height="${h}"
     preserveAspectRatio="xMidYMid meet" style="filter:drop-shadow(0 24px 34px rgba(0,0,0,0.38))"/>`;
   const val = (id, x, y, weight) => `<text id="${id}" x="${x}" y="${y}" text-anchor="middle" font-size="36"
     font-weight="${weight}" filter="url(#fi-text-shadow)" fill="rgba(255,255,255,0.35)">–</text>`;
@@ -221,7 +225,7 @@ function buildIllustrated(svg) {
     <circle id="fi_hub_core" cx="${hx}" cy="${hy}" r="34" opacity="0.12"/>
     <path id="fi_hub_bolt" d="M ${hx + 2} ${hy - 27} L ${hx - 20} ${hy + 5} L ${hx - 2} ${hy + 5} L ${hx - 9} ${hy + 29} L ${hx + 23} ${hy - 10} L ${hx + 3} ${hy - 10} Z" opacity="0.9"/>
   </g>
-  <g id="fi_battery">
+  <g id="fi_battery" class="fnode" data-flow="bat" tabindex="0" role="button" aria-label="Battery details">
     <ellipse cx="${FI_BAT.x + FI_BAT.w * 0.5}" cy="${FI_BAT.y + FI_BAT.h * 0.92}" rx="${FI_BAT.w * 0.29}" ry="${FI_BAT.h * 0.08}" fill="#020617" opacity="0.48"/>
     <image href="/flow/battery.webp" x="${FI_BAT.x}" y="${FI_BAT.y}" width="${FI_BAT.w}" height="${FI_BAT.h}"
       preserveAspectRatio="xMidYMid meet" style="filter:drop-shadow(0 24px 44px rgba(0,0,0,0.48))"/>
@@ -244,15 +248,15 @@ function buildIllustrated(svg) {
     <text x="${FI_BAT.x + FI_BAT.w * 0.5}" y="${FI_BAT.y + FI_BAT.h * 0.64}" text-anchor="middle" font-size="13"
       font-weight="800" fill="rgba(255,255,255,0.84)" filter="url(#fi-text-shadow)">SoC</text>
   </g>
-  ${img("fi_img_solar", "solar", 360, 10, 280, 235)}
-  ${img("fi_img_grid", "grid", 780, 66, 260, 276)}
-  ${img("fi_img_ev", "ev_charger", -15, 440, 280, 229)}
-  ${img("fi_img_load", "house", 745, 415, 270, 228)}
-  ${val("fi_v_bat", 290, 330, 900)}${val("fi_v_grid", 740, 335, 800)}${val("fi_v_pv", 545, 235, 800)}
-  ${val("fi_v_ev", 310, 580, 900)}${val("fi_v_load", 690, 580, 900)}
-  <rect id="fi_pill" x="389" y="430" width="222" height="42" rx="21" stroke-opacity="0.45"/>
-  <text id="fi_state" x="500" y="457" text-anchor="middle" font-size="17" font-weight="800" letter-spacing="1.8"></text>
-  <text id="fi_copy" x="500" y="500" text-anchor="middle" font-size="19" fill="rgba(255,255,255,0.8)"
+  ${img("fi_img_solar", "solar", 360, 10, 280, 235, "pv")}
+  ${img("fi_img_grid", "grid", 728, 66, 260, 276, "grid")}
+  ${img("fi_img_ev", "ev_charger", 37, 406, 280, 229, "ev")}
+  ${img("fi_img_load", "house", 693, 415, 270, 228, "load")}
+  ${val("fi_v_bat", 290, 330, 900)}${val("fi_v_grid", 688, 335, 800)}${val("fi_v_pv", 545, 235, 800)}
+  ${val("fi_v_ev", 362, 580, 900)}${val("fi_v_load", 638, 580, 900)}
+  <rect id="fi_pill" x="415" y="455" width="170" height="40" rx="20" stroke-opacity="0.45"/>
+  <text id="fi_state" x="500" y="481" text-anchor="middle" font-size="17" font-weight="800" letter-spacing="1.8"></text>
+  <text id="fi_copy" x="500" y="524" text-anchor="middle" font-size="19" fill="rgba(255,255,255,0.8)"
     filter="url(#fi-text-shadow)"></text>`;
   svg.querySelectorAll("[id]").forEach((e) => { FI[e.id] = e; });
 }
@@ -390,6 +394,207 @@ function renderIllustrated(pv, grid, bat, load, soc) {
   FI.fi_soc.textContent = soc === null || soc === undefined ? "–" : Math.round(pct) + "%";
 }
 
+// ---------------------------------------------------------------- flow popups
+// Experimental: clicking a node of either flow diagram (battery, grid, load,
+// solar, EV) opens a small popup anchored to it, filled from the live state
+// the page already holds. One popup at a time; it re-fills on every state
+// render while open (renderHero), and closes on ✕, a click outside, Escape,
+// or re-clicking the same node.
+
+let flowPopKey = null; // which node's popup is open: "pv" | "grid" | "bat" | "load" | "ev"
+let flowPopEl = null;  // the node element the popup is anchored to
+
+const FLOW_POP_TITLES = { pv: "Solar", grid: "Grid", bat: "Battery", load: "Load", ev: "EV charging" };
+
+function fpNum(v, unit, digits) {
+  if (v === undefined || v === null || v === "" || isNaN(v)) return "–";
+  return (+v).toFixed(digits === undefined ? 1 : digits) + " " + unit;
+}
+function fpMv(mv) { return !mv ? "–" : Math.round(mv) + " mV"; }
+function fpKwh(k) { return k === undefined || k === null || isNaN(k) ? "–" : (+k).toFixed(2) + " kWh"; }
+function fpWh(wh) { return wh === undefined || wh === null || isNaN(wh) ? "–" : Math.round(wh) + " Wh"; }
+function fpDir(w) { return w > 50 ? " charging" : w < -50 ? " discharging" : w === 0 ? " idle" : ""; }
+
+/// The popup's rows, from the same state the cards use (`snap`, kept by both
+/// role renderers; the driver role also mirrors it in window.LASTSTATE).
+/// Missing figures become "–".
+function flowPopRows(key) {
+  const s = snap || {};
+  return ROLE === "bridge" ? flowPopRowsBridge(key, s) : flowPopRowsDriver(key, s);
+}
+
+function flowPopRowsDriver(key, st) {
+  const B = st.battery || {};
+  if (key === "bat") {
+    const temps = (B.temp_c === undefined || B.temp_c === null || isNaN(B.temp_c)) ? "–"
+      : fpNum(B.temp_c, "°C") + ((B.temp_min_c || B.temp_max_c)
+        ? " (" + Math.round(B.temp_min_c) + "…" + Math.round(B.temp_max_c) + " °C)" : "");
+    return [
+      ["Power", fmtkW(B.power_w) + fpDir(B.power_w)],
+      ["Charge", fpNum(B.soc_percent, "%")],
+      ["Voltage", fpNum(B.voltage_v, "V", 2)],
+      ["Current", fpNum(B.current_a, "A")],
+      ["Temperature", temps],
+      ["Cells low / high", fpMv(B.cell_min_mv) + " / " + fpMv(B.cell_max_mv)],
+      ["Energy", B.remaining_wh === undefined ? "–" : Math.round(B.remaining_wh) + " / " + Math.round(B.capacity_wh || 0) + " Wh"],
+      ["Charge blocked", B.charge_blocked === true ? "yes" : B.charge_blocked === false ? "no" : "–"],
+    ];
+  }
+  if (key === "grid") {
+    const g = st.grid || {}, m = st.meter || {};
+    return [
+      ["Import now", fmtkW(g.import_w)],
+      ["Export now", fmtkW(g.export_w)],
+      ["Net now", fmtkW(g.net_w) + (g.net_w > 20 ? " import" : g.net_w < -20 ? " export" : "")],
+      ["Today imported", m.available ? fpKwh(m.import_kwh) : "–"],
+      ["Today exported", m.available ? fpKwh(m.export_kwh) : "–"],
+    ];
+  }
+  if (key === "load") {
+    const l = st.load || {};
+    return [
+      ["House load", fmtkW(l.net_w)],
+      ["Source", l.derived ? "derived (PV + grid − battery)" : "measured"],
+    ];
+  }
+  if (key === "pv") {
+    const sol = st.solar || {}, xp = st.external_pv || {};
+    const rows = [
+      ["Producing now", fmtkW((st.pv || {}).power_w)],
+      ["Forecast now", sol.enabled ? fmtkW(sol.current_w) : undefined],
+      ["Forecast peak", sol.enabled ? fmtkW(sol.peak_w) : undefined],
+      ["Forecast today", sol.enabled ? fpKwh(sol.today_kwh) : undefined],
+      ["Array size", sol.kwp ? (+sol.kwp).toFixed(2) + " kWp" : undefined],
+    ];
+    if (xp.enabled) rows.push(["External PV", xp.connected
+      ? fmtkW(xp.ac_power_w) + (xp.status ? " — " + xp.status : "") : "not connected"]);
+    return rows;
+  }
+  const ev = st.ev || {};
+  if (!ev.enabled) return [["EV charger", "off"]];
+  return [
+    ["Charging", (ev.charging_w || 0) > 50 ? fmtkW(ev.charging_w) : "–"],
+    ["State", !ev.online ? "offline"
+      : (ev.ready ? "ready" : "idle") + " · 0x" + (ev.state || 0).toString(16).padStart(2, "0")],
+    ["Current", (ev.target_current_a || 0) + " A set · " + (ev.max_current_a || 0) + " A max"],
+    ["Fuse headroom", ev.fuse_headroom_a ? ev.fuse_headroom_a + " A" : "–"],
+    ["Blocked", ev.blocked_reason || undefined],
+  ];
+}
+
+function flowPopRowsBridge(key, s) {
+  const tele = s.telemetry || {};
+  const pf = tele.power_flow && tele.power_flow.value;
+  const first = tele.battery && tele.battery.value && tele.battery.value.items && tele.battery.value.items[0];
+  const t = s.today || {};
+  if (key === "bat") {
+    if (!first) return [["Battery", "no read yet"]];
+    const w = pf ? pf.battery_w : null;
+    return [
+      ["Power", fmtkW(w) + fpDir(w)],
+      ["Charge", first.soc + " %"],
+      ["Voltage", fpNum(first.voltage_mv / 1000, "V", 2)],
+      ["Current", fpNum(first.current_ma / 1000, "A")],
+      ["Temperature", fpNum(first.bms_temp_c, "°C")],
+      ["Energy", Math.round(first.current_energy_wh) + " / " + first.full_energy_wh + " Wh"],
+      ["Health / cycles", (first.soh || 0) + " % · " + (first.cycle_count || 0)],
+    ];
+  }
+  if (key === "grid") return [
+    ["Net now", fmtkW(pf ? pf.grid_w : null) + (pf && pf.grid_w > 20 ? " import" : pf && pf.grid_w < -20 ? " export" : "")],
+    ["Today imported", fpWh(t.imported_wh)],
+    ["Today exported", fpWh(t.exported_wh)],
+  ];
+  if (key === "load") return [
+    ["House load", fmtkW(pf ? (pf.addition_load_w || 0) + (pf.other_load_w || 0) : null)],
+    ["Today", fpWh(t.load_wh)],
+  ];
+  if (key === "pv") return [
+    ["Producing now", fmtkW(pf ? pf.solar_w : null)],
+    ["Today", fpWh(t.solar_wh)],
+    ["Third-party PV", pf ? (pf.thirdparty_pv_on ? "on" : "off") : "–"],
+  ];
+  return [
+    ["Charging", pf && pf.ev_w ? fmtkW(pf.ev_w) : "–"],
+    ["Note", HERO_EV.on ? "the car is drawing now" : "no charging seen"],
+  ];
+}
+
+/// The node for `key` in whichever diagram is currently shown.
+function flowPopAnchor(key) {
+  const vis = [$("flow_simple"), $("flow_ill")].find((svg) => svg && !svg.hasAttribute("hidden"));
+  return vis ? vis.querySelector('[data-flow="' + key + '"]') : null;
+}
+
+function flowPopMark() {
+  document.querySelectorAll("#flow_simple .fnode, #flow_ill .fnode").forEach((el) => {
+    const on = el === flowPopEl;
+    el.classList.toggle("sel", on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+    // The illustrated art carries an inline depth shadow; extend it while
+    // selected. The simple diagram's groups get the glow from the class.
+    if (!el.style.filter) return;
+    if (el.dataset.fiBase === undefined) el.dataset.fiBase = el.style.filter;
+    el.style.filter = on ? el.dataset.fiBase + " drop-shadow(0 0 7px var(--acc2))" : el.dataset.fiBase;
+  });
+}
+
+function flowPopPlace() {
+  const pop = $("flow_pop"), hero = $("hero");
+  if (!pop || pop.hidden || !hero || !flowPopEl) return;
+  const hr = hero.getBoundingClientRect(), nr = flowPopEl.getBoundingClientRect();
+  const cx = nr.left + nr.width / 2 - hr.left;
+  pop.style.left = "0px"; pop.style.top = "0px";
+  const pw = pop.offsetWidth, ph = pop.offsetHeight;
+  let left = Math.round(Math.min(Math.max(cx - pw / 2, 4), Math.max(4, hero.clientWidth - pw - 4)));
+  let top = nr.bottom - hr.top + 6;
+  if (top + ph > hero.clientHeight - 2) top = nr.top - hr.top - ph - 6;
+  top = Math.round(Math.min(Math.max(top, 2), Math.max(2, hero.clientHeight - ph - 2)));
+  pop.style.left = left + "px"; pop.style.top = top + "px";
+}
+
+function flowPopOpen(key, node) {
+  flowPopKey = key;
+  flowPopEl = node || flowPopAnchor(key);
+  if (!flowPopEl) { flowPopKey = null; return; }
+  $("flow_pop_t").textContent = FLOW_POP_TITLES[key] || key;
+  $("flow_pop_b").innerHTML = kv(flowPopRows(key));
+  $("flow_pop").hidden = false;
+  flowPopMark();
+  flowPopPlace();
+}
+
+function flowPopClose() {
+  if (!flowPopKey) return;
+  flowPopKey = null;
+  flowPopEl = null;
+  flowPopMark();
+  $("flow_pop").hidden = true;
+}
+
+function toggleFlowPop(key, node) {
+  if (flowPopKey === key) flowPopClose();
+  else flowPopOpen(key, node);
+}
+
+/// Re-fill the popup when new state arrives while it is open. Called from
+/// renderHero, which both roles run on every refresh.
+function flowPopRefresh() {
+  if (!flowPopKey) return;
+  const hero = $("hero");
+  if (!hero || hero.offsetParent === null) { flowPopClose(); return; }
+  // Re-anchor when the diagram the node was clicked in is no longer the shown
+  // one (or the node went away, e.g. the EV charger was turned off).
+  if (!flowPopEl || flowPopEl.getBoundingClientRect().width === 0) {
+    flowPopEl = flowPopAnchor(flowPopKey);
+    if (!flowPopEl || flowPopEl.getBoundingClientRect().width === 0) { flowPopClose(); return; }
+    flowPopMark();
+  }
+  $("flow_pop_t").textContent = FLOW_POP_TITLES[flowPopKey] || flowPopKey;
+  $("flow_pop_b").innerHTML = kv(flowPopRows(flowPopKey));
+  flowPopPlace();
+}
+
 /// "illustrated" (default) or "simple"; anything else counts as illustrated.
 function setFlowStyle(style) {
   FLOW_STYLE = style === "simple" ? "simple" : "illustrated";
@@ -405,6 +610,14 @@ function setFlowStyle(style) {
 function setFlowUnit(unit) {
   FLOW_UNIT = unit === "ampere" || unit === "cost" ? unit : "watt";
   if (HERO_LAST) renderHero(...HERO_LAST);
+}
+
+/// "system" (default: the stylesheet follows prefers-color-scheme), or a
+/// forced "dark"/"light". Forced values set data-theme on the root element;
+/// "system" removes it so the media query alone decides.
+function setTheme(theme) {
+  if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
 }
 
 /// The policy's one-line "why", under the diagram in either style.
@@ -441,7 +654,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -471,15 +684,21 @@ function applyRolePanes() {
     // Nav buttons carry data-pane as a tab identifier, not a role marker;
     // their visibility is decided below.
     if (e.matches("nav button")) return;
-    e.hidden = e.dataset.pane !== ROLE;
+    // An element that ships hidden manages its own visibility (the setup
+    // guide opens itself from the button, the schedule intros follow the
+    // mode); wiping that here showed the guide with empty defaults on every
+    // page load. The role decides the rest.
+    if (e.dataset.paneHidden === undefined) e.dataset.paneHidden = e.hidden ? "1" : "0";
+    e.hidden = e.dataset.paneHidden === "1" || e.dataset.pane !== ROLE;
   });
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
     // Every tab exists in both roles except the raw log view, which reads
-    // the bridge's log file, and the EV tab, which drives the gun directly
-    // (driver role only).
+    // the bridge's log file, and the driver-only tabs (EV drives the gun,
+    // base information is the driver's settings form).
     b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") ||
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
-               (b.dataset.tab === "batteries" && ROLE !== "driver");
+               (b.dataset.tab === "batteries" && ROLE !== "driver") ||
+               (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
 
@@ -498,7 +717,7 @@ function applyAccess(probe) {
 /// usable (it only previews), as does their own password.
 function lockForViewer() {
   if (ACCESS !== "viewer") return;
-  document.querySelectorAll("#plan input, #plan select, #schedule input, #schedule select, #settings input, #settings select, #system input, #system select")
+  document.querySelectorAll("#plan input, #plan select, #schedule input, #schedule select, #settings input, #settings select, #base input, #base select, #authentication input, #authentication select, #solar input, #solar select, #system input, #system select")
     .forEach((e) => { if (!["pw-cur", "pw-new"].includes(e.id)) e.disabled = true; });
 }
 
@@ -696,7 +915,9 @@ async function boot() {
   setBrand(j.brand);
   setFlowStyle(j.flow_style);
   setFlowUnit(j.flow_unit);
+  setTheme(j.theme);
   applyRolePanes();
+  setShowSavings(j.show_savings === true);
   await loadCreds();
   if (j.setup_required) { show("setup"); return; }
   if (!j.authed) { show("login"); return; }
@@ -901,7 +1122,8 @@ function startStream() {
 
 const MODE_NAME = { auto: "Auto", optimize: "Cost optimizer", idle: "Idle", charge: "Charge", discharge: "Discharge" };
 const MODE_HELP = {
-  "auto": "Auto — the battery just follows its own built-in behaviour; this software does not move energy based on electricity prices. Your charge/discharge limits, the reserve, and any schedule overrides still apply.",
+  "auto": "Auto — the battery just follows its own built-in behaviour; this software does not move energy based on electricity prices. Your charge/discharge limits and the reserve still apply.",
+  "schedule": "Manual schedule — the battery does what you set per quarter-hour on the Schedule tab; no planner runs. Quarter-hours you leave empty follow the battery's own behaviour.",
   "optimize": "Cost optimizer — the software watches the electricity price (and the solar forecast), charges the battery when energy is cheap and powers the home from it when energy is expensive, to lower your bill. Your reserve and limits are always respected.",
   "idle": "Idle — battery held at 0 W (no charge, no discharge).",
   "charge": "Charge — charge at the charge limit (up to the max SOC), regardless of price.",
@@ -913,9 +1135,11 @@ const MODE_HELP = {
 // (advanced only). Labels are written for laypeople.
 const PLAN_OPTIONS_BASIC = [
   ["auto", "Auto"],
+  ["schedule", "Manual schedule"],
   ["optimize:greedy", "Quick"],
   ["optimize:dp", "Optimal"],
   ["optimize:simple", "Simple"],
+  ["optimize:patient", "Patient"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
   ["idle", "Idle"],
@@ -925,8 +1149,13 @@ const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
 // The built-in options plus every other planner the host registers
 // (GET /api/v1/planners), so a plugin planner can be shown and applied too.
 let planOptsFetch = null;
-function planOptions(adv) {
-  const base = adv ? PLAN_OPTIONS_ADV : PLAN_OPTIONS_BASIC;
+// Idle / Charge / Discharge are not plans: they stay out of the list, which
+// shows one only while it is the applied mode (set over MQTT or the API), so
+// the list never claims a mode the battery is not in.
+function planOptions() {
+  const manual = PLAN_OPTIONS_ADV.slice(PLAN_OPTIONS_BASIC.length);
+  const current = typeof appliedMode === "function" ? appliedMode() : "";
+  const base = PLAN_OPTIONS_BASIC.concat(manual.filter(([v]) => v === current));
   if (!PLANNERS.length && !planOptsFetch) {
     planOptsFetch = call("/api/v1/planners").then((r) => {
       if (r.ok && r.j && Array.isArray(r.j.planners)) {
@@ -999,7 +1228,7 @@ function setAdv(on) {
 function fillModeSelect(select) {
   const sel = $("p_mode");
   if (!sel) return;
-  const opts = planOptions(advOn());
+  const opts = planOptions();
   // Labels count too: "(recommended)" can move once /api/v1/planners answers.
   const have = Array.from(sel.options).map((o) => o.value + "|" + o.textContent);
   const want = opts.map(([v, label]) => v + "|" + label);
@@ -1181,6 +1410,7 @@ function renderDriverState(st) {
     ["updated", new Date((st.updated_at || 0) * 1000).toLocaleTimeString()],
   ]);
   refreshRate();
+  refreshSavings();
   renderBoost(pol);
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
@@ -1234,7 +1464,8 @@ function renderDriverState(st) {
         (x.soc_percent || 0) + "% · " + ((x.voltage_mv || 0) / 1000).toFixed(2) + " V · " +
         ((x.current_ma || 0) / 1000).toFixed(2) + " A")).join(""), false);
   }
-  let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, i.running ? "running" : "off")).join("");
+  let inv = (st.inverters || []).map((i) => treeRow("Inverter " + i.index, (i.running ? "running" : "off") +
+    (i.fan_raw == null ? "" : " · fan " + (i.fan_raw === 1 ? "on" : i.fan_raw === 0 ? "off" : "status " + i.fan_raw)))).join("");
   inv += treeRow("MCU", (st.mcu && st.mcu.present) ? "present" : "absent");
   tree += treeGroup("Inverters &amp; MCU", inv);
   let src = treeRow("Grid meter", st.meter && st.meter.available
@@ -1277,13 +1508,36 @@ function renderDriverState(st) {
   $("s_raw").innerHTML = keys.length ? html : "";
 
   renderPolicy({ policy: pol, actuator: st.control || {}, prices: st.prices, solar: st.solar }, null);
+  if ($("phasebal_status")) {
+    const ps = pol.phase_setpoints_w || [], mp = (st.meter || {}).power_w || [];
+    const mok = st.meter && st.meter.available, ca = (st.meter || {}).current_a || [];
+    const amps = mok && ca.length === 3 ? " (" + ca.map((a) => a.toFixed(1)).join(" / ") + " A measured)" : "";
+    $("phasebal_status").textContent = ps.length === 3
+      ? "Now: inverters " + ps.join(" / ") + " W, grid phases " + mp.join(" / ") + " W" + amps + "."
+      : (mp.length === 3 ? "Now: equal thirds, grid phases " + mp.join(" / ") + " W" + amps + "." : "");
+  }
+  renderGridSlotNow(st);
   renderEv(st.ev);
   if (!$("batteries").hidden) renderBatteries(st);
 }
 
 // ---------------------------------------------------------------- EV card
+
+// The EV charging section lives inside the settings form (Base information
+// → EV charging) and is always reachable: its charger-present and fuse
+// settings are what switches a charger on. Only the charge-mode block
+// below them exists while a charger is configured — the same switch that
+// shows the EV tab.
+let EV_PRESENT = false;
+function setEvPresent(on) {
+  if (EV_PRESENT === on) return;
+  EV_PRESENT = on;
+  const cfg = $("ev_charge_cfg");
+  if (cfg) cfg.hidden = !on;
+}
+
 function renderEv(ev) {
-  const body = $("ev_body"), ctrl = $("ev_ctrl"), pill = $("ev_pill");
+  const body = $("ev_body"), pill = $("ev_pill");
   const tab = document.querySelector('nav button[data-tab="ev"]');
   if (!body) return;
   // Visibility is an explicit setting ("EV charger present"), not auto-detected
@@ -1295,13 +1549,13 @@ function renderEv(ev) {
     if (off && tab.classList.contains("on")) show("overview");
   }
   if (off) {
-    body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Settings.</span>';
-    if (ctrl) ctrl.hidden = true;
+    body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Base information.</span>';
+    setEvPresent(false);
     if ($("ev_manual")) $("ev_manual").hidden = true;
     if (pill) { pill.textContent = "absent"; pill.className = "pill"; }
     return;
   }
-  if (ctrl) ctrl.hidden = false;
+  setEvPresent(true);
   if ($("ev_manual")) $("ev_manual").hidden = false;
   const sess = ev.session || "idle";
   const charging = (ev.charging_w || 0) > 50;
@@ -1443,7 +1697,7 @@ function converting() {
 
 function priceUnit() {
   const currency = converting() ? FX.currency : marketCurrency();
-  return currency === "SEK" ? "kr" : currency;
+  return currency === "SEK" || currency === "DKK" ? "kr" : currency;
 }
 // `rate` is the delivery day's own rate when the caller has it.
 function toShownPrice(value, rate) { return converting() ? value * (rate || FX.rate) : value; }
@@ -1468,25 +1722,85 @@ function exchangeNote() {
 const EUR_SETTINGS = ["cfg_tariff_markup", "cfg_tariff_hourly_extra", "cfg_tariff_export_fee",
   "cfg_tariff_export_floor", "cfg_wear", "cfg_opt_spread"];
 
+// Money fields are stored in EUR but entered and shown in the display
+// currency. data-eur keeps the stored value, data-rate the rate shown with.
+function moneyRate() { return converting() ? FX.rate : 1; }
 function updateKrHints() {
+  const r = moneyRate();
   for (const id of EUR_SETTINGS) {
-    const input = $(id);
-    if (!input) continue;
-    let hint = $(id + "_kr");
-    if (!hint) {
-      hint = document.createElement("div");
-      hint.id = id + "_kr";
-      hint.className = "muted small";
-      input.insertAdjacentElement("afterend", hint);
-      input.addEventListener("input", updateKrHints);
+    const el = $(id);
+    if (!el) continue;
+    if (!el.dataset.wired) {
+      el.dataset.wired = "1";
+      el.addEventListener("input", () => {
+        const v = parseFloat(el.value);
+        if (isFinite(v)) el.dataset.eur = v / (parseFloat(el.dataset.rate) || 1);
+      });
     }
-    const value = parseFloat(input.value);
-    hint.textContent = converting() && isFinite(value) ? "≈ " + (value * FX.rate).toFixed(3) + " " + priceUnit() + "/kWh" : "";
+    const eur = el.dataset.eur !== undefined ? parseFloat(el.dataset.eur) : parseFloat(el.value);
+    if (!isFinite(eur)) continue;
+    el.dataset.eur = eur;
+    el.dataset.rate = r;
+    el.value = +(eur * r).toFixed(4);
   }
+  document.querySelectorAll(".cur").forEach((e) => { e.textContent = priceUnit(); });
 }
+function moneyEur(id, d) {
+  const el = $(id);
+  const v = el ? parseFloat(el.value) : NaN;
+  return isNaN(v) ? d : v / (parseFloat(el.dataset.rate) || 1);
+}
+
+// ---------------------------------------------------------------- saved today
+// Opt-in (web.show_savings): while off, the card stays hidden and the page
+// never asks the unit for it. The figures follow the 5-minute history
+// samples, so asking more often than that would only repeat them.
+
+const SAVINGS_POLL_MS = 5 * 60 * 1000;
+let SHOW_SAVINGS = false;
+let SAV = { day: null, at: 0 };
+
+function setShowSavings(on) {
+  SHOW_SAVINGS = !!on && ROLE === "driver";
+  const card = $("savings_card");
+  if (card) card.hidden = !SHOW_SAVINGS;
+  if (!SHOW_SAVINGS) SAV = { day: null, at: 0 };
+}
+
+async function refreshSavings(force) {
+  if (!SHOW_SAVINGS || (!force && Date.now() - SAV.at < SAVINGS_POLL_MS)) return;
+  SAV.at = Date.now();
+  const r = await call("/api/v1/savings/today");
+  if (!r.ok || !r.j || !r.j.day) return;
+  SAV.day = r.j.day;
+  renderSavings();
+}
+
+function renderSavings() {
+  const d = SAV.day;
+  if (!d || !$("sav_big")) return;
+  if (!d.samples) {
+    $("sav_big").textContent = "–";
+    $("sav_sub").innerHTML = kv([["", "no history recorded since midnight yet"]]);
+    return;
+  }
+  const hhmm = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  $("sav_big").textContent = fmtMoney(d.saved);
+  $("sav_sub").innerHTML = kv([
+    ["paid for grid power", fmtMoney(d.paid)],
+    ["without the battery", fmtMoney(d.without_battery)],
+    ["in the battery", Math.abs(d.stored_kwh) < 0.05 ? undefined
+      : (d.stored_kwh > 0 ? "+" : "−") + Math.abs(d.stored_kwh).toFixed(1) + " kWh at " + fmtPrice(d.stored_price)],
+    ["counted", (d.first_sample - d.from > 900 ? "from " + hhmm(d.first_sample) : "from midnight") + " to " + hhmm(d.last_sample)],
+    ["prices", d.tariff ? "with your tariff" : "spot only (tariff off)"],
+  ]);
+}
+
+
 
 function refreshPriceTexts() {
   updateKrHints();
+  renderSavings();
   if (window.LASTSTATE && ROLE === "driver") renderDriverState(window.LASTSTATE);
 }
 
@@ -1495,15 +1809,37 @@ function refreshPriceTexts() {
 // selectable spans) is ported from Hannes Westman's fork:
 // github.com/klaparp/local-control-for-emaldo.
 
+// The house consumption the plan counts on: the rest of today and tomorrow,
+// with the forecast outdoor temperature when the heating term is in use.
+function renderLoadForecast(pol) {
+  const el = $("c_loadfc");
+  if (!el) return;
+  const lf = pol.load_forecast;
+  const planning = Array.isArray((pol.plan || {}).slots) && pol.plan.slots.length > 0;
+  if (!lf || !planning || !(lf.tomorrow_kwh > 0 || lf.today_rest_kwh > 0)) { el.hidden = true; return; }
+  const kwh = (v) => (v >= 100 ? Math.round(v) : v.toFixed(1)) + " kWh";
+  const deg = (v) => (v === null || v === undefined) ? "" : " at about " + v.toFixed(0) + " °C outdoors";
+  let text = "Expected house consumption: " + kwh(lf.today_rest_kwh) + " for the rest of today" + deg(lf.today_rest_temp_c)
+    + ", " + kwh(lf.tomorrow_kwh) + " tomorrow" + deg(lf.tomorrow_temp_c) + ".";
+  if (!lf.learned) text += " Not enough recorded history yet, so this is the current load held flat; it becomes a learned day profile after a few days.";
+  else if (lf.temp_adjusted) text += " Learned from your history, plus " + Math.round(lf.w_per_degree) + " W per degree below " + lf.below_c + " °C.";
+  else text += " Learned from your recorded history.";
+  el.textContent = text;
+  el.hidden = false;
+}
+
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
-  $("c_mode").textContent = MODE_NAME[appliedMode()] || appliedMode() || "Auto";
+  const shownOpt = appliedPlanOption();
+  $("c_mode").textContent = shownOpt === "schedule" ? "Manual schedule" : (MODE_NAME[appliedMode()] || appliedMode() || "Auto");
+  if (Date.now() - SCHED.at > 60000) loadSchedState();
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.
   $("c_reason").textContent = pol.summary || pol.reason || "";
   setHeroHint(pol.summary || "");
   $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
+  renderLoadForecast(pol);
   const rr = $("c_reason_raw");
   if (rr) rr.textContent = pol.reason ? "reason: " + pol.reason : "";
   const lr = $("c_last_raw");
@@ -1515,7 +1851,7 @@ function renderPolicy(o, bridgeSnap) {
     $("c_writes").style.background = "#7a2e2e";
   }
   $("c_wcount").textContent = ctl.write_count ?? 0;
-  $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
+  $("c_modehelp").textContent = MODE_HELP[shownOpt === "schedule" ? "schedule" : pol.mode] || "";
   // Keep the option list in sync with the basic/advanced level, but do not
   // override the user's current selection on every status tick. The chart is
   // drawn by refreshPlanView(), which honours the selection (applied plan or
@@ -1542,7 +1878,7 @@ function renderPolicy(o, bridgeSnap) {
 // settings document being loaded. Falls back to the config copy.
 function appliedPlanner() {
   const fromStatus = snap && snap.policy && snap.policy.planner;
-  if (fromStatus && planOptions(false).some(([v]) => v === "optimize:" + fromStatus)) return fromStatus;
+  if (fromStatus && planOptions().some(([v]) => v === "optimize:" + fromStatus)) return fromStatus;
   if (lastAppliedPlanner) return lastAppliedPlanner;
   return (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner) || "greedy";
 }
@@ -1563,6 +1899,9 @@ function appliedMode() {
 // "optimize:dp", or a manual mode).
 function appliedPlanOption() {
   const mode = appliedMode();
+  // Manual schedule runs as auto mode; the table (or the saved choice) tells
+  // the two apart.
+  if (mode === "auto" && (SCHED.manual || SCHED.active)) return "schedule";
   return mode === "optimize" ? "optimize:" + appliedPlanner() : mode;
 }
 
@@ -1647,6 +1986,7 @@ function onPolicyApplied() {
 function planLabel(planner) {
   if (planner === "dp") return "Optimal plan";
   if (planner === "simple") return "Simple plan";
+  if (planner === "patient") return "Patient plan";
   const plugin = planner !== "greedy" && PLANNERS.find((p) => p.id === planner);
   if (plugin) return plugin.label;
   return "Quick plan";
@@ -1666,11 +2006,19 @@ function showPlanMessage(text) {
 
 // Time span shown by the Plan graph, in local calendar days. It ends with the
 // last day that has published prices, so it moves on when tomorrow's arrive.
-function planWindow(days, now, publishedTomorrow) {
+function planWindow(days, now, publishedTomorrow, planSlots) {
   const d = new Date(now * 1000);
   const midnight = (offset) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset);
   const last = publishedTomorrow ? 2 : 1;
-  return [midnight(last - days).getTime() / 1000, midnight(last).getTime() / 1000];
+  let end = midnight(last).getTime() / 1000;
+  // The planner may reach past the published day-ahead into its estimated
+  // tail (up to ~24 h); include it, capped at the end of the third day.
+  if (planSlots && planSlots.length) {
+    const lastEnd = Math.max(...planSlots.map((s) => s.start)) + 900;
+    const dayAfter = midnight(last + 1).getTime() / 1000;
+    if (lastEnd > end && lastEnd <= dayAfter + 3600) end = Math.min(lastEnd, dayAfter);
+  }
+  return [midnight(last - days).getTime() / 1000, end];
 }
 
 // `prices.tomorrow` is compared with the date here: just after midnight the
@@ -1682,17 +2030,20 @@ function hasTomorrowPrices(prices, now) {
 }
 
 // Mean of the recorded samples in each `step` seconds, as {t, bat, pv, soc}.
+// `sleep` is the majority vote of the bucket's samples: the policy's sleep
+// slot had the inverters off, so zeros there are intentional.
 function bucketSamples(samples, step, from, until) {
   const buckets = new Map();
   for (const s of samples) {
     if (s.t < from || s.t >= until) continue;
     const t = s.t - (s.t % step);
-    const b = buckets.get(t) || { t, n: 0, bat: 0, pv: 0, soc: 0 };
+    const b = buckets.get(t) || { t, n: 0, bat: 0, pv: 0, soc: 0, sleep: 0 };
     b.n += 1; b.bat += s.bat; b.pv += s.pv; b.soc += s.soc;
+    b.sleep += s.sleep ? 1 : 0;
     buckets.set(t, b);
   }
   return Array.from(buckets.values()).sort((a, b) => a.t - b.t)
-    .map((b) => ({ t: b.t, bat: b.bat / b.n, pv: b.pv / b.n, soc: b.soc / b.n }));
+    .map((b) => ({ t: b.t, bat: b.bat / b.n, pv: b.pv / b.n, soc: b.soc / b.n, sleep: b.sleep * 2 > b.n }));
 }
 
 // Published prices where there are any; the plan fills in the rest.
@@ -1727,7 +2078,8 @@ function planTimeAxis(x, from, to, top, bottom) {
   const days = Math.round((to - from) / 86400);
   const labelEvery = days > 10 ? 5 : 1;
   const hours = days <= 2 ? [0, 6, 12, 18] : days <= 4 ? [0, 12] : [0];
-  const line = (at, colour) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="' + colour + '" stroke-width="1"/>';
+  // Theme text colour at low opacity, so the lines show in light mode too.
+  const line = (at, opacity) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="var(--fg)" stroke-opacity="' + opacity + '" stroke-width="1"/>';
   let g = "";
   let day = 0;
   const first = new Date(from * 1000);
@@ -1737,7 +2089,7 @@ function planTimeAxis(x, from, to, top, bottom) {
     const h = d.getHours();
     if (!hours.includes(h)) continue;
     const at = x(d.getTime() / 1000).toFixed(1);
-    g += line(at, h === 0 ? "#ffffff40" : "#ffffff18");
+    g += line(at, h === 0 ? 0.25 : 0.09);
     // The first label starts at the line, clear of the price unit beside it.
     const anchor = +at - x(from) < 15 ? "start" : "middle";
     if (days <= 4) g += '<text x="' + at + '" y="' + (bottom + 16) + '" fill="var(--mut)" font-size="10" text-anchor="' + anchor + '">' + String(h).padStart(2, "0") + ":00</text>";
@@ -1754,15 +2106,18 @@ function planTimeAxis(x, from, to, top, bottom) {
 // the default window, `selected` the clicked time. Recorded data is loaded for
 // a wider range than the window, so a drag has something to uncover.
 const PLANHIST = {
-  days: 2, pan: 0, selected: null, drag: null, view: null, plan: null,
+  days: 2, zoom: false, pan: 0, selected: null, drag: null, view: null, plan: null,
   loaded: [0, 0], stamp: "", request: 0, published: [], samples: [], error: "",
 };
+const PLAN_ZOOM_BACK_SECS = 6 * 3600;
 const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
-// Never past the default window's end, nor further back than there is data.
-function clampPan(pan, from, to) {
+// Never further back than there is data, and never further ahead than the
+// planner has estimated (pan is negative when dragged toward the future).
+function clampPan(pan, from, to, planEnd) {
   const most = Math.max(0, from - (to - PLAN_HISTORY_SECS));
-  return Math.min(most, Math.max(0, Math.round(pan / 900) * 900));
+  const least = planEnd && planEnd > to ? -Math.ceil((planEnd - to) / 900) * 900 : 0;
+  return Math.min(most, Math.max(least, Math.round(pan / 900) * 900));
 }
 
 // The time under a horizontal chart position, or null outside the plot.
@@ -1789,11 +2144,26 @@ async function loadPlanHistory(stamp, from, to) {
   refreshPlanView();
 }
 
+function markPlanSpan() {
+  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.classList.toggle("on", !PLANHIST.zoom && +b.dataset.days === PLANHIST.days));
+  const z = $("plan_zoom");
+  if (z) z.classList.toggle("on", PLANHIST.zoom);
+}
+
 function setPlanDays(days) {
   PLANHIST.days = days;
+  PLANHIST.zoom = false;
   PLANHIST.pan = 0;
   PLANHIST.stamp = "";
-  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
+  markPlanSpan();
+  refreshPlanView();
+}
+
+function togglePlanZoom() {
+  PLANHIST.zoom = !PLANHIST.zoom;
+  PLANHIST.pan = 0;
+  PLANHIST.stamp = "";
+  markPlanSpan();
   refreshPlanView();
 }
 
@@ -1925,10 +2295,18 @@ function renderPlanner(st) {
   const lst = window.LASTSTATE;
   const now = Date.now() / 1000;
   const prices = lst && lst.prices;
-  const days = PLANHIST.days;
+  // Zoom: 24 hours (6 back, 18 ahead) on a chart twice as tall.
+  const zoom = PLANHIST.zoom;
+  const days = zoom ? 1 : PLANHIST.days;
   PLANHIST.plan = st;
-  const [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now));
-  PLANHIST.pan = clampPan(PLANHIST.pan, start, end);
+  svg.classList.toggle("tall", zoom);
+  let [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now), plan);
+  if (zoom) {
+    start = Math.floor((now - PLAN_ZOOM_BACK_SECS) / 3600) * 3600;
+    end = start + 86400;
+  }
+  const planEnd = plan.length ? Math.max(...plan.map((s) => s.start)) + 900 : null;
+  PLANHIST.pan = clampPan(PLANHIST.pan, start, end, planEnd);
   const from = start - PLANHIST.pan, to = end - PLANHIST.pan;
   // New samples every quarter-hour; no requests while the mouse is dragging.
   const stamp = [end, Math.floor(now / 900), FX.currency].join(":");
@@ -1963,13 +2341,46 @@ function renderPlanner(st) {
   const yS = (v) => padT + (1 - v / 100) * height;
 
   let g = "";
-  // Sleep slots: band over the full height (inverters off, nothing flows).
+  // Recorded sleep spans (history samples with the sleep flag): the policy
+  // had the inverters off here, so the zero lines and the missing PV are
+  // intentional. Same band style as the plan's sleep slots.
+  let sleepStart = null;
+  const sleepSpans = [];
+  past.forEach((b) => {
+    if (b.sleep && sleepStart === null) sleepStart = b.t;
+    if (!b.sleep && sleepStart !== null) { sleepSpans.push([sleepStart, b.t]); sleepStart = null; }
+  });
+  if (sleepStart !== null) sleepSpans.push([sleepStart, Math.min(planStart, to)]);
+  sleepSpans.forEach(([a, b]) => {
+    g += '<rect x="' + x(a).toFixed(1) + '" y="' + padT + '" width="' + width(b - a).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
+    g += '<text x="' + (x(a) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+  });
+  // Slot-intent bands over the full height: sleep (inverters off),
+  // self-use (house served by PV) and idle, so a plan of mostly non-power
+  // slots still reads as a plan.
   planned.forEach((s, i) => {
-    if (s.intent !== "sleep") return;
-    g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
-    if (i === 0 || planned[i - 1].intent !== "sleep") {
-      g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+    const band = s.intent === "sleep"
+      ? { y: padT, h: height, fill: "#5a6acf", op: 0.28, label: "sleep", ly: padT + 10, lc: "#aab4ff" }
+      : s.intent === "self_use"
+        ? { y: padT, h: height, fill: "#3f9d63", op: 0.16, label: "self-use", ly: padT + 10, lc: "#2f7d4f" }
+        : s.intent === "idle"
+          ? { y: padT, h: height, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
+          : null;
+    if (!band) return;
+    g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + band.y.toFixed(1) + '" width="' + width(900).toFixed(1) + '" height="' + band.h.toFixed(1) + '" fill="' + band.fill + '" opacity="' + band.op + '"/>';
+    if (i === 0 || planned[i - 1].intent !== s.intent) {
+      g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + band.ly.toFixed(1) + '" fill="' + band.lc + '" font-size="9">' + band.label + "</text>";
     }
+  });
+
+  // Manual override / schedule quarter-hours: a band along the top.
+  let prevCode = null;
+  overrideTimes(from, to, now).forEach(({ t, code }) => {
+    g += '<rect x="' + x(t).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="12" fill="#e0a030" opacity="0.85"/>';
+    if (code !== prevCode || !overrideAt(t - 900, now)) {
+      g += '<text x="' + (x(t) + 2).toFixed(1) + '" y="' + (padT + 9) + '" fill="#1d1d1d" font-size="8">' + esc(overrideText(code)) + "</text>";
+    }
+    prevCode = code;
   });
 
   const pv = past.map((b) => ({ t: b.t, w: b.pv })).concat(planned.map((s) => ({ t: s.start, w: s.pv_w || 0 })));
@@ -2005,23 +2416,33 @@ function renderPlanner(st) {
 
   // Battery level: recorded (solid) before now, projected from the current
   // level through the plan's slot powers (dashed) after it.
-  const socStyle = 'stroke="#eaf6f1" stroke-width="1.6" opacity="0.85"';
+  const socStyle = 'stroke="var(--fg)" stroke-width="1.6" opacity="0.85"';
   g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
   let projected = [];
   if (to > now && lst && lst.battery && lst.battery.capacity_wh > 0 && !recordedOnly) {
     const cap = lst.battery.capacity_wh;
     let wh = cap * (lst.battery.soc_percent || 0) / 100;
     projected = [{ t: Math.max(from, now), v: lst.battery.soc_percent || 0 }];
+    // The planner's own level at the end of each slot when it gives one
+    // (losses and standby draw included). Otherwise the slot powers, with
+    // the configured round-trip loss split evenly over charge and discharge.
+    const eta = Math.min(1, Math.max(0.5, +((CFG && CFG.policy && CFG.policy.optimizer) || {}).round_trip_eff || 0.9));
+    const oneWay = Math.sqrt(eta);
     planned.forEach((s) => {
-      const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
-      wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * hours));
+      if (typeof s.soc_end === "number") {
+        wh = cap * s.soc_end / 100;
+      } else {
+        const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
+        const p = s.power_w || 0;
+        wh = Math.max(0, Math.min(cap, wh + (p > 0 ? p * oneWay : p / oneWay) * hours));
+      }
       projected.push({ t: s.start + 900, v: wh * 100 / cap });
     });
     g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
   }
   if (projected.length || past.length) {
     [0, 50, 100].forEach((v) => {
-      g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
+      g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="var(--fg)" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
     });
   }
   PLANHIST.view = { from, to, width: W, pad: padL };
@@ -2032,7 +2453,9 @@ function renderPlanner(st) {
   svg.innerHTML = g;
   if (note) {
     note.textContent = "Buying price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " " + priceUnit() + "/kWh · " + exchangeNote()
-      + (recordedOnly
+      + (recordedOnly && planOptMode($("p_mode") ? $("p_mode").value : "") === "schedule"
+        ? " · Manual schedule: no planner runs, so nothing right of “now” is predicted; the orange band is your schedule"
+        : recordedOnly
         ? " · recorded only: this mode makes no plan, so nothing right of “now” is predicted. Choose a Cost optimizer plan to see one"
         : " · left of “now” is recorded, right is planned · battery %: solid recorded, dashed projected")
       + (line.some((p) => p.estimated) ? " · dotted prices are ESTIMATED" : "")
@@ -2063,7 +2486,7 @@ function fullChargeText(now) {
   if (hardMaxSoc === null || !op) return "";
   if (hardMaxSoc < 99) {
     return "Periodic full charge: OFF. Your hard limit stops charging at " + hardMaxSoc +
-      " %, so the battery never reaches the top where cells balance (Settings → Hard safety limits).";
+      " %, so the battery never reaches the top where cells balance (Base information → Safety limits).";
   }
   if (!op.full_charge_interval_days) return "Periodic full charge: off in the configuration.";
   const due = (op.full_charge_last || 0) + op.full_charge_interval_days * 86400;
@@ -2150,6 +2573,68 @@ async function loadHistory() {
   h.inited = true;
   HIST = h.raw;
   renderHistory();
+}
+
+// Grid energy per quarter-hour (History page): what each settlement slot
+// bought, sold and ended at, and how the slots that aimed at zero came out.
+function gsMoney(v) {
+  const cur = converting() ? FX.currency : marketCurrency();
+  const x = converting() ? v * FX.rate : v;
+  return x.toFixed(2) + " " + cur;
+}
+function gsKwh(wh) { return (wh / 1000).toFixed(2) + " kWh"; }
+async function loadGridSlots() {
+  const table = $("gs_table");
+  if (!table) return;
+  const r = await call("/api/v1/grid/slots");
+  if (!r.ok || !r.j) { $("gs_summary").textContent = "No data from the unit."; return; }
+  const slots = r.j.slots || [];
+  const len = r.j.slot_secs || 900;
+  const nowSlot = Math.floor(Date.now() / 1000 / len) * len;
+  // Finished slots with nearly full meter coverage count in the totals.
+  const done = slots.filter((s) => s.start < nowSlot && s.secs >= 0.9 * len);
+  let netted = 0, aimed = 0, bought = 0, sold = 0, boughtCost = 0, soldValue = 0, priced = true;
+  for (const s of done) {
+    netted += Math.min(s.import_wh, s.export_wh);
+    if (s.aim_secs < 0.5 * s.secs) continue;
+    aimed++;
+    if (s.net_wh > 0) { bought += s.net_wh; boughtCost += s.net_wh / 1000 * s.buy_eur_kwh; }
+    else { sold += -s.net_wh; soldValue += -s.net_wh / 1000 * s.sell_eur_kwh; }
+    if (!s.buy_eur_kwh) priced = false;
+  }
+  let text;
+  if (!done.length) {
+    text = "No finished quarter-hour recorded yet. The table fills from now on.";
+  } else {
+    text = done.length + " finished quarter-hours recorded. Bought and sold inside the same quarter-hour: " + gsKwh(netted) + ". ";
+    text += aimed
+      ? "In " + aimed + " of them the battery followed the house; those ended with " + gsKwh(bought) + " bought"
+        + (priced && bought > 0 ? " (" + gsMoney(boughtCost) + ")" : "") + " and " + gsKwh(sold) + " sold"
+        + (priced && sold > 0 ? " (" + gsMoney(soldValue) + ")" : "") + "."
+      : "In none of them did the battery follow the house.";
+  }
+  $("gs_summary").textContent = text;
+  const rows = ["<tr><th>Quarter-hour</th><th>Bought (Wh)</th><th>Sold (Wh)</th><th>Net (Wh)</th><th>Followed the house</th><th>Measured</th></tr>"];
+  for (const s of slots.slice().reverse()) {
+    const pct = (a, b) => (b > 0 ? Math.round(100 * Math.min(1, a / b)) + " %" : "–");
+    rows.push("<tr><td>" + fmtTime(s.start) + (s.start === nowSlot ? " (running)" : "") + "</td><td>" + Math.round(s.import_wh)
+      + "</td><td>" + Math.round(s.export_wh) + "</td><td>" + (s.net_wh > 0 ? "+" : "") + Math.round(s.net_wh)
+      + "</td><td>" + pct(s.aim_secs, s.secs) + "</td><td>" + pct(s.secs, s.start === nowSlot ? Date.now() / 1000 - s.start : len) + "</td></tr>");
+  }
+  table.innerHTML = rows.join("");
+}
+// The running quarter-hour, from the live status.
+function renderGridSlotNow(st) {
+  const el = $("gs_now");
+  if (!el) return;
+  const m = (st && st.meter) || {}, pol = (st && st.policy) || {};
+  if (!m.slot_start) { el.textContent = ""; return; }
+  const left = Math.max(0, m.slot_start + 900 - Math.floor(Date.now() / 1000));
+  let text = "This quarter-hour so far: " + Math.round(m.slot_import_wh || 0) + " Wh bought, " + Math.round(m.slot_export_wh || 0)
+    + " Wh sold, net " + ((m.slot_net_wh || 0) > 0 ? "+" : "") + Math.round(m.slot_net_wh || 0) + " Wh, " + Math.floor(left / 60) + " min "
+    + (left % 60) + " s left.";
+  if (pol.slot_balance_w) text += " Balancing: " + (pol.slot_balance_w > 0 ? "+" : "") + pol.slot_balance_w + " W on the battery setpoint.";
+  el.textContent = text;
 }
 
 /// Load the daily roll-ups the first time older data is asked for; they are
@@ -2456,6 +2941,7 @@ function wireHistoryChart() {
   });
 
   if ($("hist-48h")) $("hist-48h").addEventListener("click", backTo48h);
+  if ($("gs-refresh")) $("gs-refresh").addEventListener("click", loadGridSlots);
   if ($("hist-zoomout")) $("hist-zoomout").addEventListener("click", () => { histState().view = null; renderHistory(); });
   clearHistRange();
   if ($("hist-from")) $("hist-from").addEventListener("change", () => hintHistRange("from"));
@@ -2491,6 +2977,99 @@ function hhmm(slotIdx) {
   return String(Math.floor(i / 4)).padStart(2, "0") + ":" + String((i % 4) * 15).padStart(2, "0");
 }
 
+// The override table as the engine sees it, for the Plan tab, the chart and
+// the Schedule tab's look (Manual schedule vs one-time override).
+let SCHED = { at: 0, active: false, repeat: false, until: 0, slots: [], manual: false, set_by: "", set_at: 0 };
+async function loadSchedState() {
+  SCHED.at = Date.now();
+  const r = await call("/api/v1/schedule");
+  if (!r.ok || !r.j || ROLE === "bridge") return;
+  const j = r.j, now = Date.now() / 1000;
+  const slots = Array.isArray(j.slots) ? j.slots.slice(0, 96) : [];
+  const anySet = slots.some((c) => c !== 0x80);
+  SCHED = { at: Date.now(), active: !!j.enable && anySet && (!!j.repeat || !j.until || now < j.until),
+    repeat: !!j.repeat, until: j.until || 0, slots, manual: !!j.manual, set_by: j.set_by || "", set_at: j.set_at || 0 };
+  renderOverrideState();
+}
+function localSlot(t) { const d = new Date(t * 1000); return d.getHours() * 4 + Math.floor(d.getMinutes() / 15); }
+// The override byte in force in the quarter-hour starting at t, or null.
+function overrideAt(t, now) {
+  if (!SCHED.active) return null;
+  if (!SCHED.repeat && SCHED.until && t >= SCHED.until) return null;
+  // A one-shot table covers the 24 h after it was saved, not the past.
+  if (!SCHED.repeat && t + 900 <= Math.max(SCHED.set_at || 0, SCHED.until ? SCHED.until - 86400 : 0)) return null;
+  const c = SCHED.slots[localSlot(t)];
+  return c === undefined || c === 0x80 ? null : c;
+}
+function overrideTimes(from, to, now) {
+  const out = [];
+  if (!SCHED.active) return out;
+  for (let t = Math.floor(Math.max(from, now - 900) / 900) * 900; t < to; t += 900) {
+    const code = overrideAt(t, now);
+    if (code !== null) out.push({ t, code });
+  }
+  return out;
+}
+function overrideText(code) {
+  if (code === 0) return "idle";
+  if (code >= 1 && code <= 100) return "charge to " + code + " %";
+  if (code >= 129) return "discharge to " + (256 - code) + " %";
+  return "override";
+}
+function overrideSummary() {
+  const n = SCHED.slots.filter((c) => c !== 0x80).length;
+  const when = (t) => new Date(t * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  const who = SCHED.set_by === "mqtt/api" ? " Set over MQTT/API" + (SCHED.set_at ? " " + when(SCHED.set_at) : "") + "." : "";
+  return n + " quarter-hour" + (n === 1 ? "" : "s") + (SCHED.repeat ? ", repeating every day." : ", until " + when(SCHED.until) + ".") + who;
+}
+// Plan-tab line and the Schedule tab's look, from SCHED and the applied mode.
+function renderOverrideState() {
+  if (ROLE === "bridge") return;
+  const manual = appliedPlanOption() === "schedule";
+  const line = $("plan_override");
+  if (line) {
+    line.hidden = !SCHED.active;
+    $("plan_override_text").textContent = manual
+      ? "Manual schedule: " + overrideSummary()
+      : "Manual override active — replaces the plan in " + overrideSummary();
+    const cancel = $("plan_override_cancel");
+    if (cancel) cancel.hidden = manual;
+  }
+  const title = $("sched-title");
+  if (title) title.textContent = manual ? "Manual schedule (96 quarter-hours)" : "Manual override (one time)";
+  const im = $("sched-intro-manual"), io = $("sched-intro-override");
+  if (im) im.hidden = !manual;
+  if (io) io.hidden = manual;
+  const pn = $("sched-planner-name");
+  if (pn) pn.textContent = appliedMode() === "optimize" ? planLabel(appliedPlanner()) : (MODE_NAME[appliedMode()] || "The selected mode");
+  const adv = $("sched-advice");
+  if (adv) {
+    adv.hidden = manual || appliedMode() !== "optimize";
+    adv.querySelectorAll(".sched-planner-name2").forEach((e) => { e.textContent = "The " + planLabel(appliedPlanner()).replace(/ plan$/, "") + " planner"; });
+  }
+  const rw = $("ov-repeat-wrap");
+  // Repeating is the manual schedule's; an override runs once. A daily table
+  // written over MQTT/API stays visible (and stays daily) until cancelled.
+  if (rw) rw.hidden = !manual && !SCHED.repeat;
+  const st = $("sched-state");
+  if (st) {
+    st.hidden = !SCHED.active;
+    $("sched-state-text").textContent = (manual ? "Active: " : "Override active: ") + overrideSummary();
+    $("cancel-override").textContent = manual ? "Clear schedule" : "Cancel override";
+  }
+  if (typeof redrawPlan === "function" && PLANHIST.plan) redrawPlan();
+  renderSetupOverview();
+}
+async function cancelOverride() {
+  const manual = appliedPlanOption() === "schedule";
+  if (!confirm(manual ? "Clear the manual schedule?" : "Cancel the manual override? The planner takes those quarter-hours back.")) return;
+  const r = await call("/api/v1/schedule", { enable: 0, high: +$("ov-high").value || 72, low: +$("ov-low").value || 20, slots: [] });
+  const j = r.j || {};
+  msg("sched-msg", r.ok && j.ok ? (manual ? "schedule cleared" : "override cancelled") : "failed: " + (j.error || r.status), r.ok && j.ok ? "" : "warn");
+  await loadSchedState();
+  if (!$("schedule").hidden) loadSchedule();
+}
+
 async function loadSchedule() {
   const r = await call("/api/v1/schedule");
   const j = r.j || {};
@@ -2510,7 +3089,8 @@ async function loadSchedule() {
   const tomorrow = new Date(today.getTime() + 86400000);
   const dstr = (d) => d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
   const days = $("sched-days");
-  if (days) {
+  if (days && ROLE !== "bridge") days.textContent = "";
+  else if (days) {
     if (twoDays) {
       days.textContent = `Day 1 = ${dstr(today)}, day 2 = ${dstr(tomorrow)}.`;
     } else if (j.repeat) {
@@ -2537,13 +3117,23 @@ async function loadSchedule() {
     wrap.appendChild(cell);
   });
   msg("sched-msg", `${slots.length} slots · source ${j.source || "bridge"}${twoDays ? " (2 days)" : ""}`);
+  if (ROLE !== "bridge") {
+    await loadSchedState();
+    // A new manual schedule is usually meant for every day.
+    if (rep && !j.enable && appliedPlanOption() === "schedule") rep.checked = true;
+  }
 }
 
 async function saveSchedule() {
   const slots = slotSelects().map((s) => s.value);
   if (!slots.length) { msg("sched-msg", "no slots loaded", "warn"); return; }
   msg("sched-msg", "writing…");
-  const r = await call("/api/v1/schedule", { high: +$("ov-high").value, low: +$("ov-low").value, enable: $("ov-enable").checked ? 1 : 0, repeat: $("ov-repeat") && $("ov-repeat").checked ? 1 : 0, slots });
+  // Driver role: the table is on when any quarter-hour is set; an override
+  // with a planner runs once unless a daily table is already in place.
+  const manual = appliedPlanOption() === "schedule";
+  const enable = ROLE === "bridge" ? ($("ov-enable").checked ? 1 : 0) : (slots.some((v) => v !== "none") ? 1 : 0);
+  const daily = $("ov-repeat") && $("ov-repeat").checked && (ROLE === "bridge" || manual || SCHED.repeat);
+  const r = await call("/api/v1/schedule", { high: +$("ov-high").value, low: +$("ov-low").value, enable, repeat: daily ? 1 : 0, slots });
   const j = r.j || {};
   msg("sched-msg", r.ok && j.ok ? `written (${j.result.slots} slots)` : "failed: " + (j.error || r.status), r.ok && j.ok ? "" : "warn");
   if (r.ok && j.ok) loadSchedule();
@@ -2696,9 +3286,17 @@ function fillSettingsFields(CFG) {
   if ($("cfg_prices_display")) $("cfg_prices_display").value = pr.display_currency || "";
   $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
   $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
+  if ($("cfg_prices_forecast")) $("cfg_prices_forecast").value = pr.forecast || "";
   $("cfg_solar_enabled").value = String(!!so.enabled);
   $("cfg_solar_lat").value = so.latitude ?? "";
   $("cfg_solar_lon").value = so.longitude ?? "";
+  $("geo_addr").value = so.address || "";
+  $("wz_addr").value = so.address || "";
+  // The setup guide's step 1 reflects what is set, even before it is opened:
+  // its <select> otherwise sits on the first option (DK1) however the page is
+  // reached.
+  if (pr.area && [...$("wz_area").options].some((o) => o.value === pr.area)) $("wz_area").value = pr.area;
+  $("cfg_solar_mppts").value = (so.connected_mppts || []).join(",");
   $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
@@ -2730,7 +3328,7 @@ function fillSettingsFields(CFG) {
   dnum("cfg_d_soc_full", dr.soc_hard_stop_percent, 99.5);
   dnum("cfg_d_soc_dlo", dr.soc_taper_discharge_start_percent, 10);
   dnum("cfg_d_soc_empty", dr.soc_empty_percent, 3);
-  dnum("cfg_d_cell_hi", dr.cell_derate_high_mv, 3300);
+  dnum("cfg_d_cell_hi", dr.cell_derate_high_mv, 3100);
   dnum("cfg_d_cell_lo", dr.cell_empty_mv, 2900);
   dnum("cfg_d_max_charge", dr.max_charge_w, 10800);
   dnum("cfg_d_max_discharge", dr.max_discharge_w, 10800);
@@ -2738,6 +3336,8 @@ function fillSettingsFields(CFG) {
   dnum("cfg_d_climit_trip", dr.current_limit_trip_a, 45);
   dnum("cfg_d_climit_rel", dr.current_limit_release_a, 25);
   dnum("cfg_d_climit_hold", dr.current_limit_holdoff_s, 60);
+  dnum("cfg_d_max_bank_a", dr.max_bank_current_a, 0);
+  dnum("cfg_d_max_pack_a", dr.max_pack_current_a, 0);
   const ct = CFG.control || {};
   if ($("cfg_deadman")) $("cfg_deadman").value = ct.deadman_secs ?? 120;
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
@@ -2750,12 +3350,17 @@ function fillSettingsFields(CFG) {
   $("cfg_tariff_hourly_extra").value = tf.hourly_extra_eur_kwh ?? 0;
   $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
+  if ($("cfg_grid_company")) $("cfg_grid_company").value = tf.grid_company || "";
   $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
   $("cfg_tariff_export_floor").value = tf.export_floor_eur_kwh ?? 0;
   PLANNER_VALUES = JSON.parse(JSON.stringify(op.planner_settings || {}));
   loadPlanners(op.planner || "greedy");
   $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
   $("cfg_load_margin").value = op.load_margin_percent ?? 0;
+  const lt = op.load_temp || {};
+  $("cfg_load_temp_on").checked = !!lt.enabled;
+  $("cfg_load_temp_w").value = lt.w_per_degree ?? 0;
+  $("cfg_load_temp_below").value = lt.below_c ?? 15;
   $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
   const sellSaved = !!op.sell_from_battery;
   $("cfg_sell_from_battery").checked = sellSaved;
@@ -2767,10 +3372,23 @@ function fillSettingsFields(CFG) {
   sellFromCfg = sellSaved;
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
+  $("cfg_inv_family").value = hw.inverter_family || "auto";
   if ($("cfg_grid_fuse")) $("cfg_grid_fuse").value = hw.ev_grid_fuse_a ?? 0;
   if ($("cfg_fuse_reserve")) $("cfg_fuse_reserve").value = hw.ev_fuse_reserve_a ?? 2;
   if ($("cfg_ev_phases")) $("cfg_ev_phases").value = String(hw.ev_phases || 1);
   if ($("cfg_ev_present")) $("cfg_ev_present").checked = hw.ev_enabled !== false;
+  const pb = po.phase_balance || {};
+  if ($("cfg_phasebal_on")) {
+    $("cfg_phasebal_on").checked = !!pb.enabled;
+    $("cfg_phasebal_map").value = (pb.inverter_phases || [0, 1, 2]).map((p) => p + 1).join(",");
+  }
+  const sb = po.slot_balance || {};
+  if ($("cfg_slotbal_on")) {
+    $("cfg_slotbal_on").checked = !!sb.enabled;
+    $("cfg_slotbal_start").value = sb.start_after_secs ?? 300;
+    $("cfg_slotbal_stop").value = sb.stop_before_secs ?? 30;
+    $("cfg_slotbal_max").value = sb.max_correction_w ?? 1000;
+  }
   const fg = po.fuse_guard || {};
   if ($("cfg_fuseguard_on")) $("cfg_fuseguard_on").checked = fg.enabled !== false;
   if ($("cfg_fuseguard_a")) $("cfg_fuseguard_a").value = fg.main_fuse_a ?? 16;
@@ -2801,6 +3419,8 @@ function fillSettingsFields(CFG) {
   if ($("cfg_brand")) $("cfg_brand").value = (CFG.web && CFG.web.brand_name) || DEFAULT_BRAND;
   if ($("cfg_flow_style")) $("cfg_flow_style").value = (CFG.web && CFG.web.flow_style) === "simple" ? "simple" : "illustrated";
   if ($("cfg_flow_unit")) $("cfg_flow_unit").value = ["ampere", "cost"].includes(CFG.web && CFG.web.flow_unit) ? CFG.web.flow_unit : "watt";
+  if ($("cfg_theme")) $("cfg_theme").value = ["dark", "light"].includes(CFG.web && CFG.web.theme) ? CFG.web.theme : "system";
+  if ($("cfg_show_savings")) $("cfg_show_savings").checked = !!(CFG.web && CFG.web.show_savings);
   if ($("cfg_live_open")) $("cfg_live_open").checked = !CFG.web || CFG.web.live_without_login !== false;
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
@@ -2815,12 +3435,255 @@ function fillSettingsFields(CFG) {
   // applied cap (0 = no cap, shown as an empty "no limit" field).
   if ($("p_charge")) $("p_charge").value = po.charge_limit_w ?? 0;
   if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
+  if ($("cfg_charge_limit")) $("cfg_charge_limit").value = po.charge_limit_w ?? 0;
+  if ($("cfg_discharge_limit")) $("cfg_discharge_limit").value = po.discharge_limit_w ?? 0;
+  if ($("cfg_prices_tz_auto")) $("cfg_prices_tz_auto").checked = pr.tz_auto !== false;
+  if ($("cfg_grid_company")) $("cfg_grid_company").value = ((po.optimizer || {}).tariff || {}).grid_company || "";
+  if ($("set_tz_text")) $("set_tz_text").textContent = pr.tz_auto !== false
+    ? "Automatic" : "Fixed at UTC" + ((pr.tz_offset_secs || 0) >= 0 ? "+" : "") + ((pr.tz_offset_secs || 0) / 3600) + " (Expert)";
+  // The fields above hold EUR; show them in the display currency.
+  EUR_SETTINGS.forEach((id) => { const el = $(id); if (el) delete el.dataset.eur; });
+  updateKrHints();
+  renderLimitsSummary(po);
+  renderSetupOverview();
 }
+
+// Plan tab: the limits are set in Base information; one line says what they are.
+function renderLimitsSummary(po) {
+  const el = $("p_limits_summary");
+  if (!el || ROLE === "bridge") return;
+  const op = po.optimizer || {};
+  const lim = (w) => (w > 0 ? w + " W" : "no limit");
+  el.innerHTML = "Reserve <b>" + (po.reserve_percent ?? 15) + " %</b> · never below <b>" + (po.absolute_min_percent ?? 10) + " %</b> · charge "
+    + lim(po.charge_limit_w || 0) + ", discharge " + lim(po.discharge_limit_w || 0) + " · selling battery energy <b>" + (op.sell_from_battery ? "on" : "off")
+    + '</b> — <a data-goto="battery">change in Base information</a>';
+  el.querySelector("a").addEventListener("click", () => openSettingsSection("battery"));
+}
+
+/// Open the settings form at a section: the form lives on the Base
+/// information page; the solar checks jump to the Solar page.
+function openSettingsSection(sec) {
+  if (sec === "solar") { openTab("solar", true); return; }
+  openTab("base", true);
+  showSetSec(sec);
+  const card = $("set_card");
+  if (card) card.scrollIntoView({ behavior: "smooth" });
+}
+function showSetSec(sec) {
+  document.querySelectorAll("#set_tabs button").forEach((b) => b.classList.toggle("on", b.dataset.sec === sec));
+  document.querySelectorAll("#set_card .set-sec").forEach((d) => { d.hidden = d.id !== "sec_" + sec; });
+  const save = $("set_save_row");
+  // The safety limits keep their own two-step confirm; the EV charger
+  // settings are saved with the form-wide row like every other section.
+  if (save) save.hidden = sec === "limits";
+  if (sec === "prices") loadOwners($("cfg_prices_area").value).then((l) => {
+    if (l === null) msg("eds_msg", "The list of grid companies could not be loaded now; type the name.", "warn");
+    else showSeFee();
+  });
+}
+
+// "Your setup": what the unit is set up to do, in sentences, and what looks wrong.
+function renderSetupOverview() {
+  const box = $("set_overview");
+  if (!box || !CFG || ROLE === "bridge") return;
+  const po = CFG.policy || {}, op = po.optimizer || {}, tf = op.tariff || {}, pr = CFG.prices || {}, so = CFG.solar || {}, m = CFG.mqtt || {}, hw = CFG.hardware || {};
+  const lines = [];
+  const link = (sec, text) => '<a data-goto="' + sec + '">' + text + "</a>";
+  const opt = appliedPlanOption();
+  if (opt === "schedule") lines.push("The battery follows your <b>manual schedule</b>. " + '<a data-tab="schedule">Schedule</a>');
+  else if (appliedMode() === "optimize") lines.push("<b>" + esc(planLabel(appliedPlanner()).replace(/ plan$/, "")) + "</b> plans the battery for the lowest bill. " + '<a data-tab="plan">Plan</a>');
+  else lines.push("The battery follows its <b>own built-in behaviour</b> (" + esc(MODE_NAME[appliedMode()] || appliedMode()) + "); nothing plans around prices. " + '<a data-tab="plan">Plan</a>');
+  lines.push("Keeps <b>" + (po.reserve_percent ?? 15) + " %</b> in reserve and never goes below <b>" + (po.absolute_min_percent ?? 10) + " %</b>. "
+    + (op.sell_from_battery ? "May sell battery energy to the grid." : "Does not sell battery energy to the grid.") + " " + link("battery", "Battery"));
+  if (pr.enabled) {
+    lines.push("Prices: <b>" + esc(pr.area || "?") + "</b>, shown in " + esc(priceUnit() === "kr" ? (FX.currency || "kr") : priceUnit())
+      + (tf.enabled ? ", with the " + esc({ dk: "Danish", se: "Swedish", fi: "Finnish" }[tf.preset] || "custom") + " tariff"
+        + ((tf.hourly_grid_eur || []).length ? " and the hourly tariff of " + esc(tf.grid_company || "the grid company")
+          : tf.grid_company ? " (grid company " + esc(tf.grid_company) + ")" : "") : ", spot only (no tariff)") + ". " + link("prices", "Prices"));
+  } else lines.push("Prices are <b>off</b>. " + link("prices", "Prices"));
+  const strings = so.strings || [];
+  const kwp = strings.reduce((a, s) => a + (s.panels || 0) * (s.panel_wp || 0), 0) / 1000;
+  lines.push(so.enabled && strings.length
+    ? "Solar: <b>" + strings.length + " string" + (strings.length === 1 ? "" : "s") + ", " + kwp.toFixed(1) + " kWp</b>. " + link("solar", "Solar")
+    : "No solar forecast. " + link("solar", "Solar"));
+  const extras = [];
+  if (m.broker_url) extras.push("Home Assistant over MQTT");
+  if (hw.ev_enabled !== false) extras.push("EV charger");
+  if (CFG.external_pv && CFG.external_pv.enabled) extras.push("external solar inverter");
+  if (!(po.sleep && po.sleep.enabled === false)) extras.push("inverters sleep in quiet hours");
+  if (extras.length) lines.push("Also: " + extras.join(", ") + ". " + link("integrations", "Integrations"));
+  box.innerHTML = lines.map((l) => "<p>" + l + "</p>").join("");
+  // Checks.
+  const checks = [];
+  if (!pr.enabled && appliedMode() === "optimize") checks.push(["prices", "Prices are off, so the planner has nothing to plan with."]);
+  if (pr.enabled && !pr.area) checks.push(["prices", "No price area is set."]);
+  if (!so.latitude && !so.longitude) checks.push(["prices", "No location: look up the address so the solar forecast and sunrise are right."]);
+  if (so.enabled && !strings.length) checks.push(["solar", "The solar forecast is on but no panel string is set."]);
+  if (pr.enabled && (!tf.enabled || (!(tf.import_markup_eur_kwh > 0) && !(tf.hourly_grid_eur || []).length)))
+    checks.push(["prices", "The tariff adds nothing to the spot price, so the planner sees prices far below your bill."]);
+  if ((po.reserve_percent ?? 15) < (po.absolute_min_percent ?? 10)) checks.push(["battery", "The reserve is below the absolute minimum."]);
+  if (pr.tz_auto === false && (pr.tz_offset_secs || 0) !== -new Date().getTimezoneOffset() * 60)
+    checks.push(["expert", "The fixed time-zone offset differs from this browser's clock (summer time?)."]);
+  const ul = $("set_checks");
+  ul.innerHTML = checks.length
+    ? checks.map(([sec, t]) => "<li>" + esc(t) + " " + link(sec, "Fix") + "</li>").join("")
+    : '<li class="ok">No problems found in these settings.</li>';
+  document.querySelectorAll("#set_overview_card a[data-goto]").forEach((a) => a.addEventListener("click", () => {
+    if (a.dataset.goto === "expert" && !advOn()) setAdv(true);
+    openSettingsSection(a.dataset.goto);
+  }));
+  document.querySelectorAll("#set_overview_card a[data-tab]").forEach((a) => a.addEventListener("click", () => openTab(a.dataset.tab, true)));
+}
+
+// Price area from a geocoded place: the country from the name, the area
+// from the coordinates (DK1/DK2 split at the Great Belt; Swedish areas by
+// latitude, roughly). Only a suggestion: the user confirms.
+function suggestArea(name, lat, lon) {
+  const n = (name || "").toLowerCase();
+  if (/danmark|denmark/.test(n)) return lon < 11.0 ? "DK1" : "DK2";
+  if (/sverige|sweden/.test(n)) return lat >= 65.5 ? "SE1" : lat >= 61.5 ? "SE2" : lat >= 57.3 ? "SE3" : "SE4";
+  if (/suomi|finland/.test(n)) return "FI";
+  return "";
+}
+function showAreaSuggestion(area) {
+  const el = $("set_area_hint");
+  if (!el || !area) return;
+  if (($("cfg_prices_area").value || "").toUpperCase() === area) { el.textContent = "Matches the address."; return; }
+  el.innerHTML = "The address suggests <b>" + area + '</b>. <a id="use_area">Use it</a>';
+  $("use_area").addEventListener("click", () => {
+    $("cfg_prices_area").value = area;
+    if ($("cfg_tariff_preset").value === "custom") { $("cfg_tariff_preset").value = area.slice(0, 2).toLowerCase(); applyTariffPreset(); }
+    updateDkRow();
+    el.textContent = "Set to " + area + " — press Save settings.";
+  });
+}
+
+// Grid companies offered as suggestions for the area's country; any other
+// name may be typed. Denmark: the owners in Energi Data Service (fetched
+// once). Sweden and Finland: the regulators' lists built into the app
+// (Ei with each area's transfer fee; Energiavirasto names only).
+let OWNERS = null;
+let NORDIC = null;
+let OWNER_NAMES = [];
+async function loadOwners(area) {
+  const country = (area || "").slice(0, 2).toUpperCase();
+  let names = [];
+  if (country === "DK") {
+    if (!OWNERS) {
+      const r = await call("/api/v1/tariff/dk/owners");
+      if (r.ok && r.j && Array.isArray(r.j.owners)) OWNERS = r.j.owners;
+      else return null;
+    }
+    names = OWNERS;
+  } else if (country === "SE" || country === "FI") {
+    if (!NORDIC) {
+      try { NORDIC = await (await fetch("/grid_companies.json")).json(); } catch (e) { return null; }
+    }
+    names = (NORDIC[country.toLowerCase()] || { companies: [] }).companies.map((c) => c.name);
+  }
+  OWNER_NAMES = names;
+  return names;
+}
+
+// Sweden: Ei's per-kWh transfer fee for a listed area, and the markup it
+// makes with the energy tax (36 öre in 2026) and a typical retailer margin
+// (5 öre), all excl. VAT, as in the Swedish preset.
+const SE_TAX_AND_RETAIL_ORE = 41;
+function seCompany(name) {
+  return NORDIC && NORDIC.se ? NORDIC.se.companies.find((c) => c.name === (name || "").trim()) : null;
+}
+function seMarkupText(c) {
+  const total = c.ore_kwh + SE_TAX_AND_RETAIL_ORE;
+  return "transfer fee " + c.ore_kwh + " öre/kWh (" + c.year + ", Ei) + energy tax 36 + retailer about 5 = "
+    + total.toFixed(1) + " öre/kWh excl. VAT";
+}
+// A drop-down of names under a text field: all of them on click, narrowed
+// while typing; any other name may still be typed.
+function attachPickList(input, names) {
+  let box = null, on = -1;
+  const close = () => { if (box) box.remove(); box = null; on = -1; };
+  const choose = (name) => {
+    input.value = name;
+    close();
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const open = () => {
+    const all = names();
+    const q = input.value.trim().toLowerCase();
+    const exact = all.some((n) => n.toLowerCase() === q);
+    const shown = !q || exact ? all : all.filter((n) => n.toLowerCase().includes(q));
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "picklist";
+      document.body.appendChild(box);
+    }
+    const r = input.getBoundingClientRect();
+    box.style.left = (r.left + window.scrollX) + "px";
+    box.style.top = (r.bottom + window.scrollY + 2) + "px";
+    box.style.minWidth = r.width + "px";
+    box.textContent = "";
+    if (!all.length) {
+      const d = document.createElement("div");
+      d.className = "none";
+      d.textContent = "No list here (yet): type the name as on your bill.";
+      box.appendChild(d);
+    }
+    for (const n of shown) {
+      const d = document.createElement("div");
+      d.textContent = n;
+      if (n.toLowerCase() === q) d.className = "on";
+      d.addEventListener("mousedown", (e) => { e.preventDefault(); choose(n); });
+      box.appendChild(d);
+    }
+    on = -1;
+    const cur = box.querySelector(".on");
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  };
+  input.addEventListener("focus", open);
+  input.addEventListener("click", () => { if (!box) open(); });
+  input.addEventListener("input", (e) => { if (e.isTrusted) open(); });
+  input.addEventListener("blur", close);
+  input.addEventListener("keydown", (e) => {
+    if (!box) { if (e.key === "ArrowDown") open(); return; }
+    const items = [...box.querySelectorAll("div:not(.none)")];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      on = Math.max(0, Math.min(items.length - 1, on + (e.key === "ArrowDown" ? 1 : -1)));
+      items.forEach((d, i) => d.classList.toggle("on", i === on));
+      if (items[on]) items[on].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && items[on]) {
+      e.preventDefault();
+      choose(items[on].textContent);
+    } else if (e.key === "Escape") {
+      close();
+    }
+  });
+}
+
+function sekPerEur() { return FX.currency === "SEK" && FX.rate ? FX.rate : SEK_PER_EUR_GUESS; }
+function showSeFee() {
+  if (!($("cfg_prices_area").value || "").toUpperCase().startsWith("SE")) return;
+  const c = seCompany($("cfg_grid_company").value);
+  if (!c) return;
+  if (c.ore_kwh == null) { msg("eds_msg", "Ei lists no per-kWh fee for this area (it may charge by power instead); use your bill."); return; }
+  $("eds_msg").innerHTML = "Ei: " + esc(seMarkupText(c)) + '. <a id="use_se_fee">Put it in Import markup</a>';
+  $("use_se_fee").addEventListener("click", () => {
+    const el = $("cfg_tariff_markup");
+    el.dataset.eur = (c.ore_kwh + SE_TAX_AND_RETAIL_ORE) / 100 / sekPerEur();
+    updateKrHints();
+    msg("eds_msg", "Import markup set from Ei's figures; check it against your bill and press Save settings.");
+  });
+}
+
+
 
 function renderSolarStrings(list) {
   const t = $("cfg_solar_strings");
   t.querySelectorAll("tr.ss").forEach((e) => e.remove());
+  let kwp = 0;
   list.forEach((st) => {
+    kwp += (st.panels || 0) * (st.panel_wp || 0) / 1000;
     const tr = document.createElement("tr");
     tr.className = "ss";
     tr.innerHTML = '<td><input class="ss_name" value="' + esc(st.name || "") + '"></td>'
@@ -2833,8 +3696,26 @@ function renderSolarStrings(list) {
     t.appendChild(tr);
     tr.querySelector(".ss_bi").value = String(!!st.bifacial);
     const rm = tr.querySelector(".rm");
-    if (rm) rm.addEventListener("click", () => tr.remove());
+    if (rm) rm.addEventListener("click", () => { tr.remove(); recountSolarStrings(); });
   });
+  const sum = $("pv_kwp_summary");
+  if (sum) sum.textContent = kwp > 0
+    ? "Installed: " + (Math.round(kwp * 100) / 100) + " kWp over " + list.length + " string" + (list.length === 1 ? "" : "s") + "."
+    : "";
+}
+
+function recountSolarStrings() {
+  const rows = [];
+  $("cfg_solar_strings").querySelectorAll("tr.ss").forEach((tr) => {
+    const v = (c) => parseFloat((tr.querySelector("." + c) || {}).value || "0") || 0;
+    rows.push({ panels: v("ss_panels"), panel_wp: v("ss_wp") });
+  });
+  let kwp = 0;
+  rows.forEach((r) => { kwp += r.panels * r.panel_wp / 1000; });
+  const sum = $("pv_kwp_summary");
+  if (sum) sum.textContent = kwp > 0
+    ? "Installed: " + (Math.round(kwp * 100) / 100) + " kWp over " + rows.length + " string" + (rows.length === 1 ? "" : "s") + "."
+    : "";
 }
 
 function readSolarStrings() {
@@ -2876,6 +3757,15 @@ async function saveSettings() {
   if (!CFG) return;
   readPlannerSettings();
   const c = JSON.parse(JSON.stringify(CFG));
+  // The schedule and the mode may have changed since this page loaded the
+  // settings; keep the engine's current ones instead of the old copy.
+  const fresh = await call("/api/v1/config");
+  if (fresh.ok && fresh.j && fresh.j.policy) {
+    for (const k of ["mode", "manual_schedule", "override_slots", "override_repeat", "override_until", "override_high",
+      "override_low", "override_default", "override_set_by", "override_set_at"]) {
+      if (k in fresh.j.policy) c.policy[k] = fresh.j.policy[k];
+    }
+  }
   const b = (id) => $(id).value === "true";
   const n = (id, d) => { const v = parseFloat($(id).value); return isNaN(v) ? d : v; };
   c.mqtt = Object.assign(c.mqtt || {}, {
@@ -2891,18 +3781,24 @@ async function saveSettings() {
     currency: $("cfg_prices_currency").value,
     display_currency: $("cfg_prices_display") ? $("cfg_prices_display").value : "",
     tz_offset_secs: n("cfg_prices_tz", 3600),
+    tz_auto: $("cfg_prices_tz_auto") ? $("cfg_prices_tz_auto").checked : true,
     refresh_secs: n("cfg_prices_refresh", 21600),
+    forecast: $("cfg_prices_forecast") ? $("cfg_prices_forecast").value : "",
   });
   const so = c.solar || {};
   so.enabled = b("cfg_solar_enabled");
   so.latitude = n("cfg_solar_lat", 0);
   so.longitude = n("cfg_solar_lon", 0);
+  so.connected_mppts = ($("cfg_solar_mppts").value || "")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((v) => Number.isFinite(v) && v > 0);
   so.performance_ratio = n("cfg_solar_pr", 0.8);
   so.strings = readSolarStrings();
   c.solar = so;
   const pol = c.policy || {};
   pol.reserve_percent = n("cfg_reserve", 15);
   pol.absolute_min_percent = n("cfg_absmin", 10);
+  if ($("cfg_charge_limit")) pol.charge_limit_w = Math.max(0, Math.round(n("cfg_charge_limit", 0)));
+  if ($("cfg_discharge_limit")) pol.discharge_limit_w = Math.max(0, Math.round(n("cfg_discharge_limit", 0)));
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
   const der = Object.assign(pol.derate || {}, {
     enabled: $("cfg_derate").checked,
@@ -2918,7 +3814,7 @@ async function saveSettings() {
     soc_hard_stop_percent: n("cfg_d_soc_full", 99.5),
     soc_taper_discharge_start_percent: Math.max(n("cfg_d_soc_dlo", 10), n("cfg_d_soc_empty", 3)),
     soc_empty_percent: n("cfg_d_soc_empty", 3),
-    cell_derate_high_mv: Math.round(n("cfg_d_cell_hi", 3300)),
+    cell_derate_high_mv: Math.round(n("cfg_d_cell_hi", 3100)),
     cell_empty_mv: Math.round(n("cfg_d_cell_lo", 2900)),
     max_charge_w: Math.max(0, Math.round(n("cfg_d_max_charge", 0))),
     max_discharge_w: Math.max(0, Math.round(n("cfg_d_max_discharge", 0))),
@@ -2926,15 +3822,22 @@ async function saveSettings() {
     current_limit_trip_a: n("cfg_d_climit_trip", 45),
     current_limit_release_a: n("cfg_d_climit_rel", 25),
     current_limit_holdoff_s: Math.max(0, Math.round(n("cfg_d_climit_hold", 60))),
+    max_bank_current_a: Math.max(0, n("cfg_d_max_bank_a", 0)),
+    max_pack_current_a: Math.max(0, n("cfg_d_max_pack_a", 0)),
   });
   pol.derate = der;
   if ($("cfg_deadman")) c.control = Object.assign(c.control || {}, { deadman_secs: Math.max(0, Math.round(n("cfg_deadman", 120))) });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
-    min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
+    min_spread_eur_kwh: moneyEur("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
     planner: $("cfg_planner").value,
-    wear_eur_per_kwh: n("cfg_wear", 0),
+    wear_eur_per_kwh: moneyEur("cfg_wear", 0),
     load_margin_percent: n("cfg_load_margin", 0),
+    load_temp: {
+      enabled: $("cfg_load_temp_on").checked,
+      w_per_degree: Math.max(0, n("cfg_load_temp_w", 0)),
+      below_c: n("cfg_load_temp_below", 15),
+    },
     planner_settings: PLANNER_VALUES,
     reserve_margin_percent: n("cfg_opt_margin", 0),
     ev_no_discharge: $("cfg_ev_no_discharge").checked,
@@ -2942,17 +3845,19 @@ async function saveSettings() {
     tariff: Object.assign((pol.optimizer && pol.optimizer.tariff) || {}, {
       enabled: b("cfg_tariff_enabled"),
       preset: $("cfg_tariff_preset").value,
-      import_markup_eur_kwh: n("cfg_tariff_markup", 0),
-      hourly_extra_eur_kwh: n("cfg_tariff_hourly_extra", 0),
+      import_markup_eur_kwh: moneyEur("cfg_tariff_markup", 0),
+      hourly_extra_eur_kwh: moneyEur("cfg_tariff_hourly_extra", 0),
       vat_rate: n("cfg_tariff_vat", 0),
       vat_on_import: $("cfg_tariff_vat_import").checked,
-      export_fee_eur_kwh: n("cfg_tariff_export_fee", 0),
-      export_floor_eur_kwh: n("cfg_tariff_export_floor", 0),
+      grid_company: $("cfg_grid_company") ? $("cfg_grid_company").value.trim() : "",
+      export_fee_eur_kwh: moneyEur("cfg_tariff_export_fee", 0),
+      export_floor_eur_kwh: moneyEur("cfg_tariff_export_floor", 0),
     }),
   });
   c.policy = pol;
   c.hardware = Object.assign(c.hardware || {}, {
     profile: $("cfg_profile").value,
+    inverter_family: $("cfg_inv_family").value || "auto",
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
     poll_interval_secs: n("cfg_poll", 5), display_enabled: b("cfg_display"),
     display_ups_installed: $("cfg_ups").checked,
@@ -2976,6 +3881,15 @@ async function saveSettings() {
     c.web = Object.assign(c.web || {}, { flow_unit: $("cfg_flow_unit").value });
     setFlowUnit(c.web.flow_unit);
   }
+  if ($("cfg_theme") && ROLE !== "bridge") {
+    c.web = Object.assign(c.web || {}, { theme: $("cfg_theme").value });
+    setTheme(c.web.theme);
+  }
+  if ($("cfg_show_savings") && ROLE !== "bridge") {
+    c.web = Object.assign(c.web || {}, { show_savings: $("cfg_show_savings").checked });
+    setShowSavings(c.web.show_savings);
+    refreshSavings(true);
+  }
   if ($("cfg_live_open") && ROLE !== "bridge") {
     c.web = Object.assign(c.web || {}, { live_without_login: $("cfg_live_open").checked });
   }
@@ -2996,6 +3910,23 @@ async function saveSettings() {
   if ($("cfg_hist_raw")) {
     c.history = { raw_days: Math.max(1, n("cfg_hist_raw", 30)), rollup_days: Math.max(0, n("cfg_hist_rollup", 0)) };
   }
+  if ($("cfg_phasebal_on")) {
+    // "1,2,3" -> [0,1,2]; anything that is not a permutation keeps 1,2,3.
+    let map = $("cfg_phasebal_map").value.split(/[\s,;\/]+/).filter(Boolean).map((v) => parseInt(v, 10) - 1);
+    if (map.length !== 3 || [0, 1, 2].some((p) => !map.includes(p))) map = [0, 1, 2];
+    pol.phase_balance = Object.assign({}, (CFG.policy || {}).phase_balance || {}, {
+      enabled: $("cfg_phasebal_on").checked,
+      inverter_phases: map,
+    });
+  }
+  if ($("cfg_slotbal_on")) {
+    pol.slot_balance = {
+      enabled: $("cfg_slotbal_on").checked,
+      start_after_secs: Math.min(840, Math.max(0, Math.round(n("cfg_slotbal_start", 300)))),
+      stop_before_secs: Math.min(300, Math.max(10, Math.round(n("cfg_slotbal_stop", 30)))),
+      max_correction_w: Math.min(5000, Math.max(100, Math.round(n("cfg_slotbal_max", 1000)))),
+    };
+  }
   if ($("cfg_fuseguard_on")) {
     pol.fuse_guard = {
       enabled: $("cfg_fuseguard_on").checked,
@@ -3015,7 +3946,7 @@ async function saveSettings() {
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
-  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); }
+  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); fillSettingsFields(j); }
   if ($("cfg_ocpp_on")) {
     const body = { settings: {
       enabled: $("cfg_ocpp_on").checked,
@@ -3043,7 +3974,7 @@ async function saveSettings() {
 const TARIFF_PRESETS = {
   dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
   se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  fi: { preset: "fi", import_markup_eur_kwh: 0.40, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
 };
 
 function applyTariffPreset() {
@@ -3060,6 +3991,8 @@ function applyTariffPreset() {
   $("cfg_tariff_vat_import").checked = p.vat_on_import;
   $("cfg_tariff_export_fee").value = p.export_fee_eur_kwh;
   $("cfg_tariff_export_floor").value = p.export_floor_eur_kwh;
+  EUR_SETTINGS.forEach((id) => { const el = $(id); if (el) delete el.dataset.eur; });
+  updateKrHints();
   updateDkRow();
   msg("cfg_msg", "filled in typical " + $("cfg_tariff_preset").selectedOptions[0].text + " values — check them against your bill and save", "");
 }
@@ -3104,42 +4037,316 @@ function renderPlannerSettings() {
   box.innerHTML = "";
   box.dataset.planner = id;
   box.style.display = specs.length ? "" : "none";
+  // Same label | field grid as the rest of Settings, one row per setting,
+  // the planner's help text under the field.
   for (const s of specs) {
     const v = vals[s.key] !== undefined ? vals[s.key] : s.default;
-    const cell = document.createElement("div");
-    if (s.advanced) cell.setAttribute("data-adv", "");
+    const row = document.createElement("div");
+    row.className = "srow";
+    if (s.advanced) row.setAttribute("data-adv", "");
     const lab = document.createElement("label");
-    if (s.help) lab.title = s.help;
+    lab.textContent = s.label + (s.unit ? " (" + s.unit + ")" : "");
+    const f = document.createElement("div");
+    f.className = "f";
     let input;
     if (s.kind === "bool") {
       input = document.createElement("input");
       input.type = "checkbox";
       input.checked = v === true;
-      lab.append(input, " " + s.label);
-      cell.append(lab);
-    } else {
-      lab.textContent = s.label + (s.unit ? " (" + s.unit + ")" : "");
-      if (s.kind === "choice") {
-        input = document.createElement("select");
-        for (const o of s.options || []) input.add(new Option(o.label, o.value));
-      } else {
-        input = document.createElement("input");
-        input.type = "number";
-        for (const a of ["min", "max", "step"]) if (s[a] != null) input[a] = s[a];
-      }
+    } else if (s.kind === "choice") {
+      input = document.createElement("select");
+      for (const o of s.options || []) input.add(new Option(o.label, o.value));
       input.value = v;
-      cell.append(lab, input);
+    } else {
+      input = document.createElement("input");
+      input.type = "number";
+      for (const a of ["min", "max", "step"]) if (s[a] != null) input[a] = s[a];
+      input.value = v;
     }
+    input.id = "cfg_planner_" + s.key;
+    lab.htmlFor = input.id;
     input.dataset.key = s.key;
-    box.append(cell);
+    f.append(input);
+    row.append(lab, f);
+    if (s.help) {
+      const help = document.createElement("div");
+      help.className = "help";
+      help.textContent = s.help;
+      row.append(help);
+    }
+    box.append(row);
   }
+}
+
+// ---------------------------------------------------------------- setup guide
+// A few plain questions that fill in the settings a new install needs.
+// Everything it does not ask keeps its value.
+const WZ = { step: 1, last: 7, found: null, broker: null, pvTouched: false };
+const SEK_PER_EUR_GUESS = 11.0;
+function wzArea() { return $("wz_area").value; }
+function wzCurrency() { const a = wzArea(); return a.startsWith("DK") ? "DKK" : a.startsWith("SE") ? "SEK" : "EUR"; }
+function wzRate() {
+  const cur = wzCurrency();
+  if (cur === "EUR") return 1;
+  if (FX.currency === cur && FX.rate) return FX.rate;
+  return cur === "SEK" ? SEK_PER_EUR_GUESS : 7.46;
+}
+function wzShow(step) {
+  WZ.step = step;
+  document.querySelectorAll("#wiz .wiz-step").forEach((d) => { d.hidden = +d.dataset.step !== step; });
+  $("wiz_step_no").textContent = "— step " + step + " of " + WZ.last;
+  $("wz_back").hidden = step === 1;
+  $("wz_next").textContent = step === WZ.last ? "Apply" : "Next";
+  msg("wz_msg", "");
+  if (step === 2) wzPriceStep();
+  if (step === 3) wzPvRows();
+  if (step === 4) wzExportRow();
+  if (step === 4) $("wz_rec_name").textContent = planLabel(RECOMMENDED).replace(/ plan$/, "");
+  if (step === 6) wzHaStep();
+  if (step === 7) wzSummary();
+}
+function wzOpen() {
+  const so = (CFG && CFG.solar) || {}, pr = (CFG && CFG.prices) || {}, po = (CFG && CFG.policy) || {}, op = po.optimizer || {};
+  WZ.found = null; WZ.broker = null; WZ.pvTouched = false;
+  if (pr.area && [...$("wz_area").options].some((o) => o.value === pr.area)) $("wz_area").value = pr.area;
+  $("wz_addr").value = so.address || "";
+  $("wz_found").textContent = so.address
+    ? "Current location: " + so.address
+    : so.latitude || so.longitude ? "Current location: " + (+so.latitude).toFixed(3) + ", " + (+so.longitude).toFixed(3) : "";
+  const strings = so.strings || [];
+  $("wz_pv").value = !so.enabled && !strings.length ? "no" : "yes";
+  if (strings.length) {
+    const kwp = strings.reduce((a, x) => a + (x.panels || 0) * (x.panel_wp || 0), 0) / 1000;
+    $("wz_kwp").value = kwp.toFixed(1);
+    const az = strings.length === 2 && Math.abs(strings[0].azimuth_deg - strings[1].azimuth_deg) >= 150 ? "eastwest" : String(Math.round((strings[0].azimuth_deg || 180) / 45) * 45);
+    if ([...$("wz_dir").options].some((o) => o.value === az)) $("wz_dir").value = az;
+    $("wz_tilt").value = strings[0].tilt_deg || 30;
+  }
+  const goal = po.manual_schedule ? "manual" : (po.reserve_percent || 15) > 25 ? "backup" : "bill";
+  document.querySelectorAll('input[name="wz_goal"]').forEach((r) => { r.checked = r.value === goal; });
+  $("wz_reserve").value = Math.max(15, po.reserve_percent || 40);
+  $("wz_backup_row").hidden = goal !== "backup";
+  $("wz_sell").checked = !!op.sell_from_battery;
+  $("wz_export_fee").value = "";
+  const ext = (CFG && CFG.external_pv) || {};
+  $("wz_pv_conn").value = ext.enabled ? "own" : "battery";
+  $("wz_ext_kind").value = ext.kind === "sunspec" ? "sunspec" : "growatt";
+  $("wz_ext_host").value = ext.host || "";
+  $("wz_savings").checked = !!(CFG && CFG.web && CFG.web.show_savings);
+  const hw = (CFG && CFG.hardware) || {};
+  const ev = hw.ev_enabled === false ? "0" : hw.ev_phases === 3 ? "3" : hw.ev_phases === 1 ? "1" : "3";
+  document.querySelectorAll('input[name="wz_ev"]').forEach((r) => { r.checked = r.value === ev; });
+  $("wiz").hidden = false;
+  document.body.classList.add("wiz-open");
+  window.scrollTo(0, 0);
+  wzShow(1);
+}
+function wzClose() {
+  $("wiz").hidden = true;
+  document.body.classList.remove("wiz-open");
+}
+async function wzLookup() {
+  const address = $("wz_addr").value.trim();
+  if (!address) { msg("wz_msg", "enter an address", "warn"); return; }
+  $("wz_found").textContent = "looking up…";
+  const r = await call("/api/v1/geocode", { address, apply: false });
+  const j = r.j || {};
+  if (!r.ok || !j.result) { $("wz_found").textContent = ""; msg("wz_msg", "not found: " + (j.error || r.status), "warn"); return; }
+  WZ.found = j.result;
+  $("wz_found").textContent = j.result.display_name || "";
+  const area = suggestArea(j.result.display_name, j.result.latitude, j.result.longitude);
+  if (area) { $("wz_area").value = area; $("wz_area_hint").textContent = "Suggested from the address: " + area + ". Change it if your bill says otherwise."; }
+  else $("wz_area_hint").textContent = "No suggestion for this country; pick the area on your bill.";
+}
+async function wzPriceStep() {
+  const dk = wzArea().startsWith("DK");
+  $("wz_dk").hidden = !dk;
+  $("wz_other").hidden = dk;
+  document.querySelectorAll("#wz_other .cur").forEach((e) => { e.textContent = wzCurrency() === "EUR" ? "EUR" : "kr"; });
+  if (!$("wz_owner").value && CFG) $("wz_owner").value = ((CFG.policy.optimizer || {}).tariff || {}).grid_company || "";
+  const list = await loadOwners(wzArea());
+  msg("wz_owner_msg", list === null
+    ? "The list of grid companies could not be loaded now; type the name, or try Back and Next in a minute."
+    : "Pick it from the list or type the name on your bill.", list === null ? "warn" : "");
+  wzSeFee();
+  if (!dk && !$("wz_markup").value) {
+    const p = TARIFF_PRESETS[wzArea().startsWith("SE") ? "se" : "fi"];
+    $("wz_markup").value = +(p.import_markup_eur_kwh * wzRate()).toFixed(3);
+    $("wz_vat").value = p.vat_rate;
+  }
+}
+async function wzHaStep() {
+  $("wz_ha_row").hidden = true;
+  const cur = CFG && CFG.mqtt && CFG.mqtt.broker_url;
+  if (cur) { $("wz_ha_msg").textContent = "Already publishing to " + cur + "."; WZ.broker = cur; $("wz_ha").checked = true; $("wz_ha_row").hidden = false; return; }
+  $("wz_ha_msg").textContent = "Looking for an MQTT broker on your network…";
+  const r = await call("/api/v1/broker");
+  const j = r.j || {};
+  if (j.found) {
+    WZ.broker = j.broker_url;
+    $("wz_ha_msg").textContent = "Found a broker at " + (j.candidate || j.broker_url) + " (Home Assistant's, most likely).";
+    $("wz_ha").checked = true;
+    $("wz_ha_row").hidden = false;
+  } else {
+    WZ.broker = null;
+    $("wz_ha_msg").textContent = "No MQTT broker found on your network. Skip this; it can be set up later under Integrations.";
+  }
+}
+// Sweden: a listed area fills the markup from Ei's transfer fee.
+function wzSeFee() {
+  if (!wzArea().startsWith("SE")) return;
+  const c = seCompany($("wz_owner").value);
+  if (!c) return;
+  if (c.ore_kwh == null) { msg("wz_owner_msg", "Ei lists no per-kWh fee for this area (it may charge by power instead); take it from your bill."); return; }
+  $("wz_markup").value = ((c.ore_kwh + SE_TAX_AND_RETAIL_ORE) / 100).toFixed(3);
+  msg("wz_owner_msg", "Ei: " + seMarkupText(c) + ". Filled in below; check it against your bill.");
+}
+function wzPvRows() {
+  const pv = $("wz_pv").value === "yes", own = $("wz_pv_conn").value === "own";
+  document.querySelectorAll("#wiz .wz-pv").forEach((r) => { r.hidden = !pv || (r.classList.contains("wz-ext") && !own); });
+}
+function wzExportRow() {
+  $("wz_export_row").hidden = !$("wz_sell").checked;
+  $("wz_export_unit").textContent = wzCurrency() === "EUR" ? "EUR" : "kr";
+  if ($("wz_export_fee").value === "") {
+    const tf = (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.tariff) || {};
+    const fee = tf.export_fee_eur_kwh != null ? tf.export_fee_eur_kwh : 0.01;
+    $("wz_export_fee").value = +(fee * wzRate()).toFixed(3);
+  }
+}
+function wzEv() { const r = document.querySelector('input[name="wz_ev"]:checked'); return r ? r.value : "3"; }
+function wzGoal() { const r = document.querySelector('input[name="wz_goal"]:checked'); return r ? r.value : "bill"; }
+function wzStrings() {
+  const kwp = Math.max(0, parseFloat($("wz_kwp").value) || 0), tilt = parseFloat($("wz_tilt").value) || 30, dir = $("wz_dir").value;
+  const panels = (k) => Math.max(1, Math.round(k * 1000 / 400));
+  if (dir === "eastwest") return [
+    { name: "east", panels: panels(kwp / 2), panel_wp: 400, tilt_deg: tilt, azimuth_deg: 90, bifacial: false },
+    { name: "west", panels: panels(kwp / 2), panel_wp: 400, tilt_deg: tilt, azimuth_deg: 270, bifacial: false }];
+  return [{ name: "roof", panels: panels(kwp), panel_wp: 400, tilt_deg: tilt, azimuth_deg: +dir, bifacial: false }];
+}
+function wzSummary() {
+  const area = wzArea(), dk = area.startsWith("DK"), goal = wzGoal(), items = [];
+  if (WZ.found) items.push("Location: " + WZ.found.latitude.toFixed(4) + ", " + WZ.found.longitude.toFixed(4));
+  items.push("Prices: " + area + ", shown in " + wzCurrency() + ", time zone from the battery's clock");
+  const owner = $("wz_owner").value.trim();
+  if (dk) items.push("Tariff: Danish preset" + (owner ? (!OWNERS || OWNERS.includes(owner) ? " + the hourly grid tariff of " + owner : "; " + owner + " is not in Energi Data Service, so enter its tariff by hand afterwards") : " (no grid company chosen)"));
+  else items.push((owner ? "Grid company: " + owner + ". " : "") + "Tariff: " + $("wz_markup").value + " " + (wzCurrency() === "EUR" ? "EUR" : "kr") + "/kWh on top of spot, VAT " + Math.round((parseFloat($("wz_vat").value) || 0) * 100) + " %");
+  if ($("wz_pv").value === "yes") {
+    const keep = !WZ.pvTouched && CFG && CFG.solar && (CFG.solar.strings || []).length;
+    items.push(keep ? "Solar: your current panel strings are kept" : "Solar: " + wzStrings().map((x) => (x.panels * x.panel_wp / 1000).toFixed(1) + " kWp facing " + x.azimuth_deg + "°, " + x.tilt_deg + "° pitch").join(" + "));
+  } else items.push("Solar forecast: off");
+  if (goal === "manual") items.push("Mode: Manual schedule (you fill in the Schedule tab next)");
+  else items.push("Mode: " + planLabel(RECOMMENDED).replace(/ plan$/, "") + (goal === "backup" ? ", keeping " + $("wz_reserve").value + " % as backup" : ""));
+  if (goal !== "manual" && SCHED.active && SCHED.repeat) items.push("Your daily schedule is cleared (with a planner the Schedule tab is a one-time override)");
+  items.push("Selling battery energy: " + ($("wz_sell").checked ? "on, paid the spot price less a fee of " + $("wz_export_fee").value + " " + $("wz_export_unit").textContent + " per kWh" : "off"));
+  if ($("wz_pv").value === "yes") items.push($("wz_pv_conn").value === "own" ? "Solar inverter: " + $("wz_ext_kind").selectedOptions[0].text + " at " + ($("wz_ext_host").value.trim() || "(no address yet)") : "Solar: on the battery's own input");
+  items.push("Saved today on the Overview: " + ($("wz_savings").checked ? "shown" : "not shown"));
+  items.push(wzEv() === "0" ? "EV charger: none (the EV tab is hidden)" : "EV charger: " + wzEv() + "-phase");
+  if (WZ.broker) items.push("Home Assistant: " + ($("wz_ha").checked ? "publish to " + WZ.broker : "off"));
+  $("wz_summary").innerHTML = items.map((t) => "<li>" + esc(t) + "</li>").join("");
+}
+async function wzApply() {
+  msg("wz_msg", "applying…");
+  const fresh = await call("/api/v1/config");
+  if (!fresh.ok || !fresh.j || !fresh.j.policy) { msg("wz_msg", "could not read the current settings — nothing changed", "warn"); return; }
+  const c = JSON.parse(JSON.stringify(fresh.j));
+  const area = wzArea(), dk = area.startsWith("DK"), goal = wzGoal();
+  c.solar = c.solar || {};
+  if (WZ.found) { c.solar.latitude = WZ.found.latitude; c.solar.longitude = WZ.found.longitude; }
+  if ($("wz_addr").value.trim()) c.solar.address = $("wz_addr").value.trim();
+  c.prices = Object.assign(c.prices || {}, { enabled: true, area, currency: "EUR", display_currency: "", tz_auto: true });
+  const op = c.policy.optimizer = c.policy.optimizer || {};
+  const tf = Object.assign(op.tariff || {}, TARIFF_PRESETS[dk ? "dk" : area.startsWith("SE") ? "se" : "fi"], { enabled: true });
+  if (!dk) {
+    tf.import_markup_eur_kwh = (parseFloat($("wz_markup").value) || 0) / wzRate();
+    tf.vat_rate = parseFloat($("wz_vat").value) || 0;
+  }
+  tf.grid_company = $("wz_owner").value.trim();
+  op.tariff = tf;
+  if ($("wz_pv").value === "yes") {
+    c.solar.enabled = true;
+    if (WZ.pvTouched || !(c.solar.strings || []).length) c.solar.strings = wzStrings();
+  } else c.solar.enabled = false;
+  if (goal === "manual") { c.policy.mode = "auto"; c.policy.manual_schedule = true; }
+  else {
+    c.policy.mode = "optimize";
+    c.policy.manual_schedule = false;
+    op.planner = RECOMMENDED || "dp";
+    if (goal === "backup") c.policy.reserve_percent = Math.max(15, parseFloat($("wz_reserve").value) || 40);
+    if (SCHED.active && SCHED.repeat) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
+  }
+  op.sell_from_battery = $("wz_sell").checked;
+  if (op.sell_from_battery && $("wz_export_fee").value !== "") {
+    op.tariff.export_fee_eur_kwh = Math.max(0, parseFloat($("wz_export_fee").value) || 0) / wzRate();
+  }
+  if ($("wz_pv").value === "yes") {
+    const own = $("wz_pv_conn").value === "own";
+    c.external_pv = Object.assign(c.external_pv || {}, own
+      ? { enabled: true, kind: $("wz_ext_kind").value, host: $("wz_ext_host").value.trim() }
+      : { enabled: false });
+  }
+  c.web = Object.assign(c.web || {}, { show_savings: $("wz_savings").checked });
+  c.hardware = c.hardware || {};
+  c.hardware.ev_enabled = wzEv() !== "0";
+  if (wzEv() !== "0") c.hardware.ev_phases = +wzEv();
+  if (WZ.broker) {
+    c.mqtt = Object.assign(c.mqtt || {}, $("wz_ha").checked ? { broker_url: WZ.broker, ha_discovery: true } : { broker_url: "" });
+  }
+  const r = await call("/api/v1/config", { config: c });
+  if (!r.ok) { msg("wz_msg", "failed: " + ((r.j && r.j.error) || r.status), "warn"); return; }
+  let note = "done";
+  if (dk && $("wz_owner").value && (!OWNERS || OWNERS.includes($("wz_owner").value.trim()))) {
+    const t = await call("/api/v1/tariff/dk", { owner: $("wz_owner").value.trim() });
+    note = t.ok && t.j && t.j.result ? "done — hourly tariff of " + t.j.result.owner + " stored"
+      : "done, but the grid tariff could not be fetched now" + (t.status === 429 ? " (rate limited)" : "") + "; fetch it later under Location and prices";
+  }
+  CFG = r.j;
+  setShowSavings(c.web.show_savings);
+  refreshSavings(true);
+  fillSettingsFields(r.j);
+  lastAppliedMode = c.policy.mode;
+  lastAppliedPlanner = c.policy.mode === "optimize" ? op.planner : null;
+  SCHED.manual = goal === "manual";
+  preselectPlan();
+  await loadConfig();
+  await loadSchedState();
+  loadStatus();
+  resetRate();
+  wzClose();
+  msg("cfg_msg", "Setup guide: " + note, "");
+  if (goal === "manual") openTab("schedule", true);
+}
+function wireWizard() {
+  if (!$("wiz-open")) return;
+  $("wiz-open").addEventListener("click", wzOpen);
+  $("wz_cancel").addEventListener("click", wzClose);
+  $("wz_back").addEventListener("click", () => wzShow(Math.max(1, WZ.step - 1)));
+  $("wz_next").addEventListener("click", () => (WZ.step === WZ.last ? wzApply() : wzShow(WZ.step + 1)));
+  $("wz_lookup").addEventListener("click", wzLookup);
+  $("wz_addr").addEventListener("keydown", (e) => { if (e.key === "Enter") wzLookup(); });
+  $("wz_pv").addEventListener("change", () => { WZ.pvTouched = true; wzShow(3); });
+  $("wz_pv_conn").addEventListener("change", wzPvRows);
+  $("wz_sell").addEventListener("change", wzExportRow);
+  ["wz_kwp", "wz_dir", "wz_tilt"].forEach((id) => $(id).addEventListener("change", () => { WZ.pvTouched = true; }));
+  $("wz_area").addEventListener("change", () => { $("wz_markup").value = ""; });
+  $("wz_owner").addEventListener("change", wzSeFee);
+  attachPickList($("wz_owner"), () => OWNER_NAMES);
+  document.querySelectorAll('input[name="wz_goal"]').forEach((r) => r.addEventListener("change", () => { $("wz_backup_row").hidden = wzGoal() !== "backup"; }));
 }
 
 function updateDkRow() {
   const area = ($("cfg_prices_area").value || "").toUpperCase();
   const dk = area.startsWith("DK");
-  const row = $("eds_row");
-  if (row) row.style.display = dk ? "" : "none";
+  if ($("eds-fetch")) $("eds-fetch").hidden = !dk;
+  if ($("eds_msg") && !$("eds_msg").classList.contains("warn")) $("eds_msg").textContent = dk
+    ? "The owner of the grid you are connected to (netselskab) — not the company selling you the electricity. Pick it from the list or take it from the grid part of your bill; Fetch stores its hourly tariff from Energi Data Service."
+    : area.startsWith("SE") ? "The owner of the grid you are connected to (nätägare) — not the company selling you the electricity. Pick it from Ei's list (with each area's transfer fee) or take it from the grid part of your bill."
+    : area.startsWith("FI") ? "The owner of the grid you are connected to (verkonhaltija) — not the company selling you the electricity. Pick it from Energiavirasto's list or take it from the grid part of your bill. Its transfer fee goes in Import markup below."
+    : "The owner of the grid you are connected to — not the company selling you the electricity. Type it as on the grid part of your bill; its per-kWh transfer fee goes in Import markup below.";
+  if ($("set_tabs") && !$("sec_prices").hidden) loadOwners(area).then((l) => {
+    if (l === null) msg("eds_msg", "The list of grid companies could not be loaded now; type the name.", "warn");
+    else showSeFee();
+  });
   const extra = $("tariff_extra_row");
   if (extra) extra.style.display = dk ? "" : "none";
 }
@@ -3153,19 +4360,31 @@ function wireDriverSettings() {
     else { if (j.suggested && !$("cfg_mqtt_url").value) $("cfg_mqtt_url").value = j.suggested; msg("cfg_mqtt_hint", "no broker found locally; using a guess — edit if needed", "warn"); }
   });
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
+  $("cfg_solar_strings").addEventListener("input", recountSolarStrings);
   $("save-settings").addEventListener("click", saveSettings);
   if ($("ocpp-toggle")) $("ocpp-toggle").addEventListener("click", ocppToggle);
+  if ($("save-solar")) $("save-solar").addEventListener("click", async () => {
+    await saveSettings();
+    msg("solar_msg", "saved ✓");
+  });
   $("cfg_planner").addEventListener("change", () => { readPlannerSettings(); renderPlannerSettings(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_prices_display")) $("cfg_prices_display").addEventListener("change", resetRate);
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
+  if ($("plan_zoom")) $("plan_zoom").addEventListener("click", togglePlanZoom);
   wirePlanChart();
   wireBoost();
   if ($("user_add")) wireUsers();
   wireHardLimits();
   wireUpdate();
   if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
+  document.querySelectorAll("#set_tabs button").forEach((b) => b.addEventListener("click", () => showSetSec(b.dataset.sec)));
+  if ($("cfg_grid_company")) {
+    $("cfg_grid_company").addEventListener("change", showSeFee);
+    attachPickList($("cfg_grid_company"), () => OWNER_NAMES);
+  }
+  wireWizard();
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }
@@ -3177,32 +4396,22 @@ function wireDriverSettings() {
       $("cfg_solar_lat").value = j.result.latitude.toFixed(5);
       $("cfg_solar_lon").value = j.result.longitude.toFixed(5);
       await loadConfig();
+      showAreaSuggestion(suggestArea(j.result.display_name, j.result.latitude, j.result.longitude));
     } else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
   });
-  if ($("solar-backfill")) $("solar-backfill").addEventListener("click", async () => {
-    msg("geo_msg", "fetching history…");
-    const r = await call("/api/v1/solar/backfill", { days: 14 });
-    const j = r.j || {};
-    if (r.ok && j.result) {
-      msg("geo_msg", j.result.learned
-        ? "calibrated from " + j.result.samples + " samples (scale " + (j.result.global || 1).toFixed(2) + ")"
-        : "too little data to calibrate yet");
-    } else if (r.status === 429) { msg("geo_msg", "rate limited — try again in a bit", "warn"); }
-    else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
-  });
   if ($("metno-check")) $("metno-check").addEventListener("click", async () => {
-    msg("geo_msg", "checking…");
+    msg("solar_msg", "checking…");
     const r = await call("/api/v1/weather/metno");
     const j = r.j || {};
     if (r.ok && j.points && j.points.length) {
       const p = j.points[0];
-      msg("geo_msg", "MET Norway: " + (p.air_temp_c != null ? p.air_temp_c.toFixed(1) + " °C" : "?") + ", cloud " + (p.cloud_pct != null ? Math.round(p.cloud_pct) + "%" : "?"));
-    } else if (r.status === 429) { msg("geo_msg", "rate limited — try again in a bit", "warn"); }
-    else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
+      msg("solar_msg", "yr.no at your address: " + (p.air_temp_c != null ? p.air_temp_c.toFixed(1) + " °C" : "?") + ", cloud " + (p.cloud_pct != null ? Math.round(p.cloud_pct) + "%" : "?"));
+    } else if (r.status === 429) { msg("solar_msg", "rate limited — try again in a bit", "warn"); }
+    else { msg("solar_msg", "failed: " + (j.error || r.status), "warn"); }
   });
   if ($("eds-fetch")) $("eds-fetch").addEventListener("click", async () => {
-    const owner = $("eds_owner").value.trim();
-    if (!owner) { msg("eds_msg", "enter your exact netselskab name", "warn"); return; }
+    const owner = $("cfg_grid_company").value.trim();
+    if (!owner) { msg("eds_msg", "pick or type your grid company", "warn"); return; }
     msg("eds_msg", "fetching tariff…");
     const r = await call("/api/v1/tariff/dk", { owner });
     const j = r.j || {};
@@ -3210,8 +4419,13 @@ function wireDriverSettings() {
       msg("eds_msg", "stored tariff for " + j.result.owner + " (mean " + (j.result.mean_eur_kwh || 0).toFixed(3) + " EUR/kWh)");
       await loadConfig();
     } else if (r.status === 429) { msg("eds_msg", "rate limited — try again in a minute", "warn"); }
+    else if (OWNERS && !OWNERS.includes(owner)) { msg("eds_msg", "“" + owner + "” has no tariff in Energi Data Service (the names must match exactly). It is kept as typed; put its tariff in Import markup by hand.", "warn"); }
     else { msg("eds_msg", "failed: " + (j.error || r.status), "warn"); }
   });
+  if ($("cfg_grid_company")) {
+    $("cfg_grid_company").addEventListener("change", showSeFee);
+    attachPickList($("cfg_grid_company"), () => OWNER_NAMES);
+  }
   if ($("backtest-run")) $("backtest-run").addEventListener("click", async () => {
     msg("backtest_msg", "running…");
     const r = await call("/api/v1/backtest");
@@ -3232,7 +4446,9 @@ function wireDriverSettings() {
 
 async function applyPolicy() {
   const opt = $("p_mode").value;
-  const mode = planOptMode(opt);
+  // Manual schedule is auto mode with the table as the plan.
+  const manualSchedule = opt === "schedule";
+  const mode = manualSchedule ? "auto" : planOptMode(opt);
   const planner = planOptPlanner(opt);
   const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0,
     absmin: $("p_absmin") ? (+$("p_absmin").value || 0) : null };
@@ -3282,6 +4498,16 @@ async function applyPolicy() {
   // the selectors' previous values were re-applied until the engine's next
   // tick). The whole document also carries reserve, absolute min and
   // selling-to-grid, so nothing is left behind after a reload.
+  // Who drives the battery is one choice: Auto drops a manual table, and a
+  // planner turns a daily table into nothing (an override runs once).
+  let clearTable = false;
+  if (SCHED.active && opt === "auto") {
+    if (!confirm("Auto hands the battery back to its own behaviour, so your manual schedule (" + overrideSummary() + ") will be cleared. Continue?")) { msg("p-msg", "not applied"); return; }
+    clearTable = true;
+  } else if (SCHED.active && SCHED.repeat && !manualSchedule) {
+    if (!confirm("With a planner, the Schedule tab is a one-time override. Your daily schedule will be cleared. Continue?")) { msg("p-msg", "not applied"); return; }
+    clearTable = true;
+  }
   planAppying = true;
   msg("p-msg", "applying…");
   // Load the current document fresh; CFG may be the copy loaded at page open.
@@ -3300,13 +4526,18 @@ async function applyPolicy() {
     discharge_limit_w: p.discharge,
   });
   if (mode === "optimize") c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { planner });
+  c.policy.manual_schedule = manualSchedule;
+  if (clearTable) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
   if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
-  msg("p-msg", r.ok ? "applied — " + (mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
+  msg("p-msg", r.ok ? "applied — " + (manualSchedule ? "Manual schedule" : mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
   planAppying = false;
   if (r.ok) {
+    SCHED.manual = manualSchedule;
+    if (clearTable) SCHED.active = false;
+    loadSchedState().then(() => { if (manualSchedule && !SCHED.active) openTab("schedule", true); });
     CFG = j;
     fillSettingsFields(j);
     // What the page shows from now on is the applied policy, so a reload
@@ -3416,10 +4647,15 @@ function stopHardware() {
 // path here. Login keeps the URL, so /plan/ lands on the Plan tab once
 // signed in.
 
-const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "hardware", "system", "logs"];
+const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"];
 
 function tabOfPath(path) {
-  const name = ((path || "/").match(/\/([a-z]+)\/?$/) || [])[1] || "overview";
+  const p = path || "/";
+  if (p.startsWith("/settings/solar")) return "solar";
+  if (p.startsWith("/settings/base")) return "base";
+  if (p.startsWith("/settings/authentication")) return "authentication";
+  if (/^\/settings(\/setup)?\/?$/.test(p)) return "settings";
+  const name = (p.match(/\/([a-z]+)\/?$/) || [])[1] || "overview";
   return APP_TABS.includes(name) ? name : "overview";
 }
 
@@ -3430,18 +4666,28 @@ function openTab(tab, pushUrl) {
   // A tab this role does not have (hidden nav button) falls back to Overview.
   const btn = document.querySelector(`nav button[data-tab="${tab}"]`);
   if (btn && btn.hidden) tab = "overview";
-  if (pushUrl) { try { history.pushState({ tab }, "", "/" + tab + "/"); } catch (e) {} }
+  if (pushUrl) {
+    // The settings area keeps one URL per page under /settings/.
+    const url = tab === "settings" ? "/settings/setup/"
+      : tab === "base" ? "/settings/base/"
+      : tab === "solar" ? "/settings/solar/"
+      : tab === "authentication" ? "/settings/authentication/"
+      : "/" + tab + "/";
+    try { history.pushState({ tab }, "", url); } catch (e) {}
+  }
   show(tab);
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();
-  if (tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else loadConfig(); }
-  if (tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
-  if (tab === "settings" && ROLE === "driver") { loadHardLimits(); }
+  if ((tab === "settings" || tab === "base") && ROLE === "driver") loadConfig();
+  if (tab === "settings" && ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); }
+  if (tab === "base" && ROLE === "driver") { loadHardLimits(); loadEvConfig(); }
+  if (tab === "authentication" && ROLE === "driver" && ACCESS === "admin") loadUsers();
   if (tab === "system") { if (ROLE === "bridge") loadSystem(); else loadUpdate(); }
   if (tab === "logs") loadLogs();
   if (tab === "hardware") startHardware();
   else stopHardware();
   if (tab === "plan") loadStatus();
+  if (tab === "history") loadGridSlots();
   if (tab === "ev") { loadStatus(); loadEvConfig(); }
   if (tab === "batteries") openBatteries();
 }
@@ -3451,6 +4697,35 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   openTab(b.dataset.tab, true);
 }));
 
+// Experimental flow popups: event delegation on the hero card, so both
+// diagrams work — including the illustrated art, which is built later.
+(function wireFlowPopups() {
+  const hero = $("hero");
+  if (!hero || !$("flow_pop")) return;
+  hero.addEventListener("click", (e) => {
+    const n = e.target.closest(".fnode");
+    if (!n || !n.dataset.flow) return;
+    toggleFlowPop(n.dataset.flow, n);
+  });
+  hero.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && flowPopKey) { flowPopClose(); return; }
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const n = e.target.closest(".fnode");
+    if (!n || !n.dataset.flow) return;
+    e.preventDefault();
+    toggleFlowPop(n.dataset.flow, n);
+  });
+  $("flow_pop_x").addEventListener("click", flowPopClose);
+  // A click anywhere else closes it; node clicks toggle above and the ✕ is
+  // inside the popup, so both are excluded here.
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (flowPopKey && !t.closest(".flow-pop") && !t.closest(".fnode")) flowPopClose();
+  });
+  window.addEventListener("resize", () => { if (flowPopKey) flowPopPlace(); });
+})();
+
 // Back/forward move between tabs, like the clicks that pushed the entries.
 window.addEventListener("popstate", () => openTab(tabOfPath(location.pathname)));
 
@@ -3459,6 +4734,9 @@ $("do-login").addEventListener("click", doLogin);
 $("li_pw").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
 $("logout").addEventListener("click", doLogout);
 $("apply-policy").addEventListener("click", applyPolicy);
+if ($("cancel-override")) $("cancel-override").addEventListener("click", cancelOverride);
+if ($("plan_override_cancel")) $("plan_override_cancel").addEventListener("click", cancelOverride);
+if ($("plan_override_link")) $("plan_override_link").addEventListener("click", (e) => { e.preventDefault(); openTab("schedule", true); });
 // Selecting a different mode/model previews it (nothing is applied until the
 // user clicks Apply policy).
 if ($("p_mode")) $("p_mode").addEventListener("change", () => { refreshPlanView(); });

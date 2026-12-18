@@ -331,7 +331,7 @@ impl Ctx {
     }
 
     fn tz(&self) -> i32 {
-        self.cfg.get().prices.tz_offset_secs as i32
+        self.cfg.get().prices.tz_offset_now() as i32
     }
 
     fn vendor_app(&self) -> bool {
@@ -502,10 +502,10 @@ impl Ctx {
         // and never answers serial, even with the inverters "on" in sysfs.
         if let Some(bus) = &self.bus {
             if bus.is_connected() {
-                let timeout =
-                    std::time::Duration::from_millis(self.cfg.get().control.inverter_timeout_ms.max(400));
-                let (ok, _errs) =
-                    bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
+                let timeout = std::time::Duration::from_millis(
+                    self.cfg.get().control.inverter_timeout_ms.max(400),
+                );
+                let (ok, _errs) = bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
                 if ok > 0 {
                     self.telem.add_event(
                         "info",
@@ -584,14 +584,23 @@ fn handle_command(
                     ev::MAX_CURRENT_A
                 ));
             }
-            ctx.idle_amps.store(amps, std::sync::atomic::Ordering::SeqCst);
-            Ok(format!("current set to {amps} A for the next charge (not started)"))
+            ctx.idle_amps
+                .store(amps, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!(
+                "current set to {amps} A for the next charge (not started)"
+            ))
         }
         Action::Start | Action::SetCurrent => {
             // Start, or change the current of an already-running session.
             // For a fresh Start, prefer the current the user set while idle.
             let idle = ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst);
-            let req = if amps != 0 { amps } else if idle != 0 { idle } else { 0 };
+            let req = if amps != 0 {
+                amps
+            } else if idle != 0 {
+                idle
+            } else {
+                0
+            };
             let amps = if req != 0 { req } else { default_amps(&st) };
             if !(ev::MIN_CURRENT_A..=ev::MAX_CURRENT_A).contains(&amps) {
                 return Err(format!(
@@ -859,7 +868,8 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // EV-busy signal is seen). Once the inverters are healthy,
                 // start the gun. Give up after a minute.
                 ctx.ev_enable_sysfs(&hw);
-                let settled = telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
+                let settled =
+                    telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
                 if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
                     s.phase = Phase::Stopping;
                     s.target_amps = 0;
@@ -1047,6 +1057,16 @@ pub fn start(
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
+                }
+                // Off in the settings: no polling, and the UI drops the car at
+                // once. A session still running when it was switched off keeps
+                // its watchdog and stop until it ends.
+                if !ctx.hw().ev_enabled && session.is_none() {
+                    ctx.telem.update(|st| {
+                        st.ev.enabled = false;
+                        st.vehicle_w = 0.0;
+                    });
+                    continue;
                 }
                 if Instant::now() >= settle_until {
                     tick(&ctx, &mut session, &mut error_streak);
@@ -1250,5 +1270,84 @@ mod tests {
         let s = st();
         assert!(gate(&h, 0, &s, false, false).is_err());
         assert!(gate(&h, 0, &s, false, true).is_err());
+    }
+
+    /// A Ctx with a temp-dir config/state; `mcu_sysfs` points into the temp
+    /// dir so an enabled start can "bring the rail up" without hardware.
+    fn cmd_ctx(tag: &str, ev_enabled: bool) -> (PathBuf, Ctx) {
+        let dir = std::env::temp_dir().join(format!("emaldo-evctl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mcu = dir.join("mcu");
+        std::fs::create_dir_all(&mcu).unwrap();
+        let cfg = crate::config::Store::load(&dir.join("config.json")).unwrap();
+        let mut c = cfg.get();
+        c.hardware.ev_enabled = ev_enabled;
+        c.hardware.mcu_sysfs = mcu.display().to_string();
+        cfg.set_runtime(c);
+        let ctx = Ctx {
+            cfg,
+            telem: TelemStore::new(),
+            state_dir: dir.clone(),
+            bus: None,
+            idle_amps: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn disabled_ev_refuses_every_command_without_touching_the_gun() {
+        // The EV thread runs from boot; while ev_enabled is off every
+        // command is refused before anything reaches the gun.
+        let (dir, ctx) = cmd_ctx("off", false);
+        let mut session = None;
+        for action in [Action::Start, Action::Stop, Action::SetCurrent] {
+            let res = handle_command(&ctx, &mut session, action, 10, "test");
+            assert_eq!(
+                res.unwrap_err(),
+                "ev disabled (hardware.ev_enabled is false)"
+            );
+            assert!(session.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabling_ev_lets_the_same_start_proceed_live() {
+        // The flag flip (settings UI) takes effect without a restart: the
+        // command the inert state refused now registers a session and
+        // brings the rail up.
+        let (dir, ctx) = cmd_ctx("on", true);
+        // Three healthy inverters, as the profile's inverter_ports expect.
+        ctx.telem.update(|st| {
+            st.inverters = (0..3)
+                .map(|i| crate::telemetry::InverterState {
+                    index: i,
+                    running: true,
+                    faults: vec![],
+                    ..Default::default()
+                })
+                .collect();
+        });
+        let mut session = None;
+        let res = handle_command(&ctx, &mut session, Action::Start, 10, "test");
+        assert_eq!(res.unwrap(), "waking inverters, then charging");
+        let s = session.as_ref().expect("session registered");
+        assert!(
+            s.phase.active(),
+            "waking counts as active (keeps the rail up)"
+        );
+        let sysfs = ctx.cfg.get().hardware.mcu_sysfs;
+        for n in [
+            "inverter_0",
+            "inverter_1",
+            "inverter_2",
+            "ev_green",
+            "ev_red",
+        ] {
+            let v = std::fs::read_to_string(std::path::Path::new(&sysfs).join(n))
+                .unwrap_or_else(|e| panic!("sysfs {n}: {e}"));
+            assert_eq!(v, "1", "rail node {n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

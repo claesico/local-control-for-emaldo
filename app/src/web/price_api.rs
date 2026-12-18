@@ -85,7 +85,12 @@ mod tests {
     fn disabled_prices_fetch_nothing() {
         let mut cfg = Config::default();
         cfg.prices.enabled = false;
-        let reply = range_json(&cfg, Path::new("/nonexistent"), (0, 86_400), |_| unreachable!());
+        let reply = range_json(
+            &cfg,
+            Path::new("/nonexistent"),
+            (0, 86_400),
+            |_| unreachable!(),
+        );
         assert_eq!(reply["slots"].as_array().map(Vec::len), Some(0));
     }
 }

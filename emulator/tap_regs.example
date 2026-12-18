@@ -1,6 +1,8 @@
 # Plant model for serial_tap.py (TAP_MODBUS=store): three hisolar inverters
-# (USB0, USB2, USB3 = phases 1-3) and the grid meter (USB1). Change the "var"
-# lines to move the house - by hand, with plant.py, or from the panel.
+# (USB3, USB0, USB2 = phases 1-3: with any other order the app's per-phase
+# regulation chases itself under an uneven load) and the grid meter (USB1).
+# Change the "var" lines to move the house - by hand, with plant.py, or from
+# the panel.
 #   S = the setpoint the app writes to 0x0FD8 (signed W), held within the
 # battery limit it writes to 0x0FDD when both have the same sign (an
 # assumption: in peak shaving the app writes -3600 and the wanted release).
@@ -30,9 +32,9 @@ USB1 0x0063 2300
 USB1 0x0077 =$FREQ/10
 USB1 0x008d 1
 USB1 0x008e 1
-USB1 0x0067 =$LOAD1-$LINE*$LOAD1+USB0:4017
-USB1 0x0068 =$LOAD2-$LINE*$LOAD2+USB2:4017
-USB1 0x0069 =$LOAD3-$LINE*$LOAD3+USB3:4017
+USB1 0x0067 =$LOAD1-$LINE*$LOAD1+USB3:4017
+USB1 0x0068 =$LOAD2-$LINE*$LOAD2+USB0:4017
+USB1 0x0069 =$LOAD3-$LINE*$LOAD3+USB2:4017
 USB1 0x006a =$LOAD1+$LOAD2+$LOAD3-$LINE*$LOAD1-$LINE*$LOAD2-$LINE*$LOAD3+USB0:4017+USB2:4017+USB3:4017
 # inverter 1
 USB0 4018 =$FREQ
@@ -44,12 +46,12 @@ USB0 4038 300
 USB0 4039 300
 USB0 4040 300
 USB0 4030 2000
-USB0 4032 =$PV1
+USB0 4032 =$PV2
 USB0 4015 2300
 USB0 4020 5290
-USB0 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD1
-USB0 4022 =:0x0fd8~:0x0fdd+$PV1
-USB0 4027 =$LINE*$LOAD1
+USB0 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD2
+USB0 4022 =:0x0fd8~:0x0fdd+$PV2
+USB0 4027 =$LINE*$LOAD2
 # inverter 2
 USB2 4018 =$FREQ
 USB2 4042 4000
@@ -60,12 +62,12 @@ USB2 4038 300
 USB2 4039 300
 USB2 4040 300
 USB2 4030 2000
-USB2 4032 =$PV2
+USB2 4032 =$PV3
 USB2 4015 2300
 USB2 4020 5290
-USB2 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD2
-USB2 4022 =:0x0fd8~:0x0fdd+$PV2
-USB2 4027 =$LINE*$LOAD2
+USB2 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD3
+USB2 4022 =:0x0fd8~:0x0fdd+$PV3
+USB2 4027 =$LINE*$LOAD3
 # inverter 3
 USB3 4018 =$FREQ
 USB3 4042 4000
@@ -76,10 +78,10 @@ USB3 4038 300
 USB3 4039 300
 USB3 4040 300
 USB3 4030 2000
-USB3 4032 =$PV3
+USB3 4032 =$PV1
 USB3 4015 2300
 USB3 4020 5290
-USB3 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD3
-USB3 4022 =:0x0fd8~:0x0fdd+$PV3
-USB3 4027 =$LINE*$LOAD3
+USB3 4017 =:0x0fd8~:0x0fdd+$LINE*$LOAD1
+USB3 4022 =:0x0fd8~:0x0fdd+$PV1
+USB3 4027 =$LINE*$LOAD1
 out /sandbox/bak_power =USB0:0x0fd8~USB0:0x0fdd+USB2:0x0fd8~USB2:0x0fdd+USB3:0x0fd8~USB3:0x0fdd+$PV1+$PV2+$PV3   # W into the battery

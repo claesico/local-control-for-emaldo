@@ -51,13 +51,17 @@ pub struct Prices {
     pub slots: Vec<Slot>,
 }
 
+fn offset_at(fixed: Option<i64>, ts: i64) -> i64 {
+    fixed.unwrap_or_else(|| timectl::local_offset_secs(ts))
+}
+
 impl Prices {
     /// Mean EUR/MWh for the slots of a given local date.
-    pub fn day_mean(&self, local_date: &str, offset: i64) -> Option<f64> {
+    pub fn day_mean(&self, local_date: &str, offset: Option<i64>) -> Option<f64> {
         let v: Vec<f64> = self
             .slots
             .iter()
-            .filter(|s| timectl::date_string(s.start, offset) == local_date)
+            .filter(|s| timectl::date_string(s.start, offset_at(offset, s.start)) == local_date)
             .map(|s| s.eur_mwh)
             .collect();
         if v.is_empty() {
@@ -133,10 +137,16 @@ fn cache_path(dir: &Path, area: &str, date: &str) -> PathBuf {
 }
 
 /// Load a cached day file (top-level shape of `Prices` is fine to reuse; we
-/// only need the slots/version), returning slots regardless of area label.
+/// only need the slots/version). Check market, date and currency before use.
 fn load_cached(path: &Path) -> Option<Prices> {
     let txt = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<Prices>(&txt).ok()
+}
+
+fn matching_day(path: &Path, area: &str, currency: &str, date: &str) -> Option<Prices> {
+    load_cached(path).filter(|p| {
+        p.currency == currency && p.delivery_area == area && p.today == date && !p.slots.is_empty()
+    })
 }
 
 fn store_cached(path: &Path, p: &Prices) {
@@ -160,7 +170,7 @@ pub fn day(
         Ok(b) if !b.trim().is_empty() => b,
         // Empty body (HTTP 204) = day not published yet; or a network error.
         _ => {
-            if let Some(cached) = load_cached(&path) {
+            if let Some(cached) = matching_day(&path, area, currency, date) {
                 return Ok((cached.version_today, cached.slots));
             }
             return Err(format!("no data for {date} @ {area}"));
@@ -275,7 +285,9 @@ pub fn fetch_url(url: &str) -> Result<String, String> {
 /// Nord Pool's own rate (units of `currency` per EUR) in a day response.
 pub fn parse_rate(body: &str) -> Option<f64> {
     let reply: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    reply["exchangeRate"].as_f64().filter(|r| r.is_finite() && *r > 0.0)
+    reply["exchangeRate"]
+        .as_f64()
+        .filter(|r| r.is_finite() && *r > 0.0)
 }
 
 /// Exchange rate per delivery date, from Nord Pool. A published day keeps its
@@ -315,7 +327,10 @@ pub fn day_rates(
     known
 }
 
-fn store_rates(path: &Path, rates: &std::collections::BTreeMap<String, f64>) -> std::io::Result<()> {
+fn store_rates(
+    path: &Path,
+    rates: &std::collections::BTreeMap<String, f64>,
+) -> std::io::Result<()> {
     let partial = path.with_extension("json.tmp");
     std::fs::write(&partial, serde_json::to_string(rates)?)?;
     std::fs::rename(partial, path)
@@ -329,8 +344,8 @@ fn published_day(
     date: &str,
     fetcher: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Vec<Slot>, String> {
-    match load_cached(&cache_path(dir, area, date)) {
-        Some(c) if c.currency == currency && !c.slots.is_empty() => Ok(c.slots),
+    match matching_day(&cache_path(dir, area, date), area, currency, date) {
+        Some(c) => Ok(c.slots),
         _ => day(dir, area, currency, date, fetcher).map(|(_, slots)| slots),
     }
 }
@@ -389,19 +404,25 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<String, String> {
     let mut resp = Vec::new();
     tls.read_to_end(&mut resp)
         .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8_lossy(&resp);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    // Split on bytes and de-chunk on bytes: the chunk framing's offsets are
+    // byte counts, so the text must be decoded only after the chunks are cut.
+    // A lossy conversion first would turn an invalid byte into the 3-byte
+    // U+FFFD and shift every later offset — a slice could then land
+    // mid-character and panic (seen on a live Energi Data Service payload).
+    let sep = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed http response".to_string())?;
+    let head = String::from_utf8_lossy(&resp[..sep]);
+    let body_bytes = &resp[sep + 4..];
     let chunked = head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
     let body = if chunked {
-        dechunk(body)
+        String::from_utf8_lossy(&dechunk(body_bytes)).into_owned()
     } else {
-        body.to_string()
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
-    let body = body.as_str();
     let status = head.lines().next().unwrap_or("");
     if status.contains(" 204") || body.trim().is_empty() {
         // Nordpool answers 204 (empty body) for a day not yet published.
@@ -410,26 +431,32 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<String, String> {
     if !status.contains(" 200") {
         return Err(format!("http: {status}"));
     }
-    Ok(body.to_string())
+    Ok(body)
 }
 
 /// Decode a chunked HTTP body if it uses `<hexlen>\r\n<data>\r\n` framing;
-/// pass through otherwise.
-fn dechunk(body: &str) -> String {
+/// pass through otherwise. Runs on the raw bytes — see the caller.
+fn dechunk(body: &[u8]) -> Vec<u8> {
     let mut rest = body;
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut first = true;
     loop {
-        let Some(nl) = rest.find("\r\n") else {
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
             if first {
-                return body.to_string();
+                return body.to_vec();
             }
             break;
         };
-        let size_s = rest[..nl].split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_s, 16) else {
+        let size_s = std::str::from_utf8(&rest[..nl])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let Ok(size) = usize::from_str_radix(&size_s, 16) else {
             // Not chunked: return original.
-            return body.to_string();
+            return body.to_vec();
         };
         first = false;
         if size == 0 {
@@ -437,8 +464,8 @@ fn dechunk(body: &str) -> String {
         }
         let start = nl + 2;
         let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
-        rest = rest.get(end + 2..).unwrap_or("");
+        out.extend_from_slice(&rest[start..end]);
+        rest = rest.get(end + 2..).unwrap_or(&[]);
     }
     out
 }
@@ -471,30 +498,89 @@ pub fn refresh_live_keep(
     })
 }
 
+/// Settings for the background refresher.
+#[derive(Clone, Debug)]
+pub struct Refresher {
+    pub area: String,
+    pub currency: String,
+    /// None follows the system zone, including changes while running.
+    pub offset: Option<i64>,
+    pub refresh_secs: u64,
+    /// Per-day price cache retention.
+    pub keep_days: u64,
+    /// Days of price profile to publish (0 = no profile).
+    pub profile_days: u32,
+    /// `prices.forecast`: the price forecast source ("" = none).
+    pub forecast: String,
+}
+
 /// Background refresher: fetch today+tomorrow and publish a compact view into
 /// the telemetry store. Read-only (outbound HTTPS GET). Refreshes every
-/// `refresh_secs`; a failed fetch keeps the last good data.
+/// `refresh_secs`; a failed fetch keeps the last good data. `profile_days`
+/// > 0 also publishes the median price profile built from the per-day cache.
 pub fn start(
     dir: std::path::PathBuf,
-    area: String,
-    currency: String,
-    offset: i64,
-    refresh_secs: u64,
-    keep_days: u64,
+    r: Refresher,
     telem: std::sync::Arc<crate::telemetry::Store>,
 ) {
+    let profile_days = r.profile_days;
     std::thread::Builder::new()
         .name("prices".into())
         .spawn(move || {
             let mut last_ok: Option<Prices> = None;
+            let mut last_profile: Option<(Vec<f64>, Vec<f64>, u32)> = None;
             let mut delay = 0u64;
+            // Optional forecast for unpublished quarters (off by default).
+            let forecast_source = crate::price_forecast::source_for(&r.forecast, &r.area);
+            let mut forecast = forecast_source.and_then(|s| crate::price_forecast::load(&dir, s));
+            let mut forecast_next_try = 0i64;
             loop {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(delay.min(300)));
                 }
-                match refresh_live_keep(&dir, &area, &currency, offset, keep_days) {
+                if let Some(source) = forecast_source {
+                    let now = timectl::now_unix();
+                    let due = forecast
+                        .as_ref()
+                        .is_none_or(|f| now - f.fetched_at >= crate::price_forecast::REFRESH_SECS);
+                    if due && now >= forecast_next_try {
+                        match crate::price_forecast::fetch(source, now, fetch_url) {
+                            Ok(f) => {
+                                crate::price_forecast::store(&dir, &f);
+                                telem.add_event(
+                                    "info",
+                                    "prices",
+                                    format!("forecast {source}: {} hours", f.hours.len()),
+                                );
+                                forecast = Some(f);
+                            }
+                            Err(e) => {
+                                forecast_next_try = now + crate::price_forecast::RETRY_SECS;
+                                telem.add_event(
+                                    "warn",
+                                    "prices",
+                                    format!("forecast {source}: {e} (the median estimate is used meanwhile)"),
+                                );
+                            }
+                        }
+                    }
+                }
+                let offset = offset_at(r.offset, timectl::now_unix());
+                match refresh_live_keep(&dir, &r.area, &r.currency, offset, r.keep_days) {
                     Ok(p) => {
-                        publish(&telem, &p, offset);
+                        if profile_days > 0 {
+                            if let Some(prof) = cached_profile(
+                                &dir,
+                                &r.area,
+                                &p.currency,
+                                &p.today,
+                                offset,
+                                profile_days,
+                            ) {
+                                last_profile = Some(prof);
+                            }
+                        }
+                        publish(&telem, &p, r.offset, last_profile.as_ref(), forecast.as_ref());
                         telem.add_event(
                             "info",
                             "prices",
@@ -503,16 +589,16 @@ pub fn start(
                                 p.delivery_area,
                                 p.currency,
                                 p.slots.len(),
-                                p.day_mean(&p.today, offset)
+                                p.day_mean(&p.today, r.offset)
                                     .map(|v| (v * 100.0).round() / 100.0)
                             ),
                         );
                         last_ok = Some(p);
-                        delay = refresh_secs.max(300);
+                        delay = r.refresh_secs.max(300);
                     }
                     Err(e) => {
                         if let Some(p) = &last_ok {
-                            publish(&telem, p, offset);
+                            publish(&telem, p, r.offset, last_profile.as_ref(), forecast.as_ref());
                         }
                         telem.add_event(
                             "warn",
@@ -543,12 +629,113 @@ fn estimated_tomorrow(p: &Prices, offset: i64) -> Vec<Slot> {
         .collect()
 }
 
-fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
+/// Median spot price (EUR/kWh) per quarter of the local day, over the last
+/// `days` complete published delivery days before `today`, read from the
+/// per-day price cache only (no network; a quiet day with a cold cache
+/// returns fewer days or none). Returns the 96 median values, the 96
+/// rolling day-after values and the day count, or `None` below
+/// `MIN_PROFILE_DAYS` days. Quarter index is
+/// `((start + offset) mod 86 400) / 900`, so it drifts an hour across a DST
+/// switch day — the same accepted inaccuracy as `estimated_tomorrow`.
+pub const MIN_PROFILE_DAYS: u32 = 3;
+
+pub fn cached_profile(
+    dir: &Path,
+    area: &str,
+    currency: &str,
+    today: &str,
+    offset: i64,
+    days: u32,
+) -> Option<(Vec<f64>, Vec<f64>, u32)> {
+    if days == 0 {
+        return None;
+    }
+    let today_days = timectl::ymd_to_unix_days_from_str(today)?;
+    // Per quarter the most recent complete days first (back = 1 is
+    // yesterday), so the day-after window can take the newest `used - 1`.
+    let mut vals: Vec<Vec<f64>> = vec![Vec::new(); 96];
+    let mut used = 0u32;
+    for back in 1..=days {
+        let day = today_days - back as i64;
+        let date = timectl::date_string(day * 86_400, 0);
+        let Some(c) = matching_day(&cache_path(dir, area, &date), area, currency, &date) else {
+            continue;
+        };
+        used += 1;
+        for s in &c.slots {
+            let q = (s.start + offset).rem_euclid(86_400) / 900;
+            vals[q as usize].push(s.eur_kwh());
+        }
+    }
+    if used < MIN_PROFILE_DAYS {
+        return None;
+    }
+    let grand: Vec<f64> = vals.iter().flatten().copied().collect();
+    let fill = median(&mut grand.clone());
+    // Clone per quarter so `vals` keeps its newest-first order for the
+    // day-after window below (`median` sorts its argument in place).
+    let profile = (0..96)
+        .map(|q| {
+            if vals[q].is_empty() {
+                fill
+            } else {
+                median(&mut vals[q].clone())
+            }
+        })
+        .collect::<Vec<f64>>();
+    // Day-after-tomorrow estimate: the same per-quarter median shape, but
+    // with the window rolled one day forward so it uses the estimated
+    // tomorrow (the median profile) as one day plus the `used - 1` most
+    // recent real days. This keeps a far day near the recent median instead
+    // of pulling it toward the current horizon's mean.
+    let keep = used.saturating_sub(1) as usize;
+    let day_after = (0..96)
+        .map(|q| {
+            let mut w: Vec<f64> = vals[q].iter().take(keep).copied().collect();
+            w.push(profile[q]);
+            median(&mut w)
+        })
+        .collect();
+    Some((profile, day_after, used))
+}
+
+/// Median of a slice (mean of the two middle values for even lengths).
+fn median(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        (vals[n / 2 - 1] + vals[n / 2]) / 2.0
+    }
+}
+
+fn publish(
+    telem: &crate::telemetry::Store,
+    p: &Prices,
+    offset: Option<i64>,
+    profile: Option<&(Vec<f64>, Vec<f64>, u32)>,
+    forecast: Option<&crate::price_forecast::Forecast>,
+) {
     let now = timectl::now_unix();
+    // A forecast too old to trust is not handed to the planner.
+    let forecast = forecast.filter(|f| f.fresh(now));
+    let forecast_hours: Vec<(i64, f64)> = forecast
+        .map(|f| {
+            f.hours
+                .iter()
+                .copied()
+                .filter(|(t, _)| t + 3600 > now)
+                .collect()
+        })
+        .unwrap_or_default();
     let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
     let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
         start: s.start as u64,
-        local_hhmm: timectl::local_hhmm(s.start, offset),
+        local_hhmm: timectl::local_hhmm(s.start, offset_at(offset, s.start)),
         eur_kwh: s.eur_kwh(),
         estimated,
     };
@@ -561,7 +748,7 @@ fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
         .collect();
     if p.tomorrow.is_none() {
         next.extend(
-            estimated_tomorrow(p, offset)
+            estimated_tomorrow(p, offset_at(offset, p.fetched_at))
                 .iter()
                 .filter(|s| in_window(s.start))
                 .map(|s| to_slot(s, true)),
@@ -579,6 +766,13 @@ fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
             tomorrow_mean_eur_mwh: p.tomorrow.as_deref().and_then(|d| p.day_mean(d, offset)),
             slots: p.slots.len(),
             next_slots: next,
+            price_profile: profile.map(|(v, _, _)| v.clone()).unwrap_or_default(),
+            price_day_after: profile.map(|(_, da, _)| da.clone()).unwrap_or_default(),
+            price_profile_days: profile.map(|(_, _, d)| *d).unwrap_or(0),
+            forecast_source: forecast.map(|f| f.source.clone()).unwrap_or_default(),
+            forecast_updated_at: forecast.map(|f| f.fetched_at.max(0) as u64).unwrap_or(0),
+            forecast_hours_ahead: forecast_hours.len() as u32,
+            price_forecast: forecast_hours,
         };
     });
 }
@@ -588,7 +782,9 @@ mod tests {
     use super::*;
 
     fn day_body(start: &str) -> String {
-        format!(r#"{{"multiAreaEntries":[{{"deliveryStart":"{start}","entryPerArea":{{"SE4":100.0}}}}]}}"#)
+        format!(
+            r#"{{"multiAreaEntries":[{{"deliveryStart":"{start}","entryPerArea":{{"SE4":100.0}}}}]}}"#
+        )
     }
 
     #[test]
@@ -650,7 +846,9 @@ mod tests {
             Err("offline".into())
         });
         assert_eq!(calls, HISTORY_DAYS);
-        assert!(range(dir, "SE4", "EUR", 0, (to, to), |_| unreachable!()).0.is_empty());
+        assert!(range(dir, "SE4", "EUR", 0, (to, to), |_| unreachable!())
+            .0
+            .is_empty());
     }
 
     const SAMPLE: &str = r#"{"deliveryDateCET":"2026-11-25","version":3,"deliveryAreas":["SE4"],
@@ -673,6 +871,74 @@ mod tests {
         assert!(dir.join("prices-SE4-2026-11-24.json").exists()); // 1 day old → kept
         assert!(dir.join("prices-SE4-2026-11-25.json").exists()); // today → kept
         assert!(dir.join("prices-SE4-latest.json").exists()); // never pruned
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write one cached delivery day: every quarter costs `base + q` EUR/MWh.
+    fn write_day(dir: &Path, today_days: i64, back: i64, quarters: usize, base: f64) {
+        let day = today_days - back;
+        let date = timectl::date_string(day * 86_400, 0);
+        let slots: Vec<Slot> = (0..quarters)
+            .map(|q| Slot {
+                start: day * 86_400 + q as i64 * 900,
+                eur_mwh: base + q as f64,
+            })
+            .collect();
+        store_cached(
+            &cache_path(dir, "SE4", &date),
+            &Prices {
+                delivery_area: "SE4".into(),
+                currency: "EUR".into(),
+                today: date,
+                slots,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn cached_profile_is_the_median_of_complete_cached_days() {
+        let dir = std::env::temp_dir().join(format!("lce-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today_days = timectl::ymd_to_unix_days(2026, 12, 8);
+        write_day(&dir, today_days, 1, 96, 100.0);
+        write_day(&dir, today_days, 2, 96, 300.0);
+        write_day(&dir, today_days, 3, 96, 200.0);
+        // Today must not leak into the profile, and a partial day only
+        // contributes the quarters it has.
+        write_day(&dir, today_days, 0, 96, 999.0);
+        write_day(&dir, today_days, 4, 1, 0.0);
+        let (prof, day_after, days) =
+            cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).expect("profile");
+        assert_eq!(days, 4);
+        // Quarter 0 across the days: [0, 100, 200, 300] → median 150.
+        assert!((prof[0] - 0.15).abs() < 1e-12, "{}", prof[0]);
+        // Quarter 50 (missing in the partial day): [150, 250, 350] → 250.
+        assert!((prof[50] - 0.25).abs() < 1e-12, "{}", prof[50]);
+        // Day-after window for quarter 0: the three most recent real days
+        // (100, 200, 300) plus the estimated tomorrow (= profile 150) →
+        // median of [300, 200, 100, 150] = 175.
+        assert!((day_after[0] - 0.175).abs() < 1e-12, "{}", day_after[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_profile_needs_three_days() {
+        let dir = std::env::temp_dir().join(format!("lce-profile-few-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today_days = timectl::ymd_to_unix_days(2026, 12, 8);
+        write_day(&dir, today_days, 1, 96, 100.0);
+        assert!(cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).is_none());
+        write_day(&dir, today_days, 2, 96, 200.0);
+        assert!(cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).is_none());
+        write_day(&dir, today_days, 3, 96, 300.0);
+        let (prof, _day_after, days) =
+            cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 7).expect("profile");
+        assert_eq!(days, 3);
+        // Quarter 10 across the days: [110, 210, 310] → median 210 EUR/MWh.
+        assert!((prof[10] - 0.21).abs() < 1e-12, "{}", prof[10]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -718,9 +984,22 @@ mod tests {
 
     #[test]
     fn dechunk_decodes() {
-        let raw = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(dechunk(raw), "hello world");
-        assert_eq!(dechunk("plain body"), "plain body");
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".as_slice();
+        assert_eq!(dechunk(raw), b"hello world".to_vec());
+        assert_eq!(dechunk(b"plain body".as_slice()), b"plain body".to_vec());
+    }
+
+    /// The old str version converted the whole response with
+    /// `from_utf8_lossy` first: an invalid byte became the 3-byte U+FFFD and
+    /// every later offset shifted, so a chunk slice could land mid-character
+    /// and panic. Framing offsets are byte counts — cut on bytes, decode
+    /// once, after.
+    #[test]
+    fn dechunk_runs_on_bytes_so_invalid_utf8_cannot_shift_the_offsets() {
+        let body: &[u8] = b"4\r\na\xffbc\r\n3\r\ndef\r\n0\r\n\r\n";
+        assert_eq!(dechunk(body), b"a\xffbcdef".to_vec());
+        // Truncated body: whatever arrived is returned, no panic.
+        assert_eq!(dechunk(b"5\r\nabc".as_slice()), b"abc".to_vec());
     }
 
     #[test]
@@ -780,6 +1059,88 @@ mod tests {
             ..Default::default()
         };
         let d = timectl::date_string(1795561200, 3600);
-        assert!((p.day_mean(&d, 3600).unwrap() - 150.0).abs() < 1e-9);
+        assert!((p.day_mean(&d, Some(3600)).unwrap() - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delivery_days_follow_system_time_across_clock_changes() {
+        let march = parse_utc("2026-03-29T22:00:00Z").unwrap();
+        let october = parse_utc("2026-10-25T23:00:00Z").unwrap();
+        for t in [march, october] {
+            let at = timectl::local_offset_secs(t);
+            let midnight = crate::savings::local_midnight(t);
+            if timectl::local_offset_secs(midnight - 900) != timectl::local_offset_secs(midnight) {
+                continue;
+            }
+            let p = Prices {
+                slots: vec![
+                    Slot {
+                        start: midnight - 900,
+                        eur_mwh: 10.0,
+                    },
+                    Slot {
+                        start: midnight,
+                        eur_mwh: 30.0,
+                    },
+                ],
+                ..Default::default()
+            };
+            let date = timectl::date_string(t, at);
+            assert_eq!(p.day_mean(&date, None), Some(30.0));
+            assert_eq!(
+                p.day_mean(&date, Some(timectl::local_offset_secs(midnight))),
+                Some(30.0)
+            );
+        }
+    }
+
+    #[test]
+    fn offline_day_checks_cache_identity() {
+        let dir = std::env::temp_dir().join(format!("lce-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let date = "2026-12-07";
+        write_day(&dir, timectl::ymd_to_unix_days(2026, 12, 8), 1, 96, -10.0);
+        let offline = |_: &str| Err("offline".to_string());
+        assert_eq!(
+            day(&dir, "SE4", "EUR", date, offline).unwrap().1[0].eur_mwh,
+            -10.0
+        );
+        assert!(day(&dir, "SE4", "SEK", date, offline).is_err());
+        assert!(published_day(&dir, "SE4", "SEK", date, offline).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn misplaced_day_is_not_a_published_price() {
+        let dir = std::env::temp_dir().join(format!("lce-misplaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_day(&dir, timectl::ymd_to_unix_days(2026, 12, 8), 1, 96, 100.0);
+        for (area, date) in [("SE3", "2026-12-07"), ("SE4", "2026-12-06")] {
+            std::fs::copy(
+                cache_path(&dir, "SE4", "2026-12-07"),
+                cache_path(&dir, area, date),
+            )
+            .unwrap();
+            assert!(published_day(&dir, area, "EUR", date, |_| Err("offline".into())).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profiles_exclude_misplaced_days() {
+        let dir = std::env::temp_dir().join(format!("lce-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = timectl::ymd_to_unix_days(2026, 12, 8);
+        for n in 1..=3 {
+            write_day(&dir, today, n, 96, -10.0);
+        }
+        let profile = || cached_profile(&dir, "SE4", "EUR", "2026-12-08", 0, 3);
+        assert!(profile().is_some());
+        let path = cache_path(&dir, "SE4", "2026-12-07");
+        let mut bad = load_cached(&path).unwrap();
+        bad.currency = "SEK".into();
+        store_cached(&path, &bad);
+        assert!(profile().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

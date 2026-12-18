@@ -20,12 +20,16 @@ and what they give up.
 
 ## Documentation & screenshots
 
+How to gain access to and take control of your Emaldo battery: **[https://local-control-for-emaldo.github.io/local-control-for-emaldo/takeover/](https://local-control-for-emaldo.github.io/local-control-for-emaldo/takeover/)**
+
 Curious what this looks like before installing anything? The
-**[user manual](https://johanneswilm.github.io/local-control-for-emaldo/manual/)** walks
+**[user manual](https://local-control-for-emaldo.github.io/local-control-for-emaldo/manual/)** walks
 through the web app with screenshots — the live dashboard, the cost
-optimizer's plan, the day schedule and the settings. The full documentation
+optimizer's plan, the day schedule and the settings. 
+
+The full documentation
 (installation, access, protocol internals, recovery) is published at
-**[johanneswilm.github.io/local-control-for-emaldo](https://johanneswilm.github.io/local-control-for-emaldo/)**
+**[local-control-for-emaldo.github.io/local-control-for-emaldo](https://local-control-for-emaldo.github.io/local-control-for-emaldo/)**
 and lives in the [`docs/`](docs/) folder of this repository.
 
 ## One binary, two roles
@@ -50,6 +54,29 @@ of them as the controller:
   app dials), and `lce-driver.service` may run *read-only* beside it for
   telemetry. Bridge RSS 3.8 MB, driver RSS 3.1 MB.
 
+### Vendor app version compatibility
+
+- **bridge** — works with vendor app versions up to the **v2.35.x line**
+  (v2.35.3 on the emulator, v2.35.5 on the live unit). **v2.35.7 does not
+  work in bridge mode**: that release changed how the app reaches its
+  gateway — a vendor-run DoH resolver bypasses `/etc/hosts` and the local
+  resolver, and the HTTP/data host handling was reworked — which defeats
+  exactly the pins the bridge installs (see
+  [`docs/FINDINGS.md`](docs/FINDINGS.md) for the 2.35.7 diff). The current
+  vendor release, **v2.36.8**, inherits that behaviour.
+- **driver** — runs on all of these versions, and none of them block
+  switching to the driver (`emaldo-mode driver`).
+
+Which version a box carries is **not** an officially stated Emaldo policy;
+this assessment comes from user feedback: batteries in **Denmark** are
+currently still on **v2.31.1**, while batteries in **Finland and Sweden**
+have been upgraded — without their owners' consent — to **v2.36.8**. The
+consequence: **for now the bridge is only usable by battery owners in
+Denmark; battery owners in Finland and Sweden can only use the driver.** A
+box that is still online with the vendor cloud can be OTA-moved off a
+bridge-compatible version at any time, so check the version before planning
+a bridge install.
+
 ## Access & isolation
 
 How to get **SSH access** to a Power Core module, **persist** it, and **shut
@@ -65,6 +92,7 @@ changing anything on a live box.
 | Control writes | through the vendor app's own E2E commands (`0x1a` override write proven end-to-end in the emulator; the HA optimizer uses this path) | FC16 setpoint writes to `0x0FD8` behind the gates — live-verified end to end: the optimizer's setpoint physically charges/discharges the bank ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md)) |
 | Home Assistant | no publisher of its own; the stock HA integration is repointed at the bridge through the bridge CA | built-in publisher: retained QoS 1 discovery configs, retained availability with a last will, re-published on every reconnect |
 | Depends on the vendor app | yes | no (it parks the vendor app when it controls the hardware) |
+| Vendor app version | up to the **v2.35.x line** (v2.35.5 verified) — v2.35.7 changed how the app reaches its gateway and breaks the bridge (v2.36.8 inherits that) | none — runs on every version seen (v2.31.1 … v2.36.8) |
 | E-ink display | vendor app drives it | we own the panel (`display_backend=spidev`, busy-gated UC8276 driver, live on the unit) |
 | Grid rewards / FCR | vendor app's own path preserved | not implemented (planner is price/cost oriented) |
 
@@ -193,21 +221,5 @@ documentation address ranges only.
 
 ## Credits
 
-This project builds on the community's Home Assistant work — notably
-[pylenius/ha-emaldo](https://github.com/pylenius/ha-emaldo) and
-[wertigpar/ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer) —
-and the planners owe much of their accuracy to a year-long backtest by
-[@martinlykkeolesen](https://github.com/martinlykkeolesen), who contributed the
-DP/greedy fixes and the pluggable-planner contract.
-[@johanneswilm](https://github.com/johanneswilm) discovered how to gain access to 
-the device and built the initial app from scratch.
-EV charging was unblocked by [@joelagrell](https://github.com/joelagrell)'s
-fork, whose built-in EV-charger driver revealed that the EV-gun board is
-powered by the inverter **AC output** (Modbus `0x0FD3`); that step is now part
-of our driver.
-The main fuse guard, the "Simple" planner, the external-inverter reader
-(Growatt/SunSpec), the advanced Hardware and Batteries tabs, the Plan tab's
-recorded-history graph, the user accounts, the hard safety limits, the
-timed emergency charge and the in-app software update come from
-[Hannes Westman](https://github.com/klaparp/local-control-for-emaldo)'s fork.
-See [CREDITS.md](CREDITS.md).
+The people and projects behind this work are listed in
+[CREDITS.md](CREDITS.md).

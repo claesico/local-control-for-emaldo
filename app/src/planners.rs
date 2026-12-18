@@ -63,7 +63,21 @@ pub fn registry() -> Vec<Entry> {
             id: "simple",
             label: "Simple",
             order: 2,
-            make: || Arc::new(crate::simple::SimplePlanner),
+            make: || {
+                Arc::new(crate::simple::SimplePlanner {
+                    hold_for_later: false,
+                })
+            },
+        },
+        Entry {
+            id: "patient",
+            label: "Patient",
+            order: 3,
+            make: || {
+                Arc::new(crate::simple::SimplePlanner {
+                    hold_for_later: true,
+                })
+            },
         },
     ];
     // --- third-party models (feature-gated) -------------------------------
@@ -82,6 +96,13 @@ pub fn registry() -> Vec<Entry> {
         label: "Test (settings)",
         order: 99,
         make: || Arc::new(tests::SettingsPlanner),
+    });
+    #[cfg(test)]
+    v.push(Entry {
+        id: "test-recorder",
+        label: "Test (recorder)",
+        order: 99,
+        make: || Arc::new(InputRecorderPlanner),
     });
     v.sort_by_key(|e| e.order);
     v
@@ -134,6 +155,7 @@ impl api::Planner for GreedyPlanner {
             min_spread: input.min_spread,
             self_consumption_w: input.self_consumption_w,
             forced_idle: &input.forced_idle,
+            forced: &input.forced,
             estimated_from: input.estimated_from,
             sleep_min_slots: input.sleep_min_slots,
             sell_from_battery: input.sell_from_battery,
@@ -172,6 +194,7 @@ impl api::Planner for DpPlanner {
             wear_eur_per_kwh: input.wear_eur_per_kwh,
             self_consumption_w: input.self_consumption_w,
             forced_idle: &input.forced_idle,
+            forced: &input.forced,
             ev_slots: &input.ev_slots,
             sell_from_battery: input.sell_from_battery,
             estimated_from: input.estimated_from,
@@ -179,6 +202,7 @@ impl api::Planner for DpPlanner {
             slot_secs: input.slot_secs,
             sleep_min_slots: input.sleep_min_slots,
             idle_cost_w: input.idle_cost_w,
+            running_w: None,
         };
         match crate::dp::plan(&inp) {
             Some(p) => Ok(to_api_plan(p)),
@@ -193,6 +217,44 @@ impl api::Planner for DpPlanner {
 // a Python optimizer) plug in without being compiled into this binary. Only
 // plain HTTP to a loopback/LAN address is supported — it is meant to run on
 // the same box, not over the internet.
+
+/// Test-only plugin that records the `PlannerInput` the host built for it,
+/// so the policy tests can assert what a registered plugin receives.
+#[cfg(test)]
+pub(crate) struct RecordedPluginInput {
+    pub(crate) load_now_w: f64,
+    pub(crate) load: Vec<(i64, f64)>,
+}
+
+#[cfg(test)]
+pub(crate) static PLUGIN_INPUT: std::sync::Mutex<Option<RecordedPluginInput>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct InputRecorderPlanner;
+
+#[cfg(test)]
+impl api::Planner for InputRecorderPlanner {
+    fn id(&self) -> &'static str {
+        "test-recorder"
+    }
+    fn label(&self) -> &'static str {
+        "Test (recorder)"
+    }
+    fn plan(&self, input: &api::PlannerInput) -> Result<api::Plan, api::PlannerError> {
+        *PLUGIN_INPUT.lock().unwrap() = Some(RecordedPluginInput {
+            load_now_w: input.load_now_w,
+            load: input.load.clone(),
+        });
+        GreedyPlanner.plan(input)
+    }
+}
+
+/// Take the last recorded plugin input, if any.
+#[cfg(test)]
+pub(crate) fn take_recorded_plugin_input() -> Option<RecordedPluginInput> {
+    PLUGIN_INPUT.lock().unwrap().take()
+}
 
 pub struct SidecarPlanner {
     url: String,
@@ -309,12 +371,16 @@ fn from_api_plan(p: api::Plan) -> crate::optimizer::Plan {
                 intent: from_api_intent(s.intent),
                 power_w: s.power_w,
                 estimated: s.estimated,
+                sell_w: None,
+                soc_end: None,
             })
             .collect(),
         now_power_w: p.now_power_w,
         now_intent: from_api_intent(p.now_intent),
         reason: p.reason,
         est_saving_eur: p.est_saving_eur,
+        sell_eur_kwh: 0.0,
+        keep_eur_kwh: 0.0,
     }
 }
 
@@ -405,6 +471,7 @@ mod tests {
             sell_from_battery: true,
             pv_routing: false,
             forced_idle: vec![],
+            forced: vec![],
             ev_slots: vec![],
             now: 1_000_000,
             slot_secs: 900,
@@ -466,7 +533,10 @@ mod tests {
     fn a_planner_describes_itself_through_the_registry() {
         let reg = registry();
         let get = |id: &str| reg.iter().find(|e| e.id == id).unwrap().description();
-        assert_eq!(get("test-settings"), "Greedy with one setting, for the tests.");
+        assert_eq!(
+            get("test-settings"),
+            "Greedy with one setting, for the tests."
+        );
         // The built-ins are explained by the page itself.
         assert_eq!(get("greedy"), "");
     }

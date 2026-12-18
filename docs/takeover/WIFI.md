@@ -26,6 +26,15 @@ continue to [INSTALL.md](INSTALL.md) to install the driver.
 > emulator and partially on a live unit; read the caveats at the end before you
 > rely on it.
 
+> **Version warning — proven on vendor apps up to the 2.35.x line.** The
+> `dc_act` path depends on how the vendor app reaches its gateway, and
+> **app v2.35.7 changed that**: on such units the command does not produce a
+> tunnel, so this method does not work. Batteries in **Finland and Sweden**
+> currently run v2.35.7+ (owner reports say v2.36.8, pushed without their
+> consent) and need the **[USB method](USB.md)**. Batteries in **Denmark**
+> still run v2.31.1 and are fine. This comes from owner reports, not an
+> official Emaldo statement.
+
 ## What you need
 
 - The unit **powered and online** (its normal vendor app running as usual).
@@ -176,6 +185,13 @@ them, **install your own key into `/root/.ssh/authorized_keys`** on the battery
 so you have normal LAN SSH that survives reboots — [INSTALL.md](INSTALL.md)
 step 1 walks through this. Then continue with the rest of
 [INSTALL.md](INSTALL.md) to stop the vendor app and install our driver.
+
+> Some units do not start `sshd` at boot (`ssh.service` not enabled in
+> `multi-user.target.wants`) — after a reboot the tunnel would land on a dead
+> port. Install the SSH watchdog (`net-helper.service`) from
+> [INSTALL.md](INSTALL.md#keep-ssh-alive--the-watchdog-service) as soon as you
+> are in; the [USB method](USB.md) can also install it offline before the
+> first boot.
 
 Stop the tap when you are done (press Ctrl-C). Removing the NAT rule returns the
 battery to its normal path.

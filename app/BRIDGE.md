@@ -16,6 +16,26 @@ with `prohibit` routes.
 Start it with the bridge command words — `run` (default), `mode`, `certs`,
 `config`, `lte`, `version` — see [`OPERATIONS.md`](OPERATIONS.md).
 
+## Vendor app version compatibility
+
+The bridge is verified with vendor app **v2.35.3** (the emulator reference)
+and **v2.35.5** (the live unit). **v2.35.7 does not work in bridge mode**:
+that release changed how the app reaches its gateway — `netmonitor` gained
+the vendor DoH resolver `doh.emaldo.com`, which bypasses `/etc/hosts` and
+the local resolver, and the HTTP/data host handling was reworked
+(`initHTTPURLs`, `resolve{HTTP,Data}Host`, persisted `RemoteValue`s) —
+exactly what this role's pinning relies on; see
+[`../docs/FINDINGS.md`](../docs/FINDINGS.md) for the full 2.35.7 diff. The
+current vendor release, **v2.36.8**, inherits that behaviour.
+
+The driver role has no version constraint (see
+[`../docs/DRIVER_OPERATION.md`](../docs/DRIVER_OPERATION.md)). User reports —
+not an officially stated Emaldo policy — put Danish units on v2.31.1 (bridge
+usable) and Finnish/Swedish units on v2.36.8 (driver only): for now, the
+bridge is only usable by battery owners in Denmark, and a box still online
+with the vendor cloud can be OTA-moved off a bridge-compatible version at
+any time.
+
 ## What it preserves vs. the driver role
 
 Because the vendor app stays alive and only its cloud is redirected, the bridge

@@ -94,15 +94,18 @@ impl WebServer {
     /// `{"action":"pause"}` / `{"action":"resume"}`, or `{"settings":{...}}` with any of
     /// `enabled`, `max_current_a`, `phases`, `priority`, `charge_from_battery_discharge`.
     fn ocpp_change(&self, body: &[u8]) -> Outcome {
-        let request: Value = serde_json::from_slice(body).map_err(|e| bad_request(format!("bad request: {e}")))?;
+        let request: Value =
+            serde_json::from_slice(body).map_err(|e| bad_request(format!("bad request: {e}")))?;
         if let Some(action) = request["action"].as_str() {
             return match action {
                 "pause" => {
-                    self.telem.add_event("warn", "ocpp", "charging paused from the web");
+                    self.telem
+                        .add_event("warn", "ocpp", "charging paused from the web");
                     self.ocpp_update(|ev| ev.paused = true)
                 }
                 "resume" => {
-                    self.telem.add_event("info", "ocpp", "charging resumed from the web");
+                    self.telem
+                        .add_event("info", "ocpp", "charging resumed from the web");
                     self.ocpp_update(|ev| ev.paused = false)
                 }
                 other => Err(bad_request(format!("unknown action {other}"))),
@@ -189,12 +192,19 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
         );
     }
     if let Some(b) = v.get("enabled") {
-        s.enabled = Some(b.as_bool().ok_or_else(|| bad_request("enabled must be true or false"))?);
+        s.enabled = Some(
+            b.as_bool()
+                .ok_or_else(|| bad_request("enabled must be true or false"))?,
+        );
     }
     if let Some(n) = v.get("max_current_a") {
-        let a = n.as_u64().ok_or_else(|| bad_request("max_current_a must be a whole number"))?;
+        let a = n
+            .as_u64()
+            .ok_or_else(|| bad_request("max_current_a must be a whole number"))?;
         if !(u64::from(MIN_CURRENT_A)..=u64::from(MAX_CURRENT_A)).contains(&a) {
-            return Err(bad_request(format!("max_current_a must be {MIN_CURRENT_A} to {MAX_CURRENT_A} A")));
+            return Err(bad_request(format!(
+                "max_current_a must be {MIN_CURRENT_A} to {MAX_CURRENT_A} A"
+            )));
         }
         s.max_current_a = Some(a as u32);
     }
@@ -212,10 +222,10 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
         });
     }
     if let Some(b) = v.get("charge_from_battery_discharge") {
-        s.charge_from_battery_discharge = Some(
-            b.as_bool()
-                .ok_or_else(|| bad_request("charge_from_battery_discharge must be true or false"))?,
-        );
+        s.charge_from_battery_discharge =
+            Some(b.as_bool().ok_or_else(|| {
+                bad_request("charge_from_battery_discharge must be true or false")
+            })?);
     }
     if let Some(b) = v.get("in_grid_meter") {
         s.in_grid_meter = Some(
@@ -237,7 +247,8 @@ mod tests {
         assert!(parse_settings(&json!({ "phases": 2 })).is_err());
         assert!(parse_settings(&json!({ "priority": "sun" })).is_err());
         assert!(parse_settings(&json!({ "enabled": "yes" })).is_err());
-        let ok = parse_settings(&json!({ "max_current_a": 10, "phases": 1, "priority": "ev" })).unwrap();
+        let ok =
+            parse_settings(&json!({ "max_current_a": 10, "phases": 1, "priority": "ev" })).unwrap();
         assert_eq!(ok.max_current_a, Some(10));
         assert_eq!(ok.phases, Some(1));
         assert_eq!(ok.priority, Some(Priority::Ev));
@@ -245,18 +256,33 @@ mod tests {
 
     #[test]
     fn the_masked_password_keeps_the_stored_one() {
-        let mut ev = OcppChargerConfig { ocpp_password: "old".into(), ..OcppChargerConfig::default() };
-        parse_settings(&json!({ "ocpp_password": "********" })).unwrap().apply(&mut ev);
+        let mut ev = OcppChargerConfig {
+            ocpp_password: "old".into(),
+            ..OcppChargerConfig::default()
+        };
+        parse_settings(&json!({ "ocpp_password": "********" }))
+            .unwrap()
+            .apply(&mut ev);
         assert_eq!(ev.ocpp_password, "old");
-        parse_settings(&json!({ "ocpp_password": "new" })).unwrap().apply(&mut ev);
+        parse_settings(&json!({ "ocpp_password": "new" }))
+            .unwrap()
+            .apply(&mut ev);
         assert_eq!(ev.ocpp_password, "new");
-        assert!(parse_settings(&json!({ "ocpp_port": 80 })).is_err(), "privileged ports refused");
+        assert!(
+            parse_settings(&json!({ "ocpp_port": 80 })).is_err(),
+            "privileged ports refused"
+        );
     }
 
     #[test]
     fn absent_fields_keep_their_value() {
-        let mut ev = OcppChargerConfig { max_current_a: 12, ..OcppChargerConfig::default() };
-        parse_settings(&json!({ "enabled": true })).unwrap().apply(&mut ev);
+        let mut ev = OcppChargerConfig {
+            max_current_a: 12,
+            ..OcppChargerConfig::default()
+        };
+        parse_settings(&json!({ "enabled": true }))
+            .unwrap()
+            .apply(&mut ev);
         assert!(ev.enabled);
         assert_eq!(ev.max_current_a, 12);
         assert!(!ev.charge_from_battery_discharge, "default is unchecked");

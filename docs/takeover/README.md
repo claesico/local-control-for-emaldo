@@ -31,9 +31,11 @@ situation.** Both end in the same place: SSH access plus our driver installed.
 | How access is obtained | USB-C port exposes the unit's disk; you edit files to enable SSH, then boot normally | The vendor's own `dc_act` remote-support signal opens a reverse SSH tunnel |
 | Difficulty | Moderate (hardware, Linux host) | Moderate (network/credentials) |
 | Best for | First takeover, units that will not boot, dead-cloud recovery | Units already online whose owner has the captured cloud identity |
+| Vendor app version | Any seen so far (v2.31.1 … v2.36.8) | **Up to the v2.35.x line** — v2.35.7+ broke the `dc_act` command, and Finnish/Swedish units currently run v2.35.7+ |
 
 If you are unsure, **start with the USB method** — it is the one that always
-works and does not depend on the vendor's servers still being reachable.
+works, regardless of the vendor app version, and does not depend on the
+vendor's servers still being reachable.
 
 ## What is inside the battery (so the photos make sense)
 

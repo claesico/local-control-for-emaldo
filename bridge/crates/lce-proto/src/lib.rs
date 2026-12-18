@@ -9,13 +9,15 @@
 // This crate is pure codec: no sockets, no state. See docs/PROTOCOL.md for the
 // reverse-engineering evidence behind every field.
 
-pub mod codec;
 pub mod cmds;
+pub mod codec;
 pub mod envelope;
 pub mod msct;
 pub mod params;
 
 pub use codec::*;
-pub use envelope::{answer_error, answer_gm1, answer_gm2, gm1_result, gm2_result, parse_request, Request};
+pub use envelope::{
+    answer_error, answer_gm1, answer_gm2, gm1_result, gm2_result, parse_request, Request,
+};
 pub use msct::{build, encode, AckStyle, Frame, Opt};
 pub use params::*;

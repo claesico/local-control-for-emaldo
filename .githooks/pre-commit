@@ -1,15 +1,24 @@
 #!/bin/sh
-# Lint + test gate for the local-control-for-emaldo Rust crates.
+# Lint + format + test gate for the local-control-for-emaldo Rust crates.
 #
 # Enable once per clone with:
 #   git config core.hooksPath .githooks
 # Bypass a single commit (emergencies only) with:
 #   git commit --no-verify
+#
+# If the rustfmt step fails, run `cargo fmt` (and `cargo fmt --all` in bridge/)
+# to format the whole tree, re-stage, and commit again.
 set -e
 
 # Only run when Rust sources or manifests are part of the commit.
 staged=$(git diff --cached --name-only --diff-filter=ACMR)
 echo "$staged" | grep -qE '^(app|bridge)/.*\.(rs|toml)$' || exit 0
+
+echo "pre-commit: rustfmt (app) ..."
+(cd app && cargo fmt --check)
+
+echo "pre-commit: rustfmt (bridge) ..."
+(cd bridge && cargo fmt --all --check)
 
 echo "pre-commit: clippy (bridge) ..."
 (cd bridge && cargo clippy --quiet --all-targets -- -D warnings)

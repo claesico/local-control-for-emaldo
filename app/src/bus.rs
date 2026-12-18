@@ -21,28 +21,51 @@ use std::time::Duration;
 pub type SweepResult = (Vec<(String, String)>, Vec<(usize, String)>);
 
 pub struct Bus {
+    // Lock before ports. Keep attachment changes out of a setpoint transaction.
+    mapping: Mutex<u64>,
     ports: Mutex<Vec<Option<SerialPort>>>,
 }
 
 impl Bus {
     pub fn new() -> Arc<Bus> {
         Arc::new(Bus {
+            mapping: Mutex::new(0),
             ports: Mutex::new(Vec::new()),
         })
     }
 
+    pub(crate) fn pin_mapping(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.mapping.lock().unwrap()
+    }
+
     /// Attach the single (primary) port, replacing everything.
     pub fn attach(&self, port: SerialPort) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         *self.ports.lock().unwrap() = vec![Some(port)];
     }
 
     /// Attach a set of ports (index 0 = primary). Missing ones are skipped
     /// by the caller (pass only successfully opened ports in order).
     pub fn attach_all(&self, ports: Vec<SerialPort>) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
     }
 
+    /// Add one more port after the others (a port that was silent when the
+    /// bus was attached and answers now). Returns the number of ports held.
+    pub fn attach_more(&self, port: SerialPort) -> usize {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
+        let mut guard = self.ports.lock().unwrap();
+        guard.push(Some(port));
+        guard.len()
+    }
+
     pub fn detach(&self) {
+        let mut generation = self.pin_mapping();
+        *generation = generation.wrapping_add(1);
         self.ports.lock().unwrap().clear();
     }
 
@@ -90,6 +113,19 @@ impl Bus {
             .enumerate()
             .filter(|(_, p)| p.is_some())
             .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Device paths of the attached ports, in attach order ("" for a closed
+    /// slot). The controller re-keys the phase map (phasebal.rs) with these:
+    /// a port re-attached by the re-probe lands at the end of this list, not
+    /// at its `hardware.inverter_ports` position.
+    pub fn port_paths(&self) -> Vec<String> {
+        self.ports
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_ref().map(|p| p.path.clone()).unwrap_or_default())
             .collect()
     }
 
@@ -371,6 +407,7 @@ impl Bus {
         blk_len: u16,
         reg: u16,
         value: u16,
+        per_port: Option<&[u16]>,
         timeout: Duration,
         skip_noop: bool,
     ) -> Vec<(usize, Result<(), String>)> {
@@ -382,6 +419,8 @@ impl Bus {
             let Some(port) = slot.as_mut() else {
                 continue;
             };
+            // A per-port list (the per-phase split) beats the common value.
+            let value = per_port.and_then(|v| v.get(i).copied()).unwrap_or(value);
             let res = (|| -> Result<(), String> {
                 let b = retry_stale_port(port, |p| {
                     modbus::read_registers_fast(
@@ -524,7 +563,35 @@ mod tests {
             b.read_all_inverters(1, (0x0FA0, 1), (0x0FAF, 1), Duration::from_millis(10));
         assert!(reads.is_empty() && errs.is_empty());
         assert!(b
-            .write_setpoint_all(1, 0x0FD8, 6, 0x0FDD, 300, Duration::from_millis(10), true)
+            .write_setpoint_all(
+                1,
+                0x0FD8,
+                6,
+                0x0FDD,
+                300,
+                None,
+                Duration::from_millis(10),
+                true
+            )
             .is_empty());
+    }
+
+    /// The phase map is re-keyed by these paths (phasebal.rs): a port
+    /// re-attached later lands at the end, so the order must survive.
+    #[test]
+    fn port_paths_follow_the_attach_order() {
+        let (master_a, path_a) = crate::ptytest::open_pty();
+        let (master_b, path_b) = crate::ptytest::open_pty();
+        let a = SerialPort::open(&path_a, 9600).expect("open pty a");
+        let b = Bus::new();
+        b.attach_all(vec![a]);
+        assert_eq!(b.port_paths(), vec![path_a.clone()]);
+        let b_port = SerialPort::open(&path_b, 9600).expect("open pty b");
+        assert_eq!(b.attach_more(b_port), 2);
+        assert_eq!(b.port_paths(), vec![path_a, path_b]);
+        b.detach();
+        assert!(b.port_paths().is_empty());
+        drop(master_a);
+        drop(master_b);
     }
 }

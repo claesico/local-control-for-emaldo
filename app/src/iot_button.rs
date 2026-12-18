@@ -219,4 +219,27 @@ mod tests {
         assert!(!read_level(&File::open(&f).unwrap()).unwrap());
         std::fs::remove_file(&f).ok();
     }
+
+    #[test]
+    fn button_gate_rereads_the_config_so_a_toggle_needs_no_restart() {
+        // The listener thread re-checks these two fields on every press
+        // (and again on release, run()), so flipping EV off in the settings
+        // is picked up by the next press without restarting the process.
+        let dir = std::env::temp_dir().join(format!("emaldo-iotbtn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::Store::load(&dir.join("config.json")).unwrap();
+        // Defaults: EV on, but the button is not "charge".
+        assert!(!enabled(&cfg));
+        let mut c = cfg.get();
+        c.hardware.ev_iot_button = "charge".into();
+        cfg.set_runtime(c);
+        assert!(enabled(&cfg));
+        // EV switched off mid-flight: the press is simply ignored.
+        let mut c = cfg.get();
+        c.hardware.ev_enabled = false;
+        cfg.set_runtime(c);
+        assert!(!enabled(&cfg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

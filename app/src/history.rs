@@ -56,6 +56,11 @@ pub struct Sample {
     /// EV-gun load, W (0 while no gun answers).
     #[serde(default)]
     pub veh: f64,
+    /// The policy's sleep slot was active (inverters off): power flows are
+    /// genuinely zero and PV reads nothing, so the plan chart shades these
+    /// spans instead of showing an unexplained empty stretch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep: bool,
     /// Policy setpoint active at the time, W (+ = charge). Needed to tell
     /// commanded flow apart from the housekeeping bleed in analysis.
     #[serde(default)]
@@ -105,6 +110,7 @@ impl Sample {
             keepon: num(&["keepon"]).unwrap_or(0.0),
             veh: num(&["veh", "ev_w", "ev_power_w"]).unwrap_or(0.0),
             sp: num(&["sp", "setpoint_w"]).unwrap_or(0.0),
+            sleep: num(&["sleep", "sleeping"]).is_some_and(|v| v != 0.0),
         })
     }
 }
@@ -266,6 +272,22 @@ pub fn load_window(dir: &Path, raw_days: u64) -> Vec<Sample> {
             out.retain(|s| s.t >= keep_from);
         }
     }
+    out
+}
+
+/// The raw samples with `from <= t < to`, oldest first. Reads only the day
+/// segments the span touches (two for a local day), never the whole window.
+pub fn load_span(dir: &Path, from: i64, to: i64) -> Vec<Sample> {
+    let mut out = Vec::new();
+    if to <= from {
+        return out;
+    }
+    for day in day_of(from)..=day_of(to - 1) {
+        read_samples(&seg_path(dir, day), &mut out);
+    }
+    out.retain(|s| s.t >= from && s.t < to);
+    out.sort_by_key(|s| s.t);
+    out.dedup_by_key(|s| s.t);
     out
 }
 
@@ -531,6 +553,17 @@ fn current_price(t: &TelemStore) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Spot price of the quarter-hour that contains `t`, EUR/kWh (0 when the
+/// price list does not cover it).
+pub fn spot_now(st: &crate::telemetry::State, t: i64) -> f64 {
+    st.prices
+        .next_slots
+        .iter()
+        .find(|s| s.start as i64 <= t && t < s.start as i64 + 900)
+        .map(|s| s.eur_kwh)
+        .unwrap_or(0.0)
+}
+
 /// Background sampler thread. `retention` is re-read every sample so a
 /// settings change applies without a restart; housekeeping runs hourly.
 pub fn start(
@@ -561,6 +594,7 @@ pub fn start(
                         keepon: st.keepon_w,
                         veh: st.vehicle_w,
                         sp: st.policy.setpoint_w as f64,
+                        sleep: st.sleep.sleeping,
                     };
                     append(&dir, &s);
                     // Housekeeping at most hourly, and not on every sample.
@@ -592,6 +626,7 @@ mod tests {
             keepon: 0.0,
             veh: 0.0,
             sp: 0.0,
+            sleep: false,
         }
     }
 
@@ -609,6 +644,22 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!((v[0].soc - 51.0).abs() < 1e-9);
         assert!((v[1].soc - 52.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_span_reads_only_its_own_samples_across_the_utc_day_edge() {
+        let dir = std::env::temp_dir().join(format!("hist-span-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let midnight = 20_000 * 86400; // a UTC day edge
+        for t in [midnight - 7200, midnight - 3600, midnight, midnight + 300] {
+            append(&dir, &sample(t, 50.0));
+        }
+        let v = load_span(&dir, midnight - 3600, midnight + 300);
+        let ts: Vec<i64> = v.iter().map(|s| s.t).collect();
+        assert_eq!(ts, vec![midnight - 3600, midnight]);
+        assert!(load_span(&dir, midnight, midnight).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

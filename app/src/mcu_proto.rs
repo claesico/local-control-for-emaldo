@@ -91,6 +91,36 @@ pub const CMD_LIN_CONTROL: u16 = 0x0006;
 /// periodically (subsystem/EV wake).
 pub const CMD_EV_SUBSYS: u16 = 0xFF11;
 
+/// `ResetModule` — vendor remedy for a present-but-silent battery module
+/// (or a housekeeping-MCU reset). Request payload is 2 bytes
+/// `[module, index]` (`bmtp.ResetModuleReq`); response `bmtp.ResetModuleRsp`
+/// is an empty struct. See `docs/BMTPSDK_WIRE_FORMAT.md` §8b.
+pub const CMD_RESET_MODULE: u16 = 0x000B;
+/// `ResetModule` module selector: housekeeping MCU itself (`Index = 0`).
+pub const RESET_MODULE_MCU: u8 = 0x00;
+/// `ResetModule` module selector: battery pack (`Index` = 0-based pack index).
+pub const RESET_MODULE_BATTERY: u8 = 0x01;
+
+/// Build the 2-byte `bmtp.ResetModuleReq` payload `[module, index]`.
+pub fn reset_module_payload(module: u8, index: u8) -> [u8; 2] {
+    [module, index]
+}
+
+/// Validate a `bmtp.ResetModuleRsp` payload. The recovered struct is empty
+/// (0 bytes); the vendor's streaming `bmtp/encoding` decoder also ignores
+/// trailing bytes, so tolerate a single `0x00` status byte but surface any
+/// other non-empty payload as an unexpected reply.
+pub fn validate_reset_module_rsp(data: &[u8]) -> Result<(), String> {
+    match data {
+        [] | [0x00] => Ok(()),
+        other => Err(format!(
+            "unexpected ResetModule response payload ({}B): {}",
+            other.len(),
+            hex(other)
+        )),
+    }
+}
+
 pub const DEFAULT_TIMEOUT_MS: u64 = 800;
 
 #[derive(Clone, Debug)]
@@ -332,6 +362,14 @@ impl Client {
         self.send(CMD_EV_GUN_CONTROL, &[0, 0, 0, 0])?;
         self.send(CMD_LIN_CONTROL, &[0x07, 0x01, 0x04, 0x00])?;
         Ok(())
+    }
+
+    /// Send `0x000b ResetModule` for `module` / `index` and wait for its ACK.
+    /// Serialized through this client's single-outstanding-request `request`
+    /// path; callers must ensure no other process/thread owns the UART.
+    pub fn reset_module(&mut self, module: u8, index: u8) -> Result<(), String> {
+        let reply = self.request(CMD_RESET_MODULE, &reset_module_payload(module, index))?;
+        validate_reset_module_rsp(&reply)
     }
 }
 
@@ -1285,5 +1323,105 @@ mod responder_compat {
         assert_eq!(f.seq, 7);
         assert_eq!(f.command, CMD_READ_BATTERY_INFO);
         assert_eq!(&f.data[..], &[0x05, 0x03, 0xc9, 0x00]);
+    }
+}
+
+#[cfg(test)]
+mod reset_module_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn request_frame_matches_vendor_capture() {
+        // Captured from vendor cloud `reset_module {"type":1,"index":2}` and
+        // `reboot_batteries {"bats":[2]}` (docs/BMTPSDK_WIRE_FORMAT.md §8b).
+        assert_eq!(reset_module_payload(RESET_MODULE_BATTERY, 2), [0x01, 0x02]);
+        let frame = encode(TYPE_REQUEST, 0x1234, CMD_RESET_MODULE, &[0x01, 0x02]).unwrap();
+        assert_eq!(frame, unhex("00 00 01 08 00 34 12 0b 00 00 00 01 02 26"));
+        let decoded = decode(&frame).unwrap();
+        assert_eq!(decoded.command, CMD_RESET_MODULE);
+        assert_eq!(decoded.data, vec![0x01, 0x02]);
+    }
+
+    #[test]
+    fn response_payload_validation() {
+        // bmtp.ResetModuleRsp is an empty struct; a bare 0x00 status byte is
+        // also ignored by the vendor's streaming decoder.
+        assert!(validate_reset_module_rsp(&[]).is_ok());
+        assert!(validate_reset_module_rsp(&[0x00]).is_ok());
+        assert!(validate_reset_module_rsp(&[0x01]).is_err());
+        assert!(validate_reset_module_rsp(&[0xff, 0x00]).is_err());
+    }
+
+    /// Read one complete Bmtp frame from a pty master (a single `read` on a
+    /// pty may return a short chunk).
+    fn read_frame(master: &mut std::fs::File) -> Frame {
+        let mut acc = Vec::new();
+        let mut raw = [0u8; 64];
+        for _ in 0..20 {
+            let n = master.read(&mut raw).expect("read request");
+            acc.extend_from_slice(&raw[..n]);
+            if let Ok(f) = decode(&acc) {
+                return f;
+            }
+        }
+        panic!("no complete frame, got {} bytes: {}", acc.len(), hex(&acc));
+    }
+
+    #[test]
+    fn reset_battery_over_pty_end_to_end() {
+        let (mut master, slave_path) = crate::ptytest::open_pty();
+        // Open the slave before reading on the master: a pty master read
+        // returns EIO until at least one slave fd is open.
+        let mut client = Client::open(&slave_path, 115200, Duration::from_secs(2)).unwrap();
+        let server = std::thread::spawn(move || {
+            let req = read_frame(&mut master);
+            assert_eq!(req.typ, TYPE_REQUEST);
+            assert_eq!(req.command, CMD_RESET_MODULE);
+            assert_eq!(req.data, vec![0x01, 0x02]);
+            // Exact captured ACK shape: empty ResetModuleRsp (Id=0x1234 -> 2b).
+            let ack = encode(TYPE_RESPONSE, req.seq, CMD_RESET_MODULE, &[]).unwrap();
+            if req.seq == 0x1234 {
+                assert_eq!(ack, unhex("00 01 01 06 00 34 12 0b 00 00 00 2b"));
+            }
+            master.write_all(&ack).expect("write ack");
+            // Keep the master open until the client has read the reply:
+            // closing it discards unread slave input (same as ptytest.rs).
+            master
+        });
+
+        client.seq = 0x1234;
+        let res = client.reset_module(RESET_MODULE_BATTERY, 2);
+        let master = server.join().unwrap();
+        res.expect("reset ack");
+        drop(master);
+    }
+
+    #[test]
+    fn reset_module_rejects_unexpected_status_payload() {
+        let (mut master, slave_path) = crate::ptytest::open_pty();
+        let mut client = Client::open(&slave_path, 115200, Duration::from_secs(2)).unwrap();
+        let server = std::thread::spawn(move || {
+            let req = read_frame(&mut master);
+            let ack = encode(TYPE_RESPONSE, req.seq, CMD_RESET_MODULE, &[0x07]).unwrap();
+            master.write_all(&ack).unwrap();
+            master
+        });
+        let res = client.reset_module(RESET_MODULE_MCU, 0);
+        let master = server.join().unwrap();
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("unexpected ResetModule response payload"),
+            "{err}"
+        );
+        drop(master);
     }
 }

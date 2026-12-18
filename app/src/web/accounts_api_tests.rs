@@ -96,6 +96,33 @@ fn create_guest(server: &WebServer, admin: &str, access: &str) -> (u16, Value) {
     send(server, "POST", "/api/v1/users", admin, request)
 }
 
+/// A request without the bearer header, answered with the whole response:
+/// for routes where the content type or body is not a session's JSON.
+fn send_plain(server: &WebServer, request: String) -> (u16, String, String) {
+    let mut exchange = Exchange {
+        request: Cursor::new(request.into_bytes()),
+        response: Vec::new(),
+    };
+    server.serve(&mut exchange, false);
+    let response = String::from_utf8_lossy(&exchange.response).into_owned();
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let ctype = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-type")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    (status, ctype, body.to_string())
+}
+
 #[test]
 fn a_viewer_can_look_but_not_change() {
     let server = server("viewer");
@@ -211,4 +238,190 @@ fn everyone_changes_their_own_password_only() {
     );
     login(&server, "guest", "another-password");
     login(&server, "admin", ADMIN_PW);
+}
+
+#[test]
+fn the_savings_card_is_computed_only_when_switched_on() {
+    let server = server("savings");
+    let admin = login(&server, "admin", ADMIN_PW);
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["show_savings"], json!(false));
+    assert_eq!(
+        send(&server, "GET", "/api/v1/savings/today", &admin, Value::Null).0,
+        404
+    );
+    let on = json!({"web.show_savings": true});
+    assert_eq!(send(&server, "POST", "/api/v1/config", &admin, on).0, 200);
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["show_savings"], json!(true));
+    let (status, reply) = send(&server, "GET", "/api/v1/savings/today", &admin, Value::Null);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["day"]["samples"], json!(0));
+    assert_eq!(
+        send(&server, "GET", "/api/v1/savings/today", "", Value::Null).0,
+        401
+    );
+}
+
+#[test]
+fn the_theme_survives_a_config_put_and_reaches_the_role_probe() {
+    let server = server("theme");
+    let admin = login(&server, "admin", ADMIN_PW);
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["theme"], json!("system"));
+    let light = json!({"web.theme": "light"});
+    assert_eq!(
+        send(&server, "POST", "/api/v1/config", &admin, light).0,
+        200
+    );
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["theme"], json!("light"));
+}
+
+#[test]
+fn the_grid_owner_list_is_for_admin_sessions_only() {
+    // GET /api/v1/tariff/dk/owners reaches Energi Data Service, so it sits
+    // behind the default-deny gate: nobody without a session, nobody viewing,
+    // only an admin gets past the auth stage. The upstream fetch itself is
+    // not made here (fetched, failed or rate limited are all "not refused").
+    let server = server("owners");
+    let admin = login(&server, "admin", ADMIN_PW);
+    create_guest(&server, &admin, "viewer");
+    let guest = login(&server, "guest", GUEST_PW);
+
+    assert_eq!(
+        send(&server, "GET", "/api/v1/tariff/dk/owners", "", Value::Null).0,
+        401
+    );
+    assert_eq!(
+        send(
+            &server,
+            "GET",
+            "/api/v1/tariff/dk/owners",
+            &guest,
+            Value::Null
+        )
+        .0,
+        403
+    );
+    let (status, reply) = send(
+        &server,
+        "GET",
+        "/api/v1/tariff/dk/owners",
+        &admin,
+        Value::Null,
+    );
+    assert_ne!(status, 401, "{reply}");
+    assert_ne!(status, 403, "{reply}");
+}
+
+#[test]
+fn the_grid_company_list_is_served_without_a_login() {
+    // Public regulator data, served like the page's other static files: no
+    // session, before or after setup.
+    let server = server("grid-companies");
+    let request = "GET /grid_companies.json HTTP/1.1\r\n\r\n";
+    let (status, ctype, body) = send_plain(&server, request.to_string());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(ctype, "application/json");
+    let list: Value = serde_json::from_str(&body).expect("grid_companies.json is JSON");
+    for country in ["se", "fi"] {
+        let companies = list[country]["companies"].as_array().expect(country);
+        assert!(!companies.is_empty(), "{country} has no companies");
+        let name = companies[0]["name"].as_str().expect(country);
+        assert!(!name.trim().is_empty(), "{country} company without a name");
+    }
+    assert_eq!(
+        list["se"]["companies"][0]["name"],
+        json!("AB Borlänge Energi Elnät")
+    );
+    assert_eq!(
+        list["fi"]["companies"][0]["name"],
+        json!("Alajärven Sähkö Oy")
+    );
+}
+
+#[test]
+fn the_solar_backfill_route_is_gone() {
+    // The forecast correction learns continuously; the manual calibration
+    // backfill (and its Open-Meteo history fetch) was removed.
+    let server = server("backfill");
+    let admin = login(&server, "admin", ADMIN_PW);
+    let (status, reply) = send(
+        &server,
+        "POST",
+        "/api/v1/solar/backfill",
+        &admin,
+        json!({"days": 30}),
+    );
+    assert_eq!(status, 404, "{reply}");
+}
+
+#[test]
+fn the_settings_pages_serve_the_spa_shell() {
+    // The settings area is split into /settings/setup/, /settings/base/,
+    // /settings/solar/ and /settings/authentication/; all of them (and their
+    // bare forms) serve the SPA shell.
+    let srv = server("settings-shell");
+    for path in [
+        "/settings",
+        "/settings/",
+        "/settings/setup",
+        "/settings/setup/",
+        "/settings/base",
+        "/settings/base/",
+        "/settings/solar",
+        "/settings/solar/",
+        "/settings/authentication",
+        "/settings/authentication/",
+    ] {
+        let request = format!("GET {path} HTTP/1.1\r\n\r\n");
+        let mut ex = Exchange {
+            request: Cursor::new(request.into_bytes()),
+            response: Vec::new(),
+        };
+        srv.serve(&mut ex, false);
+        let response = String::from_utf8_lossy(&ex.response).into_owned();
+        let status = response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 200, "{path} status");
+        assert!(response.contains("Content-Type: text/html"), "{path} type");
+        assert!(
+            response.contains("id=\"solar\""),
+            "{path}: solar pane missing"
+        );
+        assert!(
+            response.contains("id=\"base\""),
+            "{path}: base pane missing"
+        );
+        assert!(
+            response.contains("id=\"authentication\""),
+            "{path}: authentication pane missing"
+        );
+    }
+}
+
+#[test]
+fn the_shell_script_keeps_the_solar_routing_and_fields() {
+    // /app.js must reach the browser with the solar sub-page routing and the
+    // PV settings fields it drives.
+    let srv = server("settings-js");
+    let mut ex = Exchange {
+        request: Cursor::new(b"GET /app.js HTTP/1.1\r\n\r\n".to_vec()),
+        response: Vec::new(),
+    };
+    srv.serve(&mut ex, false);
+    let response = String::from_utf8_lossy(&ex.response).into_owned();
+    assert_eq!(response.split_whitespace().nth(1), Some("200"));
+    assert!(response.contains("settings/solar"), "solar routing lost");
+    assert!(response.contains("settings/base"), "base routing lost");
+    assert!(
+        response.contains("settings/authentication"),
+        "authentication routing lost"
+    );
+    assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
+    assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
 }

@@ -171,6 +171,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
         // Commands first, so a queued stop is not delayed by a busy charge point.
         let mut outgoing_ok = true;
         while let Ok(text) = rx.try_recv() {
+            eprintln!("ocpp: sending command to charge point");
             if ws.send(Message::Text(text.into())).is_err() {
                 outgoing_ok = false;
                 break;
@@ -195,6 +196,10 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
             }
         }
     }
+    // Send a WebSocket close frame so the charge point knows the connection
+    // ended cleanly. Zaptec Go 2 documents that it will NOT re-send
+    // BootNotification on reconnect unless it received a close frame first.
+    let _ = ws.send(Message::Close(None));
     lock(link).detach(session);
     events("info", "charge point disconnected");
     eprintln!("ocpp: charge point disconnected");
@@ -213,6 +218,7 @@ fn handle_text(
             action,
             payload,
         }) => {
+            eprintln!("ocpp: received {action} from charge point");
             let (reply, booted) = {
                 let mut link = lock(link);
                 let now = now_rfc3339();

@@ -95,6 +95,8 @@ pub struct CallError {
 pub struct ChargePoint {
     pub vendor: String,
     pub model: String,
+    pub serial_number: String,
+    pub firmware_version: String,
     pub booted: bool,
     /// Status of connector 0, the box itself (OCPP 1.6 reports it too).
     pub main_status: String,
@@ -132,6 +134,8 @@ impl ChargePoint {
             "BootNotification" => {
                 self.vendor = str_field(payload, "chargePointVendor");
                 self.model = str_field(payload, "chargePointModel");
+                self.serial_number = str_field(payload, "chargePointSerialNumber");
+                self.firmware_version = str_field(payload, "firmwareVersion");
                 self.booted = true;
                 Ok(json!({
                     "currentTime": now_rfc3339,
@@ -296,6 +300,7 @@ pub fn set_charging_profile(
     phases: u32,
     profile_id: i32,
 ) -> (String, Value) {
+    let start = "2020-01-01T00:00:00Z".to_string();
     (
         "SetChargingProfile".into(),
         json!({
@@ -306,6 +311,7 @@ pub fn set_charging_profile(
                 "chargingProfilePurpose": "TxDefaultProfile",
                 "chargingProfileKind": "Absolute",
                 "chargingSchedule": {
+                    "startSchedule": start,
                     "chargingRateUnit": "A",
                     "chargingSchedulePeriod": [
                         { "startPeriod": 0, "limit": limit_a, "numberPhases": phases }

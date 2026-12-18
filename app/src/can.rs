@@ -260,6 +260,9 @@ impl Assembler {
 /// len_words * 2 data bytes`, with big-endian u16 values.
 #[derive(Clone, Debug, Default)]
 pub struct BakData {
+    pub has_current: bool,
+    pub has_soc: bool,
+    pub protection_clear: Option<bool>,
     pub cells_mv: Vec<u16>,
     /// (30000 - raw) * 10 mA; + = charging
     pub current_ma: i32,
@@ -357,6 +360,7 @@ fn decode_bak_tlv(data: &[u8], framed: bool) -> Option<BakData> {
             }
             2 => {
                 let v = be16(d, 0)?;
+                out.has_current = true;
                 out.current_ma = (30000i32 - v as i32) * 10;
             }
             3 => {
@@ -364,6 +368,7 @@ fn decode_bak_tlv(data: &[u8], framed: bool) -> Option<BakData> {
                 if framed && raw > 10_000 {
                     return None;
                 }
+                out.has_soc = true;
                 out.soc_hundredths = raw;
             }
             4 => {
@@ -390,7 +395,13 @@ fn decode_bak_tlv(data: &[u8], framed: bool) -> Option<BakData> {
             6 => {
                 out.state = d.to_vec();
             }
-            10 | 11 => {}
+            // The protection block may contain multiple words. Do not
+            // discard the report for telemetry if reassertion is unsafe.
+            10 => {
+                let clear = !d.is_empty() && d.iter().all(|v| *v == 0);
+                out.protection_clear = Some(out.protection_clear.unwrap_or(true) && clear);
+            }
+            11 => {}
             _ => break,
         }
         pos = start + n;
@@ -449,6 +460,9 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         health_percent: bak.health_percent,
         temp_min_c: tmin,
         temp_max_c: tmax,
+        // Passive samples never authorize an active MOS request.
+        mos_clear: false,
+        reassert_data: false,
         charge_mos_open: bak.charge_mos_open(),
         charging: bak.charging(),
         current_limiting: bak.current_limiting().unwrap_or(false),

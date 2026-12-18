@@ -369,6 +369,10 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 health_percent: bak.health_percent,
                 temp_min_c: tmin,
                 temp_max_c: tmax,
+                mos_clear: bak.state.len() >= 3 && bak.protection_clear == Some(true),
+                reassert_data: bak.has_soc
+                    && bak.has_current
+                    && bak.state.get(2).is_some_and(|v| v & 0x20 == 0),
                 charge_mos_open: bak.charge_mos_open(),
                 charging: bak.charging(),
                 current_limiting: bak.current_limiting().unwrap_or(false),
@@ -954,6 +958,33 @@ pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Stor
         .expect("spawn can poller");
 }
 
+// Only consider replies collected in this poll. The inverter sleep state
+// is not evidence that a BMS has cleared a protection condition.
+fn may_reassert(
+    target: (u8, u8),
+    expected: &[(u8, u8)],
+    got: &[CanBattery],
+    d: &crate::config::DerateConfig,
+) -> bool {
+    got.iter().any(|b| (b.cabinet, b.position) == target)
+        && expected
+            .iter()
+            .all(|id| got.iter().any(|b| (b.cabinet, b.position) == *id))
+        && got.iter().all(|b| {
+            b.mos_clear
+                && ((b.cabinet, b.position) != target
+                    || (b.charge_mos_open
+                        && b.reassert_data
+                        && b.voltage_mv > 0
+                        && b.cell_min_mv > 0
+                        && !b.temps_c.is_empty()
+                        && b.temp_min_c > d.charge_temp_min_c
+                        && b.temp_max_c < d.charge_temp_max_c
+                        && b.soc_hundredths
+                            .is_some_and(|v| f64::from(v) < 100.0 * d.soc_hard_stop_percent)))
+        })
+}
+
 fn poll_targets(mut packs: Vec<(u8, u8)>) -> (Vec<(u8, u8)>, bool) {
     let assumed = packs.is_empty();
     if assumed {
@@ -1089,7 +1120,18 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                         .get(&id)
                         .map(|t| t.elapsed() > Duration::from_secs(60))
                         .unwrap_or(true);
-                    if due && cfg.get().control.writes_enabled {
+                    if !due {
+                        continue;
+                    }
+                    let current = cfg.get();
+                    if current.control.writes_enabled
+                        && may_reassert(
+                            id,
+                            &telem.current().can.expected_seats,
+                            &got,
+                            &current.policy.derate,
+                        )
+                    {
                         let _ = send_paged(
                             &sock,
                             TYPE_TUNNEL,
@@ -1421,6 +1463,100 @@ mod tests {
         assert!(!g.desired("auto", true, 5.0, 10.0, f64::INFINITY));
         g.on = false;
         assert!(!g.desired("auto", true, 5.0, 10.0, f64::INFINITY));
+    }
+
+    fn mos_sample(flags: u8, temp: u8, soc: u16, protection: &[u8]) -> CanBattery {
+        let mut m = soc_report(soc);
+        m.data.extend([
+            2, 1, 117, 48, 5, 1, 0, temp, 6, 2, 0, 0, flags, 0, 8, 1, 20, 80,
+        ]);
+        m.data.extend(protection);
+        let mut b = decode_tunnel(&m.data).unwrap();
+        b.position = 1;
+        b
+    }
+
+    #[test]
+    fn mos_guard_requires_clear_protection() {
+        let d = crate::config::DerateConfig::default();
+        let seats = [(1, 1)];
+        let allowed = |p: &[u8]| may_reassert((1, 1), &seats, &[mos_sample(16, 70, 5000, p)], &d);
+        assert!(allowed(&[10, 2, 0, 0, 0, 0]));
+        assert!(!allowed(&[10, 2, 0, 0, 0, 1]));
+        assert!(!allowed(&[10, 1, 0, 1, 10, 1, 0, 0]));
+        assert!(!allowed(&[]));
+    }
+
+    #[test]
+    fn mos_guard_checks_target() {
+        let d = crate::config::DerateConfig::default();
+        let seats = [(1, 1)];
+        let allowed = |flags, temp, soc| {
+            may_reassert(
+                (1, 1),
+                &seats,
+                &[mos_sample(flags, temp, soc, &[10, 1, 0, 0])],
+                &d,
+            )
+        };
+        assert!(allowed(16, 70, 5000));
+        assert!(!allowed(48, 70, 5000));
+        assert!(!allowed(16, 110, 5000));
+        assert!(!allowed(16, 10, 5000));
+        assert!(!allowed(16, 70, 10000));
+    }
+
+    #[test]
+    fn mos_guard_requires_same_poll_and_recovers() {
+        let d = crate::config::DerateConfig::default();
+        for n in [1, 2, 4, 8] {
+            let seats: Vec<_> = (1..=n).map(|p| (1, p)).collect();
+            let mut got: Vec<_> = (1..=n)
+                .map(|p| {
+                    let mut b = mos_sample(16, 70, 5000, &[10, 1, 0, 0]);
+                    b.position = p;
+                    b
+                })
+                .collect();
+            let ok = |r: &[CanBattery]| may_reassert((1, 1), &seats, r, &d);
+            assert!(ok(&got));
+            let last = got.pop().unwrap();
+            assert!(!ok(&got));
+            got.push(last.clone());
+            assert!(ok(&got));
+            let mut fault = mos_sample(16, 70, 5000, &[10, 1, 0, 2]);
+            fault.position = n;
+            got.push(fault);
+            assert!(!ok(&got));
+        }
+    }
+
+    #[test]
+    fn mos_guard_shared_roster_survives_poll_restart() {
+        let d = crate::config::DerateConfig::default();
+        for configured in [false, true] {
+            let store = TelemStore::new();
+            let a = mos_sample(16, 70, 5000, &[10, 1, 0, 0]);
+            let mut b = mos_sample(0, 70, 5000, &[10, 1, 0, 0]);
+            b.position = 2;
+            let allows = |got: &[CanBattery]| {
+                may_reassert((1, 1), &store.current().can.expected_seats, got, &d)
+            };
+            if configured {
+                store.track_seats(&[(1, 1), (1, 2)]);
+            }
+            store.track_seats(&[(1, 1)]);
+            assert_eq!(allows(std::slice::from_ref(&a)), !configured);
+            store.track_seats(&[(1, 1), (1, 2)]);
+            assert!(allows(&[a.clone(), b.clone()]));
+            assert!(!allows(std::slice::from_ref(&a)));
+            // A new poll loop discovers only the first seat.
+            store.track_seats(&[(1, 1)]);
+            assert!(!allows(std::slice::from_ref(&a)));
+            assert!(!allows(&[]));
+            assert!(!allows(std::slice::from_ref(&b)));
+            assert!(allows(&[a, b]));
+        }
     }
 
     fn soc_report(raw: u16) -> crate::can::DinMessage {

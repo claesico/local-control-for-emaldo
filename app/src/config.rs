@@ -879,9 +879,12 @@ pub struct HeatFilmConfig {
     /// Web app "Battery is outside" switch — the temperature guard's master
     /// enable. When `true` and `mode == "auto"`, the guard turns the heat
     /// films on while the coldest pack temperature is below `on_below_c` and
-    /// releases them above `off_above_c`. When `false` (the default: an inside,
-    /// warm installation) the guard stays idle and no film is ever commanded
-    /// automatically.
+    /// releases them above `off_above_c`. Defaults to `true`: the guard only
+    /// ever heats when the packs are genuinely cold, so it is harmless for an
+    /// inside, warm installation (it stays idle) and protects an outside one
+    /// out of the box. An inside installation that does not want the packs
+    /// warmed switches it off; the guard then stays idle and no film is ever
+    /// commanded automatically.
     pub battery_outdoors: bool,
     /// Control mode. `"auto"` follows the temperature guard (`battery_outdoors`
     /// decides whether it is live). `"on"` / `"off"` force the films regardless
@@ -905,7 +908,7 @@ pub struct HeatFilmConfig {
 impl Default for HeatFilmConfig {
     fn default() -> Self {
         Self {
-            battery_outdoors: false,
+            battery_outdoors: true,
             mode: "auto".into(),
             on_below_c: 5.0,
             off_above_c: 10.0,

@@ -302,15 +302,18 @@ impl WebServer {
             }
             // SPA sub-pages: the settings area is split into /settings/setup/
             // (the setup guide and overview), /settings/base/ (the settings
-            // form and charge mode), /settings/solar/ (panels, coordinates,
-            // forecast) and /settings/authentication/ (password, accounts);
-            // the shell serves all of them, app.js picks the pane from the path.
+            // form), /settings/solar/ (panels, coordinates, forecast),
+            // /settings/ev-charger/ (EV charger and OCPP) and
+            // /settings/authentication/ (password, accounts); the shell serves
+            // all of them, app.js picks the pane from the path.
             ("GET", "/settings")
             | ("GET", "/settings/")
             | ("GET", "/settings/setup")
             | ("GET", "/settings/setup/")
             | ("GET", "/settings/solar")
             | ("GET", "/settings/solar/")
+            | ("GET", "/settings/ev-charger")
+            | ("GET", "/settings/ev-charger/")
             | ("GET", "/settings/base")
             | ("GET", "/settings/base/")
             | ("GET", "/settings/authentication")

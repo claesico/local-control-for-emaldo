@@ -654,7 +654,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -697,6 +697,7 @@ function applyRolePanes() {
     // base information is the driver's settings form).
     b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") ||
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
+               (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
                (b.dataset.tab === "base" && ROLE !== "driver");
   });
@@ -1534,11 +1535,11 @@ function renderDriverState(st) {
 
 // ---------------------------------------------------------------- EV card
 
-// The EV charging section lives inside the settings form (Base information
-// → EV charging) and is always reachable: its charger-present and fuse
-// settings are what switches a charger on. Only the charge-mode block
-// below them exists while a charger is configured — the same switch that
-// shows the EV tab.
+// The EV charger settings live in their own "EV charger" tab (Settings
+// group), shown only while "EV charger present" (Base information → General)
+// is on — that toggle stays reachable so the charger can be switched back on.
+// setEvPresent reveals the charge-mode block inside the tab while a charger
+// is configured; the Energy "EV charging" control tab follows the same switch.
 let EV_PRESENT = false;
 function setEvPresent(on) {
   if (EV_PRESENT === on) return;
@@ -1558,6 +1559,14 @@ function renderEv(ev) {
   if (tab && ROLE === "driver") {
     tab.hidden = off;
     if (off && tab.classList.contains("on")) show("overview");
+  }
+  // The EV charger settings tab follows the same "EV charger present" switch:
+  // hidden while no charger is configured (the toggle lives in Base information
+  // → General, so it stays reachable to switch the charger back on).
+  const tabCfg = document.querySelector('nav button[data-tab="evcfg"]');
+  if (tabCfg && ROLE === "driver") {
+    tabCfg.hidden = off;
+    if (off && tabCfg.classList.contains("on")) show("overview");
   }
   if (off) {
     body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Base information.</span>';
@@ -3972,7 +3981,12 @@ async function saveSettings() {
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
-  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); fillSettingsFields(j); }
+  // The OCPP settings are saved by their own endpoint and read back from the
+  // OCPP view, so do that BEFORE fillSettingsFields: fillSettingsFields
+  // re-reads the charger checkboxes from the global OCPP view. Running it
+  // first would re-check them from the stale view, and this POST would then
+  // send the reverted values (e.g. "draw passes the grid meter" snapping back
+  // on) and read the password field only after it was masked.
   if ($("cfg_ocpp_on")) {
     const body = { settings: {
       enabled: $("cfg_ocpp_on").checked,
@@ -3992,6 +4006,7 @@ async function saveSettings() {
       ro.ok ? "" : "warn");
     renderOcpp();
   }
+  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); fillSettingsFields(j); }
 }
 
 // Country presets, mirroring TariffConfig::preset_values() in tariff.rs.
@@ -4393,6 +4408,10 @@ function wireDriverSettings() {
     await saveSettings();
     msg("solar_msg", "saved ✓");
   });
+  if ($("save-evcfg")) $("save-evcfg").addEventListener("click", async () => {
+    await saveSettings();
+    msg("evcfg_msg", "saved ✓");
+  });
   $("cfg_planner").addEventListener("change", () => { readPlannerSettings(); renderPlannerSettings(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
@@ -4673,11 +4692,12 @@ function stopHardware() {
 // path here. Login keeps the URL, so /plan/ lands on the Plan tab once
 // signed in.
 
-const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "authentication", "hardware", "system", "logs"];
+const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"];
 
 function tabOfPath(path) {
   const p = path || "/";
   if (p.startsWith("/settings/solar")) return "solar";
+  if (p.startsWith("/settings/ev-charger")) return "evcfg";
   if (p.startsWith("/settings/base")) return "base";
   if (p.startsWith("/settings/authentication")) return "authentication";
   if (/^\/settings(\/setup)?\/?$/.test(p)) return "settings";
@@ -4697,6 +4717,7 @@ function openTab(tab, pushUrl) {
     const url = tab === "settings" ? "/settings/setup/"
       : tab === "base" ? "/settings/base/"
       : tab === "solar" ? "/settings/solar/"
+      : tab === "evcfg" ? "/settings/ev-charger/"
       : tab === "authentication" ? "/settings/authentication/"
       : "/" + tab + "/";
     try { history.pushState({ tab }, "", url); } catch (e) {}
@@ -4704,9 +4725,10 @@ function openTab(tab, pushUrl) {
   show(tab);
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();
-  if ((tab === "settings" || tab === "base") && ROLE === "driver") loadConfig();
+  if ((tab === "settings" || tab === "base" || tab === "evcfg") && ROLE === "driver") loadConfig();
   if (tab === "settings" && ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); }
   if (tab === "base" && ROLE === "driver") { loadHardLimits(); loadEvConfig(); }
+  if (tab === "evcfg" && ROLE === "driver") loadEvConfig();
   if (tab === "authentication" && ROLE === "driver" && ACCESS === "admin") loadUsers();
   if (tab === "system") { if (ROLE === "bridge") loadSystem(); else loadUpdate(); }
   if (tab === "logs") loadLogs();

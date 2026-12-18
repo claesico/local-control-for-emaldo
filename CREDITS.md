@@ -75,8 +75,10 @@ disappears.
   with admin/viewer roles, the hard safety limits, the timed emergency
   charge, the in-app software update with rollback, the live power figures
   on the sign-in page, the reserve-recharge hysteresis, the on-page
-  branding, and the CPU-load reductions (changed-values-only MQTT
-  publishes, TLS session tickets). His install reports drove the SSH
+  branding, the external car charger over OCPP 1.6J (the `ocpp` charge
+  point server, ported from his OCPP commits), and the CPU-load reductions
+  (changed-values-only MQTT publishes, TLS session tickets). His install
+  reports drove the SSH
   watchdog (`net-helper.service`) and the MQTT credential fields in the web
   UI. Today's ports from his fork: the full-state MQTT snapshot published
   once a minute with auto-generated diagnostic entities, the dark/light

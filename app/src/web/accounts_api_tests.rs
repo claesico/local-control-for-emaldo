@@ -372,6 +372,8 @@ fn the_settings_pages_serve_the_spa_shell() {
         "/settings/base/",
         "/settings/solar",
         "/settings/solar/",
+        "/settings/ev-charger",
+        "/settings/ev-charger/",
         "/settings/authentication",
         "/settings/authentication/",
     ] {

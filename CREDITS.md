@@ -39,7 +39,32 @@ disappears.
   opt-in end-at-zero balancing. He also maintains
   [ha-emaldo](https://github.com/pylenius/ha-emaldo), the Home Assistant
   integration for the Emaldo Power Core whose entity surface and
-  reverse-engineering informed this project from the start.
+  reverse-engineering informed this project from the start. Most recently:
+  the plan chart's dashed battery line drawn from the DP planner's own
+  end-of-slot levels (with a round-trip-loss fallback for the other
+  planners), the 24-hour chart zoom with full-height idle and self-use
+  bands, and the optional Finnish price forecast (`prices.forecast`, off
+  by default) built on the open
+  [nordpool-predict-fi](https://github.com/vividfog/nordpool-predict-fi)
+  model, which halves the hourly estimate error for unpublished quarters
+  in his measurements.
+
+- **[claesico](https://github.com/claesico)** — a batch of safety and
+  correctness hardening across the stack: the verified-zero inverter check
+  that must pass on every configured port before a non-zero setpoint is
+  admitted at startup, after Sleep or on reattachment; the fuse charge
+  ramp that restarts gradually after a charge-MOS veto instead of jumping
+  back to the pre-interruption level; envelope validation of framed BAK
+  battery reports (length, checksum, terminator, sane SOC) before they
+  become telemetry on either CAN path; hundredths-of-a-percent precision
+  when aggregating the battery bank's SOC; tracking of silent battery
+  seats through empty polls with recovery announced only on real evidence;
+  the read-only enforcement `probe mcu-reset` was missing; SunSpec
+  register-map walking by declared model length so external PV readers
+  stay inside each model on devices like the SMA Tripower; validation of
+  delivery area, date and market currency before a cached price day is
+  reused; and DST/clock-change awareness in the price refresher while it
+  is running.
 
 - **[Hannes Westman](https://github.com/klaparp/local-control-for-emaldo)** —
   a long series of ports from his fork: the main fuse guard (`fuse.rs`), the

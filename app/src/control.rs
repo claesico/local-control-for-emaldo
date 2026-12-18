@@ -702,6 +702,11 @@ impl Controller {
                     "STOP_ZERO: incomplete zero verification; non-zero request blocked".into();
                 return rec;
             }
+            // Check after potentially slow startup readbacks, also for phase-only orders.
+            if (value != 0 || split) && !self.telem.bank_ready(cfg.hardware.can_poll) {
+                rec.result = "rejected: incomplete or stale BAK bank".into();
+                return rec;
+            }
         }
         if bst {
             // BST steering: FC06 the sign-inverted per-phase setpoint to
@@ -1632,6 +1637,21 @@ mod tests {
         check_zero_readbacks("wake");
     }
 
+    #[test]
+    fn bank_startup_blocks_until_first_report() {
+        check_zero_readbacks("bank-start");
+    }
+
+    #[test]
+    fn bank_partial_loss_after_wake_blocks_writes() {
+        check_zero_readbacks("bank-wake");
+    }
+
+    #[test]
+    fn bank_total_loss_despite_fresh_timestamp_blocks_writes() {
+        check_zero_readbacks("bank-loss");
+    }
+
     fn check_zero_readbacks(case: &'static str) {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -1712,6 +1732,55 @@ mod tests {
             ctrl.status().last_result
         };
         let counts = || writes.each_ref().map(|n| n.load(SeqCst));
+        if case.starts_with("bank-") {
+            let mut c = cfg.get();
+            c.hardware.can_poll = true;
+            cfg.set_runtime(c);
+            let now = crate::telemetry::now_unix();
+            telem.update(|s| {
+                s.can.enabled = true;
+                s.can.batteries = (1..=2)
+                    .map(|position| crate::telemetry::CanBattery {
+                        cabinet: 1,
+                        position,
+                        last_seen: now,
+                        ..Default::default()
+                    })
+                    .collect();
+                s.can.active_poll = true;
+                s.can.expected_seats = vec![(1, 1), (1, 2)];
+                if case == "bank-start" {
+                    s.can.batteries.clear();
+                    s.battery.modules = 0;
+                } else if case == "bank-wake" {
+                    s.sleep.sleeping = true;
+                    s.sleep.since = now - 60;
+                    s.can.batteries[1].last_seen = now - 31;
+                    s.battery.modules = 1;
+                } else {
+                    for b in &mut s.can.batteries {
+                        b.last_seen = now - 31;
+                    }
+                    s.battery.modules = 2;
+                }
+            });
+            // A non-CAN update makes the shared timestamp current.
+            telem.update(|s| s.sleep.sleeping = false);
+            let result = send(300);
+            assert_eq!(counts(), [0; 3], "{result}");
+            assert!(send(0).contains("verified"));
+            telem.update(|s| {
+                s.can.batteries = (1..=2)
+                    .map(|position| crate::telemetry::CanBattery {
+                        cabinet: 1,
+                        position,
+                        last_seen: now,
+                        ..Default::default()
+                    })
+                    .collect();
+                s.battery.modules = 2;
+            });
+        }
         if case == "startup" {
             // Keep the primary responsive for the pre-write snapshot.
             silent.store(true, SeqCst);

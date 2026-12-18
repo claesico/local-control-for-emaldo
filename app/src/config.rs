@@ -218,6 +218,10 @@ pub struct HardwareConfig {
     /// polls). Requires exclusive CAN; use for the takeover mode.
     #[serde(default)]
     pub can_poll: bool,
+    /// Optional required (cabinet, seat) pairs for active polling at startup.
+    /// A seat missing from the first discovery cannot otherwise be known.
+    #[serde(default)]
+    pub expected_bak_seats: Vec<(u8, u8)>,
     #[serde(default = "default_can_iface")]
     pub can_iface: String,
     /// b-sensor (grid/load energy meter) sampling.
@@ -2016,6 +2020,7 @@ impl Default for HardwareConfig {
             mcu_control: false,
             can_listen: false,
             can_poll: false,
+            expected_bak_seats: Vec::new(),
             can_iface: default_can_iface(),
             meter_enabled: false,
             meter_port: default_meter_port(),

@@ -181,6 +181,7 @@ impl Engine {
         // not on every 5 s tick — the per-tick recompute used to rewrite a
         // slightly different setpoint every 30 s.
         let mut plan_cache: Option<(PlanKey, crate::optimizer::Plan)> = None;
+        let mut missing_bank = false;
         // Last tick's balancing-window state, for the open/close events.
         let mut bal_prev = false;
         // Daylight gate: the single PV-vs-overhead thermostat for the
@@ -278,6 +279,50 @@ impl Engine {
                 );
             }
             bal_prev = bal_active;
+
+            // A live meter, UI update or one responsive module must not
+            // mask an incomplete active CAN bank. Use the existing stop path.
+            if !crate::can_poll::bank_ready(&st.can, now) {
+                if !missing_bank {
+                    self.telem.add_event(
+                        "error",
+                        "policy",
+                        "BAK bank incomplete or stale; holding zero",
+                    );
+                }
+                // Keep the Sleep controller's heartbeat alive during CAN loss.
+                if let Some(sc) = &self.sleep {
+                    sc.set_desired(st.sleep.sleeping, "incomplete BAK bank");
+                }
+                if st.sleep.sleeping {
+                    self.act.poke();
+                }
+                if !st.sleep.sleeping
+                    && self.act.status().writes_enabled
+                    && (!missing_bank
+                        || latched_w != Some(0)
+                        || !self
+                            .act
+                            .status()
+                            .last_result
+                            .ends_with(" -> written+verified"))
+                {
+                    self.act.apply_safety(0, "watchdog: incomplete BAK bank");
+                }
+                missing_bank = true;
+                last_sent = None;
+                last_split = None;
+                follower.reset();
+                plan_cache = None;
+                fuse_guard = Default::default();
+                self.update_policy_state("watchdog", 0);
+                continue;
+            }
+            if missing_bank {
+                self.telem
+                    .add_event("info", "policy", "BAK bank reporting again");
+                missing_bank = false;
+            }
 
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;

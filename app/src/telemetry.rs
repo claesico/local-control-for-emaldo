@@ -285,6 +285,10 @@ pub struct CanState {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CanBattery {
+    #[serde(skip)]
+    pub mos_clear: bool,
+    #[serde(skip)]
+    pub reassert_data: bool,
     /// Every cell's voltage and every temperature sensor, in pack order.
     #[serde(default)]
     pub cells_mv: Vec<u16>,

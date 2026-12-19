@@ -1,3 +1,32 @@
+## v0.31.2 — 2026-12-19
+
+Patch release: two driver-mode safety fixes around active BAK polling — the
+driver no longer sends power setpoints while battery packs are missing or
+stale, and no longer re-closes a pack's charge switch blindly when its
+protection data is tripped or absent.
+
+- **Hold zero on missing or stale active BAK seats (#60).** A live meter or
+  UI update used to keep the shared telemetry timestamp fresh even when one
+  or all battery packs had gone silent for over 30 s. Active polling now
+  tracks every discovered or reporting seat (plus optional
+  `hardware.expected_bak_seats` at startup) and checks each seat's 30 s
+  freshness individually. While any known seat is missing or stale, the
+  policy holds 0 W through the safety path (retrying unverified stops and
+  keeping the Sleep heartbeat alive), and the setpoint write path rejects
+  non-zero requests while still allowing 0 W.
+- **Check BAK protection data before charge-MOS reassertion (#61).** Packs
+  open their charge MOS on power cycles, but also on protection events. The
+  automatic `D3 05` re-assert now requires an explicitly present, all-zero
+  protection block (BAK block 10) from every known seat in the current poll,
+  plus valid current/SOC/state data, positive pack and cell voltages, charge
+  temperatures within limits and SOC below the hard stop on the target.
+  Faulted reports still feed telemetry, a veto does not consume the 60 s
+  retry interval, and passive listening and read-only mode never transmit.
+- **Automated tests.** Added end-to-end coverage of the policy bank
+  watchdog (with fake MCU switch files and a recording actuator), the
+  charge-MOS dispatch loop (rate limit, veto/retry, read-only and Sleep),
+  and protection-block decoding.
+
 ## v0.31.1 — 2026-12-18
 
 Patch release: an external OCPP charger that reports no car connected is no

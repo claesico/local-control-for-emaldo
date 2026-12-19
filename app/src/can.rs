@@ -884,4 +884,84 @@ mod tests {
         assert_eq!(m.typ, 9);
         assert_eq!(m.data, vec![1, 0]);
     }
+
+    fn framed_bak(tlv: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x7C, 0x00, 0x01, tlv.len() as u8];
+        v.extend_from_slice(tlv);
+        let (x, s) = v
+            .iter()
+            .fold((0u8, 0u8), |(x, s), &b| (x ^ b, s.wrapping_add(b)));
+        v.push(x ^ s);
+        v.push(0x0D);
+        v
+    }
+
+    /// Cells, current, 50.00 % SoC, 19.95 °C, charge MOS open (state 0x10),
+    /// pack voltage 52.69 V, followed by any extra records (e.g. block 10).
+    fn open_mos_tlv(extra: &[u8]) -> Vec<u8> {
+        let mut tlv = hexbytes(
+            "01020cd00ce0\
+             0201780c\
+             03011388\
+             05010046\
+             060500001000000000000000\
+             08011495",
+        );
+        tlv.extend_from_slice(extra);
+        tlv
+    }
+
+    #[test]
+    fn bak_protection_block_gates_reassertion_without_dropping_telemetry() {
+        // Explicit, non-empty, all-zero block 10 -> clear.
+        let clean = parse_bak_report(&framed_bak(&open_mos_tlv(&hexbytes("0a0200000000"))), 4)
+            .expect("clean report");
+        assert_eq!(clean.protection_clear, Some(true));
+        assert!(clean.has_current);
+        assert!(clean.has_soc);
+        assert!(clean.charge_mos_open());
+
+        // A fault in any word still decodes the report for telemetry.
+        for protection in [
+            "0a0200000001",
+            "0a0200010000",
+            "0a0100010a010000",
+            "0a0100000a010002",
+            "0a00",
+        ] {
+            let tlv = open_mos_tlv(&hexbytes(protection));
+            let bak = parse_bak_report(&framed_bak(&tlv), 4).expect("faulted report kept");
+            assert_eq!(bak.protection_clear, Some(false), "{protection}");
+            assert_eq!(bak.cells_mv, vec![3280, 3296], "{protection}");
+            assert_eq!(bak.soc_hundredths, 5000, "{protection}");
+            assert!(bak.charge_mos_open(), "{protection}");
+        }
+
+        // Missing block 10 is unknown, never assumed clear.
+        let missing = parse_bak_report(&framed_bak(&open_mos_tlv(&[])), 4).unwrap();
+        assert_eq!(missing.protection_clear, None);
+
+        // Presence of current and SoC is tracked independently of their values.
+        let no_current = parse_bak_tlv(&hexbytes("01020cd00ce00301138808011495")).unwrap();
+        assert!(!no_current.has_current);
+        assert!(no_current.has_soc);
+        let no_soc = parse_bak_tlv(&hexbytes("01020cd00ce00201780c08011495")).unwrap();
+        assert!(no_soc.has_current);
+        assert!(!no_soc.has_soc);
+    }
+
+    #[test]
+    fn passive_listener_never_authorizes_mos_reassertion() {
+        let data = framed_bak(&open_mos_tlv(&hexbytes("0a010000")));
+        let b = parse_battery_cells(&DinMessage {
+            typ: 7,
+            src: 0x11,
+            dst: 0,
+            data,
+        })
+        .expect("passive report");
+        assert!(b.charge_mos_open);
+        assert!(!b.mos_clear);
+        assert!(!b.reassert_data);
+    }
 }

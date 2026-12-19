@@ -164,634 +164,610 @@ impl Engine {
     }
 
     fn run(&self) {
-        let mut last_sent: Option<i32> = None;
-        let mut ticks_since_send: u32 = u32::MAX;
-        // Measured housekeeping bleed (W the battery loses at setpoint 0),
-        // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
-        let mut bleed = BleedEstimator::default();
-        // Damped house-following for the slots that aim the grid at zero.
-        let mut follower = HouseFollower::default();
-        // Main fuse guard: last word on any positive setpoint (fuse.rs;
-        // ported from Hannes Westman's fork).
-        let mut fuse_guard = crate::fuse::FuseGuard::default();
-        // Recent fuse headroom the planner counts on (fuse.rs).
-        let mut charge_room = crate::fuse::ChargeRoom::default();
-        // Replan cache: the plan is recomputed only when its inputs move
-        // (slot boundary, new prices/forecast, SOC drift, config change),
-        // not on every 5 s tick — the per-tick recompute used to rewrite a
-        // slightly different setpoint every 30 s.
-        let mut plan_cache: Option<(PlanKey, crate::optimizer::Plan)> = None;
-        let mut missing_bank = false;
-        // Last tick's balancing-window state, for the open/close events.
-        let mut bal_prev = false;
-        // Daylight gate: the single PV-vs-overhead thermostat for the
-        // inverter switches (wakes a planned sleep onto strong PV, dozes an
-        // idle unit when PV sinks under the inverters' own overhead).
-        let mut pv_gate = DaylightGate::default();
-        // Latched so a recharge runs to its target instead of stopping as
-        // soon as the SoC is back above the minimum.
-        let mut recharging = false;
-        // Latched so the end of a manual charge writes a final 0 even when
-        // the normal path would not write at all (auto mode, policy off).
-        let mut boosting = false;
-        // (Ported from Hannes Westman's fork.) Hysteresis around the reserve:
-        // let the pack sink a little, then bring it back at higher power.
-        let mut reserve_recharge = crate::reserve::ReserveRecharge::default();
-        // Per-phase split of the setpoint (phasebal.rs) and the split last
-        // written.
-        let mut phases = crate::phasebal::PhaseBalancer::default();
-        let mut last_split: Option<[i32; 3]> = None;
+        let mut state = EngineState::new();
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            ticks_since_send = ticks_since_send.saturating_add(1);
-            let mut cfg = self.src.policy();
-            let control = self.src.control();
-            let limits = self.src.hard_limits();
-            if let Some(limits) = limits {
-                limits.current().apply_to_policy(&mut cfg);
-            }
-            if !cfg.enabled {
-                continue;
-            }
-            let st = self.telem.current();
-            let now = crate::telemetry::now_unix();
-            charge_room.note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
-            // A setpoint stays latched in the inverters, so this runs even
-            // when the policy is off, asleep or hands-off.
-            let latched_w = self.act.status().confirmed_w;
-            if limits.is_some_and(|l| l.current().breached(&st, now, latched_w)) {
-                self.act
-                    .apply_safety(0, "hard limit: battery level limit reached");
-                last_sent = None;
-            }
+            self.tick(&mut state);
+        }
+    }
 
-            // One-shot schedule override: past its 24 h deadline every
-            // slot has run exactly once — clear the table. schedule_slot
-            // already ignores it, so this tick computes correctly either
-            // way; the clear just keeps the stored config honest.
-            if !cfg.override_slots.is_empty()
-                && !cfg.override_repeat
-                && cfg.override_until != 0
-                && now >= cfg.override_until
-                && self.src.expire_override(now)
-            {
-                self.telem.add_event(
-                    "info",
-                    "policy",
-                    "one-shot schedule override expired after 24 h — cleared",
-                );
-                // In auto mode an empty table writes nothing, so the last
-                // slot's setpoint would keep running — but only when the
-                // effective default is idle (0x80). If override_default is an
-                // active action (e.g. 101 cover-the-house), the next tick
-                // simply drives that instead, so no stop is needed.
-                if cfg.mode == "auto" && cfg.override_default == 0x80 {
-                    self.act
-                        .apply(0, "one-shot override expired: stop setpoint");
-                    last_sent = None;
-                }
-            }
+    /// One policy iteration, separated from the 5 s sleep so tests can drive
+    /// it synchronously.
+    fn tick(&self, state: &mut EngineState) {
+        state.ticks_since_send = state.ticks_since_send.saturating_add(1);
+        let mut cfg = self.src.policy();
+        let control = self.src.control();
+        let limits = self.src.hard_limits();
+        if let Some(limits) = limits {
+            limits.current().apply_to_policy(&mut cfg);
+        }
+        if !cfg.enabled {
+            return;
+        }
+        let st = self.telem.current();
+        let now = crate::telemetry::now_unix();
+        state
+            .charge_room
+            .note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
+        // A setpoint stays latched in the inverters, so this runs even
+        // when the policy is off, asleep or hands-off.
+        let latched_w = self.act.status().confirmed_w;
+        if limits.is_some_and(|l| l.current().breached(&st, now, latched_w)) {
+            self.act
+                .apply_safety(0, "hard limit: battery level limit reached");
+            state.last_sent = None;
+        }
 
-            // Balancing charge bookkeeping: compute_optimized reads the same
-            // window; the persisted stamp is written here.
-            let (bal_active, bal_mark) = full_charge_window(
-                cfg.optimizer.full_charge_interval_days,
-                cfg.optimizer.full_charge_last,
-                now as i64,
-                st.battery.soc_percent,
+        // One-shot schedule override: past its 24 h deadline every
+        // slot has run exactly once — clear the table. schedule_slot
+        // already ignores it, so this tick computes correctly either
+        // way; the clear just keeps the stored config honest.
+        if !cfg.override_slots.is_empty()
+            && !cfg.override_repeat
+            && cfg.override_until != 0
+            && now >= cfg.override_until
+            && self.src.expire_override(now)
+        {
+            self.telem.add_event(
+                "info",
+                "policy",
+                "one-shot schedule override expired after 24 h — cleared",
             );
-            if bal_mark && self.src.mark_full_charge(now) {
-                self.telem.add_event(
-                    "info",
-                    "policy",
-                    format!(
-                        "balancing (full-charge) bookkeeping stamped; next window in {} day(s)",
-                        cfg.optimizer.full_charge_interval_days
-                    ),
-                );
-                plan_cache = None;
+            // In auto mode an empty table writes nothing, so the last
+            // slot's setpoint would keep running — but only when the
+            // effective default is idle (0x80). If override_default is an
+            // active action (e.g. 101 cover-the-house), the next tick
+            // simply drives that instead, so no stop is needed.
+            if cfg.mode == "auto" && cfg.override_default == 0x80 {
+                self.act
+                    .apply(0, "one-shot override expired: stop setpoint");
+                state.last_sent = None;
             }
-            if bal_active && !bal_prev {
-                self.telem.add_event(
-                    "info",
-                    "policy",
-                    "balancing charge window open: charge cap 100% for up to 24 h",
-                );
-            }
-            bal_prev = bal_active;
+        }
 
-            // A live meter, UI update or one responsive module must not
-            // mask an incomplete active CAN bank. Use the existing stop path.
-            if !crate::can_poll::bank_ready(&st.can, now) {
-                if !missing_bank {
-                    self.telem.add_event(
-                        "error",
-                        "policy",
-                        "BAK bank incomplete or stale; holding zero",
-                    );
-                }
-                // Keep the Sleep controller's heartbeat alive during CAN loss.
-                if let Some(sc) = &self.sleep {
-                    sc.set_desired(st.sleep.sleeping, "incomplete BAK bank");
-                }
-                if st.sleep.sleeping {
-                    self.act.poke();
-                }
-                if !st.sleep.sleeping
-                    && self.act.status().writes_enabled
-                    && (!missing_bank
-                        || latched_w != Some(0)
-                        || !self
-                            .act
-                            .status()
-                            .last_result
-                            .ends_with(" -> written+verified"))
-                {
-                    self.act.apply_safety(0, "watchdog: incomplete BAK bank");
-                }
-                missing_bank = true;
-                last_sent = None;
-                last_split = None;
-                follower.reset();
-                plan_cache = None;
-                fuse_guard = Default::default();
-                self.update_policy_state("watchdog", 0);
-                continue;
-            }
-            if missing_bank {
-                self.telem
-                    .add_event("info", "policy", "BAK bank reporting again");
-                missing_bank = false;
-            }
+        // Balancing charge bookkeeping: compute_optimized reads the same
+        // window; the persisted stamp is written here.
+        let (bal_active, bal_mark) = full_charge_window(
+            cfg.optimizer.full_charge_interval_days,
+            cfg.optimizer.full_charge_last,
+            now as i64,
+            st.battery.soc_percent,
+        );
+        if bal_mark && self.src.mark_full_charge(now) {
+            self.telem.add_event(
+                "info",
+                "policy",
+                format!(
+                    "balancing (full-charge) bookkeeping stamped; next window in {} day(s)",
+                    cfg.optimizer.full_charge_interval_days
+                ),
+            );
+            state.plan_cache = None;
+        }
+        if bal_active && !state.bal_prev {
+            self.telem.add_event(
+                "info",
+                "policy",
+                "balancing charge window open: charge cap 100% for up to 24 h",
+            );
+        }
+        state.bal_prev = bal_active;
 
-            // Watchdog: stale telemetry with an active policy is unsafe.
-            let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
-            if stale && (cfg.mode != "auto" || boosting) {
+        // A live meter, UI update or one responsive module must not
+        // mask an incomplete active CAN bank. Use the existing stop path.
+        if !crate::can_poll::bank_ready(&st.can, now) {
+            if !state.missing_bank {
                 self.telem.add_event(
                     "error",
                     "policy",
-                    format!(
-                        "watchdog: telemetry stale {}s with mode={} — setpoint 0",
-                        now.saturating_sub(st.updated_at),
-                        cfg.mode
-                    ),
+                    "BAK bank incomplete or stale; holding zero",
                 );
-                if last_sent != Some(0) {
-                    last_sent = Some(0);
-                    ticks_since_send = 0;
-                    self.act.apply(0, "watchdog: stale telemetry");
-                }
-                self.update_policy_state("watchdog", 0);
-                plan_cache = None;
-                continue;
             }
-
-            // Manual "emergency charge" (its own file; see boost.rs).
-            let boost_until = self
-                .src
-                .boost()
-                .and_then(|b| b.active_until(now))
-                .filter(|_| cfg.enabled);
-            // The charge setpoint stays latched in the inverters, and the
-            // normal path may not write (auto mode, sleep, policy off).
-            if boosting && boost_until.is_none() {
-                self.act.apply_safety(0, "manual charge ended");
-                last_sent = None;
+            // Keep the Sleep controller's heartbeat alive during CAN loss.
+            if let Some(sc) = &self.sleep {
+                sc.set_desired(st.sleep.sleeping, "incomplete BAK bank");
             }
-            boosting = boost_until.is_some();
+            if st.sleep.sleeping {
+                self.act.poke();
+            }
+            if !st.sleep.sleeping
+                && self.act.status().writes_enabled
+                && (!state.missing_bank
+                    || latched_w != Some(0)
+                    || !self
+                        .act
+                        .status()
+                        .last_result
+                        .ends_with(" -> written+verified"))
+            {
+                self.act.apply_safety(0, "watchdog: incomplete BAK bank");
+            }
+            state.missing_bank = true;
+            state.last_sent = None;
+            state.last_split = None;
+            state.follower.reset();
+            state.plan_cache = None;
+            state.fuse_guard = Default::default();
+            self.update_policy_state("watchdog", 0);
+            return;
+        }
+        if state.missing_bank {
             self.telem
-                .update(|s| s.policy.boost_until = boost_until.unwrap_or(0));
+                .add_event("info", "policy", "BAK bank reporting again");
+            state.missing_bank = false;
+        }
 
-            // Bleed measurement. Two sampling windows, both skipped while
-            // sleeping (a powered-down inverter loses nothing, and 0-samples
-            // would drag the EMA toward zero — that poisoning once left the
-            // defence hold at 50 W against a ~200 W bleed):
-            //   * setpoint 0: whatever the battery loses is the bleed;
-            //   * hold-range setpoints (0 < h <= 600 W, i.e. the defence or
-            //     optimizer hold): the setpoint that would zero the battery
-            //     is h - power_w, which self-corrects the EMA when the hold
-            //     is undersized (low-power conversion losses make the true
-            //     zero-crossing higher than the setpoint-0 bleed).
-            // Upward corrections weigh more so an undersized hold heals fast.
-            // A sample also waits until the battery has settled after a
-            // wake-up or a setpoint change (BleedEstimator).
-            let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
-            bleed.tick(
-                now as i64,
-                sleeping || st.battery.modules == 0,
-                last_sent,
-                st.battery.power_w,
+        // Watchdog: stale telemetry with an active policy is unsafe.
+        let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
+        if stale && (cfg.mode != "auto" || state.boosting) {
+            self.telem.add_event(
+                "error",
+                "policy",
+                format!(
+                    "watchdog: telemetry stale {}s with mode={} — setpoint 0",
+                    now.saturating_sub(st.updated_at),
+                    cfg.mode
+                ),
             );
-            let bleed_ema = bleed.ema;
+            if state.last_sent != Some(0) {
+                state.last_sent = Some(0);
+                state.ticks_since_send = 0;
+                self.act.apply(0, "watchdog: stale telemetry");
+            }
+            self.update_policy_state("watchdog", 0);
+            state.plan_cache = None;
+            return;
+        }
 
-            let setpoint_w;
-            let reason;
-            // For the plain-language summary in optimize mode: the current
-            // slot's intent and price (the reason string alone doesn't say).
-            let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
-            // Sleep mode: the plan's sleep slots switch the inverters off.
-            let mut want_sleep = false;
-            // Reason shown while a sleep (planned or doze) replaces the
-            // setpoint; the doze overrides it when it fires.
-            let mut sleep_why = "planned slot, inverters off".to_string();
-            // Sun-up at the site's location, computed in the optimize branch.
-            let mut sun_up = false;
-            // A non-sleep slot starts within the pre-wake window (the
-            // inverters need ~25 s to boot before their slot).
-            let mut wake_soon = false;
-            // A schedule override is a hard constraint and keeps the unit awake.
-            let mut override_active = false;
-            // Whether this tick follows the house, and the within-slot
-            // balancing offset in its setpoint.
-            let mut balance;
-            if cfg.mode == "optimize" {
-                // Don't act until we have a real SOC (CAN/battery present);
-                // otherwise the optimizer sees 0% and only wants to charge.
-                if st.battery.modules == 0 && st.battery.capacity_wh == 0.0 {
-                    self.update_policy_state("warming up: no battery data yet", 0);
-                    last_sent = None;
-                    plan_cache = None;
-                    continue;
-                }
-                let key = PlanKey::new(&cfg, &st, now);
-                // What the slot runs on now, when this is a replan inside it.
-                let running_w = plan_cache
-                    .as_ref()
-                    .filter(|(k, _)| k.slot == key.slot)
-                    .map(|(_, p)| p.now_power_w);
-                let plan = match &plan_cache {
-                    Some((k, p)) if *k == key => p.clone(),
-                    _ => {
-                        // Learned load profile and PV calibration for the DP
-                        // planner, rebuilt only when the plan itself recomputes
-                        // (not per tick).
-                        let forecast = self.src.history_dir().map(|d| {
-                            crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp)
-                        });
-                        if let Some(f) = &forecast {
-                            let info = crate::loadforecast::summarize(
-                                f,
-                                now as i64,
-                                planning_load_w(&st),
-                                1.0 + cfg.optimizer.load_margin_percent.max(0.0) / 100.0,
-                            );
-                            self.telem.update(|s| s.policy.load_forecast = info);
-                        }
-                        let solar_cal = self
-                            .src
-                            .history_dir()
-                            .map(|d| crate::solarcal::learn_dir(&d));
-                        let ctx = PlannerContext {
-                            history_dir: self.src.history_dir(),
-                            site: self.src.site(),
-                            running_w,
-                        };
-                        let (_, _, p) = compute_optimized_with_load(
-                            &cfg,
-                            &st,
-                            forecast.as_ref(),
-                            solar_cal.as_ref(),
-                            &ctx,
+        // Manual "emergency charge" (its own file; see boost.rs).
+        let boost_until = self
+            .src
+            .boost()
+            .and_then(|b| b.active_until(now))
+            .filter(|_| cfg.enabled);
+        // The charge setpoint stays latched in the inverters, and the
+        // normal path may not write (auto mode, sleep, policy off).
+        if state.boosting && boost_until.is_none() {
+            self.act.apply_safety(0, "manual charge ended");
+            state.last_sent = None;
+        }
+        state.boosting = boost_until.is_some();
+        self.telem
+            .update(|s| s.policy.boost_until = boost_until.unwrap_or(0));
+
+        // Bleed measurement. Two sampling windows, both skipped while
+        // sleeping (a powered-down inverter loses nothing, and 0-samples
+        // would drag the EMA toward zero — that poisoning once left the
+        // defence hold at 50 W against a ~200 W bleed):
+        //   * setpoint 0: whatever the battery loses is the bleed;
+        //   * hold-range setpoints (0 < h <= 600 W, i.e. the defence or
+        //     optimizer hold): the setpoint that would zero the battery
+        //     is h - power_w, which self-corrects the EMA when the hold
+        //     is undersized (low-power conversion losses make the true
+        //     zero-crossing higher than the setpoint-0 bleed).
+        // Upward corrections weigh more so an undersized hold heals fast.
+        // A sample also waits until the battery has settled after a
+        // wake-up or a setpoint change (BleedEstimator).
+        let sleeping = self.sleep.as_ref().map(|s| s.sleeping()).unwrap_or(false);
+        state.bleed.tick(
+            now as i64,
+            sleeping || st.battery.modules == 0,
+            state.last_sent,
+            st.battery.power_w,
+        );
+        let bleed_ema = state.bleed.ema;
+
+        let setpoint_w;
+        let reason;
+        // For the plain-language summary in optimize mode: the current
+        // slot's intent and price (the reason string alone doesn't say).
+        let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
+        // Sleep mode: the plan's sleep slots switch the inverters off.
+        let mut want_sleep = false;
+        // Reason shown while a sleep (planned or doze) replaces the
+        // setpoint; the doze overrides it when it fires.
+        let mut sleep_why = "planned slot, inverters off".to_string();
+        // Sun-up at the site's location, computed in the optimize branch.
+        let mut sun_up = false;
+        // A non-sleep slot starts within the pre-wake window (the
+        // inverters need ~25 s to boot before their slot).
+        let mut wake_soon = false;
+        // A schedule override is a hard constraint and keeps the unit awake.
+        let mut override_active = false;
+        // Whether this tick follows the house, and the within-slot
+        // balancing offset in its setpoint.
+        let mut balance;
+        if cfg.mode == "optimize" {
+            // Don't act until we have a real SOC (CAN/battery present);
+            // otherwise the optimizer sees 0% and only wants to charge.
+            if st.battery.modules == 0 && st.battery.capacity_wh == 0.0 {
+                self.update_policy_state("warming up: no battery data yet", 0);
+                state.last_sent = None;
+                state.plan_cache = None;
+                return;
+            }
+            let key = PlanKey::new(&cfg, &st, now);
+            // What the slot runs on now, when this is a replan inside it.
+            let running_w = state
+                .plan_cache
+                .as_ref()
+                .filter(|(k, _)| k.slot == key.slot)
+                .map(|(_, p)| p.now_power_w);
+            let plan = match &state.plan_cache {
+                Some((k, p)) if *k == key => p.clone(),
+                _ => {
+                    // Learned load profile and PV calibration for the DP
+                    // planner, rebuilt only when the plan itself recomputes
+                    // (not per tick).
+                    let forecast = self
+                        .src
+                        .history_dir()
+                        .map(|d| crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp));
+                    if let Some(f) = &forecast {
+                        let info = crate::loadforecast::summarize(
+                            f,
+                            now as i64,
+                            planning_load_w(&st),
+                            1.0 + cfg.optimizer.load_margin_percent.max(0.0) / 100.0,
                         );
-                        plan_cache = Some((key, p.clone()));
-                        p
+                        self.telem.update(|s| s.policy.load_forecast = info);
                     }
-                };
-                let (w, r, b) = current_action(&plan, &cfg, &st, &mut follower);
-                balance = b;
-                let now_i = now as i64;
-                opt_now = plan
+                    let solar_cal = self
+                        .src
+                        .history_dir()
+                        .map(|d| crate::solarcal::learn_dir(&d));
+                    let ctx = PlannerContext {
+                        history_dir: self.src.history_dir(),
+                        site: self.src.site(),
+                        running_w,
+                    };
+                    let (_, _, p) = compute_optimized_with_load(
+                        &cfg,
+                        &st,
+                        forecast.as_ref(),
+                        solar_cal.as_ref(),
+                        &ctx,
+                    );
+                    state.plan_cache = Some((key, p.clone()));
+                    p
+                }
+            };
+            let (w, r, b) = current_action(&plan, &cfg, &st, &mut state.follower);
+            balance = b;
+            let now_i = now as i64;
+            opt_now = plan
+                .slots
+                .iter()
+                .find(|s| s.start <= now_i && s.start + 900 > now_i)
+                .map(|s| (s.intent, s.price))
+                .or(Some((plan.now_intent, 0.0)));
+            // A schedule override is a hard constraint: the active
+            // slot's action beats the optimizer's plan.
+            override_active = schedule_slot(&cfg, now as i64).is_some();
+            let (w, r) = match schedule_slot(&cfg, now as i64)
+                .and_then(|s| override_setpoint(&cfg, &st, s))
+            {
+                Some((ow, or)) => {
+                    balance = Balance::default();
+                    (ow, or)
+                }
+                None => (w, r),
+            };
+            // Sleep: only the plan's sleep slots qualify. An active
+            // schedule override keeps the unit awake, as does the
+            // pre-wake window before the next non-sleep slot (the
+            // inverters need ~25 s to boot and answer Modbus again).
+            // The absolute-min floor deliberately does NOT block
+            // sleep: a sleeping battery loses nothing at all, which
+            // is a better defence than the grid-paid hold — the hold
+            // only runs in awake slots.
+            if self.sleep.is_some() && cfg.sleep.enabled {
+                let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
+                let cur = plan
                     .slots
                     .iter()
-                    .find(|s| s.start <= now_i && s.start + 900 > now_i)
-                    .map(|s| (s.intent, s.price))
-                    .or(Some((plan.now_intent, 0.0)));
-                // A schedule override is a hard constraint: the active
-                // slot's action beats the optimizer's plan.
-                override_active = schedule_slot(&cfg, now as i64).is_some();
-                let (w, r) = match schedule_slot(&cfg, now as i64)
-                    .and_then(|s| override_setpoint(&cfg, &st, s))
-                {
-                    Some((ow, or)) => {
-                        balance = Balance::default();
-                        (ow, or)
+                    .find(|s| s.start <= now_i && s.start + 900 > now_i);
+                let mut prewake = false;
+                if let Some(c) = cur {
+                    let end = c.start + 900;
+                    if end - now_i <= cfg.sleep.prewake_secs as i64 {
+                        prewake = plan
+                            .slots
+                            .iter()
+                            .find(|s| s.start >= end)
+                            .map(|n| n.intent != crate::optimizer::Intent::Sleep)
+                            .unwrap_or(false);
                     }
-                    None => (w, r),
-                };
-                // Sleep: only the plan's sleep slots qualify. An active
-                // schedule override keeps the unit awake, as does the
-                // pre-wake window before the next non-sleep slot (the
-                // inverters need ~25 s to boot and answer Modbus again).
-                // The absolute-min floor deliberately does NOT block
-                // sleep: a sleeping battery loses nothing at all, which
-                // is a better defence than the grid-paid hold — the hold
-                // only runs in awake slots.
-                if self.sleep.is_some() && cfg.sleep.enabled {
-                    let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                    let cur = plan
-                        .slots
-                        .iter()
-                        .find(|s| s.start <= now_i && s.start + 900 > now_i);
-                    let mut prewake = false;
-                    if let Some(c) = cur {
-                        let end = c.start + 900;
-                        if end - now_i <= cfg.sleep.prewake_secs as i64 {
-                            prewake = plan
-                                .slots
-                                .iter()
-                                .find(|s| s.start >= end)
-                                .map(|n| n.intent != crate::optimizer::Intent::Sleep)
-                                .unwrap_or(false);
-                        }
-                    }
-                    want_sleep = cur
-                        .map(|c| c.intent == crate::optimizer::Intent::Sleep)
-                        .unwrap_or(false)
-                        && !override_active
-                        && have_battery
-                        && !prewake;
                 }
-                sun_up = self
-                    .src
-                    .site()
-                    .map(|s| {
-                        crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0
-                    })
-                    .unwrap_or(false);
-                // The daylight gate needs the same boot lead time before a
-                // non-sleep slot as a planned sleep does.
-                wake_soon = plan.slots.iter().any(|s| {
-                    s.intent != crate::optimizer::Intent::Sleep
-                        && s.start >= now_i
-                        && s.start - now_i <= cfg.sleep.prewake_secs as i64
-                });
-                setpoint_w = w;
-                reason = r;
-                // Sell or keep: taken from the quarter's first plan and
-                // held until the next quarter.
-                if st.policy.sell.slot != key.slot * 900 {
-                    let advice = sell_advice(key.slot * 900, &plan);
-                    self.telem.update(|s| s.policy.sell = advice);
-                }
-                self.telem.update(|s| s.policy.plan = plan);
-            } else {
-                plan_cache = None;
-                let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
-                balance = b;
-                setpoint_w = w;
-                reason = r;
+                want_sleep = cur
+                    .map(|c| c.intent == crate::optimizer::Intent::Sleep)
+                    .unwrap_or(false)
+                    && !override_active
+                    && have_battery
+                    && !prewake;
             }
-            let followed_w = setpoint_w;
-            // Absolute-minimum defence, applied to whatever the mode/plan
-            // produced. Mode "auto" is hands-off (no writes at all); the
-            // watchdog above still wins with setpoint 0.
-            recharging = cfg.mode != "auto" && recharge_wanted(recharging, &cfg, &st);
-            let (setpoint_w, reason) = if cfg.mode == "auto" {
-                (setpoint_w, reason)
-            } else if recharging {
-                emergency_recharge(&cfg, &st, bleed_ema, setpoint_w, reason)
-            } else {
-                defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
-            };
-            // Let the battery sink a little below the reserve, then bring it back
-            // in the cheapest quarter-hours (or at once) instead of trickling.
-            // (Ported from Hannes Westman's fork.)
-            let reserve_prices: Vec<(u64, f64)> = st
-                .prices
-                .next_slots
-                .iter()
-                .map(|s| (s.start, s.eur_kwh))
-                .collect();
-            let reserve_charge = if cfg.mode == "auto" {
-                None
-            } else {
-                reserve_recharge.step(
-                    &cfg.reserve_recharge,
-                    &crate::reserve::Inputs {
-                        reserve_percent: cfg.reserve_percent,
-                        charge_limit_w: cfg.charge_limit(),
-                        soc_percent: st.battery.soc_percent,
-                        capacity_wh: st.battery.capacity_wh,
-                        prices: &reserve_prices,
-                        now,
-                    },
-                )
-            };
-            let reserving = reserve_charge.is_some();
-            let (setpoint_w, reason) = match reserve_charge {
-                // A larger charge that the plan already asks for is kept.
-                Some(d) if setpoint_w < d.power_w => (d.power_w, d.reason),
-                _ => (setpoint_w, reason),
-            };
-            // A manual charge beats everything the mode, plan or schedule say.
-            let (mut setpoint_w, mut reason) = if boosting {
-                crate::boost::setpoint(&cfg, &st, &reason)
-            } else {
-                (setpoint_w, reason)
-            };
-            // Both kinds of forced charge need the inverters, so they beat sleep.
-            let mut want_sleep = want_sleep && !recharging && !boosting && !reserving;
-            // Daylight gate: the single PV-vs-overhead thermostat for the
-            // inverter switches. Run beats a planned sleep onto harvestable
-            // PV (the measured surplus is stored); Doze switches an idle unit
-            // off when PV sits under the inverters' own overhead; Abstain
-            // leaves the decision to the plan.
-            let idle_now = setpoint_w == 0
-                && !recharging
-                && !boosting
-                && !reserving
-                && !override_active
-                && cfg.mode == "optimize";
-            match pv_gate.decide(
-                &cfg.sleep,
-                &GateCtx {
-                    sun_up,
-                    planned_sleep: want_sleep,
-                    wake_soon,
-                    idle: idle_now,
+            sun_up = self
+                .src
+                .site()
+                .map(|s| crate::solar::sun_position(now as i64, s.latitude, s.longitude).0 < 85.0)
+                .unwrap_or(false);
+            // The daylight gate needs the same boot lead time before a
+            // non-sleep slot as a planned sleep does.
+            wake_soon = plan.slots.iter().any(|s| {
+                s.intent != crate::optimizer::Intent::Sleep
+                    && s.start >= now_i
+                    && s.start - now_i <= cfg.sleep.prewake_secs as i64
+            });
+            setpoint_w = w;
+            reason = r;
+            // Sell or keep: taken from the quarter's first plan and
+            // held until the next quarter.
+            if st.policy.sell.slot != key.slot * 900 {
+                let advice = sell_advice(key.slot * 900, &plan);
+                self.telem.update(|s| s.policy.sell = advice);
+            }
+            self.telem.update(|s| s.policy.plan = plan);
+        } else {
+            state.plan_cache = None;
+            let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
+            balance = b;
+            setpoint_w = w;
+            reason = r;
+        }
+        let followed_w = setpoint_w;
+        // Absolute-minimum defence, applied to whatever the mode/plan
+        // produced. Mode "auto" is hands-off (no writes at all); the
+        // watchdog above still wins with setpoint 0.
+        state.recharging = cfg.mode != "auto" && recharge_wanted(state.recharging, &cfg, &st);
+        let (setpoint_w, reason) = if cfg.mode == "auto" {
+            (setpoint_w, reason)
+        } else if state.recharging {
+            emergency_recharge(&cfg, &st, bleed_ema, setpoint_w, reason)
+        } else {
+            defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
+        };
+        // Let the battery sink a little below the reserve, then bring it back
+        // in the cheapest quarter-hours (or at once) instead of trickling.
+        // (Ported from Hannes Westman's fork.)
+        let reserve_prices: Vec<(u64, f64)> = st
+            .prices
+            .next_slots
+            .iter()
+            .map(|s| (s.start, s.eur_kwh))
+            .collect();
+        let reserve_charge = if cfg.mode == "auto" {
+            None
+        } else {
+            state.reserve_recharge.step(
+                &cfg.reserve_recharge,
+                &crate::reserve::Inputs {
+                    reserve_percent: cfg.reserve_percent,
+                    charge_limit_w: cfg.charge_limit(),
+                    soc_percent: st.battery.soc_percent,
+                    capacity_wh: st.battery.capacity_wh,
+                    prices: &reserve_prices,
+                    now,
                 },
-                st.pv.power_w,
-                now,
-            ) {
-                Gate::Run(why) => {
-                    balance = Balance::default();
-                    want_sleep = false;
-                    setpoint_w = wake_setpoint(&cfg, &st);
-                    reason = why;
-                }
-                Gate::Doze(why) => {
-                    want_sleep = true;
-                    sleep_why = why;
-                }
-                Gate::Abstain => {}
-            }
-            // Sleeping replaces whatever the defence produced: a sleeping
-            // battery loses nothing, so it needs no grid-paid hold — sleep
-            // IS the absolute-min defence while it lasts.
-            let (setpoint_w, reason) = if want_sleep {
-                (0, format!("sleep: {sleep_why}"))
-            } else {
-                (setpoint_w, reason)
-            };
-            // Last word on the setpoint: the main fuses. Only ever lowers
-            // charging; non-charging setpoints pass through unchanged.
-            let wanted_w = setpoint_w;
-            let (setpoint_w, mut fuse) = fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
-            fuse.planning_charge_w = charge_room.planning_w();
-            let reason = if setpoint_w < wanted_w {
-                format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
-            } else {
-                reason
-            };
-            // Hard limits, after everything that can ask for power.
-            let (setpoint_w, reason) = match limits {
-                Some(limits) => {
-                    let soc = crate::hardlimits::usable_soc(&st, now);
-                    match limits.gate(setpoint_w, soc) {
-                        (w, Some(why)) => (
-                            w,
-                            format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
-                        ),
-                        (w, None) => (w, reason),
-                    }
-                }
-                None => (setpoint_w, reason),
-            };
-            if let Some(sc) = &self.sleep {
-                sc.set_desired(want_sleep, &reason);
-            }
-            let cs = self.act.status();
-            let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
-            // Anything that replaced the followed setpoint (forced charge,
-            // sleep, fuse or hard limit) ends the zero aim for this tick.
-            if recharging || boosting || reserving || want_sleep || setpoint_w != followed_w {
+            )
+        };
+        let reserving = reserve_charge.is_some();
+        let (setpoint_w, reason) = match reserve_charge {
+            // A larger charge that the plan already asks for is kept.
+            Some(d) if setpoint_w < d.power_w => (d.power_w, d.reason),
+            _ => (setpoint_w, reason),
+        };
+        // A manual charge beats everything the mode, plan or schedule say.
+        let (mut setpoint_w, mut reason) = if state.boosting {
+            crate::boost::setpoint(&cfg, &st, &reason)
+        } else {
+            (setpoint_w, reason)
+        };
+        // Both kinds of forced charge need the inverters, so they beat sleep.
+        let mut want_sleep = want_sleep && !state.recharging && !state.boosting && !reserving;
+        // Daylight gate: the single PV-vs-overhead thermostat for the
+        // inverter switches. Run beats a planned sleep onto harvestable
+        // PV (the measured surplus is stored); Doze switches an idle unit
+        // off when PV sits under the inverters' own overhead; Abstain
+        // leaves the decision to the plan.
+        let idle_now = setpoint_w == 0
+            && !state.recharging
+            && !state.boosting
+            && !reserving
+            && !override_active
+            && cfg.mode == "optimize";
+        match state.pv_gate.decide(
+            &cfg.sleep,
+            &GateCtx {
+                sun_up,
+                planned_sleep: want_sleep,
+                wake_soon,
+                idle: idle_now,
+            },
+            st.pv.power_w,
+            now,
+        ) {
+            Gate::Run(why) => {
                 balance = Balance::default();
+                want_sleep = false;
+                setpoint_w = wake_setpoint(&cfg, &st);
+                reason = why;
             }
-            self.telem.update(|s| {
-                s.policy.zero_aim = balance.aim;
-                s.policy.slot_balance_w = balance.offset_w;
-                s.policy.mode = cfg.mode.clone();
-                s.policy.planner = cfg.optimizer.planner.clone();
-                s.policy.setpoint_w = setpoint_w;
-                s.policy.reason = reason.clone();
-                s.policy.summary = summary;
-                s.policy.self_consumption_w = bleed_ema;
-                s.policy.fuse = fuse;
-                s.control.writes_enabled = cs.writes_enabled;
-                s.control.write_count = cs.write_count;
-                s.control.last_result = cs.last_result.clone();
-                s.control.last_plain = cs.last_plain.clone();
-                s.control.snapshot_taken = cs.snapshot_taken;
-            });
-            if !boosting
-                && cfg.mode == "auto"
-                && cfg.override_slots.is_empty()
-                && cfg.override_default == 0x80
-            {
-                last_sent = None; // hands off; next non-auto tick writes fresh
-                continue;
+            Gate::Doze(why) => {
+                want_sleep = true;
+                sleep_why = why;
             }
-            if want_sleep {
-                // No setpoint writes against powered-down inverters; the
-                // cleared last_sent makes the first awake tick re-send.
-                // Sleep is a decision too: beat the dead-man, or it zeroes
-                // the setpoint latched before the sleep against inverters
-                // that are off (a failing write every 2 s, all night).
-                self.act.poke();
-                last_sent = None;
-                continue;
-            }
-            let reg = setpoint_w;
-            // Protection derating: temperature/cell-voltage/SOC limits are
-            // applied to every setpoint that would actually be written.
-            // Sleep and auto write nothing and skip this block.
-            let verdict = crate::derate::apply(
-                &cfg.derate,
-                reg,
-                st.battery.soc_percent,
-                st.battery.temp_min_c,
-                st.battery.temp_max_c,
-                st.battery.cell_min_mv,
-                st.battery.charge_blocked,
-                &crate::derate::DerateSource::Policy,
-            );
-            let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
-            let applied = verdict.watts;
-            self.telem.update(|s| {
-                s.derate.enabled = cfg.derate.enabled;
-                s.derate.level = verdict.level_percent();
-                s.derate.charge_percent =
-                    (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
-                s.derate.discharge_percent =
-                    (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
-                s.derate.charge_blocked = verdict.charge_blocked;
-                s.derate.discharge_blocked = verdict.discharge_blocked;
-                s.derate.requested_w = reg;
-                s.derate.applied_w = applied;
-                s.derate.limit = verdict.summary();
-            });
-            if verdict.clamped {
-                self.telem.add_event(
-                    "warn",
-                    "derate",
-                    format!(
-                        "setpoint derated {} -> {} W: {}",
-                        reg,
-                        applied,
-                        verdict.summary()
+            Gate::Abstain => {}
+        }
+        // Sleeping replaces whatever the defence produced: a sleeping
+        // battery loses nothing, so it needs no grid-paid hold — sleep
+        // IS the absolute-min defence while it lasts.
+        let (setpoint_w, reason) = if want_sleep {
+            (0, format!("sleep: {sleep_why}"))
+        } else {
+            (setpoint_w, reason)
+        };
+        // Last word on the setpoint: the main fuses. Only ever lowers
+        // charging; non-charging setpoints pass through unchanged.
+        let wanted_w = setpoint_w;
+        let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
+        fuse.planning_charge_w = state.charge_room.planning_w();
+        let reason = if setpoint_w < wanted_w {
+            format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
+        } else {
+            reason
+        };
+        // Hard limits, after everything that can ask for power.
+        let (setpoint_w, reason) = match limits {
+            Some(limits) => {
+                let soc = crate::hardlimits::usable_soc(&st, now);
+                match limits.gate(setpoint_w, soc) {
+                    (w, Some(why)) => (
+                        w,
+                        format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}"),
                     ),
-                );
-            }
-            let reg = applied;
-            // The decision itself is the liveness signal: a steady setpoint
-            // sends no writes, but the caller is alive and the dead-man
-            // must not zero it (keepalive_secs can exceed deadman_secs).
-            self.act.poke();
-            // Send on change; refresh every keepalive_secs as a keepalive;
-            // and retry every ~10 s while writes are enabled but the last
-            // attempt has not been verified (rate-limited, bus reconnect,
-            // or externally changed hardware).
-            let verified = cs.confirmed_w == Some(reg);
-            let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
-            let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
-            // How the total is shared over the phases; None = equal thirds.
-            // The map is configured in hardware.inverter_ports order; re-key
-            // it onto the bus's attach order first — a port re-attached by
-            // the re-probe lands last, and an unre-keyed map would drive the
-            // phases apart until a restart.
-            let mut split_cfg = cfg.phase_balance;
-            split_cfg.inverter_phases = self
-                .act
-                .resolve_phase_map(&cfg.phase_balance.inverter_phases);
-            let split = phases.step(&split_cfg, &st.meter, reg, now);
-            let split_moved = match (split, last_split) {
-                (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
-                (None, None) => false,
-                _ => true,
-            };
-            self.telem.update(|s| {
-                s.policy.phase_setpoints_w = match split {
-                    Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
-                    None => Vec::new(),
-                };
-            });
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved
-            {
-                last_sent = Some(reg);
-                last_split = split;
-                ticks_since_send = 0;
-                match split {
-                    Some(offsets) => {
-                        self.act.apply_split(reg, offsets, &reason);
-                        // Only a changed share needs time to show at the
-                        // meter: a new total moves all phases alike, which
-                        // the balancer does not look at.
-                        if split_moved {
-                            phases.wrote(now);
-                        }
-                    }
-                    None => self.act.apply(reg, &reason),
+                    (w, None) => (w, reason),
                 }
+            }
+            None => (setpoint_w, reason),
+        };
+        if let Some(sc) = &self.sleep {
+            sc.set_desired(want_sleep, &reason);
+        }
+        let cs = self.act.status();
+        let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
+        // Anything that replaced the followed setpoint (forced charge,
+        // sleep, fuse or hard limit) ends the zero aim for this tick.
+        if state.recharging || state.boosting || reserving || want_sleep || setpoint_w != followed_w
+        {
+            balance = Balance::default();
+        }
+        self.telem.update(|s| {
+            s.policy.zero_aim = balance.aim;
+            s.policy.slot_balance_w = balance.offset_w;
+            s.policy.mode = cfg.mode.clone();
+            s.policy.planner = cfg.optimizer.planner.clone();
+            s.policy.setpoint_w = setpoint_w;
+            s.policy.reason = reason.clone();
+            s.policy.summary = summary;
+            s.policy.self_consumption_w = bleed_ema;
+            s.policy.fuse = fuse;
+            s.control.writes_enabled = cs.writes_enabled;
+            s.control.write_count = cs.write_count;
+            s.control.last_result = cs.last_result.clone();
+            s.control.last_plain = cs.last_plain.clone();
+            s.control.snapshot_taken = cs.snapshot_taken;
+        });
+        if !state.boosting
+            && cfg.mode == "auto"
+            && cfg.override_slots.is_empty()
+            && cfg.override_default == 0x80
+        {
+            state.last_sent = None; // hands off; next non-auto tick writes fresh
+            return;
+        }
+        if want_sleep {
+            // No setpoint writes against powered-down inverters; the
+            // cleared last_sent makes the first awake tick re-send.
+            // Sleep is a decision too: beat the dead-man, or it zeroes
+            // the setpoint latched before the sleep against inverters
+            // that are off (a failing write every 2 s, all night).
+            self.act.poke();
+            state.last_sent = None;
+            return;
+        }
+        let reg = setpoint_w;
+        // Protection derating: temperature/cell-voltage/SOC limits are
+        // applied to every setpoint that would actually be written.
+        // Sleep and auto write nothing and skip this block.
+        let verdict = crate::derate::apply(
+            &cfg.derate,
+            reg,
+            st.battery.soc_percent,
+            st.battery.temp_min_c,
+            st.battery.temp_max_c,
+            st.battery.cell_min_mv,
+            st.battery.charge_blocked,
+            &crate::derate::DerateSource::Policy,
+        );
+        let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
+        let applied = verdict.watts;
+        self.telem.update(|s| {
+            s.derate.enabled = cfg.derate.enabled;
+            s.derate.level = verdict.level_percent();
+            s.derate.charge_percent =
+                (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+            s.derate.discharge_percent =
+                (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+            s.derate.charge_blocked = verdict.charge_blocked;
+            s.derate.discharge_blocked = verdict.discharge_blocked;
+            s.derate.requested_w = reg;
+            s.derate.applied_w = applied;
+            s.derate.limit = verdict.summary();
+        });
+        if verdict.clamped {
+            self.telem.add_event(
+                "warn",
+                "derate",
+                format!(
+                    "setpoint derated {} -> {} W: {}",
+                    reg,
+                    applied,
+                    verdict.summary()
+                ),
+            );
+        }
+        let reg = applied;
+        // The decision itself is the liveness signal: a steady setpoint
+        // sends no writes, but the caller is alive and the dead-man
+        // must not zero it (keepalive_secs can exceed deadman_secs).
+        self.act.poke();
+        // Send on change; refresh every keepalive_secs as a keepalive;
+        // and retry every ~10 s while writes are enabled but the last
+        // attempt has not been verified (rate-limited, bus reconnect,
+        // or externally changed hardware).
+        let verified = cs.confirmed_w == Some(reg);
+        let retry = control.writes_enabled && !verified && state.ticks_since_send >= 2;
+        let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
+        // How the total is shared over the phases; None = equal thirds.
+        // The map is configured in hardware.inverter_ports order; re-key
+        // it onto the bus's attach order first — a port re-attached by
+        // the re-probe lands last, and an unre-keyed map would drive the
+        // phases apart until a restart.
+        let mut split_cfg = cfg.phase_balance;
+        split_cfg.inverter_phases = self
+            .act
+            .resolve_phase_map(&cfg.phase_balance.inverter_phases);
+        let split = state.phases.step(&split_cfg, &st.meter, reg, now);
+        let split_moved = match (split, state.last_split) {
+            (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
+            (None, None) => false,
+            _ => true,
+        };
+        self.telem.update(|s| {
+            s.policy.phase_setpoints_w = match split {
+                Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
+                None => Vec::new(),
+            };
+        });
+        if state.last_sent != Some(reg)
+            || state.ticks_since_send >= keepalive_ticks
+            || retry
+            || split_moved
+        {
+            state.last_sent = Some(reg);
+            state.last_split = split;
+            state.ticks_since_send = 0;
+            match split {
+                Some(offsets) => {
+                    self.act.apply_split(reg, offsets, &reason);
+                    // Only a changed share needs time to show at the
+                    // meter: a new total moves all phases alike, which
+                    // the balancer does not look at.
+                    if split_moved {
+                        state.phases.wrote(now);
+                    }
+                }
+                None => self.act.apply(reg, &reason),
             }
         }
     }
@@ -801,6 +777,70 @@ impl Engine {
             s.policy.mode = mode.into();
             s.policy.setpoint_w = setpoint;
         });
+    }
+}
+
+/// Mutable per-run state of [`Engine::tick`], kept out of `Engine` so tests
+/// can drive ticks synchronously with a fresh state.
+struct EngineState {
+    last_sent: Option<i32>,
+    ticks_since_send: u32,
+    /// Measured housekeeping bleed (W the battery loses at setpoint 0),
+    /// EMA over ~20 ticks. Fed to the optimizer for hold decisions.
+    bleed: BleedEstimator,
+    /// Damped house-following for the slots that aim the grid at zero.
+    follower: HouseFollower,
+    /// Main fuse guard: last word on any positive setpoint (fuse.rs;
+    /// ported from Hannes Westman's fork).
+    fuse_guard: crate::fuse::FuseGuard,
+    /// Recent fuse headroom the planner counts on (fuse.rs).
+    charge_room: crate::fuse::ChargeRoom,
+    /// Replan cache: the plan is recomputed only when its inputs move
+    /// (slot boundary, new prices/forecast, SOC drift, config change),
+    /// not on every 5 s tick — the per-tick recompute used to rewrite a
+    /// slightly different setpoint every 30 s.
+    plan_cache: Option<(PlanKey, crate::optimizer::Plan)>,
+    missing_bank: bool,
+    /// Last tick's balancing-window state, for the open/close events.
+    bal_prev: bool,
+    /// Daylight gate: the single PV-vs-overhead thermostat for the
+    /// inverter switches (wakes a planned sleep onto strong PV, dozes an
+    /// idle unit when PV sinks under the inverters' own overhead).
+    pv_gate: DaylightGate,
+    /// Latched so a recharge runs to its target instead of stopping as
+    /// soon as the SoC is back above the minimum.
+    recharging: bool,
+    /// Latched so the end of a manual charge writes a final 0 even when
+    /// the normal path would not write at all (auto mode, policy off).
+    boosting: bool,
+    /// (Ported from Hannes Westman's fork.) Hysteresis around the reserve:
+    /// let the pack sink a little, then bring it back at higher power.
+    reserve_recharge: crate::reserve::ReserveRecharge,
+    /// Per-phase split of the setpoint (phasebal.rs) and the split last
+    /// written.
+    phases: crate::phasebal::PhaseBalancer,
+    last_split: Option<[i32; 3]>,
+}
+
+impl EngineState {
+    fn new() -> Self {
+        Self {
+            last_sent: None,
+            ticks_since_send: u32::MAX,
+            bleed: BleedEstimator::default(),
+            follower: HouseFollower::default(),
+            fuse_guard: crate::fuse::FuseGuard::default(),
+            charge_room: crate::fuse::ChargeRoom::default(),
+            plan_cache: None,
+            missing_bank: false,
+            bal_prev: false,
+            pv_gate: DaylightGate::default(),
+            recharging: false,
+            boosting: false,
+            reserve_recharge: crate::reserve::ReserveRecharge::default(),
+            phases: crate::phasebal::PhaseBalancer::default(),
+            last_split: None,
+        }
     }
 }
 
@@ -4766,5 +4806,334 @@ Connection: close
             rec.load_now_w, 2400.0,
             "20 % load margin on the plugin's load_now_w"
         );
+    }
+}
+
+#[cfg(test)]
+mod bank_tests {
+    use super::*;
+    use crate::config::{ControlConfig, FuseGuardConfig, PolicyConfig, Store as ConfigStore};
+    use crate::control::Applied;
+    use crate::telemetry::{CanBattery, Store as TelemStore};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    struct StaticSource {
+        policy: PolicyConfig,
+        control: ControlConfig,
+    }
+
+    impl PolicySource for StaticSource {
+        fn policy(&self) -> PolicyConfig {
+            self.policy.clone()
+        }
+
+        fn control(&self) -> ControlConfig {
+            self.control.clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingState {
+        confirmed_w: Option<i32>,
+        last_result: String,
+        /// (watts, reason, was_safety)
+        calls: Vec<(i32, String, bool)>,
+        pokes: usize,
+    }
+
+    struct RecordingActuator {
+        writes_enabled: bool,
+        state: Mutex<RecordingState>,
+    }
+
+    impl RecordingActuator {
+        fn new(writes_enabled: bool) -> Arc<Self> {
+            Arc::new(Self {
+                writes_enabled,
+                state: Mutex::new(RecordingState::default()),
+            })
+        }
+
+        fn record(&self, watts: i32, reason: &str, safety: bool) {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push((watts, reason.to_string(), safety));
+            st.confirmed_w = Some(watts);
+            st.last_result = format!("{watts} W -> written+verified");
+        }
+    }
+
+    impl Actuator for RecordingActuator {
+        fn apply(&self, watts: i32, reason: &str) {
+            self.record(watts, reason, false);
+        }
+
+        fn apply_safety(&self, watts: i32, reason: &str) {
+            self.record(watts, reason, true);
+        }
+
+        fn poke(&self) {
+            self.state.lock().unwrap().pokes += 1;
+        }
+
+        fn status(&self) -> Applied {
+            let st = self.state.lock().unwrap();
+            Applied {
+                writes_enabled: self.writes_enabled,
+                write_count: st.calls.len() as u64,
+                last_result: st.last_result.clone(),
+                confirmed_w: st.confirmed_w,
+                ..Default::default()
+            }
+        }
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        mcu: PathBuf,
+        telem: Arc<TelemStore>,
+        act: Arc<RecordingActuator>,
+        sleep: Arc<crate::sleep::SleepController>,
+        engine: Engine,
+        run: EngineState,
+    }
+
+    impl Fixture {
+        fn new(tag: &str, writes_enabled: bool) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("emaldo-policy-bank-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mcu = dir.join("mcu");
+            std::fs::create_dir_all(&mcu).unwrap();
+            for n in ["inverter_0", "inverter_1", "inverter_2"] {
+                std::fs::write(mcu.join(n), "1").unwrap();
+            }
+            let cfg_path = dir.join("config.json");
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    r#"{{"driver": {{"control": {{"writes_enabled": {writes_enabled}}}, "policy": {{"sleep": {{"mcu_dir": "{}"}}}}}}}}"#,
+                    mcu.display()
+                ),
+            )
+            .unwrap();
+            let cfg = ConfigStore::load(&cfg_path).unwrap();
+            let telem = TelemStore::new();
+            set_bank(&telem, true);
+
+            let policy = PolicyConfig {
+                enabled: true,
+                mode: "charge".into(),
+                charge_limit_w: 1500,
+                reserve_percent: 20.0,
+                sleep: cfg.get().policy.sleep,
+                derate: crate::config::DerateConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                fuse_guard: FuseGuardConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let control = ControlConfig {
+                writes_enabled,
+                min_write_interval_ms: 0,
+                ..Default::default()
+            };
+            let act = RecordingActuator::new(writes_enabled);
+            let sleep = crate::sleep::SleepController::new_detached(cfg, telem.clone());
+            // Construct without Engine::new so no 5 s background thread runs.
+            let engine = Engine {
+                src: Arc::new(StaticSource { policy, control }),
+                telem: telem.clone(),
+                act: act.clone(),
+                sleep: Some(sleep.clone()),
+            };
+            Self {
+                dir,
+                mcu,
+                telem,
+                act,
+                sleep,
+                engine,
+                run: EngineState::new(),
+            }
+        }
+
+        fn tick(&mut self) {
+            // Keep the shared timestamp fresh via a non-CAN update, as a live
+            // meter or UI poll would.
+            self.telem.update(|_| {});
+            self.engine.tick(&mut self.run);
+        }
+
+        fn switch_states(&self) -> Vec<String> {
+            ["inverter_0", "inverter_1", "inverter_2"]
+                .iter()
+                .map(|n| std::fs::read_to_string(self.mcu.join(n)).unwrap())
+                .collect()
+        }
+
+        fn cleanup(self) {
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    /// Two expected seats. `ready = false` leaves seat 2 silent (31 s old)
+    /// while seat 1 keeps answering.
+    fn set_bank(telem: &TelemStore, ready: bool) {
+        let now = crate::telemetry::now_unix();
+        telem.update(|s| {
+            s.can.enabled = true;
+            s.can.active_poll = true;
+            s.can.expected_seats = vec![(1, 1), (1, 2)];
+            s.can.batteries = (1..=2)
+                .map(|position| CanBattery {
+                    cabinet: 1,
+                    position,
+                    last_seen: if ready || position == 1 {
+                        now
+                    } else {
+                        now - 31
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            s.battery.modules = 2;
+            s.battery.soc_percent = 50.0;
+        });
+    }
+
+    fn bank_events(telem: &TelemStore) -> Vec<String> {
+        telem
+            .events()
+            .into_iter()
+            .filter(|e| e.source == "policy" && e.message.contains("BAK bank"))
+            .map(|e| format!("{}: {}", e.level, e.message))
+            .collect()
+    }
+
+    #[test]
+    fn bank_loss_holds_zero_retries_stop_keeps_sleep_heartbeat_and_recovers() {
+        let mut f = Fixture::new("cycle", true);
+
+        // Healthy bank: normal 1500 W charge command reaches the actuator.
+        f.tick();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 1);
+            assert_eq!((st.calls[0].0, st.calls[0].2), (1500, false));
+        }
+        assert!(!f.run.missing_bank);
+
+        // One seat goes stale while the shared clock stays fresh: hold 0 W.
+        set_bank(&f.telem, false);
+        f.tick();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 2);
+            assert_eq!(st.calls[1].0, 0);
+            assert!(st.calls[1].2, "must go through the safety path");
+            assert_eq!(st.calls[1].1, "watchdog: incomplete BAK bank");
+        }
+        assert!(f.run.missing_bank);
+        assert!(f.run.last_sent.is_none());
+        assert!(f.run.plan_cache.is_none());
+        let ps = f.telem.current().policy;
+        assert_eq!((ps.mode.as_str(), ps.setpoint_w), ("watchdog", 0));
+        assert_eq!(
+            bank_events(&f.telem),
+            ["error: BAK bank incomplete or stale; holding zero"]
+        );
+
+        // An unverified stop is retried on the next tick, even though the
+        // bank is still missing and missing_bank is already latched.
+        {
+            let mut st = f.act.state.lock().unwrap();
+            st.confirmed_w = None;
+            st.last_result = "timeout".into();
+        }
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 3);
+
+        // Once 0 W is verified, further ticks do not spam the bus or re-alarm.
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 3);
+        assert_eq!(bank_events(&f.telem).len(), 1);
+
+        // Asleep during CAN loss: the policy keeps beating the sleep
+        // controller's heartbeat so the MCU's auto-revert is re-asserted
+        // instead of the 30 s dead-man waking the inverters.
+        f.sleep.set_desired(true, "planned slot");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["0", "0", "0"]);
+        f.telem.update(|s| s.sleep.sleeping = true);
+        std::fs::write(f.mcu.join("inverter_0"), "1").unwrap();
+        f.sleep.force_reassert_due_for_test();
+        let pokes_before = f.act.state.lock().unwrap().pokes;
+
+        f.tick();
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["0", "0", "0"]);
+        assert!(f.sleep.sleeping());
+        assert!(f.act.state.lock().unwrap().pokes > pokes_before);
+        assert_eq!(
+            f.act.state.lock().unwrap().calls.len(),
+            3,
+            "no setpoint writes against sleeping inverters"
+        );
+
+        // Every seat reports again: recovery event and normal charging resume.
+        set_bank(&f.telem, true);
+        f.sleep.set_desired(false, "slot ended");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["1", "1", "1"]);
+        f.tick();
+        assert!(!f.run.missing_bank);
+        assert_eq!(
+            bank_events(&f.telem),
+            [
+                "error: BAK bank incomplete or stale; holding zero",
+                "info: BAK bank reporting again",
+            ]
+        );
+        let st = f.act.state.lock().unwrap();
+        assert_eq!(st.calls.last().unwrap().0, 1500);
+        assert!(!st.calls.last().unwrap().2);
+        drop(st);
+        f.cleanup();
+    }
+
+    #[test]
+    fn bank_startup_without_first_report_holds_zero() {
+        let mut f = Fixture::new("startup", true);
+        f.telem.update(|s| {
+            s.can.batteries.clear();
+            s.battery.modules = 0;
+        });
+        f.tick();
+        let st = f.act.state.lock().unwrap();
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(st.calls[0].0, 0);
+        assert!(st.calls[0].2);
+        assert_eq!(f.telem.current().policy.setpoint_w, 0);
+        drop(st);
+        f.cleanup();
+    }
+
+    #[test]
+    fn bank_loss_read_only_alarms_without_writing() {
+        let mut f = Fixture::new("ro", false);
+        set_bank(&f.telem, false);
+        f.tick();
+        assert!(f.act.state.lock().unwrap().calls.is_empty());
+        assert_eq!(f.telem.current().policy.mode, "watchdog");
+        assert_eq!(
+            bank_events(&f.telem),
+            ["error: BAK bank incomplete or stale; holding zero"]
+        );
+        f.cleanup();
     }
 }

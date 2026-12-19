@@ -985,6 +985,80 @@ fn may_reassert(
         })
 }
 
+/// Charge-MOS watch: a pack with an open charge path accepts no charge
+/// current at all (setpoints verify, 0 W flows). The vendor canapp closes it
+/// with D3 05; do the same, rate-limited per pack, when writes are enabled
+/// and every known seat's protection data is clear.
+#[derive(Default)]
+struct ChargeMosWatch {
+    /// Last time we sent D3 05 per pack. A veto does not touch this, so a
+    /// cleared fault or a returning peer is acted on at the very next poll.
+    asserted: std::collections::HashMap<(u8, u8), Instant>,
+    /// Packs already alarmed about (log on state change only).
+    alarmed: std::collections::HashSet<(u8, u8)>,
+}
+
+impl ChargeMosWatch {
+    /// `send` is `None` when control writes are disabled (read-only).
+    fn observe(
+        &mut self,
+        telem: &TelemStore,
+        expected: &[(u8, u8)],
+        got: &[CanBattery],
+        d: &crate::config::DerateConfig,
+        now: Instant,
+        mut send: Option<impl FnMut(u8, &[u8]) -> Result<(), String>>,
+    ) {
+        for b in got {
+            let id = (b.cabinet, b.position);
+            if b.charge_mos_open {
+                if self.alarmed.insert(id) {
+                    telem.add_event(
+                        "error",
+                        "can",
+                        format!(
+                        "pack {}-{}: charge MOS open — battery will not charge (BAK state block 6)",
+                        b.cabinet, b.position),
+                    );
+                }
+                let due = self
+                    .asserted
+                    .get(&id)
+                    .map(|t| now.saturating_duration_since(*t) > Duration::from_secs(60))
+                    .unwrap_or(true);
+                if !due || !may_reassert(id, expected, got, d) {
+                    continue;
+                }
+                let Some(tx) = send.as_mut() else {
+                    continue;
+                };
+                let _ = tx(
+                    (b.cabinet << 4) | (b.position & 0x0F),
+                    &charge_mos_on_frame(),
+                );
+                self.asserted.insert(id, now);
+                telem.add_event(
+                    "warn",
+                    "can",
+                    format!(
+                        "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
+                        b.cabinet, b.position
+                    ),
+                );
+            } else {
+                if self.alarmed.remove(&id) {
+                    telem.add_event(
+                        "info",
+                        "can",
+                        format!("pack {}-{}: charge MOS closed again", b.cabinet, b.position),
+                    );
+                }
+                self.asserted.remove(&id);
+            }
+        }
+    }
+}
+
 fn poll_targets(mut packs: Vec<(u8, u8)>) -> (Vec<(u8, u8)>, bool) {
     let assumed = packs.is_empty();
     if assumed {
@@ -1073,11 +1147,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let (mut packs, mut assumed) = poll_targets(discover(&sock, Duration::from_secs(3)));
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
-    // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
-    // and which packs we already alarmed about (log on state change only).
-    let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> =
-        std::collections::HashMap::new();
-    let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
+    let mut mos_watch = ChargeMosWatch::default();
     let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
     let mut climit = CurrentLimit::new();
@@ -1104,62 +1174,16 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         if got.is_empty() {
             climit.below_release_since = None;
         } else {
-            // Charge-MOS watch: a pack with an open charge path accepts no
-            // charge current at all (setpoints verify, 0 W flows). The
-            // vendor canapp closes it with D3 05; do the same, rate-limited,
-            // when writes are enabled.
-            for b in &got {
-                let id = (b.cabinet, b.position);
-                if b.charge_mos_open {
-                    if mos_alarmed.insert(id) {
-                        telem.add_event("error", "can", format!(
-                            "pack {}-{}: charge MOS open — battery will not charge (BAK state block 6)",
-                            b.cabinet, b.position));
-                    }
-                    let due = mos_asserted
-                        .get(&id)
-                        .map(|t| t.elapsed() > Duration::from_secs(60))
-                        .unwrap_or(true);
-                    if !due {
-                        continue;
-                    }
-                    let current = cfg.get();
-                    if current.control.writes_enabled
-                        && may_reassert(
-                            id,
-                            &telem.current().can.expected_seats,
-                            &got,
-                            &current.policy.derate,
-                        )
-                    {
-                        let _ = send_paged(
-                            &sock,
-                            TYPE_TUNNEL,
-                            0x00,
-                            (b.cabinet << 4) | (b.position & 0x0F),
-                            &charge_mos_on_frame(),
-                        );
-                        mos_asserted.insert(id, Instant::now());
-                        telem.add_event(
-                            "warn",
-                            "can",
-                            format!(
-                                "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
-                                b.cabinet, b.position
-                            ),
-                        );
-                    }
-                } else {
-                    if mos_alarmed.remove(&id) {
-                        telem.add_event(
-                            "info",
-                            "can",
-                            format!("pack {}-{}: charge MOS closed again", b.cabinet, b.position),
-                        );
-                    }
-                    mos_asserted.remove(&id);
-                }
-            }
+            let current = cfg.get();
+            let mut send = |dst: u8, frame: &[u8]| send_paged(&sock, TYPE_TUNNEL, 0x00, dst, frame);
+            mos_watch.observe(
+                telem,
+                &telem.current().can.expected_seats,
+                &got,
+                &current.policy.derate,
+                Instant::now(),
+                current.control.writes_enabled.then_some(&mut send),
+            );
             let list = got;
             let mut spread: Option<(u16, u16)> = None;
             telem.update(|s| {
@@ -1557,6 +1581,206 @@ mod tests {
             assert!(!allows(std::slice::from_ref(&b)));
             assert!(allows(&[a, b]));
         }
+    }
+
+    fn run_mos_watch(
+        watch: &mut ChargeMosWatch,
+        t: &TelemStore,
+        seats: &[(u8, u8)],
+        got: &[CanBattery],
+        writes: bool,
+        at: Instant,
+        sent: &mut Vec<(u8, Vec<u8>)>,
+    ) {
+        let mut send = |dst: u8, frame: &[u8]| {
+            sent.push((dst, frame.to_vec()));
+            Ok(())
+        };
+        watch.observe(
+            t,
+            seats,
+            got,
+            &crate::config::DerateConfig::default(),
+            at,
+            writes.then_some(&mut send),
+        );
+    }
+
+    #[test]
+    fn mos_dispatch_sends_once_per_minute_and_resets_on_close() {
+        let t = TelemStore::new();
+        let seats = [(1, 1)];
+        let mut watch = ChargeMosWatch::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+
+        let open = [mos_sample(16, 70, 5000, &[10, 1, 0, 0])];
+        run_mos_watch(&mut watch, &t, &seats, &open, true, t0, &mut sent);
+        assert_eq!(sent, vec![(0x11, charge_mos_on_frame())]);
+
+        // Immediate polls and the 60 s boundary itself do not re-send.
+        for secs in [5, 60] {
+            run_mos_watch(
+                &mut watch,
+                &t,
+                &seats,
+                &open,
+                true,
+                t0 + Duration::from_secs(secs),
+                &mut sent,
+            );
+        }
+        assert_eq!(sent.len(), 1);
+
+        // Still open after a minute -> re-assert again.
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &open,
+            true,
+            t0 + Duration::from_secs(61),
+            &mut sent,
+        );
+        assert_eq!(sent.len(), 2);
+
+        // Closing clears the alarm and the timer; reopening acts at once.
+        let closed = [mos_sample(0, 70, 5000, &[10, 1, 0, 0])];
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &closed,
+            true,
+            t0 + Duration::from_secs(62),
+            &mut sent,
+        );
+        assert!(watch.asserted.is_empty());
+        assert!(watch.alarmed.is_empty());
+        assert!(t
+            .events()
+            .iter()
+            .any(|e| e.message.contains("1-1: charge MOS closed again")));
+
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &open,
+            true,
+            t0 + Duration::from_secs(63),
+            &mut sent,
+        );
+        assert_eq!(sent.len(), 3);
+        assert_eq!(watch.alarmed.len(), 1);
+    }
+
+    #[test]
+    fn mos_dispatch_veto_does_not_consume_retry_and_recovers_next_poll() {
+        let t = TelemStore::new();
+        let seats = [(1, 1), (1, 2)];
+        let mut watch = ChargeMosWatch::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+
+        let healthy = |seat: u8| {
+            let mut b = mos_sample(16, 70, 5000, &[10, 1, 0, 0]);
+            b.position = seat;
+            b
+        };
+        let mut faulted = mos_sample(16, 70, 5000, &[10, 1, 0, 2]);
+        faulted.position = 2;
+
+        // Seat 1 is ready, but seat 2 reports a protection flag: no send,
+        // and no retry penalty for seat 1.
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &[healthy(1), faulted],
+            true,
+            t0,
+            &mut sent,
+        );
+        assert!(sent.is_empty());
+        assert!(watch.asserted.is_empty());
+        // Both packs still raise their open-charge-path alarm.
+        assert_eq!(t.events().iter().filter(|e| e.level == "error").count(), 2);
+
+        // Seat 2 clears one second later: both packs are commanded at once.
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &[healthy(1), healthy(2)],
+            true,
+            t0 + Duration::from_secs(1),
+            &mut sent,
+        );
+        assert_eq!(
+            sent,
+            vec![(0x11, charge_mos_on_frame()), (0x12, charge_mos_on_frame())]
+        );
+
+        // A silent peer vetoes the next cycle without consuming its retry.
+        let mut watch = ChargeMosWatch::default();
+        sent.clear();
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &[healthy(1)],
+            true,
+            t0 + Duration::from_secs(2),
+            &mut sent,
+        );
+        assert!(sent.is_empty());
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &[healthy(1), healthy(2)],
+            true,
+            t0 + Duration::from_secs(3),
+            &mut sent,
+        );
+        assert_eq!(sent.len(), 2);
+    }
+
+    #[test]
+    fn mos_dispatch_respects_read_only_but_runs_during_inverter_sleep() {
+        let t = TelemStore::new();
+        let seats = [(1, 1)];
+        let mut watch = ChargeMosWatch::default();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        let open = [mos_sample(16, 70, 5000, &[10, 1, 0, 0])];
+
+        // Read-only: alarms, never transmits and never arms the retry timer.
+        run_mos_watch(&mut watch, &t, &seats, &open, false, t0, &mut sent);
+        assert!(sent.is_empty());
+        assert!(watch.asserted.is_empty());
+        assert_eq!(
+            t.events()
+                .iter()
+                .filter(|e| e.level == "error" && e.message.contains("charge MOS open"))
+                .count(),
+            1
+        );
+
+        // Inverter Sleep powers down the inverters, not the packs: an
+        // otherwise eligible open charge MOS is still closed.
+        t.update(|s| s.sleep.sleeping = true);
+        run_mos_watch(
+            &mut watch,
+            &t,
+            &seats,
+            &open,
+            true,
+            t0 + Duration::from_secs(1),
+            &mut sent,
+        );
+        assert_eq!(sent, vec![(0x11, charge_mos_on_frame())]);
     }
 
     fn soc_report(raw: u16) -> crate::can::DinMessage {

@@ -232,6 +232,38 @@ impl SleepController {
             s.sleep.sleeping = sleeping_now;
         });
     }
+
+    /// Test hook: a controller without the 1 s background thread, so tests
+    /// drive `tick_for_test` synchronously.
+    #[cfg(test)]
+    pub(crate) fn new_detached(
+        cfg: Arc<ConfigStore>,
+        telem: Arc<TelemStore>,
+    ) -> Arc<SleepController> {
+        Arc::new(SleepController {
+            cfg,
+            telem,
+            desired: Mutex::new(Desired {
+                sleep: false,
+                reason: String::new(),
+                at: Instant::now(),
+            }),
+            sleeping: Mutex::new(false),
+            last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            dryrun_noted: Mutex::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick_for_test(&self) {
+        self.tick();
+    }
+
+    /// Test hook: make the next sleeping tick due to re-assert the switches.
+    #[cfg(test)]
+    pub(crate) fn force_reassert_due_for_test(&self) {
+        *self.last_write.lock().unwrap() = Instant::now() - Duration::from_secs(3600);
+    }
 }
 
 #[cfg(test)]

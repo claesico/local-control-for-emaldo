@@ -935,6 +935,7 @@ pub fn heat_film_test(
 /// Continuous active poller for the service (when the vendor app is retired).
 /// `cfg` gates the charge-MOS re-assert behind `control.writes_enabled`.
 pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Store>) {
+    telem.track_seats(&cfg.get().hardware.expected_bak_seats);
     std::thread::Builder::new()
         .name("can-poll".into())
         .spawn(move || loop {
@@ -1013,6 +1014,23 @@ impl SeatWatch {
     }
 }
 
+/// Other sources update the global timestamp even when a BAK seat is silent.
+pub(crate) fn bank_ready(can: &crate::telemetry::CanState, now: u64) -> bool {
+    if !can.active_poll {
+        return true;
+    }
+    !can.batteries.is_empty()
+        && !can.expected_seats.is_empty()
+        && can
+            .expected_seats
+            .iter()
+            .all(|id| can.batteries.iter().any(|b| (b.cabinet, b.position) == *id))
+        && can
+            .batteries
+            .iter()
+            .all(|b| b.last_seen > 0 && b.last_seen <= now && now - b.last_seen <= PACK_STALE_SECS)
+}
+
 fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Result<(), String> {
     let sock = CanSocket::open(iface)?;
     telem.update(|s| {
@@ -1043,6 +1061,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 assumed = false;
             }
             last_disc = Instant::now();
+        }
+        // Fallback probe addresses are guesses. Only actual discovery and
+        // replies can extend the configured roster, never shrink it on a retry.
+        if !assumed {
+            telem.track_seats(&packs);
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
@@ -1099,6 +1122,10 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             let mut spread: Option<(u16, u16)> = None;
             telem.update(|s| {
                 for b in &list {
+                    let seat = (b.cabinet, b.position);
+                    if !s.can.expected_seats.contains(&seat) {
+                        s.can.expected_seats.push(seat);
+                    }
                     if let Some(old) = s
                         .can
                         .batteries
@@ -1234,6 +1261,32 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bank_tracks_real_seats_across_shorter_discovery_and_silence() {
+        for n in [1, 2, 4, 8] {
+            let t = TelemStore::new();
+            assert!(t.bank_ready(false));
+            assert!(!t.bank_ready(true));
+            let ids: Vec<_> = (1..=n).map(|p| (2, p)).collect();
+            t.track_seats(&ids);
+            t.track_seats(&ids[1..]);
+            assert!(!t.bank_ready(true));
+            let mut can = t.current().can;
+            assert_eq!(can.expected_seats, ids);
+            for (c, p) in ids {
+                let mut b = report(c, p);
+                b.last_seen = 100;
+                can.batteries.push(b);
+            }
+            assert!(bank_ready(&can, 130));
+            assert!(!bank_ready(&can, 131));
+            can.batteries[0].last_seen = 132;
+            assert!(!bank_ready(&can, 131));
+            can.batteries.remove(0);
+            assert!(!bank_ready(&can, 100));
+        }
+    }
 
     fn report(cabinet: u8, position: u8) -> CanBattery {
         CanBattery {

@@ -267,6 +267,10 @@ pub struct ControlInfo {
 /// listener in can.rs; battery entries are reassembled type-7 reports.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CanState {
+    #[serde(skip)]
+    pub active_poll: bool,
+    #[serde(skip)]
+    pub expected_seats: Vec<(u8, u8)>,
     pub enabled: bool,
     pub iface: String,
     pub frames: u64,
@@ -698,6 +702,24 @@ impl Store {
     /// Record a diagnostic on a silent CAN cycle without dating old samples as new.
     pub(crate) fn set_stuck_seats(&self, seats: Vec<(u8, u8)>) {
         self.inner.lock().unwrap().state.can.stuck = seats;
+    }
+
+    // Discovery is not a measurement. Do not refresh updated_at here.
+    pub(crate) fn track_seats(&self, seats: &[(u8, u8)]) {
+        let mut g = self.inner.lock().unwrap();
+        let can = &mut g.state.can;
+        can.active_poll = true;
+        for seat in seats {
+            if !can.expected_seats.contains(seat) {
+                can.expected_seats.push(*seat);
+            }
+        }
+    }
+
+    pub(crate) fn bank_ready(&self, active: bool) -> bool {
+        let g = self.inner.lock().unwrap();
+        let can = &g.state.can;
+        (!active || can.active_poll) && crate::can_poll::bank_ready(can, now_unix())
     }
 
     pub fn current(&self) -> State {

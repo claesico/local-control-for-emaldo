@@ -750,5 +750,5 @@ watts (whole bank).
   pack voltage, or `battery/charge_blocked` on MQTT.
 - **`monitor` fails** if stopped directly rather than through `monitor-dog`;
   `systemctl reset-failed monitor` before starting it again.
-- **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the
-  direct SSH path is unaffected.
+- **`emaldo-access`** (the vendor's reverse SSH tunnel) restart-loops when its
+  remote endpoint refuses the forward; the direct SSH path is unaffected.

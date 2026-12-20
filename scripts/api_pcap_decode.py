@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pull the vendor API request/response pairs out of a battery pcap.
 
-The takeover captures (/etc/hosts -> the NAS) are plaintext HTTP on the capture
-host, so the module's API calls and the vendor-shaped answers sit in the clear.
+When the vendor API is redirected to a local capture host, the captures are
+plaintext HTTP there, so the module's API calls and the vendor-shaped answers
+sit in the clear.
 Request bodies are form fields whose values are RC4(hex) with the app secret;
 responses are {"Status":1,...,"Result":<rc4 hex or aes-cbc b64>}. This prints
 the decoded pairs for a path filter so the emulator's sandbox can serve the

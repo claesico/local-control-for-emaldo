@@ -6,6 +6,8 @@ api.emaldo.com-shaped JSON (RC4(APP_SECRET)+hex, Snappy where likely) so the
 module continues its flow and reveals its whole call sequence.
 
 Run: python3 learn_server.py [port]   (default 8199)
+Env: EMALDO_LEARN_RELAY_HOST (default 127.0.0.1), EMALDO_LEARN_RELAY_PORT
+     (default 1050), EMALDO_LEARN_UTIL_PORT (default 1051)
 Log: learn.log (jsonl) + learn_readable.txt
 """
 import http.server
@@ -14,6 +16,10 @@ import os
 import secrets
 import socketserver
 import time
+
+RELAY_HOST = os.environ.get("EMALDO_LEARN_RELAY_HOST", "127.0.0.1")
+RELAY_PORT = os.environ.get("EMALDO_LEARN_RELAY_PORT", "1050")
+UTIL_PORT = os.environ.get("EMALDO_LEARN_UTIL_PORT", "1051")
 
 # `app_secret` is the vendor's product-wide DinSafer AppSecret: the same value is
 # in every copy of the vendor app (`DinSaferApplication.java` ->
@@ -108,8 +114,8 @@ def fake_result(path: str) -> dict | None:
             "end_id": "e2eEndId0000000000000000000000000000AA",
             "end_secret": "e2eEndSecret00000000000000000000AA",
             "group_id": cred("group_id", "SET-group_id-from-creds"),
-            "host": "homeassistant.lund.fiduswriter.org:1050",
-            "util_host": "homeassistant.lund.fiduswriter.org:1051",
+            "host": f"{RELAY_HOST}:{RELAY_PORT}",
+            "util_host": f"{RELAY_HOST}:{UTIL_PORT}",
         }
     if "list-home" in p or "list_home" in p:
         return {"gmtime": 0, "list_homes": [{

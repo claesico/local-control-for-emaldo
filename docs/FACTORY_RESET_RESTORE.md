@@ -52,10 +52,14 @@ interactive SSH session drops (see `ISSUES.md` §3).
                -c diagchan_managed emaldodiag
        usermod -L emaldodiag
 
-2. Pull each `/etc` file from the backup with `tar xOf` - **not** a directory
-   extract: several carry the immutable attribute and extract unreadable.
+2. Pull each `/etc` file from your backup tarball (`device-rootfs.tar`) with
+   `tar xOf` - **not** a directory extract: several carry the immutable
+   attribute and extract unreadable. Run this on the machine holding the
+   backup (your laptop is fine; a NAS or another computer is only needed if
+   you want an off-box copy):
 
-       ssh nas "tar xOf \$BACKUP/device-rootfs.tar etc/hps/networking/netctl" > netctl
+       tar xOf /path/to/device-rootfs.tar etc/hps/networking/netctl > netctl
+       scp -P 59282 netctl root@<battery-ip>:/root/netctl
 
 3. Install with `chown 0:0`, `chmod 755` for scripts, `644` for data. Make sure
    `/etc/hps` and `/etc/hps/networking` are **755** - a 640 directory breaks the

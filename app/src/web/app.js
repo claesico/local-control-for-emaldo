@@ -370,7 +370,6 @@ function renderIllustrated(pv, grid, bat, load, soc, keepon) {
   ["fi_img_ev", "fi_v_ev", "fi_g_ev_out"].forEach((id) => FI[id].toggleAttribute("hidden", !(HERO_DEVICES.ev || HERO_EV.on)));
   if (FI.fi_keepon) {
     ["fi_keepon", "fi_v_keepon", "fi_g_keepon_out"].forEach((id) => FI[id].toggleAttribute("hidden", !HERO_DEVICES.keepon));
-    setValKeepon(known ? (keepon || 0) : null);
   }
 
   const b = bat || 0, charging = b > 50, discharging = b < -50;
@@ -393,7 +392,7 @@ function renderIllustrated(pv, grid, bat, load, soc, keepon) {
   setVal("fi_v_pv", known ? pv : null, pv > 20 ? "#FACC15" : dim);
   setVal("fi_v_ev", known ? ev : null, ev > 20 ? "#38BDF8" : dim);
   setVal("fi_v_load", house, house > 20 ? "#38BDF8" : dim);
-  function setValKeepon(w) { setVal("fi_v_keepon", w, w > 20 ? "#F472B6" : dim); }
+  if (FI.fi_v_keepon) setVal("fi_v_keepon", known ? (keepon || 0) : null, (keepon || 0) > 20 ? "#F472B6" : dim);
 
   const pct = Math.max(0, Math.min(100, soc || 0));
   const theme = pct <= 15 ? "red" : pct <= 30 ? "orange" : "green";

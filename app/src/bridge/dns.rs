@@ -7,8 +7,8 @@
 // `api.emaldo.com` through its own resolver path (it asks the DNS server from
 // `/etc/resolv.conf` directly and also speaks DNS-over-HTTPS), so the pin the
 // hosts file provides is ignored for its API calls. The router answers those
-// names with the home's public address, which port-forwards to the old NAS
-// stack; the router must not change, so the answer is rewritten here: the
+// names with the home's public address, which may port-forward elsewhere; the
+// router must not change, so the answer is rewritten here: the
 // bridge listens on loopback, answers the vendor names with its own address and
 // forwards everything else to the upstream server that was configured before.
 //

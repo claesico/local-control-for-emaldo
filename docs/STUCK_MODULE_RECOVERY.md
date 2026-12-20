@@ -106,8 +106,8 @@ post-recovery SSH check on `2026-12-16/17`):
 
 ### Reverse-engineering entry points for next time
 
-Original vendor binaries (on a stock unit or extracted with `tar xOf` from the
-NAS backup `~/emaldo-stack/backups/emaldo-powercore-20261125-0826/device-rootfs.tar`;
+Original vendor binaries (on a stock unit, or extracted with `tar xOf` from a
+rootfs backup `device-rootfs.tar` kept on your laptop or backup storage;
 whole-disk image `device-mmcblk1-full.img` also exists — `RECOVERY_HARDWARE.md`):
 
 - **`/root/bin/monitor.disabled`** (4.1 MB, ARM Go, **not stripped**): handles

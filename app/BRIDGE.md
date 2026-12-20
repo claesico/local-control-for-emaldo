@@ -57,7 +57,7 @@ OPERATIONS.md) or by the driver role's MQTT discovery.
 | `app/Cargo.toml` | the one package (workspace root); binary `lce` |
 | `app/src/bridge/` | bridge role: REST front, E2E relay, DNS, mode switch, operator UI (`run.rs` holds the startup order) |
 | `app/src/web/` | operator UI assets (embedded) |
-| `app/deploy/` | `deploy.sh`, `install.sh`, `uninstall.sh`, `lce.service`, `seed_identity.py` |
+| `app/deploy/` | `deploy.sh`, `install.sh`, `uninstall.sh`, `lce.service`, `lce-driver.service` |
 | `../bridge/crates/lce-proto/` | vendor wire protocol: REST envelopes, MSCT/E2E frames, command codecs (path dependency, no sockets, no state) |
 | `OPERATIONS.md` | operating the bridge on a battery: install, mode switch, backup, troubleshooting |
 

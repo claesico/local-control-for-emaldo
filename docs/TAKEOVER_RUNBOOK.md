@@ -8,7 +8,7 @@ they are worth trying. Everything here was verified on the live unit between
 
 | Surface | Port / name | Notes |
 |---|---|---|
-| SSH | `root@<lan-ip>:59282` | direct; also via the NAS tunnel (`emaldo-access.service`, 2210) |
+| SSH | `root@<lan-ip>:59282` | direct on the LAN, or through your own SSH jump host / tunnel |
 | BLE | `<btm-id>` (`<mac>`) | plain JSON, AES-256-CBC, service `bcf25cee-…`, write `156df971-…`, notify `1c7d885f-…` |
 | SDP (SoC ROM) | `15a2:0080` | `SW2` both poles ON; `imx_usb <image>` loads at `0x877ff000` |
 | eMMC over UMS | `/dev/sdX`, 3.6 GiB | via `u-boot-2024.01-ums.imx`; the only way in when the OS will not boot |
@@ -26,13 +26,14 @@ If `wlan0` is UP without an address, check the vendor network stack is present:
     ls /etc/network/interfaces.d/    # eth0 wlan0
     grep -c 'ssid=' /etc/wpa_supplicant/wpa_supplicant.conf
 
-A factory reset deletes those directories. Restore them from the NAS backup
-`emaldo-powercore-20261125-0826/device-rootfs.tar` - using `tar xOf` per file,
-because the files carry the immutable attribute and a plain extract leaves them
-unreadable:
+A factory reset deletes those directories. Restore them from a rootfs backup
+(`device-rootfs.tar`) using `tar xOf` per file, because the files carry the
+immutable attribute and a plain extract leaves them unreadable. Your laptop
+works fine for this (a NAS or second computer is only useful for keeping an
+off-box backup):
 
-    ssh nas "tar xOf ~/emaldo-stack/backups/emaldo-powercore-20261125-0826/device-rootfs.tar \
-             etc/hps/networking/netctl" > netctl
+    tar xOf /path/to/device-rootfs.tar etc/hps/networking/netctl > netctl
+    scp -P 59282 netctl root@<ip>:/root/netctl
 
 Then `chmod 755`, `chown 0:0`, and make sure `/etc/hps` itself is 755 - a 640
 directory breaks the launcher silently.

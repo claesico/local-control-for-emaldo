@@ -167,12 +167,12 @@ and `docs/API.md` for the REST API.
   in API.md. BLE MAC from `bluetoothctl scan`.
 * The DNAT hairpin trick (`arp_relay.py`) intercepts the
   module's UDP to the real relay without touching its HTTP config.
-* The fake API is reachable from the module as `emaldo.lund.fiduswriter.org`
-  (Let's Encrypt wildcard on the Synology reverse proxy → local port 8199).
-  Collaborators need an equivalent host with a valid cert, **or** confirm the
-  module's TLS verification policy (if the module accepts self-signed, no
-  public infra is needed at all — untested; test by pointing it at a host
-  with a self-signed cert).
+* During the learn phase the fake API was reached from the module under a
+  publicly trusted hostname (Let's Encrypt on a reverse proxy → local port
+  8199). Reproducing that needs a host of your own with a valid cert, **or**
+  confirming the module's TLS verification policy (if the module accepts
+  self-signed, no public infra is needed at all — untested; test by pointing
+  it at a host with a self-signed cert).
 * `search-bmt` returns the device with `"end_id":""` when its e2e session is
   down — use it as a session-health probe. The battery's live end changes
   without a reboot (module re-login).

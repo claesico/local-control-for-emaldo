@@ -12,7 +12,6 @@ safety/rollback steps) is shared across approaches and lives in
 
 ```sh
 app/deploy/deploy.sh <ssh-target> --install            # build ARMv7 static, push, install
-app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the NAS capture
 ```
 
 `deploy.sh` cross-builds (`armv7-unknown-linux-gnueabihf`), copies the binary to
@@ -24,14 +23,22 @@ app/deploy/deploy.sh <ssh-target> --install --identity  # also seed ids from the
    on `0.0.0.0`, ports 443 / 1050+1051 / 4443, `lan_only=true` and
    `lan_cidrs=<the /24 this box sits in>` (the bridge also carries an LTE
    address, and a private-looking LTE address is not the home LAN);
-3. with `--identity`, pipes the captured vendor identity straight from the NAS
-   into `/root/emaldo-local/state/identity.json` (0600, never through this repo);
+3. if given an `identity.json` argument, installs it as the bridge's captured
+   vendor identity (`/root/emaldo-local/state/identity.json`, 0600);
 4. generates the CA and the leaf for the vendor names, and puts the CA into the
    device's system trust store - the vendor app validates `api.emaldo.com`
    against the system bundle;
 5. installs both units and enables + starts **the role from step 1** — exactly
    one of `lce.service` (bridge) / `lce-driver.service` is
    enabled at a time (they `Conflicts=` with each other).
+
+A bridge-role install that already has a captured `identity.json` can copy it
+up first and pass it to the installer (never commit it to the repo):
+
+```sh
+scp -q identity.json <ssh-target>:/root/emaldo-local/identity.json
+ssh <ssh-target> 'chmod 600 /root/emaldo-local/identity.json && /root/emaldo-local/install.sh /root/emaldo-local/identity.json'
+```
 
 Choosing the role has one version constraint: the bridge needs a vendor app
 up to the **v2.35.x line** (v2.35.7 changed how the app reaches its gateway
@@ -228,11 +235,12 @@ HA's client verifies certificates with the default (certifi) bundle:
      client use it - `self._http.verify = "/config/emaldo_local_ca.pem"` in
      `emaldo_lib/client.py` (requests ignores the system store, so a plain CA
      upload does not help). No expiry problem, no internet dependency.
-   - **Public name.** Keep a publicly trusted name (today
-     `emaldo.lund.fiduswriter.org`, LE cert held by the NAS) and make it resolve
-     to `192.0.2.10` on HA's resolver - which means the bridge's DNS answers
-     for it on HA's side. HA then needs the NAS's leaf and key copied to the
-     bridge, and re-copying every 90 days; the bridge has no ACME client.
+   - **Public name.** Use your own publicly trusted name (e.g.
+     `emaldo.example.com`) with a valid certificate (e.g. Let's Encrypt) and
+     make it resolve to `192.0.2.10` on HA's resolver - which means the
+     bridge's DNS answers for it on HA's side. HA then needs that name's leaf
+     and key copied to the bridge, and re-copying on renewal; the bridge has
+     no ACME client.
 3. Check after the change: entities update, prices/solar arrive, a schedule write
    reaches the module, and the optimizer's `set_override` lands -
    `logs/access.log` shows the app-side calls (`/bmt/e2e-user-login`,

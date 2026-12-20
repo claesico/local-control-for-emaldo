@@ -468,6 +468,12 @@ pub struct EvState {
     pub desired_current_a: u8,
     pub blocked_reason: String,
     pub auto: bool,
+    /// True while a manually started (button/web) session is running.
+    #[serde(default)]
+    pub manual: bool,
+    /// Seconds left of a timed "Charge now" session on the built-in gun.
+    #[serde(default)]
+    pub charge_now_left_s: u64,
     /// Charge mode: manual | pv_excess | cheapest.
     pub mode: String,
     pub session_started_at: u64,
@@ -480,6 +486,24 @@ pub struct EvState {
     /// The gun answered its identity query, i.e. a charger is physically
     /// present on the RS485 link. Drives hiding the EV tab when there is none.
     pub present: bool,
+}
+
+/// External OCPP wallbox state shared with the built-in gun controller (for
+/// single-charger-at-a-time coordination) and the status snapshot.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OcppEvState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub charging: bool,
+    #[serde(default)]
+    pub power_w: f64,
+    #[serde(default)]
+    pub charge_now_left_s: u64,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -518,6 +542,9 @@ pub struct State {
     pub meter: MeterState,
     #[serde(default)]
     pub ev: EvState,
+    /// External OCPP wallbox (separate from the built-in RS485 gun above).
+    #[serde(default)]
+    pub ocpp_ev: OcppEvState,
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,

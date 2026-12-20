@@ -370,6 +370,16 @@ The settings you are likely to touch:
     charging, the battery will not discharge into it (the car's pack is much
     larger than the house battery, so it never pays).
   - *Allow battery→grid sale* — same as the Plan-tab switch (§4).
+- **EV charging & EV charger tabs** — appear when either **Built-in EV
+  charger (RS485 gun)** or **External car charger (OCPP 1.6J)** is ticked in
+  **Base information → General**. The **EV charging** tab shows live status,
+  Start/Stop, current, and **Charge now (N h)** for each enabled charger; the
+  **EV charger** tab holds the household fuse limit, charge modes (Manual,
+  PV excess, or scheduled/cheapest hours), min/max current, phases, and
+  night-window/price rules. If both chargers are enabled, **Allow both
+  chargers at once** (off by default) lets them run simultaneously; a warning
+  appears if your household fuse is unset or smaller than their combined
+  maximum current. See `docs/EV_CHARGER.md` for the OCPP wallbox details.
 - **MQTT / Home Assistant** — broker address and credentials (§9).
 - **Password** — change the admin password.
 

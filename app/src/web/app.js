@@ -1122,10 +1122,13 @@ async function doLogout() {
 // (Settings → External car charger). Admin-only endpoint; viewers get 403
 // and the card stays hidden. See docs/EV_CHARGER.md.
 let OCPP = null;
+let OCPP_READY = false;
+let CFG_READY = false;
 
 async function loadOcpp() {
   const r = await call("/api/v1/ocpp").catch(() => null);
   OCPP = r && r.ok ? r.j : null;
+  OCPP_READY = true;
   renderOcpp();
 }
 
@@ -1153,8 +1156,10 @@ function fmtLeft(s) {
 }
 
 function renderOcpp() {
-  const card = $("ocpp-card");
-  if (card) card.hidden = !(OCPP && OCPP.enabled);
+  if ($("cfg_ocpp_on") && OCPP && document.activeElement !== $("cfg_ocpp_on")) {
+    $("cfg_ocpp_on").checked = !!OCPP.enabled;
+  }
+  updateEvTabs();
   // An enabled external OCPP charger counts as a configured EV on the Overview.
   if (snap && snap.devices && OCPP && OCPP.enabled && !snap.devices.ev) {
     applyDevices({ ...snap.devices, ev: true });
@@ -1162,7 +1167,7 @@ function renderOcpp() {
   const st = $("ocpp_status");
   if (st) {
     st.textContent = !OCPP ? "not available"
-      : !OCPP.enabled ? "off — no OCPP port is open"
+      : !OCPP.enabled ? "off — enable it in Base information → General"
       : OCPP.restart_needed ? "port changed — restart the driver to open it"
       : "listening on port " + OCPP.listening_port
         + (OCPP.connected ? " — charge point connected" : " — no charge point connected");
@@ -1171,10 +1176,12 @@ function renderOcpp() {
   const cp = OCPP.charge_point || {}, v = OCPP.vehicle || {}, s = OCPP.status || {};
   const cur = carCurrent(v.phase_a, v.power_w, OCPP.phases);
   if ($("ocpp_hdr")) $("ocpp_hdr").textContent = [cp.vendor, cp.model].filter(Boolean).join(" ");
+  const modeNames = { schedule: "scheduled", pv_excess: "PV excess", manual: "manual" };
   if ($("ocpp_body")) $("ocpp_body").innerHTML = kv([
     ["charge point", OCPP.connected ? "connected" : "not connected"],
     ["connector", cp.connector_status || "–"],
     ["charging", cp.charging ? "yes" : "no"],
+    ["mode", modeNames[OCPP.charge_mode] || "scheduled"],
     ["power", v.power_w != null ? fmtkW(v.power_w) : "–"],
     ["car current", fmtCarA(cur.amps) + (cur.phases ? " (" + cur.phases + ")" : "")],
     ["meter register", v.energy_kwh != null ? v.energy_kwh.toFixed(1) + " kWh" : "–"],
@@ -1184,10 +1191,24 @@ function renderOcpp() {
   ]);
   if ($("ocpp_sched")) {
     const cn = OCPP.charge_now || {};
-    $("ocpp_sched").textContent = "Night window " + (OCPP.night_start || "23:00") + "–" + (OCPP.night_end || "06:00")
-      + " (" + (s.window_active ? "active" : "inactive") + ") · "
-      + (s.schedule_allowed ? "schedule allows charging" : "schedule waits")
-      + (cn.active ? " · Charge now: " + fmtLeft(cn.left_s) + " left" : "");
+    $("ocpp_sched").textContent = OCPP.charge_mode === "schedule"
+      ? "Night window " + (OCPP.night_start || "23:00") + "–" + (OCPP.night_end || "06:00")
+        + " (" + (s.window_active ? "active" : "inactive") + ") · "
+        + (s.schedule_allowed ? "schedule allows charging" : "schedule waits")
+        + (cn.active ? " · Charge now: " + fmtLeft(cn.left_s) + " left" : "")
+      : (cn.active ? "Charge now: " + fmtLeft(cn.left_s) + " left" : "");
+  }
+  if ($("ocpp_manual_row")) {
+    $("ocpp_manual_row").hidden = OCPP.charge_mode !== "manual";
+    const sl = $("ocpp_amps");
+    if (sl) {
+      sl.min = OCPP.min_current_a ?? 6;
+      sl.max = OCPP.max_current_a ?? 32;
+      if (document.activeElement !== sl) {
+        sl.value = OCPP.manual_start_a || s.sent_current_a || sl.max;
+        if ($("ocpp_amps_val")) $("ocpp_amps_val").textContent = sl.value;
+      }
+    }
   }
   if ($("ocpp-toggle")) $("ocpp-toggle").textContent = OCPP.paused ? "Resume charging" : "Pause charging";
   if ($("ocpp-charge-now")) {
@@ -1209,7 +1230,16 @@ async function ocppChargeNow(start) {
   if (!OCPP) return;
   const r = await call("/api/v1/ocpp", { action: start ? "charge_now" : "cancel_charge_now" });
   if (r.ok) OCPP = r.j;
-  msg("ocpp_msg", r.ok ? (start ? "charging for 4 hours" : "charge now cancelled") : "failed: " + ((r.j || {}).error || r.status), r.ok ? "" : "warn");
+  msg("ocpp_msg", r.ok ? (start ? "charging for " + ((OCPP && OCPP.charge_now_hours) || 4) + " hours" : "charge now cancelled") : "failed: " + ((r.j || {}).error || r.status), r.ok ? "" : "warn");
+  renderOcpp();
+}
+
+async function ocppManual(start) {
+  if (!OCPP) return;
+  const body = start ? { action: "start", current_a: +$("ocpp_amps").value || 0 } : { action: "stop" };
+  const r = await call("/api/v1/ocpp", body);
+  if (r.ok) OCPP = r.j;
+  msg("ocpp_msg", r.ok ? (start ? "start requested" : "stop requested") : "failed: " + ((r.j || {}).error || r.status), r.ok ? "" : "warn");
   renderOcpp();
 }
 
@@ -1218,7 +1248,9 @@ async function startApp() {
   openTab(tabOfPath(location.pathname));
   renderOcppReference();
   await loadStatus();
-  loadOcpp();
+  await loadOcpp();
+  // Re-assert the deep link now that EV tab visibility is known.
+  openTab(tabOfPath(location.pathname));
   if (!app.ocppTimer) app.ocppTimer = setInterval(loadOcpp, 5000);
   startStream();
   wireHistoryChart();
@@ -1739,48 +1771,90 @@ function renderDriverState(st) {
 
 // ---------------------------------------------------------------- EV card
 
-// The EV charger settings live in their own "EV charger" tab (Settings
-// group), shown only while "EV charger present" (Base information → General)
-// is on — that toggle stays reachable so the charger can be switched back on.
-// setEvPresent reveals the charge-mode block inside the tab while a charger
-// is configured; the Energy "EV charging" control tab follows the same switch.
-let EV_PRESENT = false;
-function setEvPresent(on) {
-  if (EV_PRESENT === on) return;
-  EV_PRESENT = on;
-  const cfg = $("ev_charge_cfg");
-  if (cfg) cfg.hidden = !on;
+// Which chargers are configured in Base information → General. The Energy
+// "EV charging" tab and Settings "EV charger" tab appear when either is on,
+// and each tab shows the sections for the chargers that are enabled.
+function evChargers() {
+  const hw = CFG && CFG.hardware;
+  const po = CFG && CFG.policy && CFG.policy.ocpp_charger;
+  return {
+    gun: hw ? hw.ev_enabled !== false : !!(snap && snap.ev && snap.ev.enabled !== false),
+    ocpp: OCPP ? !!OCPP.enabled : !!(po && po.enabled),
+  };
+}
+
+function updateEvTabs() {
+  const { gun, ocpp } = evChargers();
+  const any = gun || ocpp;
+  for (const name of ["ev", "evcfg"]) {
+    const tab = document.querySelector('nav button[data-tab="' + name + '"]');
+    if (!tab) continue;
+    tab.hidden = ROLE !== "driver" || (CFG_READY && OCPP_READY && !any);
+    // Only redirect away once config and OCPP state are both known.
+    if (CFG_READY && OCPP_READY && !any && tab.classList.contains("on")) show("overview");
+  }
+  if ($("ev_gun_cards")) $("ev_gun_cards").hidden = !gun;
+  if ($("ev_gun_settings")) $("ev_gun_settings").hidden = !gun;
+  if ($("ocpp-card")) $("ocpp-card").hidden = !ocpp;
+  if ($("ocpp_settings")) $("ocpp_settings").hidden = !ocpp;
+  updateDualEvWarning();
+}
+
+// Mirrors ev_control::dual_charger_warning using the live form values so the
+// warning appears as soon as "Allow both chargers at once" is ticked.
+function dualEvWarningText() {
+  const hw = (CFG && CFG.hardware) || {};
+  const fg = (CFG && CFG.policy && CFG.policy.fuse_guard) || {};
+  const gunOn = $("cfg_ev_present") ? $("cfg_ev_present").checked : hw.ev_enabled !== false;
+  const ocppOn = $("cfg_ocpp_on") ? $("cfg_ocpp_on").checked : !!(OCPP && OCPP.enabled);
+  const both = $("cfg_ev_allow_both") ? $("cfg_ev_allow_both").checked : !!hw.ev_allow_both;
+  if (!(gunOn && ocppOn && both)) return "";
+  const numOr = (id, fallback) => {
+    const el = $(id);
+    const v = el ? parseInt(el.value, 10) : NaN;
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const gunMax = Math.min(16, numOr("ev_max_a", hw.ev_max_current_a || 16) || 16);
+  const ocppMax = numOr("cfg_ocpp_a", (OCPP && OCPP.max_current_a) || 16);
+  const sum = gunMax + ocppMax;
+  const gunFuse = numOr("cfg_grid_fuse", hw.ev_grid_fuse_a || 0);
+  const sysFuse = numOr("cfg_fuseguard_a", fg.main_fuse_a || 0);
+  if (gunFuse === 0 && sysFuse === 0) {
+    return "Warning: both chargers may run at the same time, but no household main fuse is set. Set your main fuse (A) so both chargers are limited safely.";
+  }
+  const fuse = gunFuse > 0 ? gunFuse : sysFuse;
+  if (fuse < sum) {
+    return "Warning: both chargers may draw up to " + sum + " A per phase together (built-in " + gunMax +
+      " A + OCPP " + ocppMax + " A), which is above your " + fuse + " A household fuse. The fuse guard will throttle or pause them when household load is high.";
+  }
+  return "";
+}
+
+function updateDualEvWarning() {
+  const w = dualEvWarningText();
+  for (const id of ["ev_dual_warn", "evcfg_dual_warn", "ocpp_dual_warn"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = w;
+    el.hidden = !w;
+  }
 }
 
 function renderEv(ev) {
   const body = $("ev_body"), pill = $("ev_pill");
-  const tab = document.querySelector('nav button[data-tab="ev"]');
   if (!body) return;
-  // Visibility is an explicit setting ("EV charger present"), not auto-detected
-  // — the gun cannot be seen over RS485 until the rail is up, so detection is
-  // unreliable. `ev.enabled` is the config switch (default on).
-  const off = !ev || ev.enabled === false;
-  if (tab && ROLE === "driver") {
-    tab.hidden = off;
-    if (off && tab.classList.contains("on")) show("overview");
-  }
-  // The EV charger settings tab follows the same "EV charger present" switch:
-  // hidden while no charger is configured (the toggle lives in Base information
-  // → General, so it stays reachable to switch the charger back on).
-  const tabCfg = document.querySelector('nav button[data-tab="evcfg"]');
-  if (tabCfg && ROLE === "driver") {
-    tabCfg.hidden = off;
-    if (off && tabCfg.classList.contains("on")) show("overview");
-  }
-  if (off) {
-    body.innerHTML = '<span class="muted">No EV charger configured. Turn on "EV charger present" in Base information.</span>';
-    setEvPresent(false);
+  updateEvTabs();
+  const hw = (CFG && CFG.hardware) || {};
+  if ($("ev_charge_now")) $("ev_charge_now").textContent = "Charge now (" + (hw.ev_charge_now_hours || 4) + " h)";
+  const amps = $("ev_amps");
+  if (amps) amps.max = hw.ev_max_current_a || 16;
+  if (hw.ev_enabled === false) {
     if ($("ev_manual")) $("ev_manual").hidden = true;
-    if (pill) { pill.textContent = "absent"; pill.className = "pill"; }
+    if (pill) { pill.textContent = "off"; pill.className = "pill"; }
     return;
   }
-  setEvPresent(true);
   if ($("ev_manual")) $("ev_manual").hidden = false;
+  if (!ev) return;
   const sess = ev.session || "idle";
   const charging = (ev.charging_w || 0) > 50;
   if (pill) {
@@ -1792,7 +1866,7 @@ function renderEv(ev) {
     : "offline" + (ev.last_error ? " (" + esc(ev.last_error) + ")" : "");
   const modes = { manual: "manual", pv_excess: "PV excess", cheapest: "cheapest hours" };
   body.innerHTML = kv([
-    ["session", esc(sess)],
+    ["session", esc(sess) + (ev.manual ? " (manual)" : "")],
     ["status", esc(stTxt)],
     ["charging power", charging ? fmtkW(ev.charging_w) : "—"],
     ["current", (ev.target_current_a || 0) + " A set · " + (ev.max_current_a || 0) + " A max" +
@@ -1802,9 +1876,13 @@ function renderEv(ev) {
     ["charger", (ev.serial ? esc(ev.serial) : "?") + (ev.version ? " · fw " + esc(ev.version) : "")],
     ["blocked", ev.blocked_reason ? esc(ev.blocked_reason) : undefined],
   ]);
-  const amps = $("ev_amps");
+  if ($("ev_cn_left")) {
+    const left = ev.charge_now_left_s || 0;
+    $("ev_cn_left").hidden = left <= 0;
+    if (left > 0) $("ev_cn_left").textContent = "Charge now: " + fmtLeft(left) + " remaining.";
+  }
   if (amps && document.activeElement !== amps) {
-    amps.value = ev.target_current_a || 6;
+    amps.value = Math.min(+amps.max || 16, ev.target_current_a || 6);
     const v = $("ev_amps_val"); if (v) v.textContent = amps.value;
   }
 }
@@ -1817,7 +1895,10 @@ async function loadEvConfig() {
   if ($("ev_mode")) $("ev_mode").value = mode;
   if ($("ev_ready_by")) $("ev_ready_by").value = hw.ev_ready_by || "07:00";
   if ($("ev_target_kwh")) $("ev_target_kwh").value = hw.ev_target_kwh || 0;
+  if ($("ev_min_a")) $("ev_min_a").value = hw.ev_min_current_a ?? 6;
   if ($("ev_max_a")) $("ev_max_a").value = hw.ev_max_current_a || 0;
+  if ($("ev_window")) $("ev_window").value = hw.ev_window || "";
+  if ($("ev_charge_now_h")) $("ev_charge_now_h").value = hw.ev_charge_now_hours ?? 4;
   if ($("ev_iot_button")) $("ev_iot_button").value = hw.ev_iot_button || "off";
   if ($("ev_iot_hold")) $("ev_iot_hold").value = (hw.ev_iot_hold_s ?? 1.0);
   applyEvUi(mode);
@@ -1840,14 +1921,17 @@ async function evSaveConfig() {
     ev_auto_start: true,
     ev_ready_by: $("ev_ready_by").value || "",
     ev_target_kwh: +$("ev_target_kwh").value || 0,
+    ev_min_current_a: Math.max(6, Math.min(16, +$("ev_min_a").value || 6)),
     ev_max_current_a: +$("ev_max_a").value || 0,
+    ev_window: ($("ev_window").value || "").trim(),
+    ev_charge_now_hours: Math.max(1, Math.min(24, +$("ev_charge_now_h").value || 4)),
     ev_iot_button: $("ev_iot_button") ? $("ev_iot_button").value : "off",
     ev_iot_hold_s: $("ev_iot_hold") ? (+$("ev_iot_hold").value || 1.0) : 1.0,
   });
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
   msg("ev_settings_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
-  if (r.ok) applyEvUi($("ev_mode").value);
+  if (r.ok) { CFG = c; applyEvUi($("ev_mode").value); loadStatus(); }
 }
 
 async function evCmd(body, okText) {
@@ -1861,6 +1945,7 @@ async function evCmd(body, okText) {
 
 function wireEv() {
   if ($("ev_start")) $("ev_start").addEventListener("click", () => evCmd({ cmd: "start", amps: +$("ev_amps").value || 0 }, "start requested — watch the car and status"));
+  if ($("ev_charge_now")) $("ev_charge_now").addEventListener("click", () => evCmd({ cmd: "charge_now", amps: +$("ev_amps").value || 0 }, "Charge now started"));
   if ($("ev_stop")) $("ev_stop").addEventListener("click", () => evCmd({ cmd: "stop" }, "stop sent"));
   if ($("ev_amps")) {
     $("ev_amps").addEventListener("input", () => { const v = $("ev_amps_val"); if (v) v.textContent = $("ev_amps").value; });
@@ -1868,6 +1953,12 @@ function wireEv() {
   }
   if ($("ev_save_settings")) $("ev_save_settings").addEventListener("click", evSaveConfig);
   if ($("ev_mode")) $("ev_mode").addEventListener("change", () => applyEvUi($("ev_mode").value));
+  for (const id of ["cfg_ev_present", "cfg_ocpp_on", "cfg_ev_allow_both"]) {
+    if ($(id)) $(id).addEventListener("change", updateEvTabs);
+  }
+  for (const id of ["cfg_grid_fuse", "cfg_fuseguard_a", "ev_max_a", "cfg_ocpp_a"]) {
+    if ($(id)) $(id).addEventListener("input", updateDualEvWarning);
+  }
 }
 
 // ---------------------------------------------------------------- currency
@@ -3484,9 +3575,11 @@ async function loadConfig() {
   const r = await call("/api/v1/config");
   if (!r.ok || typeof r.j !== "object") return;
   CFG = r.j;
+  CFG_READY = true;
   brightnessControls();
   $("s_cfg").textContent = JSON.stringify(CFG, null, 2);
   fillSettingsFields(CFG);
+  if (snap && snap.ev) renderEv(snap.ev);
 }
 
 /// Fill the Settings form from a config document (the page's CFG). Called on
@@ -3630,8 +3723,10 @@ function fillSettingsFields(CFG) {
   if ($("cfg_extpv_port")) $("cfg_extpv_port").value = xp.port ?? 502;
   if ($("cfg_extpv_unit")) $("cfg_extpv_unit").value = xp.unit_id ?? 1;
   const oc = OCPP || {};
+  if ($("cfg_ev_allow_both")) $("cfg_ev_allow_both").checked = !!hw.ev_allow_both;
   if ($("cfg_ocpp_on")) {
     $("cfg_ocpp_on").checked = !!oc.enabled;
+    if ($("cfg_ocpp_mode")) $("cfg_ocpp_mode").value = oc.charge_mode || "schedule";
     $("cfg_ocpp_port").value = oc.ocpp_port ?? 8887;
     $("cfg_ocpp_pw").value = "";
     $("cfg_ocpp_pw").placeholder = oc.password_set ? "set (empty keeps it)" : "empty: any device on the LAN";
@@ -3647,6 +3742,7 @@ function fillSettingsFields(CFG) {
     if ($("cfg_ocpp_outside_mode")) $("cfg_ocpp_outside_mode").value = oc.outside_mode || "not_high";
     if ($("cfg_ocpp_charge_now_h")) $("cfg_ocpp_charge_now_h").value = oc.charge_now_hours ?? 4;
   }
+  updateEvTabs();
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
   $("cfg_meter").value = String(!!hw.meter_enabled);
@@ -4114,6 +4210,11 @@ async function saveSettings() {
   if ($("cfg_fuse_reserve")) c.hardware.ev_fuse_reserve_a = Math.max(0, n("cfg_fuse_reserve", 2));
   if ($("cfg_ev_phases")) c.hardware.ev_phases = Math.max(1, n("cfg_ev_phases", 1));
   if ($("cfg_ev_present")) c.hardware.ev_enabled = $("cfg_ev_present").checked;
+  if ($("cfg_ev_allow_both")) c.hardware.ev_allow_both = $("cfg_ev_allow_both").checked;
+  if ($("ev_min_a")) c.hardware.ev_min_current_a = Math.max(6, Math.min(16, Math.round(n("ev_min_a", 6))));
+  if ($("ev_max_a")) c.hardware.ev_max_current_a = Math.max(0, Math.min(16, Math.round(n("ev_max_a", 0))));
+  if ($("ev_window")) c.hardware.ev_window = $("ev_window").value.trim();
+  if ($("ev_charge_now_h")) c.hardware.ev_charge_now_hours = Math.max(1, Math.min(24, Math.round(n("ev_charge_now_h", 4))));
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
   if ($("cfg_brand") && ROLE !== "bridge") {
     c.web = Object.assign(c.web || {}, { brand_name: $("cfg_brand").value.trim() || DEFAULT_BRAND });
@@ -4217,6 +4318,7 @@ async function saveSettings() {
       schedule_mode: $("cfg_ocpp_sched_mode").value,
       outside_mode: $("cfg_ocpp_outside_mode").value,
       charge_now_hours: Math.max(1, Math.min(24, Math.round(n("cfg_ocpp_charge_now_h", 4)))),
+      charge_mode: $("cfg_ocpp_mode") ? $("cfg_ocpp_mode").value : "schedule",
     } };
     const pw = $("cfg_ocpp_pw").value;
     if (pw) body.settings.ocpp_password = pw;   // empty keeps the stored one
@@ -4633,6 +4735,9 @@ function wireDriverSettings() {
   if ($("ocpp-toggle")) $("ocpp-toggle").addEventListener("click", ocppToggle);
   if ($("ocpp-charge-now")) $("ocpp-charge-now").addEventListener("click", () => ocppChargeNow(true));
   if ($("ocpp-cancel-now")) $("ocpp-cancel-now").addEventListener("click", () => ocppChargeNow(false));
+  if ($("ocpp-start")) $("ocpp-start").addEventListener("click", () => ocppManual(true));
+  if ($("ocpp-stop")) $("ocpp-stop").addEventListener("click", () => ocppManual(false));
+  if ($("ocpp_amps")) $("ocpp_amps").addEventListener("input", () => { $("ocpp_amps_val").textContent = $("ocpp_amps").value; });
   if ($("save-solar")) $("save-solar").addEventListener("click", async () => {
     await saveSettings();
     msg("solar_msg", "saved ✓");

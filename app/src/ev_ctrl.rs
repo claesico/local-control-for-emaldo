@@ -17,6 +17,8 @@ pub enum Action {
     Start,
     Stop,
     SetCurrent,
+    /// Start a manual session that ends after `hardware.ev_charge_now_hours`.
+    ChargeNow,
 }
 
 pub struct EvCmd {
@@ -114,6 +116,8 @@ struct Session {
     /// accidental, so a session that finds no car (gun never ready) is reverted
     /// sooner than a deliberate web/MQTT start.
     from_button: bool,
+    /// Timed "Charge now" end time (unix seconds), if any.
+    deadline: Option<u64>,
 }
 
 impl Session {
@@ -128,8 +132,14 @@ impl Session {
             no_draw_streak: 0,
             adopted: false,
             from_button: false,
+            deadline: None,
         }
     }
+}
+
+/// Lowest current configured for the built-in gun (6..=16 A).
+fn min_amps(hw: &crate::config::HardwareConfig) -> u8 {
+    hw.ev_min_current_a.clamp(6, 16) as u8
 }
 
 /// A car stops accepting current when it reaches its own charge limit (SOC or
@@ -303,6 +313,18 @@ fn gate(
     Ok(())
 }
 
+/// Single-charger-at-a-time check, applied only when *starting* a new
+/// session — an already-running built-in session is never stopped by OCPP.
+fn check_other_charger(
+    hw: &crate::config::HardwareConfig,
+    st: &telemetry::State,
+) -> Result<(), String> {
+    if !hw.ev_allow_both && st.ocpp_ev.charging {
+        return Err("external OCPP charger is charging".into());
+    }
+    Ok(())
+}
+
 struct Ctx {
     cfg: Arc<ConfigStore>,
     telem: Arc<TelemStore>,
@@ -321,6 +343,8 @@ struct View {
     desired_current_a: u8,
     blocked_reason: String,
     auto: bool,
+    manual: bool,
+    charge_now_left_s: u64,
     mode: String,
     session_started_at: u64,
 }
@@ -360,6 +384,8 @@ impl Ctx {
             st.ev.desired_current_a = view.desired_current_a;
             st.ev.blocked_reason = view.blocked_reason.clone();
             st.ev.auto = view.auto;
+            st.ev.manual = view.manual;
+            st.ev.charge_now_left_s = view.charge_now_left_s;
             st.ev.session_started_at = view.session_started_at;
         });
     }
@@ -403,6 +429,8 @@ impl Ctx {
                 desired_current_a: view.desired_current_a,
                 blocked_reason: view.blocked_reason.clone(),
                 auto: view.auto,
+                manual: view.manual,
+                charge_now_left_s: view.charge_now_left_s,
                 mode: view.mode.clone(),
                 session_started_at: view.session_started_at,
                 enabled: hw.ev_enabled,
@@ -438,12 +466,21 @@ impl Ctx {
             // Idle: show the current the slider set for the next start.
             None => ("idle", idle, 0),
         };
+        let now = telemetry::now_unix();
+        let (manual, charge_now_left_s) = match session {
+            Some(s) if s.phase.active() => {
+                (s.manual, s.deadline.map_or(0, |d| d.saturating_sub(now)))
+            }
+            _ => (false, 0),
+        };
         View {
             session: session_label,
             target_current_a: target,
             desired_current_a: desired,
             blocked_reason: blocked.unwrap_or("").to_string(),
             auto: hw.ev_charge_mode != "manual",
+            manual,
+            charge_now_left_s,
             mode: hw.ev_charge_mode.clone(),
             session_started_at: started_at,
         }
@@ -590,7 +627,7 @@ fn handle_command(
                 "current set to {amps} A for the next charge (not started)"
             ))
         }
-        Action::Start | Action::SetCurrent => {
+        Action::Start | Action::SetCurrent | Action::ChargeNow => {
             // Start, or change the current of an already-running session.
             // For a fresh Start, prefer the current the user set while idle.
             let idle = ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst);
@@ -615,8 +652,12 @@ fn handle_command(
                     // fuse headroom) now, and the tick keeps it in step.
                     s.requested_amps = amps;
                     s.manual = true;
+                    if action == Action::ChargeNow {
+                        s.deadline =
+                            Some(telemetry::now_unix() + u64::from(hw.ev_charge_now_hours) * 3600);
+                    }
                     let send_amps = match fuse_headroom_amps(&hw, &st) {
-                        Some(head) => amps.min(head).max(ev::MIN_CURRENT_A),
+                        Some(head) => amps.min(head).max(min_amps(&hw)),
                         None => amps,
                     };
                     let sent = ctx.send_current(&hw, send_amps);
@@ -637,13 +678,15 @@ fn handle_command(
                     };
                 }
             }
-            if let Err(reason) = gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false) {
+            if let Err(reason) = check_other_charger(&hw, &st)
+                .and_then(|_| gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false))
+            {
                 // Inverters asleep is expected: the gun is powered from the
                 // inverter rail and starting EV should wake it. Register the
                 // session in the Waking phase (which keeps the rail up and
                 // stops sleep), and let the tick start the gun once the
                 // inverters have auto-woken. Every other gate failure (grid
-                // import, fuse, no meter, vendor app) still refuses.
+                // import, fuse, no meter, vendor app, other charger) refuses.
                 if reason == "inverters not healthy" && hw.ev_require_inverters {
                     ctx.journal("ev_gun_start", amps as i32, source, "waking", &reason);
                     let mut s = Session::new(Phase::Waking, amps, true);
@@ -662,6 +705,9 @@ fn handle_command(
             ctx.ev_enable_sysfs(&hw);
             let mut s = Session::new(Phase::Waking, amps, true);
             s.requested_amps = amps;
+            if action == Action::ChargeNow {
+                s.deadline = Some(telemetry::now_unix() + u64::from(hw.ev_charge_now_hours) * 3600);
+            }
             *session = Some(s);
             journal_send(
                 ctx,
@@ -679,6 +725,7 @@ fn handle_command(
 /// Decide, for the configured mode, whether to charge right now and at what
 /// current (already fuse-capped). `manual` never auto-charges.
 fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::State) -> (bool, u8) {
+    let floor = min_amps(hw);
     let fuse_cap = fuse_headroom_amps(hw, st).unwrap_or(ev::MAX_CURRENT_A);
     // Honour the user's absolute current cap too.
     let cap = if hw.ev_max_current_a > 0 {
@@ -691,7 +738,7 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             // Only PV surplus; never import for the car. The surplus-based
             // desired current already returns 0 when importing.
             let amps = desired_amps(hw, st).min(cap);
-            (amps >= ev::MIN_CURRENT_A, amps)
+            (amps >= floor, amps)
         }
         "cheapest" => {
             let watts = watts_per_amp(hw);
@@ -700,11 +747,11 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
                 (telemetry::now_unix() as i64 + tz as i64).rem_euclid(86_400) as u32,
                 &hw.ev_ready_by,
                 hw.ev_target_kwh,
-                cap.max(ev::MIN_CURRENT_A),
+                cap.max(floor),
                 &st.prices.next_slots,
                 watts,
             );
-            (change && cap >= ev::MIN_CURRENT_A, cap)
+            (change && cap >= floor, cap)
         }
         _ => (false, 0), // manual
     }
@@ -730,7 +777,7 @@ fn auto_step(
                 s.target_amps = 0;
                 return Some(format!("auto session stopped: {reason}"));
             }
-            if desired < ev::MIN_CURRENT_A {
+            if desired < min_amps(&hw) {
                 s.low_surplus_streak += 1;
                 if s.low_surplus_streak >= 2 {
                     let sent = ctx.send_stop(&hw);
@@ -760,13 +807,15 @@ fn auto_step(
         }
         Some(_) => None,
         None => {
-            if desired < ev::MIN_CURRENT_A {
+            if desired < min_amps(&hw) {
                 return None;
             }
             if !hw.ev_auto_start {
                 return None;
             }
-            if let Err(reason) = gate(&hw, ctx.tz(), st, ctx.vendor_app(), true) {
+            if let Err(reason) = check_other_charger(&hw, st)
+                .and_then(|_| gate(&hw, ctx.tz(), st, ctx.vendor_app(), true))
+            {
                 return Some(reason);
             }
             let sent = ctx.send_start(&hw, desired);
@@ -862,7 +911,20 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     }
     if let Some(s) = session.as_mut() {
         if s.phase.active() {
-            if s.phase == Phase::Waking {
+            let now = telemetry::now_unix();
+            // Timed "Charge now" session reached its end time.
+            if s.deadline.is_some_and(|d| now >= d) {
+                blocked = Some(watchdog_stop(ctx, s, "Charge now finished", "policy"));
+            // Single-charger-at-a-time: an explicit OCPP "Charge now" pauses a
+            // built-in *auto* session (never a manual one).
+            } else if !hw.ev_allow_both && !s.manual && st.ocpp_ev.charge_now_left_s > 0 {
+                blocked = Some(watchdog_stop(
+                    ctx,
+                    s,
+                    "yielding to external charger Charge now",
+                    "policy",
+                ));
+            } else if s.phase == Phase::Waking {
                 // Bring the rail + EV LEDs up the vendor way (sysfs) and keep
                 // re-asserting it (sleep may still be dropping it until the
                 // EV-busy signal is seen). Once the inverters are healthy,
@@ -908,7 +970,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // when it drops — and stops only when no room is left. (Auto
                 // sessions are handled in auto_step, tracking surplus/headroom.)
                 if let Some(head) = fuse_headroom_amps(&hw, &st) {
-                    if head < ev::MIN_CURRENT_A {
+                    if head < min_amps(&hw) {
                         let sent = ctx.send_stop(&hw);
                         journal_send(
                             ctx,
@@ -922,7 +984,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                         s.target_amps = 0;
                         blocked = Some("stopped: house load at the main fuse".to_string());
                     } else {
-                        let want = s.requested_amps.min(head).max(ev::MIN_CURRENT_A);
+                        let want = s.requested_amps.min(head).max(min_amps(&hw));
                         if want != s.target_amps {
                             let sent = ctx.send_current(&hw, want);
                             journal_send(
@@ -1349,5 +1411,55 @@ mod tests {
             assert_eq!(v, "1", "rail node {n}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn charge_now_sets_a_deadline_and_respects_other_charger() {
+        let (dir, ctx) = cmd_ctx("charge-now", true);
+        ctx.telem.update(|st| {
+            st.inverters = (0..3)
+                .map(|i| crate::telemetry::InverterState {
+                    index: i,
+                    running: true,
+                    faults: vec![],
+                    ..Default::default()
+                })
+                .collect();
+        });
+        // While OCPP is charging and simultaneous charging is off, refuse.
+        ctx.telem.update(|st| st.ocpp_ev.charging = true);
+        let mut session = None;
+        let err = handle_command(&ctx, &mut session, Action::ChargeNow, 10, "test").unwrap_err();
+        assert!(err.contains("external OCPP charger is charging"), "{err}");
+        assert!(session.is_none());
+
+        // Allow both: Charge now registers a manual session with a deadline.
+        ctx.telem.update(|st| {
+            st.ocpp_ev.charging = false;
+            let mut c = ctx.cfg.get();
+            c.hardware.ev_allow_both = true;
+            ctx.cfg.set_runtime(c);
+        });
+        let before = telemetry::now_unix();
+        handle_command(&ctx, &mut session, Action::ChargeNow, 10, "test").unwrap();
+        let s = session.as_ref().expect("session");
+        let deadline = s.deadline.expect("Charge now sets a deadline");
+        assert!((before + 4 * 3600..=before + 4 * 3600 + 2).contains(&deadline));
+        let v = ctx.view(&ctx.hw(), Some(s), None, 10);
+        assert!(v.manual);
+        assert!(v.charge_now_left_s > 4 * 3600 - 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_amps_defaults_to_six_and_clamps_to_hardware_range() {
+        let mut h = hw();
+        assert_eq!(min_amps(&h), 6);
+        h.ev_min_current_a = 10;
+        assert_eq!(min_amps(&h), 10);
+        h.ev_min_current_a = 2;
+        assert_eq!(min_amps(&h), 6);
+        h.ev_min_current_a = 32;
+        assert_eq!(min_amps(&h), 16);
     }
 }

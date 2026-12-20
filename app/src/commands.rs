@@ -188,7 +188,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             update_config(ctx, |c| c.policy.reserve_percent = pct)?;
             Ok(format!("reserve set to {pct}%"))
         }
-        "ev_start" | "ev_stop" | "ev_set_current" => {
+        "ev_start" | "ev_stop" | "ev_set_current" | "ev_charge_now" => {
             let hub = ctx
                 .ev
                 .as_ref()
@@ -196,6 +196,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             let action = match cmd {
                 "ev_start" => crate::ev_ctrl::Action::Start,
                 "ev_stop" => crate::ev_ctrl::Action::Stop,
+                "ev_charge_now" => crate::ev_ctrl::Action::ChargeNow,
                 _ => crate::ev_ctrl::Action::SetCurrent,
             };
             let amps = match args["amps"].as_u64() {

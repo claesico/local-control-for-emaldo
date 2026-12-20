@@ -11,7 +11,9 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::config::{FuseGuardConfig, OcppChargerConfig, PolicyConfig, Store as ConfigStore};
-use crate::ev_control::{Action, EvController, EvSettings, Inputs, BATTERY_IDLE_W, CAR_IDLE_W};
+use crate::ev_control::{
+    Action, EvController, EvSettings, Inputs, OcppChargeMode, BATTERY_IDLE_W, CAR_IDLE_W,
+};
 use crate::ev_schedule::{self, Level, Schedule};
 use crate::fuse;
 use crate::ocpp::{self, ChargePoint};
@@ -78,6 +80,8 @@ pub struct EvHub {
     /// The port the listener is on; 0 when it could not be bound.
     pub listen_port: u16,
     status: Mutex<EvStatus>,
+    /// Operator-requested Start in `manual` mode (per-phase amps).
+    manual_start: Mutex<Option<u32>>,
 }
 
 impl EvHub {
@@ -125,6 +129,7 @@ impl EvHub {
             link,
             listen_port,
             status: Mutex::new(EvStatus::default()),
+            manual_start: Mutex::new(None),
         });
         let worker = Arc::clone(&hub);
         let loop_telem = Arc::clone(&telem);
@@ -154,6 +159,20 @@ impl EvHub {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
 
+    /// Operator pressed Start in `manual` mode.
+    pub fn start_manual(&self, amps: u32) {
+        *self.manual_start.lock().unwrap_or_else(|p| p.into_inner()) = Some(amps);
+    }
+
+    /// Operator pressed Stop/Pause, or the charger left `manual` mode.
+    pub fn clear_manual(&self) {
+        *self.manual_start.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub fn manual_start_a(&self) -> Option<u32> {
+        *self.manual_start.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn link(&self) -> MutexGuard<'_, Link> {
         ocpp_server::lock(&self.link)
     }
@@ -169,20 +188,34 @@ impl EvHub {
             .charge_now()
             .active_until(now, u64::from(ev.charge_now_hours) * 3600)
             .map_or(0, |until| until - now);
+        let manual_start_a = if settings.mode == OcppChargeMode::Manual && !ev.paused {
+            *self.manual_start.lock().unwrap_or_else(|p| p.into_inner())
+        } else {
+            self.clear_manual();
+            None
+        };
+        let hw = &config.hardware;
+        let other_charger_active = hw.ev_enabled
+            && !hw.ev_allow_both
+            && (matches!(st.ev.session.as_str(), "waking" | "starting" | "charging")
+                || st.ev.charging_w > 50.0);
         let (decision, readings) = {
             let mut link = self.link();
             track_finished(memory, now, &mut link);
-            let inputs = inputs_from(
-                &config.policy,
-                &st,
-                now,
-                &link,
-                memory.sent_current_a,
-                &clock,
-                charge_now_left_s > 0,
-            );
+            let ctx = TickContext {
+                clock: &clock,
+                charge_now: charge_now_left_s > 0,
+                other_charger_active,
+                other_charger_manual: st.ev.manual,
+                manual_start_a,
+                sent_current_a: memory.sent_current_a,
+            };
+            let inputs = inputs_from(&config.policy, &st, now, &link, &ctx);
             (EvController.decide(&settings, &inputs), Readings::of(&link))
         };
+        if decision.action == Action::Stop {
+            self.clear_manual();
+        }
         // Writes switched off (also the read-only trial) means no command
         // reaches the charge point either: the car is hardware.
         let writes = config.control.writes_enabled;
@@ -259,6 +292,16 @@ impl EvHub {
             );
         }
         log_decision(memory, now, &state, &clock, &settings);
+        telem.update(|s| {
+            s.ocpp_ev = crate::telemetry::OcppEvState {
+                enabled: ev.enabled,
+                connected: state.connected,
+                charging: state.charging,
+                power_w: state.power_w,
+                charge_now_left_s: state.charge_now_left_s,
+                reason: state.reason.clone(),
+            };
+        });
         self.set_status(state);
     }
 }
@@ -427,6 +470,7 @@ fn settings_from(ev: &OcppChargerConfig) -> EvSettings {
         charge_from_battery_discharge: ev.charge_from_battery_discharge,
         min_current_a: ev.min_current_a,
         schedule: schedule_from(ev),
+        mode: ev.charge_mode,
     }
 }
 
@@ -441,14 +485,22 @@ fn schedule_from(ev: &OcppChargerConfig) -> Schedule {
     }
 }
 
+/// Per-tick control context that does not come from the meters or the link.
+struct TickContext<'a> {
+    clock: &'a Clock,
+    charge_now: bool,
+    other_charger_active: bool,
+    other_charger_manual: bool,
+    manual_start_a: Option<u32>,
+    sent_current_a: Option<u32>,
+}
+
 fn inputs_from(
     policy: &PolicyConfig,
     st: &State,
     now: u64,
     link: &Link,
-    sent_current_a: Option<u32>,
-    clock: &Clock,
-    charge_now: bool,
+    ctx: &TickContext<'_>,
 ) -> Inputs {
     let point = link.point();
     let fuse_cfg = &policy.fuse_guard;
@@ -462,19 +514,27 @@ fn inputs_from(
         .meter
         .current_offered_a
         .map(|a| a.round() as u32)
-        .or(sent_current_a);
+        .or(ctx.sent_current_a);
     // A charge point that reports no car (Available, Faulted, ...) blocks
     // the start; one that has not reported any state yet is trusted as of old.
     let ev_connected = matches!(
         point.connector_status.as_str(),
         "" | "Preparing" | "Charging" | "SuspendedEV" | "SuspendedEVSE" | "Finishing"
     );
+    let ev_w = point.meter.power_w.unwrap_or(0.0);
+    // Export surplus available to `pv_excess` mode: add the car's own draw
+    // back when the meter sees it, so the car does not count against itself.
+    let surplus_w = if policy.ocpp_charger.in_grid_meter {
+        (-st.grid.net_w + ev_w).max(0.0)
+    } else {
+        (-st.grid.net_w).max(0.0)
+    };
     Inputs {
         connected: link.connected(),
         ev_connected,
         charging: point.transaction_id.is_some(),
         offered_a,
-        ev_w: point.meter.power_w.unwrap_or(0.0),
+        ev_w,
         grid_w: st.grid.net_w,
         battery_w: st.battery.power_w,
         battery_grid_w: battery_grid_w(st),
@@ -486,10 +546,14 @@ fn inputs_from(
         },
         meter_includes_ev: policy.ocpp_charger.in_grid_meter,
         meter_ok: fuse::meter_usable(st, now),
-        minute: clock.minute,
-        price_level: clock.level,
-        charge_now,
+        minute: ctx.clock.minute,
+        price_level: ctx.clock.level,
+        charge_now: ctx.charge_now,
         finished: point.session_finished,
+        surplus_w,
+        other_charger_active: ctx.other_charger_active,
+        other_charger_manual: ctx.other_charger_manual,
+        manual_start_a: ctx.manual_start_a,
     }
 }
 

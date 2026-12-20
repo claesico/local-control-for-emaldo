@@ -50,6 +50,20 @@ pub enum Priority {
     Ev,
 }
 
+/// When the external OCPP charger starts on its own (matching the built-in
+/// gun's manual / pv_excess / scheduled modes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcppChargeMode {
+    /// Night window and 24 h price-level rules (`ev_schedule`).
+    #[default]
+    Schedule,
+    /// Only from export surplus, never buying grid power for the car.
+    PvExcess,
+    /// Only when started by hand (Start button or Charge now).
+    Manual,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvSettings {
     /// The charger is used at all.
@@ -67,6 +81,8 @@ pub struct EvSettings {
     pub min_current_a: u32,
     /// The night window and the price rules (see `ev_schedule`).
     pub schedule: Schedule,
+    /// When to start automatically.
+    pub mode: OcppChargeMode,
 }
 
 impl Default for EvSettings {
@@ -85,6 +101,7 @@ impl Default for EvSettings {
                 mode: ScheduleMode::FollowSchedule,
                 outside: OutsideMode::NotHigh,
             },
+            mode: OcppChargeMode::Schedule,
         }
     }
 }
@@ -130,6 +147,15 @@ pub struct Inputs {
     /// The car has finished its charge in the open transaction: it stopped
     /// drawing and the charge stays open for it (see rule 4 in the module comment).
     pub finished: bool,
+    /// Export surplus available to the car in `pv_excess` mode, W (the car's
+    /// own draw already added back so it does not count against itself).
+    pub surplus_w: f64,
+    /// The built-in gun is running and `hardware.ev_allow_both` is off.
+    pub other_charger_active: bool,
+    /// That built-in session was started manually (not an auto mode).
+    pub other_charger_manual: bool,
+    /// Operator pressed Start in `manual` mode, with this per-phase limit, A.
+    pub manual_start_a: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +199,12 @@ pub enum Reason {
     /// The car is drawing power in a finished charge: it is delivered regardless of
     /// the schedule, the price and the battery.
     CarRequest,
+    /// `manual` mode: waiting for the operator to press Start or Charge now.
+    Manual,
+    /// `pv_excess` mode: waiting for enough export surplus.
+    PvSurplusWait,
+    /// The built-in charger is running and simultaneous charging is off.
+    OtherChargerActive,
 }
 
 impl Reason {
@@ -193,6 +225,9 @@ impl Reason {
             Reason::CarRequest => {
                 "The car is drawing power: charging regardless of price and battery"
             }
+            Reason::Manual => "Manual mode: press Start or Charge now",
+            Reason::PvSurplusWait => "Waiting for enough solar/export surplus",
+            Reason::OtherChargerActive => "Built-in EV charger is charging: waiting",
         }
     }
 }
@@ -249,6 +284,18 @@ impl EvController {
         if inputs.fuse_exceeded {
             return stop(Reason::FuseExceeded);
         }
+        // Single-charger-at-a-time: an active built-in session blocks the OCPP
+        // charger, except when OCPP "Charge now" preempts a built-in auto session.
+        if inputs.other_charger_active && !(inputs.charge_now && !inputs.other_charger_manual) {
+            let reason = Reason::OtherChargerActive;
+            return if inputs.charging {
+                stop(reason)
+            } else {
+                hold(reason)
+            };
+        }
+        let phases_w = f64::from(settings.phases) * NOMINAL_VOLTS;
+        let floor_a = settings.min_current_a.max(MIN_CURRENT_A);
         // A finished charge is kept open, so the schedule, the price and the
         // battery rules must not end it: a car that asks for power later gets it.
         let reason = if inputs.charging && inputs.finished {
@@ -265,34 +312,73 @@ impl EvController {
                     hold(Reason::BatteryDischarging)
                 };
             }
-            // "Charge now" lifts the schedule and the price rule only.
+            // "Charge now" lifts the mode's start rule, schedule and price rule.
             if inputs.charge_now {
                 Reason::ChargeNow
             } else {
-                let gate = ev_schedule::gate(&settings.schedule, inputs.minute, inputs.price_level);
-                if !gate.allowed() {
-                    let reason = Reason::Schedule(gate);
-                    return if inputs.charging {
-                        stop(reason)
-                    } else {
-                        hold(reason)
-                    };
+                match settings.mode {
+                    OcppChargeMode::Schedule => {
+                        let gate = ev_schedule::gate(
+                            &settings.schedule,
+                            inputs.minute,
+                            inputs.price_level,
+                        );
+                        if !gate.allowed() {
+                            let reason = Reason::Schedule(gate);
+                            return if inputs.charging {
+                                stop(reason)
+                            } else {
+                                hold(reason)
+                            };
+                        }
+                        Reason::Charging
+                    }
+                    OcppChargeMode::Manual => {
+                        if inputs.manual_start_a.is_none() && !inputs.charging {
+                            return hold(Reason::Manual);
+                        }
+                        Reason::Charging
+                    }
+                    OcppChargeMode::PvExcess => {
+                        let surplus_a = (inputs.surplus_w / phases_w).floor() as u32;
+                        if surplus_a < floor_a {
+                            return if inputs.charging {
+                                stop(Reason::PvSurplusWait)
+                            } else {
+                                hold(Reason::PvSurplusWait)
+                            };
+                        }
+                        Reason::Charging
+                    }
                 }
-                Reason::Charging
             }
         };
 
         let budget_w = room_for_car(settings, inputs);
-        let full_w = f64::from(settings.max_current_a) * f64::from(settings.phases) * NOMINAL_VOLTS;
-        let target_w = budget_w.min(full_w).max(0.0);
-        let target_a = (target_w / (f64::from(settings.phases) * NOMINAL_VOLTS)).floor() as u32;
+        let mut cap_w = f64::from(settings.max_current_a) * phases_w;
+        if settings.mode == OcppChargeMode::Manual && !inputs.charge_now {
+            if let Some(a) = inputs.manual_start_a {
+                cap_w = cap_w.min(f64::from(a) * phases_w);
+            }
+        }
+        let mut target_a = (budget_w.min(cap_w).max(0.0) / phases_w).floor() as u32;
+        if settings.mode == OcppChargeMode::PvExcess
+            && !inputs.charge_now
+            && !(inputs.charging && inputs.finished)
+        {
+            target_a = target_a.min((inputs.surplus_w / phases_w).floor() as u32);
+        }
 
-        let floor_a = settings.min_current_a.max(MIN_CURRENT_A);
         if target_a < floor_a {
-            return if inputs.charging {
-                stop(Reason::NoRoom)
+            let reason = if settings.mode == OcppChargeMode::PvExcess && !inputs.charge_now {
+                Reason::PvSurplusWait
             } else {
-                hold(Reason::NoRoom)
+                Reason::NoRoom
+            };
+            return if inputs.charging {
+                stop(reason)
+            } else {
+                hold(reason)
             };
         }
         if !inputs.charging {
@@ -333,6 +419,40 @@ fn room_for_car(settings: &EvSettings, inputs: &Inputs) -> f64 {
     room.max(0.0)
 }
 
+/// Warn when both chargers may run at once on a household fuse that is unset
+/// or smaller than the two chargers' combined maximum per-phase current.
+pub fn dual_charger_warning(cfg: &crate::config::Config) -> Option<String> {
+    let hw = &cfg.hardware;
+    let oc = &cfg.policy.ocpp_charger;
+    if !(hw.ev_enabled && oc.enabled && hw.ev_allow_both) {
+        return None;
+    }
+    let gun_max = if hw.ev_max_current_a > 0 {
+        hw.ev_max_current_a.min(16)
+    } else {
+        16
+    };
+    let ocpp_max = oc.max_current_a;
+    let sum = gun_max + ocpp_max;
+    let gun_fuse = hw.ev_grid_fuse_a;
+    let sys_fuse = cfg.policy.fuse_guard.main_fuse_a;
+    if gun_fuse == 0 && sys_fuse == 0 {
+        return Some(
+            "Both chargers may run at the same time, but no household main fuse is set. \
+             Set your main fuse (A) in EV charger settings so both chargers are limited safely."
+                .into(),
+        );
+    }
+    let fuse = if gun_fuse > 0 { gun_fuse } else { sys_fuse };
+    if fuse < sum {
+        return Some(format!(
+            "Both chargers may draw up to {sum} A per phase together (built-in {gun_max} A + OCPP {ocpp_max} A), \
+             which is above your {fuse} A household fuse. The fuse guard will throttle or pause them when household load is high."
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +475,10 @@ mod tests {
             price_level: Level::Normal,
             charge_now: false,
             finished: false,
+            surplus_w: 0.0,
+            other_charger_active: false,
+            other_charger_manual: false,
+            manual_start_a: None,
         }
     }
 
@@ -916,5 +1040,122 @@ mod tests {
             Action::Hold,
             "room is 9040 W, car already holds 4000 W of it"
         );
+    }
+
+    #[test]
+    fn pv_excess_mode_charges_only_from_export_surplus() {
+        let ctl = EvController;
+        let s = EvSettings {
+            mode: OcppChargeMode::PvExcess,
+            ..on()
+        };
+        // No export: waits even though the schedule would allow it.
+        let d = ctl.decide(&s, &by_day(Level::Low));
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::PvSurplusWait);
+        // 4.6 kW export on 3 phases = 6 A: starts at 6 A.
+        let export = Inputs {
+            surplus_w: 4600.0,
+            ..by_day(Level::High)
+        };
+        assert_eq!(
+            ctl.decide(&s, &export).action,
+            Action::Start { current_a: 6 }
+        );
+        // 9.2 kW export = 13 A.
+        let big = Inputs {
+            surplus_w: 9200.0,
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &big).action, Action::Start { current_a: 13 });
+        // Charge now overrides pv_excess too.
+        let now = Inputs {
+            charge_now: true,
+            ..by_day(Level::High)
+        };
+        assert!(matches!(ctl.decide(&s, &now).action, Action::Start { .. }));
+    }
+
+    #[test]
+    fn manual_mode_waits_for_start_and_charge_now_overrides_it() {
+        let ctl = EvController;
+        let s = EvSettings {
+            mode: OcppChargeMode::Manual,
+            ..on()
+        };
+        let d = ctl.decide(&s, &by_day(Level::Low));
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::Manual);
+        // Operator pressed Start at 10 A.
+        let started = Inputs {
+            manual_start_a: Some(10),
+            ..by_day(Level::High)
+        };
+        assert_eq!(
+            ctl.decide(&s, &started).action,
+            Action::Start { current_a: 10 }
+        );
+        let now = Inputs {
+            charge_now: true,
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &now).reason, Reason::ChargeNow);
+    }
+
+    #[test]
+    fn an_active_internal_charger_blocks_ocpp_unless_charge_now_preempts_auto() {
+        let ctl = EvController;
+        let blocked = Inputs {
+            other_charger_active: true,
+            other_charger_manual: true,
+            charge_now: true,
+            ..by_day(Level::Low)
+        };
+        let d = ctl.decide(&on(), &blocked);
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::OtherChargerActive);
+        // Internal auto session + OCPP Charge now: OCPP goes ahead (internal yields).
+        let preempt = Inputs {
+            other_charger_active: true,
+            other_charger_manual: false,
+            charge_now: true,
+            ..by_day(Level::Low)
+        };
+        assert!(matches!(
+            ctl.decide(&on(), &preempt).action,
+            Action::Start { .. }
+        ));
+        // Without Charge now, OCPP waits for an internal auto session too.
+        let wait = Inputs {
+            other_charger_active: true,
+            other_charger_manual: false,
+            ..by_day(Level::Low)
+        };
+        assert_eq!(ctl.decide(&on(), &wait).reason, Reason::OtherChargerActive);
+    }
+
+    #[test]
+    fn dual_charger_warning_flags_unset_or_small_household_fuse() {
+        let mut cfg = crate::config::Config::default();
+        cfg.hardware.ev_enabled = true;
+        cfg.policy.ocpp_charger.enabled = true;
+        // Prohibited simultaneous charging: no warning.
+        assert_eq!(dual_charger_warning(&cfg), None);
+        cfg.hardware.ev_allow_both = true;
+        // Default 16 A system fuse < 16 A + 16 A.
+        let w = dual_charger_warning(&cfg).expect("16 A fuse is small for two chargers");
+        assert!(w.contains("32 A"), "{w}");
+        assert!(w.contains("16 A household fuse"), "{w}");
+        // Larger household fuse (40 A): no warning.
+        cfg.policy.fuse_guard.main_fuse_a = 40;
+        assert_eq!(dual_charger_warning(&cfg), None);
+        // Explicitly unset both fuses: warns about missing fuse limit.
+        cfg.hardware.ev_grid_fuse_a = 0;
+        cfg.policy.fuse_guard.main_fuse_a = 0;
+        let w = dual_charger_warning(&cfg).expect("unset fuse warns");
+        assert!(w.contains("no household main fuse is set"), "{w}");
+        // Turning one charger off silences it.
+        cfg.hardware.ev_enabled = false;
+        assert_eq!(dual_charger_warning(&cfg), None);
     }
 }

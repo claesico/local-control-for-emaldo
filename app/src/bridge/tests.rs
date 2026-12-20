@@ -1220,6 +1220,37 @@ fn the_page_keeps_the_opt_in_update_banner_and_changelog() {
 }
 
 #[test]
+fn the_page_keeps_the_unified_ev_charger_tabs() {
+    let html = include_str!("../web/index.html");
+    let js = include_str!("../web/app.js");
+    for id in [
+        "cfg_ev_present",
+        "cfg_ocpp_on",
+        "cfg_ev_allow_both",
+        "ev_dual_warn",
+        "ev_gun_cards",
+        "ev_gun_settings",
+        "ocpp-card",
+        "ocpp_settings",
+        "ev_charge_now",
+        "ocpp_manual_row",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "markup lost #{id}");
+    }
+    // The OCPP enable switch lives in Base information -> General, not in #evcfg.
+    let general = html.split("id=\"sec_general\"").nth(1).unwrap();
+    let ocpp_pos = general.find("id=\"cfg_ocpp_on\"").expect("ocpp switch");
+    let evcfg_pos = general.find("id=\"evcfg\"").expect("evcfg section");
+    assert!(
+        ocpp_pos < evcfg_pos,
+        "OCPP enable belongs in Base information"
+    );
+    for f in ["updateEvTabs", "dualEvWarningText", "ocppManual"] {
+        assert!(js.contains(&format!("function {f}")), "helper lost: {f}");
+    }
+}
+
+#[test]
 fn the_login_form_sends_the_typed_user_not_a_default() {
     // Regression: `doLogin` posted a remembered user, and `boot()` returned
     // before the role was known, so the login card never showed the field and

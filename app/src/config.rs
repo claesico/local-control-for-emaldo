@@ -312,6 +312,17 @@ pub struct HardwareConfig {
     /// no extra cap (charger/fuse limit applies).
     #[serde(default)]
     pub ev_max_current_a: u32,
+    /// Lowest current the built-in gun charges at (6..=16 A). Below it an
+    /// automatic session waits instead of trickle-charging.
+    #[serde(default = "default_ev_min_current")]
+    pub ev_min_current_a: u32,
+    /// How long a "Charge now" session on the built-in gun runs, hours.
+    #[serde(default = "default_ev_charge_now_hours")]
+    pub ev_charge_now_hours: u32,
+    /// Allow the built-in gun and an external OCPP charger to charge at the
+    /// same time. Off by default: only one runs at a time.
+    #[serde(default)]
+    pub ev_allow_both: bool,
     #[serde(default = "default_fb")]
     pub framebuffer: String,
     #[serde(default = "default_true")]
@@ -738,6 +749,9 @@ pub struct OcppChargerConfig {
     pub outside_mode: crate::ev_schedule::OutsideMode,
     /// How long one "Charge now" overrides the schedule and prices, hours.
     pub charge_now_hours: u32,
+    /// When the charger starts on its own: schedule | pv_excess | manual.
+    #[serde(default)]
+    pub charge_mode: crate::ev_control::OcppChargeMode,
 }
 
 pub const OCPP_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
@@ -760,6 +774,7 @@ impl Default for OcppChargerConfig {
             schedule_mode: crate::ev_schedule::ScheduleMode::FollowSchedule,
             outside_mode: crate::ev_schedule::OutsideMode::NotHigh,
             charge_now_hours: crate::ev_charge_now::DEFAULT_CHARGE_NOW_HOURS,
+            charge_mode: crate::ev_control::OcppChargeMode::default(),
         }
     }
 }
@@ -1824,6 +1839,12 @@ fn default_ev_fuse_reserve() -> u32 {
 fn default_ev_charge_mode() -> String {
     "manual".to_string()
 }
+fn default_ev_min_current() -> u32 {
+    6
+}
+fn default_ev_charge_now_hours() -> u32 {
+    crate::ev_charge_now::DEFAULT_CHARGE_NOW_HOURS
+}
 fn default_ev_require_inverters() -> bool {
     true
 }
@@ -1939,6 +1960,11 @@ impl HardwareConfig {
     /// Apply the profile's fixed values where the user left the defaults.
     /// Explicit non-default values always win. Idempotent.
     pub fn resolve(&mut self) {
+        self.ev_min_current_a = self.ev_min_current_a.clamp(6, 16);
+        self.ev_max_current_a = self.ev_max_current_a.min(16);
+        self.ev_charge_now_hours = self
+            .ev_charge_now_hours
+            .clamp(1, crate::ev_charge_now::MAX_CHARGE_NOW_HOURS);
         let Some(fx) = profile_fixed(&self.profile) else {
             return;
         };
@@ -2085,6 +2111,9 @@ impl Default for HardwareConfig {
             ev_ready_by: String::new(),
             ev_target_kwh: 0.0,
             ev_max_current_a: 0,
+            ev_min_current_a: default_ev_min_current(),
+            ev_charge_now_hours: default_ev_charge_now_hours(),
+            ev_allow_both: false,
             framebuffer: default_fb(),
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
@@ -2831,6 +2860,9 @@ impl Store {
         };
         cfg.hardware.resolve();
         cfg.policy.clamp_power_limits();
+        if let Some(w) = crate::ev_control::dual_charger_warning(&cfg) {
+            eprintln!("warn: {w}");
+        }
         Ok(Arc::new(Store {
             inner: RwLock::new(cfg),
             path: path.to_path_buf(),

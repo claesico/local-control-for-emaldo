@@ -11,10 +11,12 @@ port is opened at all.
 
 ## Setup
 
-1. In Settings → "External car charger (OCPP)" tick **Control an external
-   car charger**. The listener starts on port **8887** (change it under the
-   same heading; a driver restart is needed after a port change — the UI
-   says so when it is pending).
+1. In **Base information → General** tick **External car charger (OCPP 1.6J)**.
+   The listener starts on port **8887** (change it in the **EV charger** tab;
+   a driver restart is needed after a port change — the UI says so when it is
+   pending). The **EV charging** and **EV charger** tabs appear whenever
+   either the built-in gun or the external OCPP charger is enabled, and show
+   the sections for the chargers that are on.
 2. Point the charger's OCPP server at the driver: `ws://<driver-ip>:8887/<any-id>`,
    sub-protocol `ocpp1.6`.
 3. Optional: set a password. The charger sends it as HTTP Basic auth (OCPP
@@ -83,7 +85,14 @@ Every 5 seconds it decides, from the main meter and the battery
 (`ev_control.rs`):
 
 - **Pause charging**: stops the running charge and holds the car until
-  resumed (Overview card or `POST /api/v1/ocpp {"action":"resume"}`).
+  resumed (EV charging tab or `POST /api/v1/ocpp {"action":"resume"}`).
+- **Charge mode** (`charge_mode`, matching the built-in gun's modes):
+  - `schedule` (default): the night window and price rules below.
+  - `pv_excess`: charges only from export surplus (never buying grid power
+    for the car), tracking surplus between the min and max current.
+  - `manual`: waits for **Start** (with the per-phase current slider) or
+    **Charge now** on the EV charging tab (`{"action":"start","current_a":N}`
+    / `{"action":"stop"}`).
 - **Priority**: "Battery first" gives the car what the battery's grid
   charging leaves; "Car first" gives the car the room and the fuse guard
   cuts the battery back.
@@ -105,7 +114,7 @@ Every 5 seconds it decides, from the main meter and the battery
     next 24 h of VAT-inclusive import prices), `avoid_high` (anything except
     the dearest 20 %), or `follow_schedule` (whenever the window is open).
   - Outside the window, `outside_mode` is `low`, `not_high`, or `off`.
-- **Charge now**: the Overview card's *Charge now (N h)* button
+- **Charge now**: the EV charging tab's *Charge now (N h)* button
   (`POST /api/v1/ocpp {"action":"charge_now"}` / `"cancel_charge_now"`)
   skips the night window and price rules for the configured duration
   (`charge_now_hours`, 1–24 h, default 4 h). It still obeys the main fuse,
@@ -131,6 +140,32 @@ Every 5 seconds it decides, from the main meter and the battery
 
 Below the min current there is no charge.
 
+## Running the built-in gun and an external charger together
+
+When both chargers are enabled in **Base information → General**, the
+**Allow both chargers at once** setting (`hardware.ev_allow_both`, default
+**off**) controls whether they may charge simultaneously:
+
+- **Off (default):** only one charger runs at a time. A running built-in
+  session blocks new OCPP starts, and a running OCPP transaction blocks new
+  built-in starts (an already-running built-in session is never stopped by
+  OCPP activity). Pressing **Charge now** on the OCPP charger pauses a
+  built-in *automatic* session until it ends; manual built-in sessions are
+  never preempted.
+- **On:** both chargers may charge at the same time, each capped by its own
+  fuse limiter. If the household main fuse is unset or smaller than the two
+  chargers' combined maximum current (e.g. 16 A fuse with two 16 A
+  chargers), a warning is shown in Base information and the EV charger tab,
+  and logged in Events.
+
+Shared settings across both chargers: Manual / PV-excess / scheduled modes,
+min current (`ev_min_current_a` 6–16 A on the built-in gun, `min_current_a`
+6–32 A on OCPP), max current (`ev_max_current_a` up to 16 A on the built-in
+gun, `max_current_a` up to 32 A on OCPP), phases, and a configurable
+**Charge now** duration (`ev_charge_now_hours` / `charge_now_hours`, 1–24 h,
+default 4 h). The built-in gun also exposes its auto-start window
+(`ev_window`, `HH:MM-HH:MM`) in the EV charger tab.
+
 ## Limits
 
 - The car is not balanced per phase. The room is the total under the fuse
@@ -146,8 +181,9 @@ Below the min current there is no charge.
 ## Endpoints
 
 `GET /api/v1/ocpp` — status, charge point, vehicle, settings.
-`POST /api/v1/ocpp` — `{"action":"pause"|"resume"|"charge_now"|"cancel_charge_now"}` or
-`{"settings":{enabled, max_current_a, min_current_a, phases, priority,
+`POST /api/v1/ocpp` — `{"action":"pause"|"resume"|"start"|"stop"|"charge_now"|"cancel_charge_now"}`
+(`"start"` takes optional `"current_a"`) or
+`{"settings":{enabled, charge_mode, max_current_a, min_current_a, phases, priority,
 charge_from_battery_discharge, in_grid_meter, night_start, night_end,
 schedule_mode, outside_mode, charge_now_hours, ocpp_port, ocpp_password}}`.
 Admin only. `GET /api/v1/config` shows the section with the password masked.

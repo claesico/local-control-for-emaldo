@@ -564,11 +564,12 @@ impl WebServer {
                     "stop" => "ev_stop",
                     "current" => "ev_set_current",
                     "mode" => "ev_mode",
+                    "charge_now" => "ev_charge_now",
                     other => {
                         let _ = respond_json(
                             stream,
                             400,
-                            &serde_json::json!({"error": format!("unknown ev cmd {other:?} (start|stop|current|mode)")}),
+                            &serde_json::json!({"error": format!("unknown ev cmd {other:?} (start|stop|current|mode|charge_now)")}),
                         );
                         return;
                     }
@@ -616,6 +617,10 @@ impl WebServer {
                         serde_json::json!(self.started.elapsed().as_secs()),
                     );
                     obj.insert("devices".into(), live_api::devices_json(&self.cfg.get()));
+                    obj.insert(
+                        "ev_dual_warning".into(),
+                        serde_json::json!(crate::ev_control::dual_charger_warning(&self.cfg.get())),
+                    );
                 }
                 let _ = respond_json(stream, 200, &v);
             }

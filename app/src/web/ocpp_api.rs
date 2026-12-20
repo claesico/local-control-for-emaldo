@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 
 use super::{respond_json, WebServer};
 use crate::config::OcppChargerConfig;
-use crate::ev_control::{Priority, MAX_CURRENT_A, MIN_CURRENT_A};
+use crate::ev_control::{
+    dual_charger_warning, OcppChargeMode, Priority, MAX_CURRENT_A, MIN_CURRENT_A,
+};
 use crate::ev_driver::EvHub;
 use crate::ev_schedule::{self, OutsideMode, ScheduleMode};
 use crate::ocpp_server;
@@ -88,6 +90,8 @@ impl WebServer {
             "schedule_mode": ev.schedule_mode,
             "outside_mode": ev.outside_mode,
             "charge_now_hours": ev.charge_now_hours,
+            "charge_mode": ev.charge_mode,
+            "manual_start_a": hub.and_then(|h| h.manual_start_a()),
             "charge_now": { "active": charge_now_left_s > 0, "left_s": charge_now_left_s },
             "ocpp_port": ev.ocpp_port,
             "password_set": !ev.ocpp_password.is_empty(),
@@ -114,6 +118,9 @@ impl WebServer {
         if let Some(action) = request["action"].as_str() {
             return match action {
                 "pause" => {
+                    if let Some(h) = self.ocpp.get() {
+                        h.clear_manual();
+                    }
                     self.telem
                         .add_event("warn", "ocpp", "charging paused from the web");
                     self.ocpp_update(|ev| ev.paused = true)
@@ -122,6 +129,43 @@ impl WebServer {
                     self.telem
                         .add_event("info", "ocpp", "charging resumed from the web");
                     self.ocpp_update(|ev| ev.paused = false)
+                }
+                "start" => {
+                    let ev = &self.cfg.get().policy.ocpp_charger;
+                    if !ev.enabled {
+                        return Err(bad_request("switch the car charger on first"));
+                    }
+                    let a = request["current_a"]
+                        .as_u64()
+                        .map(|a| a as u32)
+                        .unwrap_or(ev.max_current_a);
+                    if !(ev.min_current_a..=ev.max_current_a).contains(&a) {
+                        return Err(bad_request(format!(
+                            "current_a must be {} to {} A",
+                            ev.min_current_a, ev.max_current_a
+                        )));
+                    }
+                    if let Some(h) = self.ocpp.get() {
+                        h.start_manual(a);
+                    }
+                    self.telem.add_event(
+                        "info",
+                        "ocpp",
+                        format!("manual start requested at {a} A"),
+                    );
+                    Ok(self.ocpp_view())
+                }
+                "stop" => {
+                    if let Some(h) = self.ocpp.get() {
+                        h.clear_manual();
+                        let tx = ocpp_server::lock(&h.link).point().transaction_id;
+                        if let (Some(id), true) = (tx, self.cfg.get().control.writes_enabled) {
+                            ocpp_server::lock(&h.link).command(crate::ocpp::remote_stop(id));
+                        }
+                    }
+                    self.telem
+                        .add_event("info", "ocpp", "stop requested from the web");
+                    Ok(self.ocpp_view())
                 }
                 "charge_now" => self.charge_now(true),
                 "cancel_charge_now" => self.charge_now(false),
@@ -170,6 +214,9 @@ impl WebServer {
             ));
         }
         config.policy.clamp_power_limits();
+        if let Some(w) = dual_charger_warning(&config) {
+            self.telem.add_event("warn", "ocpp", w);
+        }
         self.cfg.save(&config).map_err(|e| (500, e))?;
         Ok(self.ocpp_view())
     }
@@ -193,12 +240,16 @@ struct Settings {
     schedule_mode: Option<ScheduleMode>,
     outside_mode: Option<OutsideMode>,
     charge_now_hours: Option<u32>,
+    charge_mode: Option<OcppChargeMode>,
 }
 
 impl Settings {
     fn apply(&self, ev: &mut OcppChargerConfig) {
         if let Some(v) = self.min_current_a {
             ev.min_current_a = v;
+        }
+        if let Some(v) = self.charge_mode {
+            ev.charge_mode = v;
         }
         if let Some(v) = self.charge_now_hours {
             ev.charge_now_hours = v;
@@ -302,6 +353,18 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
             )));
         }
         s.charge_now_hours = Some(h as u32);
+    }
+    if let Some(m) = v.get("charge_mode") {
+        s.charge_mode = Some(match m.as_str() {
+            Some("schedule") => OcppChargeMode::Schedule,
+            Some("pv_excess") => OcppChargeMode::PvExcess,
+            Some("manual") => OcppChargeMode::Manual,
+            _ => {
+                return Err(bad_request(
+                    "charge_mode must be schedule, pv_excess or manual",
+                ))
+            }
+        });
     }
     for (key, field) in [
         ("night_start", &mut s.night_start),
@@ -412,6 +475,7 @@ mod tests {
         assert!(parse_settings(&json!({ "min_current_a": 5 })).is_err());
         assert!(parse_settings(&json!({ "charge_now_hours": 0 })).is_err());
         assert!(parse_settings(&json!({ "charge_now_hours": 25 })).is_err());
+        assert!(parse_settings(&json!({ "charge_mode": "sometimes" })).is_err());
         let ok = parse_settings(&json!({
             "night_start": "22:30",
             "night_end": "07:00",
@@ -419,6 +483,7 @@ mod tests {
             "outside_mode": "off",
             "min_current_a": 10,
             "charge_now_hours": 8,
+            "charge_mode": "pv_excess",
         }))
         .unwrap();
         assert_eq!(ok.night_start.as_deref(), Some("22:30"));
@@ -426,6 +491,7 @@ mod tests {
         assert_eq!(ok.outside_mode, Some(OutsideMode::Off));
         assert_eq!(ok.min_current_a, Some(10));
         assert_eq!(ok.charge_now_hours, Some(8));
+        assert_eq!(ok.charge_mode, Some(OcppChargeMode::PvExcess));
     }
 
     #[test]

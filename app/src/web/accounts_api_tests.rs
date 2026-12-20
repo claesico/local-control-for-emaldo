@@ -427,3 +427,33 @@ fn the_shell_script_keeps_the_solar_routing_and_fields() {
     assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
     assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
 }
+
+/// The Overview hides the devices a home does not have, so the status reply
+/// says which ones are set up, and follows the settings when they change.
+#[test]
+fn status_says_which_devices_the_overview_draws() {
+    let server = server("devices");
+    let admin = login(&server, "", ADMIN_PW);
+
+    // Config::default() has the built-in EV gun present; turn it off first.
+    let mut cfg = server.cfg.get();
+    cfg.hardware.ev_enabled = false;
+    server.cfg.save(&cfg).unwrap();
+    let (code, status) = send(&server, "GET", "/api/v1/status", &admin, Value::Null);
+    assert_eq!(code, 200);
+    assert_eq!(
+        status["devices"],
+        json!({ "solar": false, "ev": false, "keepon": false })
+    );
+
+    let mut cfg = server.cfg.get();
+    cfg.hardware.display_ups_installed = true;
+    cfg.policy.ocpp_charger.enabled = true;
+    cfg.solar.enabled = true;
+    server.cfg.save(&cfg).unwrap();
+    let (_, status) = send(&server, "GET", "/api/v1/status", &admin, Value::Null);
+    assert_eq!(
+        status["devices"],
+        json!({ "solar": true, "ev": true, "keepon": true })
+    );
+}

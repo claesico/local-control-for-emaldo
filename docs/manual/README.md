@@ -45,7 +45,11 @@ The landing page after login.
 
 - **Realtime power** — the live energy-flow diagram: PV (solar), grid,
   battery and house load, with arrows showing the direction energy is
-  moving right now.
+  moving right now. If you tick **Setup → UPS / KeepOn installed**, a
+  **Keep-On** backup node appears at the bottom of the diagram (its power
+  is already counted in house load). Solar and EV symbols are hidden when
+  neither a solar forecast/external inverter nor an EV charger (built-in
+  gun or external OCPP wallbox) is configured.
 - **Battery** — state of charge in %, with temperature and remaining
   energy underneath.
 - **Power / Today** — current watts per channel and today's kWh counters
@@ -57,8 +61,9 @@ The landing page after login.
   hood.
 
 **Flow detail popups** — click a node in the diagram (battery, grid, load,
-solar or EV) and a small card opens with that component's live readings; it
-updates while open and closes on ✕, on clicking outside, or on Escape.
+solar, EV or Keep-On) and a small card opens with that component's live
+readings; it updates while open and closes on ✕, on clicking outside, or on
+Escape.
 
 ## 3. Operating modes
 
@@ -377,6 +382,12 @@ this software owns the hardware; bridge = the vendor app owns it), the raw
 configuration, and the **Events** log — price fetches, plan changes, every
 write to the hardware, and warnings all show up here. This is the first
 place to look when something seems off.
+
+The **Software update** card checks GitHub for a newer release when you
+press **Check for update**. When one is available, **Show changes** opens
+the changelog for every version between yours and the newest release.
+Automatic checks at sign-in (with a dismissible banner) are off by default;
+enable them under **Setup → Check for updates at sign-in**.
 
 The Plan tab's **Diagnostics** card is likewise advanced: its *slave walk*
 is a read-only scan of the RS-485 bus that probes each device address

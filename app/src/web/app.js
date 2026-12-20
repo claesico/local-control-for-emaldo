@@ -98,16 +98,17 @@ function setArc(id, active, rev) {
 }
 
 /// Drive the flow diagram. Same element ids as the original driver page:
-/// v_pv / v_grid / v_bat / v_load / v_soc, bat_fill, soc_bar, s_meta.
-function renderHero(pv, grid, bat, load, soc, meta) {
+/// v_pv / v_grid / v_bat / v_load / v_soc, bat_fill, soc_bar, s_meta, v_keepon.
+function renderHero(pv, grid, bat, load, soc, meta, keepon) {
   if (!$("v_pv")) return;
-  HERO_LAST = [pv, grid, bat, load, soc, meta];
+  HERO_LAST = [pv, grid, bat, load, soc, meta, keepon];
   // The configured unit — watts, amps or cost per hour — with the sign kept.
   const f = (w) => fiVal(w, true);
   $("v_pv").textContent = f(pv);
   $("v_grid").textContent = f(grid);
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
+  if ($("v_keepon")) $("v_keepon").textContent = f(keepon || 0);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " % charged";
   $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
 
@@ -118,15 +119,16 @@ function renderHero(pv, grid, bat, load, soc, meta) {
   const bar = $("soc_bar");
   if (bar) bar.style.width = Math.max(0, Math.min(100, soc || 0)) + "%";
 
-  setArc("a_pv", pv > 20);
+  setArc("a_pv", HERO_DEVICES.solar && pv > 20);
   // grid > 0 = import (grid -> centre, as drawn); grid < 0 = export (reverse).
   setArc("a_grid", Math.abs(grid) > 20, grid < 0);
   // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
   setArc("a_bat", Math.abs(bat) > 20, bat > 0);
   setArc("a_load", load > 20);
+  setArc("a_keepon", HERO_DEVICES.keepon && Math.abs(keepon || 0) > 20, (keepon || 0) < 0);
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
-  if (FLOW_STYLE === "illustrated") renderIllustrated(pv, grid, bat, load, soc);
+  if (FLOW_STYLE === "illustrated") renderIllustrated(pv, grid, bat, load, soc, keepon);
   flowPopRefresh();
 }
 
@@ -139,14 +141,16 @@ let FLOW_STYLE = "illustrated";
 let FLOW_UNIT = "watt";                           // "watt" (default), "ampere" or "cost"
 let HERO_PRICE = null;                            // current slot: { eur_kwh, currency }, market currency
 let HERO_EV = { on: false, w: 0, inLoad: false }; // set by the role renderers
+let HERO_DEVICES = { solar: true, ev: false, keepon: false }; // set from status/live `devices`
 let HERO_LAST = null;                               // last renderHero figures
 const FI = {};                                      // element refs once built
 
 const FI_HUB = { x: 500, y: 350 };
 // Grid and house sit as far from the right edge as the battery from the left;
 // the EV lines up with the battery's left edge and the house's lower edge.
+// Keep-On sits at the bottom middle, under the hub's status pill.
 const FI_AT = { solar: { x: 500, y: 190 }, grid: { x: 776, y: 274 }, battery: { x: 254, y: 290 },
-  ev: { x: 272, y: 516 }, load: { x: 728, y: 550 } };
+  ev: { x: 272, y: 516 }, load: { x: 728, y: 550 }, keepon: { x: 500, y: 548 } };
 // [id, from, to, bend, colour]
 const FI_PATHS = [
   ["sol_in", "solar", "hub", 0, "#FACC15"],
@@ -156,6 +160,7 @@ const FI_PATHS = [
   ["grid_out", "hub", "grid", -0.18, "#FB7185"],
   ["ev_out", "hub", "ev", -0.06, "#38BDF8"],
   ["load_out", "hub", "load", 0.06, "#10B981"],
+  ["keepon_out", "hub", "keepon", 0, "#F472B6"],
 ];
 // The battery art is 744x496; the liquid is placed in its pixel coordinates.
 const FI_BAT = { x: -50, y: 130, w: 372, h: 248 };
@@ -254,6 +259,16 @@ function buildIllustrated(svg) {
   ${img("fi_img_load", "house", 693, 415, 270, 228, "load")}
   ${val("fi_v_bat", 290, 330, 900)}${val("fi_v_grid", 688, 335, 800)}${val("fi_v_pv", 545, 235, 800)}
   ${val("fi_v_ev", 362, 580, 900)}${val("fi_v_load", 638, 580, 900)}
+  <g id="fi_keepon" class="fnode" data-flow="keepon" tabindex="0" role="button" aria-label="Keep-On details" hidden>
+    <ellipse cx="500" cy="618" rx="48" ry="8" fill="#020617" opacity="0.45"/>
+    <rect x="456" y="552" width="88" height="62" rx="14" fill="rgba(15,23,42,0.88)" stroke="#F472B6" stroke-width="2.5"
+      style="filter:drop-shadow(0 12px 22px rgba(0,0,0,0.42)) drop-shadow(0 0 8px rgba(244,114,182,0.35))"/>
+    <rect x="482" y="545" width="36" height="8" rx="3" fill="#F472B6" opacity="0.85"/>
+    <path d="M504 560 L486 586 L499 586 L494 606 L515 578 L502 578 Z" fill="#F472B6"
+      style="filter:drop-shadow(0 0 6px rgba(244,114,182,0.8))"/>
+    <text x="556" y="590" font-size="14" font-weight="700" fill="rgba(255,255,255,0.72)" filter="url(#fi-text-shadow)">Keep-On</text>
+  </g>
+  ${val("fi_v_keepon", 500, 646, 800)}
   <rect id="fi_pill" x="415" y="455" width="170" height="40" rx="20" stroke-opacity="0.45"/>
   <text id="fi_state" x="500" y="481" text-anchor="middle" font-size="17" font-weight="800" letter-spacing="1.8"></text>
   <text id="fi_copy" x="500" y="524" text-anchor="middle" font-size="19" fill="rgba(255,255,255,0.8)"
@@ -335,22 +350,28 @@ function fiFlows(pv, bat, load, ev) {
   };
 }
 
-function renderIllustrated(pv, grid, bat, load, soc) {
+function renderIllustrated(pv, grid, bat, load, soc, keepon) {
   const svg = $("flow_ill");
   if (!svg) return;
   if (!FI.fi_soc) buildIllustrated(svg);
   const known = pv !== null && pv !== undefined;
   const ev = HERO_EV.on ? HERO_EV.w : 0;
-  // A derived load is metered at the grid connection, so it includes the car.
+  // A derived load is metered at the grid connection, so it includes the car
+  // and the Keep-On backup output (neither is subtracted from the house here).
   const house = known ? Math.max(0, (load || 0) - (HERO_EV.on && HERO_EV.inLoad ? ev : 0)) : null;
   const flows = known ? fiFlows(pv, bat || 0, house, ev) : {};
+  flows.keepon_out = HERO_DEVICES.keepon ? Math.max(0, keepon || 0) : 0;
   for (const [id, , , , ] of FI_PATHS) {
     const w = flows[id] || 0, el = FI["fi_" + id];
     if (w < 20) { el.setAttribute("display", "none"); continue; }
     el.removeAttribute("display");
     el.style.animationDuration = (Math.max(0.8, Math.min(8, 8000 / Math.max(w, 80))) / 1.3).toFixed(2) + "s";
   }
-  ["fi_img_ev", "fi_v_ev", "fi_g_ev_out"].forEach((id) => FI[id].toggleAttribute("hidden", !HERO_EV.on));
+  ["fi_img_ev", "fi_v_ev", "fi_g_ev_out"].forEach((id) => FI[id].toggleAttribute("hidden", !(HERO_DEVICES.ev || HERO_EV.on)));
+  if (FI.fi_keepon) {
+    ["fi_keepon", "fi_v_keepon", "fi_g_keepon_out"].forEach((id) => FI[id].toggleAttribute("hidden", !HERO_DEVICES.keepon));
+    setValKeepon(known ? (keepon || 0) : null);
+  }
 
   const b = bat || 0, charging = b > 50, discharging = b < -50;
   const hub = charging ? "#38BDF8" : discharging ? "#10B981" : "#FB7185";
@@ -372,6 +393,7 @@ function renderIllustrated(pv, grid, bat, load, soc) {
   setVal("fi_v_pv", known ? pv : null, pv > 20 ? "#FACC15" : dim);
   setVal("fi_v_ev", known ? ev : null, ev > 20 ? "#38BDF8" : dim);
   setVal("fi_v_load", house, house > 20 ? "#38BDF8" : dim);
+  function setValKeepon(w) { setVal("fi_v_keepon", w, w > 20 ? "#F472B6" : dim); }
 
   const pct = Math.max(0, Math.min(100, soc || 0));
   const theme = pct <= 15 ? "red" : pct <= 30 ? "orange" : "green";
@@ -394,6 +416,30 @@ function renderIllustrated(pv, grid, bat, load, soc) {
   FI.fi_soc.textContent = soc === null || soc === undefined ? "–" : Math.round(pct) + "%";
 }
 
+// Which optional devices the Overview draws. A status/live reply without
+// `devices` (the bridge role) keeps Solar and hides Keep-On; EV still shows
+// while a car is drawing (HERO_EV.on).
+function applyDevices(dev) {
+  HERO_DEVICES = dev
+    ? { solar: dev.solar !== false, ev: !!dev.ev, keepon: !!dev.keepon }
+    : { solar: true, ev: false, keepon: false };
+  const showEv = HERO_DEVICES.ev || HERO_EV.on;
+  ["n_pv", "lg_pv"].forEach((id) => { const e = $(id); if (e) e.toggleAttribute("hidden", !HERO_DEVICES.solar); });
+  ["n_keepon", "lg_keepon"].forEach((id) => { const e = $(id); if (e) e.toggleAttribute("hidden", !HERO_DEVICES.keepon); });
+  ["n_ev", "lg_ev"].forEach((id) => { const e = $(id); if (e) e.toggleAttribute("hidden", !showEv); });
+  if (FI.fi_img_solar) {
+    ["fi_img_solar", "fi_v_pv", "fi_g_sol_in"].forEach((id) => FI[id].toggleAttribute("hidden", !HERO_DEVICES.solar));
+    ["fi_keepon", "fi_v_keepon", "fi_g_keepon_out"].forEach((id) => FI[id].toggleAttribute("hidden", !HERO_DEVICES.keepon));
+    ["fi_img_ev", "fi_v_ev", "fi_g_ev_out"].forEach((id) => FI[id].toggleAttribute("hidden", !showEv));
+  }
+  // Close an open detail popup whose device was just hidden.
+  if ((flowPopKey === "pv" && !HERO_DEVICES.solar)
+    || (flowPopKey === "keepon" && !HERO_DEVICES.keepon)
+    || (flowPopKey === "ev" && !showEv)) {
+    flowPopClose();
+  }
+}
+
 // ---------------------------------------------------------------- flow popups
 // Experimental: clicking a node of either flow diagram (battery, grid, load,
 // solar, EV) opens a small popup anchored to it, filled from the live state
@@ -404,7 +450,7 @@ function renderIllustrated(pv, grid, bat, load, soc) {
 let flowPopKey = null; // which node's popup is open: "pv" | "grid" | "bat" | "load" | "ev"
 let flowPopEl = null;  // the node element the popup is anchored to
 
-const FLOW_POP_TITLES = { pv: "Solar", grid: "Grid", bat: "Battery", load: "Load", ev: "EV charging" };
+const FLOW_POP_TITLES = { pv: "Solar", grid: "Grid", bat: "Battery", load: "Load", ev: "EV charging", keepon: "Keep-On (backup)" };
 
 function fpNum(v, unit, digits) {
   if (v === undefined || v === null || v === "" || isNaN(v)) return "–";
@@ -455,6 +501,12 @@ function flowPopRowsDriver(key, st) {
     return [
       ["House load", fmtkW(l.net_w)],
       ["Source", l.derived ? "derived (PV + grid − battery)" : "measured"],
+    ];
+  }
+  if (key === "keepon") {
+    return [
+      ["Backup output", fmtkW(st.keepon_w)],
+      ["Included in", "House load"],
     ];
   }
   if (key === "pv") {
@@ -836,9 +888,17 @@ function wireHardLimits() {
 }
 
 let latestVersion = null;
+let lastUpdate = null;
+let UPDATE_CHECK_AT_LOGIN = false; // web.update_check_at_login (off by default)
+/// A check made this recently by anyone is reused on page load.
+const UPDATE_RECHECK_SECS = 15 * 60;
+const UPDATE_HIDDEN_KEY = "update_banner_hidden";
 
 function showUpdate(s) {
+  lastUpdate = s;
   latestVersion = s.update_available ? s.latest : null;
+  if ($("up_changes")) $("up_changes").hidden = !latestVersion;
+  showUpdateBanner(s);
   $("up_state").innerHTML = kv([
     ["installed version", s.current],
     ["latest release", s.latest || (s.checked_at ? "–" : "not checked")],
@@ -847,6 +907,82 @@ function showUpdate(s) {
   $("up_install").disabled = !(latestVersion && s.installable);
   const blocked = latestVersion && !s.installable ? " (this run cannot install it)" : "";
   msg("up_msg", s.message ? s.message + blocked : "");
+}
+
+function showUpdateBanner(s) {
+  const banner = $("update_banner");
+  if (!banner) return;
+  let hidden = false;
+  try { hidden = sessionStorage.getItem(UPDATE_HIDDEN_KEY) === s.latest; } catch (e) {}
+  banner.hidden = !s.update_available || hidden;
+  if (s.update_available) {
+    $("update_banner_text").textContent = "Version " + s.latest + " is available (installed: v" + s.current + ").";
+  }
+}
+
+/// Runs at sign-in only when Setup → "Check for updates at sign-in" is on
+/// (web.update_check_at_login, off by default). Viewers see the last answer.
+async function checkUpdateAtLogin() {
+  if (ROLE !== "driver" || !UPDATE_CHECK_AT_LOGIN) return;
+  const r = await call("/api/v1/update");
+  if (!r.ok || !r.j) return;
+  const age = Date.now() / 1000 - (r.j.checked_at || 0);
+  if (ACCESS === "admin" && r.j.token_set && age > UPDATE_RECHECK_SECS) {
+    const c = await call("/api/v1/update/check", {});
+    if (c.ok && c.j) return showUpdate(c.j);
+  }
+  showUpdate(r.j);
+}
+
+/// The small part of Markdown that CHANGES.md uses: bullet lists with
+/// wrapped lines, paragraphs, **bold**, *italic* and `code`. Escaped first.
+function changelogHtml(text) {
+  const inline = (t) => esc(t)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^*\w])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  const blocks = [];
+  let cur = null;
+  for (const line of text.split("\n")) {
+    const item = line.match(/^\s*[-*] (.*)$/);
+    if (item) {
+      if (!cur || cur.kind !== "ul") blocks.push(cur = { kind: "ul", items: [] });
+      cur.items.push(item[1]);
+    } else if (!line.trim()) {
+      cur = null;
+    } else if (cur && cur.kind === "ul" && /^\s/.test(line)) {
+      cur.items[cur.items.length - 1] += " " + line.trim();
+    } else if (cur && cur.kind === "p") {
+      cur.text += " " + line.trim();
+    } else {
+      blocks.push(cur = { kind: "p", text: line.trim().replace(/^#+\s*/, "") });
+    }
+  }
+  return blocks.map((b) => b.kind === "ul"
+    ? "<ul>" + b.items.map((i) => "<li>" + inline(i) + "</li>").join("") + "</ul>"
+    : "<p>" + inline(b.text) + "</p>").join("");
+}
+
+function showChangelog() {
+  const s = lastUpdate;
+  if (!s || !$("changelog_dlg")) return;
+  $("changelog_title").textContent = "What's new in " + s.latest;
+  let html = (s.changelog || []).map((e) =>
+    "<h3>" + esc(e.version) + (e.date ? " <span class=\"muted small\">" + esc(e.date) + "</span>" : "") + "</h3>" +
+    changelogHtml(e.text)).join("");
+  if (s.changelog_truncated) html += "<p class=\"muted small\">Older changes are left out.</p>";
+  if (!html) html = "<p class=\"muted\">" + esc(s.changelog_error || "No changes are listed for this version.") + "</p>";
+  $("changelog_body").innerHTML = html;
+  $("changelog_go").hidden = ACCESS !== "admin";
+  $("changelog_dlg").showModal();
+}
+
+function goToUpdate() {
+  if ($("changelog_dlg") && $("changelog_dlg").open) $("changelog_dlg").close();
+  openTab("system", true);
+  const card = $("up_card");
+  if (card) setTimeout(() => card.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
 }
 
 async function loadUpdate() {
@@ -888,6 +1024,15 @@ function wireUpdate() {
   $("up_check").addEventListener("click", checkUpdate);
   $("up_install").addEventListener("click", installUpdate);
   $("up_save_token").addEventListener("click", saveUpdateToken);
+  $("up_changes").addEventListener("click", showChangelog);
+  $("update_banner_changes").addEventListener("click", showChangelog);
+  $("update_banner_go").addEventListener("click", goToUpdate);
+  $("changelog_go").addEventListener("click", goToUpdate);
+  $("changelog_close").addEventListener("click", () => $("changelog_dlg").close());
+  $("update_banner_close").addEventListener("click", () => {
+    try { if (lastUpdate && lastUpdate.latest) sessionStorage.setItem(UPDATE_HIDDEN_KEY, lastUpdate.latest); } catch (e) {}
+    $("update_banner").hidden = true;
+  });
 }
 
 // ---------------------------------------------------------------- auth
@@ -919,6 +1064,7 @@ async function boot() {
   setTheme(j.theme);
   applyRolePanes();
   setShowSavings(j.show_savings === true);
+  UPDATE_CHECK_AT_LOGIN = j.update_check_at_login === true;
   await loadCreds();
   if (j.setup_required) { show("setup"); return; }
   if (!j.authed) { show("login"); return; }
@@ -1009,6 +1155,10 @@ function fmtLeft(s) {
 function renderOcpp() {
   const card = $("ocpp-card");
   if (card) card.hidden = !(OCPP && OCPP.enabled);
+  // An enabled external OCPP charger counts as a configured EV on the Overview.
+  if (snap && snap.devices && OCPP && OCPP.enabled && !snap.devices.ev) {
+    applyDevices({ ...snap.devices, ev: true });
+  }
   const st = $("ocpp_status");
   if (st) {
     st.textContent = !OCPP ? "not available"
@@ -1072,6 +1222,7 @@ async function startApp() {
   resetHistDates();
   loadHistory().then(renderHistory);
   loadEvents();
+  checkUpdateAtLogin();
 }
 
 // ---------------------------------------------------------------- status
@@ -1112,8 +1263,9 @@ async function refreshLive() {
   HERO_EV = { on: !!live.ev_enabled, w: live.ev_w || 0, inLoad: true };
   HERO_PRICE = live.price_eur_kwh === undefined || live.price_eur_kwh === null
     ? null : { eur_kwh: live.price_eur_kwh, currency: live.price_currency || "EUR" };
+  applyDevices(live.devices);
   renderHero(live.pv_w, live.grid_w, live.battery_w, live.load_w, live.soc_percent,
-    "updated " + new Date(live.updated_at * 1000).toLocaleTimeString());
+    "updated " + new Date(live.updated_at * 1000).toLocaleTimeString(), live.keepon_w || 0);
 }
 
 async function loadStatus() {
@@ -1332,6 +1484,7 @@ function renderBridge(s) {
   // The cloud has no "charger fitted" flag: show the car while it draws.
   // Its load figures leave the car out.
   HERO_EV = { on: ev > 20, w: ev, inLoad: false };
+  applyDevices(s.devices);
   renderHero(
     pf ? pf.solar_w : null,
     pf ? pf.grid_w : null,
@@ -1339,6 +1492,7 @@ function renderBridge(s) {
     pf ? (pf.addition_load_w || 0) + (pf.other_load_w || 0) : null,
     first ? first.soc : null,
     pf ? "updated " + ago(tele.power_flow.ts, s.now) + (ev ? " · EV " + kw(ev) : "") : "no power read yet",
+    pf ? (pf.keepon_w || 0) : 0,
   );
 
   renderBridgeExtras(s);
@@ -1406,6 +1560,7 @@ function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
   window.LASTSTATE = st;
+  applyDevices(st.devices);
   // "price now" for the cost unit: the first of the next slots is the current one.
   const slot0 = st.prices && st.prices.next_slots && st.prices.next_slots[0];
   HERO_PRICE = slot0 ? { eur_kwh: slot0.eur_kwh, currency: st.prices.currency || "EUR" } : null;
@@ -1478,20 +1633,22 @@ function renderDriverState(st) {
   // `hidden` is not an IDL attribute on SVG elements (only on HTML), so the
   // attribute must be toggled directly — `n.hidden = false` would leave the
   // node invisible forever.
-  const evOn = !!(st.ev && st.ev.enabled);
+  const gunOn = !!(st.ev && st.ev.enabled);
+  const evOn = HERO_DEVICES.ev || gunOn || !!(OCPP && OCPP.enabled);
   const veh = st.vehicle_w || 0;
   const nEv = $("n_ev");
   if (nEv) nEv.toggleAttribute("hidden", !evOn);
   if ($("v_ev")) $("v_ev").textContent = fiVal(veh, false);
-  setArc("a_ev", evOn && Math.abs(veh) > 20);
+  setArc("a_ev", gunOn && Math.abs(veh) > 20);
   // load counts the car too (see fuse_headroom_amps).
-  HERO_EV = { on: evOn, w: veh, inLoad: true };
+  HERO_EV = { on: gunOn, w: veh, inLoad: true };
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
-    (evOn ? " · EV " + fmtkW(veh) : "") +
+    (gunOn ? " · EV " + fmtkW(veh) : "") +
     (OCPP && OCPP.enabled ? " · charger " + fmtkW((OCPP.vehicle && OCPP.vehicle.power_w) || 0) : "") +
-    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""));
+    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""),
+    st.keepon_w || 0);
 
   // Device tree, the same grouping the original page had.
   let tree = "";
@@ -3497,6 +3654,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_theme")) $("cfg_theme").value = ["dark", "light"].includes(CFG.web && CFG.web.theme) ? CFG.web.theme : "system";
   if ($("cfg_show_savings")) $("cfg_show_savings").checked = !!(CFG.web && CFG.web.show_savings);
   if ($("cfg_live_open")) $("cfg_live_open").checked = !CFG.web || CFG.web.live_without_login !== false;
+  if ($("cfg_update_at_login")) $("cfg_update_at_login").checked = !!(CFG.web && CFG.web.update_check_at_login);
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
   $("cfg_brightness").value = hw.display_brightness ?? 50;
@@ -3977,6 +4135,10 @@ async function saveSettings() {
   if ($("cfg_live_open") && ROLE !== "bridge") {
     c.web = Object.assign(c.web || {}, { live_without_login: $("cfg_live_open").checked });
   }
+  if ($("cfg_update_at_login") && ROLE !== "bridge") {
+    c.web = Object.assign(c.web || {}, { update_check_at_login: $("cfg_update_at_login").checked });
+    UPDATE_CHECK_AT_LOGIN = c.web.update_check_at_login;
+  }
   if ($("cfg_emerg")) {
     c.policy.emergency_charge_enabled = $("cfg_emerg").checked;
     c.policy.emergency_charge_margin_percent = Math.max(0, n("cfg_emerg_margin", 1));
@@ -4060,7 +4222,13 @@ async function saveSettings() {
       ro.ok ? "" : "warn");
     renderOcpp();
   }
-  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); fillSettingsFields(j); }
+  if (r.ok) {
+    CFG = j;
+    $("s_cfg").textContent = JSON.stringify(j, null, 2);
+    fillSettingsFields(j);
+    // Refresh `devices` so the Overview shows/hides Solar, EV and Keep-On at once.
+    loadStatus();
+  }
 }
 
 // Country presets, mirroring TariffConfig::preset_values() in tariff.rs.

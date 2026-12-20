@@ -14,7 +14,7 @@
   :root {
     --bg1:#071a14; --bg2:#0b2545; --card:#122a3fcc; --card2:#0e2033;
     --fg:#eaf6f1; --mut:#8fb3a8; --line:#1f4a52;
-    --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b;
+    --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b; --keepon:#f472b6;
     --acc:#28c7a6; --acc2:#7cf6b0; --danger:#ff6b6b;
     /* Surfaces and text colours used across the page. */
     --glass:#ffffff12; --glass2:#ffffff0f; --glass3:#ffffff14;
@@ -29,7 +29,7 @@
     --bg1:#eef7f4; --bg2:#dde9f4;
     --card:#ffffffe6; --card2:#f6fbf9;
     --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
-    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a; --keepon:#c2287d;
     --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
     --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
     --line-soft:#0f2a2214; --line-faint:#0f2a220c;
@@ -45,7 +45,7 @@
       --bg1:#eef7f4; --bg2:#dde9f4;
       --card:#ffffffe6; --card2:#f6fbf9;
       --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
-      --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+      --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a; --keepon:#c2287d;
       --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
       --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
       --line-soft:#0f2a2214; --line-faint:#0f2a220c;
@@ -160,6 +160,17 @@
   #ocpp_ref .table-wrap { overflow-x:auto; }
   #ocpp_ref table { table-layout:auto; font-size:12px; }
   #ocpp_ref summary { cursor:pointer; margin-top:10px; }
+  .up-banner { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; padding:12px 18px; border-color:var(--acc); }
+  .up-banner button { margin-top:0; padding:6px 12px; }
+  .up-banner .x { margin-left:auto; }
+  #changelog_dlg { max-width:min(720px, 94vw); max-height:84vh; width:100%; padding:0; border:1px solid var(--line);
+    border-radius:18px; background:var(--card2); color:var(--fg); }
+  #changelog_dlg::backdrop { background:#000a; }
+  #changelog_dlg .dlg-body { padding:18px 22px; overflow:auto; max-height:calc(84vh - 70px); }
+  #changelog_dlg .dlg-foot { display:flex; gap:10px; justify-content:flex-end; padding:0 22px 16px; }
+  #changelog_body h3 { margin-top:16px; }
+  #changelog_body ul { margin:6px 0; padding-left:20px; }
+  #changelog_body li { margin:4px 0; line-height:1.45; }
   .card .hw-scroll th, .card .hw-scroll td { max-width:340px; }
   .hw-card > summary { cursor:pointer; font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); }
   .hw-card[open] > summary { margin-bottom:8px; }
@@ -357,6 +368,23 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </header>
 
 <main>
+<!-- ------------------------------------------------------------ update notice -->
+<div id="update_banner" class="card up-banner" role="status" hidden>
+  <span id="update_banner_text"></span>
+  <button id="update_banner_changes" class="ghost">Show changes</button>
+  <button id="update_banner_go" class="ghost" data-admin>Go to update</button>
+  <button id="update_banner_close" class="ghost x" aria-label="Hide until next login">✕</button>
+</div>
+<dialog id="changelog_dlg" aria-labelledby="changelog_title">
+  <div class="dlg-body">
+    <h2 id="changelog_title">What's new</h2>
+    <div id="changelog_body"></div>
+  </div>
+  <div class="dlg-foot">
+    <button id="changelog_go" data-admin>Go to update</button>
+    <button id="changelog_close" class="ghost">Close</button>
+  </div>
+</dialog>
 <!-- ------------------------------------------------------------ sign in -->
 <section id="setup" hidden>
   <div class="logo logo-lg" role="img" aria-label="Local Control for Emaldo"><img src="/icon.svg" alt=""><span>Local Control for Emaldo</span></div>
@@ -394,6 +422,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <path id="a_grid" class="arc" style="stroke:var(--grid)"    d="M460 70 C 400 110, 370 150, 320 180"/>
         <path id="a_bat"  class="arc" style="stroke:var(--battery)" d="M80 180 C 160 180, 240 180, 320 180"/>
         <path id="a_load" class="arc" style="stroke:var(--load)"    d="M320 180 C 340 220, 360 250, 400 290"/>
+        <path id="a_keepon" class="arc" style="stroke:var(--keepon)" d="M320 180 C 290 215, 262 238, 242 270"/>
         <!-- centre -->
         <circle cx="320" cy="180" r="30" style="fill:var(--node);stroke:var(--battery)" stroke-width="2"/>
         <path d="M322 160 l-14 24 h12 l-3 16 15-24 h-12 z" fill="var(--acc2)"/>
@@ -427,6 +456,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <text x="400" y="332" class="node-label" text-anchor="middle">Load</text>
           <text id="v_load" x="400" y="352" class="node-val" text-anchor="middle">–</text>
         </g>
+        <!-- Keep-On / UPS backup (bottom centre-left); shown when display_ups_installed -->
+        <g id="n_keepon" class="fnode" data-flow="keepon" tabindex="0" role="button" aria-label="Keep-On details" hidden>
+          <rect x="222" y="270" width="40" height="34" rx="6" style="fill:var(--node)" stroke="var(--keepon)" stroke-width="1.5"/>
+          <rect x="234" y="265" width="16" height="6" rx="2" fill="var(--keepon)"/>
+          <path d="M245 275 l-9 13 h6 l-3 10 11-15 h-6 z" fill="var(--keepon)"/>
+          <text x="242" y="256" class="node-label" text-anchor="middle">Keep-On</text>
+          <text id="v_keepon" x="242" y="324" class="node-val" text-anchor="middle">–</text>
+        </g>
         <!-- EV charger (bottom-right); shown only when an EV charger is present -->
         <g id="n_ev" class="fnode" data-flow="ev" tabindex="0" role="button" aria-label="EV charging details" hidden>
           <path id="a_ev" class="arc" style="stroke:var(--acc2)" d="M320 180 C 380 200, 470 210, 560 210"/>
@@ -445,10 +482,12 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
     <div class="soc-bar"><span id="soc_bar" style="width:0%"></span></div>
     <div class="legend" id="flow_legend">
-      <span><i style="background:var(--solar)"></i>Solar</span>
+      <span id="lg_pv"><i style="background:var(--solar)"></i>Solar</span>
       <span><i style="background:var(--grid)"></i>Grid</span>
       <span><i style="background:var(--battery)"></i>Battery</span>
       <span><i style="background:var(--load)"></i>Load</span>
+      <span id="lg_keepon" hidden><i style="background:var(--keepon)"></i>Keep-On</span>
+      <span id="lg_ev" hidden><i style="background:var(--acc2)"></i>EV</span>
     </div>
     <p id="hero_why" class="why" hidden></p>
     <p class="mut small" id="s_meta" style="text-align:center;margin:8px 0 0"></p>
@@ -920,6 +959,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <div class="help">Follow the system, or force dark/light.</div></div>
         <div class="srow"><label for="cfg_live_open">Show power figures before login</label><div class="f"><input id="cfg_live_open" type="checkbox"></div>
           <div class="help">Unticked: the figures, and the API behind them, wait behind the login.</div></div>
+        <div class="srow"><label for="cfg_update_at_login">Check for updates at sign-in</label><div class="f"><input id="cfg_update_at_login" type="checkbox"></div>
+          <div class="help">When ticked, signing in as admin checks GitHub for a newer release and shows a banner with its changelog. Off by default; manual checks in Updates &amp; Logs always work.</div></div>
       </div>
       <h3>Front panel</h3>
       <div class="sgrid">
@@ -928,7 +969,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_bl_timeout">Backlight off after (s)</label><div class="f"><input id="cfg_bl_timeout" type="number" min="0" step="10" value="60"></div>
           <div class="help">0 = always on.</div></div>
         <div class="srow"><label for="cfg_ups">UPS / KeepOn installed</label><div class="f"><input id="cfg_ups" type="checkbox"></div>
-          <div class="help">Shows the KeepOn row on the e-ink screen.</div></div>
+          <div class="help">Shows the Keep-On backup node on the Overview diagram (and sign-in view) and the KeepOn row on the e-ink screen.</div></div>
       </div>
     </div>
 
@@ -1356,13 +1397,13 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       over SSH (see the takeover docs). The page comes back on the same address and port.</p>
     <div id="role-state" class="mono small"></div>
   </div>
-  <div class="card" data-pane="driver">
+  <div class="card" id="up_card" data-pane="driver">
     <h2>Software update</h2>
     <p class="muted small">Updates come from this project's GitHub releases. Only the program is replaced: settings,
       hard limits and recorded data are never touched. The previous version returns by itself if the new one does
       not start properly.</p>
     <div id="up_state"></div>
-    <p data-admin><button id="up_check">Check for update</button> <span id="up_msg" class="muted small"></span></p>
+    <p data-admin><button id="up_check">Check for update</button> <button id="up_changes" class="ghost" hidden>Show changes</button> <span id="up_msg" class="muted small"></span></p>
     <label data-admin>Password (needed to install or to save the token) <input id="up_pw" type="password" autocomplete="off"></label>
     <p data-admin><button id="up_install" class="primary" disabled>Update now</button></p>
     <details data-admin><summary class="muted small">GitHub access token</summary>

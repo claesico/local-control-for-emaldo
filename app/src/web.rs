@@ -375,6 +375,7 @@ impl WebServer {
                     "flow_unit": self.cfg.get().web.flow_unit,
                     "theme": self.cfg.get().web.theme,
                     "show_savings": self.cfg.get().web.show_savings,
+                    "update_check_at_login": self.cfg.get().web.update_check_at_login,
                     "setup_required": self.cfg.get().admin.password_hash.is_empty(),
                     "authed": user.is_some(),
                     "user": user.as_ref().map(|u| &u.name),
@@ -614,6 +615,7 @@ impl WebServer {
                         "uptime_s".into(),
                         serde_json::json!(self.started.elapsed().as_secs()),
                     );
+                    obj.insert("devices".into(), live_api::devices_json(&self.cfg.get()));
                 }
                 let _ = respond_json(stream, 200, &v);
             }

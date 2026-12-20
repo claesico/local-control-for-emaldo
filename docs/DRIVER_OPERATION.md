@@ -204,7 +204,7 @@ Home Assistant integration expects.
 | Pack current, 16 cell voltages, 6 temperatures | **yes** | display shows a summary |
 | Health, cycle count | **yes** | internal only |
 | Grid / PV / load power | grid: **yes** (b-sensor on `/dev/ttyCH9344USB1`, `meter_enabled`); battery: CAN (gauge fields `0x0FB4/5/6` in the `0x0FA0` block verified as cross-check, see docs/REGISTERS.md); no PV hardware on this unit; load derived | vendor display shows them |
-| E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md). Right column is live: KeepOn = summed inverter line/backup output (`0x0FBF`, row shown only when the web-UI "UPS / KeepOn installed" checkbox sets `hardware.display_ups_installed` — with no backup circuits the register only carries ~1 W standby noise, matching the vendor panel showing 0), Vehicle = EV-gun load (0: no gun answers on this unit), Addition = balance residual `PV+Grid−Battery−Vehicle−KeepOn`. Values are magnitudes; direction is shown by filled arrows on the Grid and Battery rows and beside the centre pack glyph: up = energy leaves the house (battery charging, grid selling), down = energy enters (discharging, import); none below 50 W | correct, vendor-rendered |
+| E-ink display | **yes** (`display_backend=spidev`: userspace UC8276 driver, busy-gated diffs + periodic full refreshes, see docs/PANEL_UC8276.md). Right column is live: KeepOn = summed inverter line/backup output (`0x0FBF`, row shown only when the web-UI "UPS / KeepOn installed" checkbox sets `hardware.display_ups_installed` — with no backup circuits the register only carries ~1 W standby noise, matching the vendor panel showing 0), Vehicle = EV-gun load (0: no gun answers on this unit), Addition = balance residual `PV+Grid−Battery−Vehicle−KeepOn`. Values are magnitudes; direction is shown by filled arrows on the Grid and Battery rows and beside the centre pack glyph: up = energy leaves the house (battery charging, grid selling), down = energy enters (discharging, import); none below 50 W. On the web Overview (both flow styles and the sign-in view), `hardware.display_ups_installed` also draws a Keep-On backup node fed from the hub (`keepon_w`, already part of house load), and `/api/v1/status` / `/api/v1/live` report `devices` (`solar`, `ev`, `keepon`) so Solar, EV and Keep-On symbols are hidden unless configured (`solar.enabled` or an active `external_pv`; `hardware.ev_enabled` or `policy.ocpp_charger.enabled`; `display_ups_installed`) | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — sensors *and* controls | bridge could publish |
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
@@ -344,13 +344,17 @@ would loosen a limit are refused with the reason.
 
 ## Software update and accounts
 
-Setup → *Software update* (`app/src/update.rs`) installs newer releases
-of this repository's `lce` binary from GitHub: checksum-verified, test-run
-before the swap, and a systemd timer rolls back to the kept previous
-version after 3 minutes unless the new program reports itself healthy
-(60 s uptime with live telemetry). A read-only GitHub token
+Updates & Logs → *Software update* (`app/src/update.rs`) installs newer
+releases of this repository's `lce` binary from GitHub: checksum-verified,
+test-run before the swap, and a systemd timer rolls back to the kept
+previous version after 3 minutes unless the new program reports itself
+healthy (60 s uptime with live telemetry). A read-only GitHub token
 (`update-token`, 0600) is stored on the device; the repository name is
-fixed in the code. Setup → *User accounts* (`app/src/accounts.rs`)
+fixed in the code. When a newer release is found, *Show changes* lists the
+`CHANGES.md` sections between the installed and newest version. Automatic
+update checks at sign-in (with an update banner) are **off by default**;
+tick Setup → *Check for updates at sign-in* (`web.update_check_at_login`)
+to enable them. Setup → *User accounts* (`app/src/accounts.rs`)
 adds admin/viewer accounts in their own `users.json`; viewers can look at
 everything but change nothing except their own password, and removing or
 demoting a user takes effect at once. Both, like the hard limits, re-ask

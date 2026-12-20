@@ -1169,6 +1169,10 @@ fn the_page_keeps_the_flow_diagram_and_charts() {
         "cfg_flow_style",
         "savings_card",
         "cfg_show_savings",
+        "v_keepon",
+        "n_keepon",
+        "a_keepon",
+        "lg_keepon",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "markup lost #{id}");
     }
@@ -1187,9 +1191,32 @@ fn the_page_keeps_the_flow_diagram_and_charts() {
         "renderHistory",
         "renderPlanner",
         "treeGroup",
+        "applyDevices",
     ] {
         assert!(js.contains(&format!("function {f}")), "renderer lost: {f}");
     }
+}
+
+#[test]
+fn the_page_keeps_the_opt_in_update_banner_and_changelog() {
+    let html = include_str!("../web/index.html");
+    let js = include_str!("../web/app.js");
+    for id in [
+        "up_card",
+        "up_changes",
+        "update_banner",
+        "changelog_dlg",
+        "cfg_update_at_login",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "markup lost #{id}");
+    }
+    for f in ["showChangelog", "checkUpdateAtLogin", "goToUpdate"] {
+        assert!(js.contains(&format!("function {f}")), "renderer lost: {f}");
+    }
+    assert!(
+        js.contains("if (ROLE !== \"driver\" || !UPDATE_CHECK_AT_LOGIN) return;"),
+        "the sign-in update check must stay opt-in"
+    );
 }
 
 #[test]

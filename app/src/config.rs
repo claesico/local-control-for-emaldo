@@ -108,6 +108,11 @@ pub struct WebConfig {
     /// never computes it. Served without a login, like `flow_style`.
     #[serde(default)]
     pub show_savings: bool,
+    /// Check GitHub for a newer release when an admin signs in and show an
+    /// update banner with the changelog. Off by default: manual checks in
+    /// Updates & Logs still work either way.
+    #[serde(default)]
+    pub update_check_at_login: bool,
     /// Planner id the Plan tab marks "(recommended)", e.g. "dp" (default) or
     /// a plugin's id. Chosen by whoever builds or runs the unit, not by the
     /// planner itself. Empty, or an id that is not registered: no mark.
@@ -1849,6 +1854,7 @@ impl Default for WebConfig {
             flow_unit: default_flow_unit(),
             theme: default_theme(),
             show_savings: false,
+            update_check_at_login: false,
             recommended_planner: default_recommended_planner(),
             tls_cert: String::new(),
             tls_key: String::new(),
@@ -2646,6 +2652,14 @@ mod profile_tests {
         old.as_object_mut().unwrap().remove("live_without_login");
         let web: WebConfig = serde_json::from_value(old).unwrap();
         assert!(web.live_without_login);
+    }
+
+    #[test]
+    fn a_config_saved_before_update_check_at_login_does_not_auto_check() {
+        let mut old = serde_json::to_value(WebConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("update_check_at_login");
+        let web: WebConfig = serde_json::from_value(old).unwrap();
+        assert!(!web.update_check_at_login);
     }
 
     #[test]

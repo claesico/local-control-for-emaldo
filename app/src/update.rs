@@ -39,6 +39,19 @@ const PRECISE: &str = "--timer-property=AccuracySec=1s";
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_BINARY_BYTES: usize = 32 * 1024 * 1024;
+const CHANGELOG_FILE: &str = "CHANGES.md";
+/// At most this many versions, and this much text, of changes are kept.
+const MAX_CHANGELOG_ENTRIES: usize = 20;
+const MAX_CHANGELOG_BYTES: usize = 64 * 1024;
+
+/// The changelog section of one version, as written in `CHANGES.md`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChangeEntry {
+    pub version: String,
+    pub date: String,
+    /// Markdown, as written.
+    pub text: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
@@ -51,6 +64,12 @@ pub struct Status {
     /// False for a trial or development run, which cannot replace itself.
     pub installable: bool,
     pub message: String,
+    /// What changed between the running version and `latest`, newest first.
+    pub changelog: Vec<ChangeEntry>,
+    /// True when older entries were left out to stay within the limits.
+    pub changelog_truncated: bool,
+    /// Why the changelog could not be read; the update itself still works.
+    pub changelog_error: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -112,9 +131,27 @@ impl Updater {
     /// Ask GitHub for the newest release and remember the answer.
     pub fn check(&self) -> Status {
         let result = self.latest_release();
+        let current = self.status.lock().unwrap().current.clone();
+        // Fetched outside the lock, so a slow GitHub does not hold up status reads.
+        let changes = match &result {
+            Ok(release) if is_newer(&release.tag, &current) => Some(
+                self.changelog_at(&release.tag)
+                    .map(|text| changes_between(&text, &current, &release.tag)),
+            ),
+            _ => None,
+        };
         {
             let mut status = self.status.lock().unwrap();
             status.checked_at = crate::telemetry::now_unix();
+            (
+                status.changelog,
+                status.changelog_truncated,
+                status.changelog_error,
+            ) = match changes {
+                Some(Ok((entries, truncated))) => (entries, truncated, None),
+                Some(Err(e)) => (Vec::new(), false, Some(e)),
+                None => (Vec::new(), false, None),
+            };
             match result {
                 Ok(release) => {
                     status.update_available = is_newer(&release.tag, &status.current);
@@ -152,6 +189,23 @@ impl Updater {
                     .into(),
             ),
             code => Err(format!("GitHub answered {code}")),
+        }
+    }
+
+    /// `CHANGES.md` as it is in release `tag`.
+    fn changelog_at(&self, tag: &str) -> Result<String, String> {
+        let path = format!("/repos/{REPO}/contents/{CHANGELOG_FILE}?ref={tag}");
+        let reply = https_get(
+            API_HOST,
+            &path,
+            "application/vnd.github.raw+json",
+            self.token().as_deref(),
+            MAX_JSON_BYTES,
+        )?;
+        match reply.status {
+            200 => String::from_utf8(reply.body).map_err(|_| "the changelog is not text".into()),
+            404 => Err(format!("release {tag} has no changelog")),
+            code => Err(format!("changelog: GitHub answered {code}")),
         }
     }
 
@@ -315,6 +369,54 @@ fn version_numbers(tag: &str) -> Option<[u64; 3]> {
 
 fn is_newer(tag: &str, current: &str) -> bool {
     matches!((version_numbers(tag), version_numbers(current)), (Some(a), Some(b)) if a > b)
+}
+
+/// The sections of `changelog` for versions newer than `current` up to and
+/// including `latest`, newest first, within the size limits. Headings look
+/// like `## v0.31.2 — 2026-12-19`; sections without a version are skipped.
+fn changes_between(changelog: &str, current: &str, latest: &str) -> (Vec<ChangeEntry>, bool) {
+    let (Some(low), Some(high)) = (version_numbers(current), version_numbers(latest)) else {
+        return (Vec::new(), false);
+    };
+    let mut sections: Vec<(String, String, Vec<&str>)> = Vec::new();
+    let mut open = false;
+    for line in changelog.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            open = false;
+            let (tag, date) = match heading.split_once(['—', '–']) {
+                Some((tag, date)) => (tag.trim(), date.trim()),
+                None => (heading.trim(), ""),
+            };
+            if let Some(version) = version_numbers(tag).filter(|v| *v > low && *v <= high) {
+                let tag = format!("v{}.{}.{}", version[0], version[1], version[2]);
+                sections.push((tag, date.to_string(), Vec::new()));
+                open = true;
+            }
+        } else if line.starts_with("# ") {
+            open = false;
+        } else if open {
+            sections.last_mut().unwrap().2.push(line);
+        }
+    }
+    let mut entries = Vec::new();
+    let mut size = 0;
+    let total = sections.len();
+    for (version, date, lines) in sections {
+        let text = lines.join("\n").trim().to_string();
+        size += text.len();
+        if entries.len() == MAX_CHANGELOG_ENTRIES
+            || (size > MAX_CHANGELOG_BYTES && !entries.is_empty())
+        {
+            break;
+        }
+        entries.push(ChangeEntry {
+            version,
+            date,
+            text,
+        });
+    }
+    let truncated = entries.len() < total;
+    (entries, truncated)
 }
 
 fn parse_release(body: &[u8]) -> Result<Release, String> {
@@ -543,6 +645,67 @@ mod tests {
         }
     }
 
+    const CHANGES: &str = "# Changelog\n\nDated entries, newest first.\n\n\
+## v0.17.4 — 2026-12-19\n\n- **Fix:** one.\n  continued.\n\n\
+## v0.17.3 — 2026-12-18\n\n- Two.\n\n\
+## 2026-12-10 (late) — no version here\n\n- Skipped.\n\n\
+## v0.17.2 — 2026-12-15\n\n- Three.\n\n\
+## v0.17.1\n\n- Four.\n";
+
+    #[test]
+    fn the_changelog_lists_only_the_versions_after_the_running_one() {
+        let (entries, truncated) = changes_between(CHANGES, "0.17.2", "v0.17.4");
+        assert!(!truncated);
+        let versions: Vec<_> = entries.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["v0.17.4", "v0.17.3"]);
+        assert_eq!(entries[0].date, "2026-12-19");
+        assert_eq!(entries[0].text, "- **Fix:** one.\n  continued.");
+        assert_eq!(entries[1].text, "- Two.");
+    }
+
+    #[test]
+    fn the_changelog_skips_unversioned_sections_and_stops_at_the_latest() {
+        let (entries, _) = changes_between(CHANGES, "0.17.0", "v0.17.3");
+        let versions: Vec<_> = entries.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["v0.17.3", "v0.17.2", "v0.17.1"]);
+        assert!(entries.iter().all(|e| !e.text.contains("Skipped")));
+        assert_eq!(entries[2].date, "");
+    }
+
+    #[test]
+    fn the_changelog_is_empty_for_bad_input() {
+        assert_eq!(
+            changes_between(CHANGES, "0.17.4", "v0.17.4"),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            changes_between(CHANGES, "dev", "v0.17.4"),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            changes_between("no headings at all", "0.1.0", "v0.17.4"),
+            (Vec::new(), false)
+        );
+    }
+
+    #[test]
+    fn the_changelog_is_cut_to_the_limits() {
+        let many: String = (1..=30)
+            .rev()
+            .map(|n| format!("## v1.0.{n} — 2026-12-01\n\n- Change {n}.\n\n"))
+            .collect();
+        let (entries, truncated) = changes_between(&many, "1.0.0", "v1.0.30");
+        assert!(truncated);
+        assert_eq!(entries.len(), MAX_CHANGELOG_ENTRIES);
+        assert_eq!(entries[0].version, "v1.0.30");
+
+        let big = "x".repeat(MAX_CHANGELOG_BYTES);
+        let large = format!("## v1.0.2 — d\n{big}\n## v1.0.1 — d\n{big}\n");
+        let (entries, truncated) = changes_between(&large, "1.0.0", "v1.0.2");
+        assert!(truncated);
+        assert_eq!(entries.len(), 1, "the newest entry is always kept");
+    }
+
     #[test]
     fn a_release_needs_both_files() {
         let both = br#"{"tag_name":"v1.0.0","assets":[{"name":"lce","id":7},{"name":"SHA256SUMS","id":8}]}"#;
@@ -626,6 +789,30 @@ mod tests {
             "keep me"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Talks to GitHub; run by hand with a token that can read this repository:
+    /// `LCE_TEST_TOKEN=... cargo test -- --ignored live_check`
+    #[test]
+    #[ignore]
+    fn live_check_reads_the_changelog() {
+        let token = std::env::var("LCE_TEST_TOKEN").expect("set LCE_TEST_TOKEN");
+        crate::tls::init();
+        let dir = std::env::temp_dir().join(format!("lce-update-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let updater = Updater::new(dir.clone(), "0.31.0");
+        updater.set_token(&token).unwrap();
+        let status = updater.check();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.update_available, "{}", status.message);
+        assert_eq!(status.changelog_error, None);
+        let latest = status.latest.unwrap();
+        assert_eq!(status.changelog[0].version, latest);
+        assert!(status
+            .changelog
+            .iter()
+            .all(|e| e.version != "v0.31.0" && !e.text.is_empty()));
+        assert!(status.changelog.iter().any(|e| e.version == "v0.31.2"));
     }
 
     /// Talks to GitHub; run by hand:

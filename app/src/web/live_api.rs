@@ -32,13 +32,31 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
         "grid_phase_a": grid_phase_a(st),
         "battery_w": st.battery.power_w,
         "load_w": st.load.net_w,
+        "keepon_w": st.keepon_w,
         "ev_w": st.vehicle_w,
         "ev_enabled": st.ev.enabled,
         "soc_percent": st.battery.soc_percent,
         "price_eur_kwh": price.map(|s| s.eur_kwh),
         "price_currency": st.prices.currency,
         "updated_at": st.updated_at,
+        "devices": devices_json(cfg),
     }))
+}
+
+/// Which devices the Overview draws. A symbol for a device that is not set
+/// up would only show a dash, so the page hides it. The same answer goes to
+/// the sign-in page and to the status reply, so the diagram looks alike in both.
+pub fn devices_json(cfg: &Config) -> serde_json::Value {
+    serde_json::json!({
+        // Either solar setting counts: the production forecast, or an
+        // external inverter that is switched on and has an address.
+        "solar": cfg.solar.enabled || cfg.external_pv.active(),
+        // Either the built-in gun or an external OCPP wallbox.
+        "ev": cfg.hardware.ev_enabled || cfg.policy.ocpp_charger.enabled,
+        // Backup circuits ("Keep-On") hang off the inverters; the setting
+        // says the home has any.
+        "keepon": cfg.hardware.display_ups_installed,
+    })
 }
 
 /// Per-phase power at the meter, W (+ = import), when the meter is present.
@@ -75,11 +93,13 @@ mod tests {
             keys,
             [
                 "battery_w",
+                "devices",
                 "ev_enabled",
                 "ev_w",
                 "grid_phase_a",
                 "grid_phase_w",
                 "grid_w",
+                "keepon_w",
                 "load_w",
                 "price_currency",
                 "price_eur_kwh",
@@ -88,6 +108,73 @@ mod tests {
                 "updated_at"
             ]
         );
+    }
+
+    #[test]
+    fn keepon_power_goes_to_the_sign_in_page() {
+        let st = State {
+            keepon_w: 240.0,
+            ..State::default()
+        };
+        let reply = live_json(&signed_up(), &st).unwrap();
+        assert_eq!(reply["keepon_w"], 240.0);
+    }
+
+    /// The three devices are decided by their own settings and by nothing else.
+    #[test]
+    fn each_device_follows_its_own_setting() {
+        let mut base = Config::default();
+        base.hardware.ev_enabled = false;
+        let none = devices_json(&base);
+        assert_eq!(
+            none,
+            serde_json::json!({ "solar": false, "ev": false, "keepon": false })
+        );
+
+        let mut cfg = base.clone();
+        cfg.hardware.display_ups_installed = true;
+        assert_eq!(
+            devices_json(&cfg),
+            serde_json::json!({ "solar": false, "ev": false, "keepon": true })
+        );
+
+        let mut gun = base.clone();
+        gun.hardware.ev_enabled = true;
+        assert_eq!(devices_json(&gun)["ev"], true);
+
+        let mut ocpp = base.clone();
+        ocpp.policy.ocpp_charger.enabled = true;
+        assert_eq!(devices_json(&ocpp)["ev"], true);
+    }
+
+    #[test]
+    fn solar_shows_for_the_forecast_or_for_an_external_inverter_with_an_address() {
+        let mut forecast = Config::default();
+        forecast.solar.enabled = true;
+        assert_eq!(devices_json(&forecast)["solar"], true);
+
+        let mut external = Config::default();
+        external.external_pv.enabled = true;
+        external.external_pv.host = "192.0.2.10".into();
+        assert_eq!(devices_json(&external)["solar"], true);
+
+        // Switched on without an address, the poller has nothing to read.
+        let mut no_address = Config::default();
+        no_address.external_pv.enabled = true;
+        assert_eq!(devices_json(&no_address)["solar"], false);
+
+        // An address that is switched off does not count.
+        let mut off = Config::default();
+        off.external_pv.host = "192.0.2.10".into();
+        assert_eq!(devices_json(&off)["solar"], false);
+    }
+
+    #[test]
+    fn the_sign_in_page_gets_the_same_flags() {
+        let mut cfg = signed_up();
+        cfg.hardware.display_ups_installed = true;
+        let reply = live_json(&cfg, &State::default()).unwrap();
+        assert_eq!(reply["devices"], devices_json(&cfg));
     }
 
     #[test]

@@ -1,3 +1,36 @@
+## v0.33.0 — 2026-12-20
+
+Minor release merging PRs #63 and #64 from `@claesico` (plus the v0.32.3 OCPP
+hardware-validation fixes below):
+
+- **Power-write confirmation invalidation (PR #63).** `WorkerStatus` now tracks
+  `pending_power` and a `confirmed` context (`ZeroCheck` + watts) separately
+  from the dead-man's historical register map. Queueing any `MAX_POWER` write
+  immediately clears `confirmed_w`; a verified result is published only when no
+  other power requests remain, the write is `written+verified` (and not a zero
+  total with nonzero phase offsets), and the wake cycle, port mapping
+  generation, configured paths, inverter family and slave still match. Fixes a
+  stale `Some(0)` after a partial charge/stop or a failed post-wake zero, which
+  had delayed retries for a full 300 s keepalive instead of 10 s. Merge
+  follow-up: the grid-rewards fast-lane paths (`request_system_fast` and
+  `request_system_fast_verified`) also enqueue through the invalidation hook.
+- **Opt-in meter-based daylight surplus charging (PR #64).** New
+  `policy.sleep.daylight = "meter"` mode (default remains `"probe"`) for
+  AC-coupled solar sites with a live whole-site grid meter: instead of hourly
+  MPPT probes, Optimal (DP) qualifies 60 s of sustained daytime net export
+  (`>= sleep.wake_pv_w`, gaps > 10 s break continuity), wakes at 0 W from Idle
+  or Sleep when storing beats selling after losses, wear and spread, and tracks
+  net AC export around the acknowledged setpoint. Respects planned sales,
+  SelfUse, overrides, boost, reserve recharge, prewake and protection derates,
+  yields to PV-excess chargers and front-of-meter OCPP wallboxes, requires a
+  confirmed zero before returning to Sleep, and backs off after weak output or
+  meter loss. Also selectable in **Settings → Daylight operation**. Merge
+  follow-up: adapted the new test fixture to the grid-rewards `PlanKey`
+  fingerprint and `StaticSource` fields.
+- **Tests.** 843 app tests (including stale-zero reproduction across three
+  virtual serial ports, port reattachment, and daylight-meter wake/trim/meter-loss
+  scenarios), 29 bridge tests, clippy `-D warnings` and rustfmt clean.
+
 ## v0.32.3 — 2026-12-20
 
 Patch release fixing the OCPP deadlock found on first real-hardware charge and

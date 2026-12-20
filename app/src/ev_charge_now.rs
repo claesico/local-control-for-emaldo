@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// "Charge now" for the car: lets the car charge for four hours whatever the
-// night window and the prices say. It does not override the main fuse guard,
-// the meter check or the battery-discharge rule; see `ev_control`.
+// "Charge now" for the car: lets the car charge for a configured number of
+// hours (default 4) whatever the night window and the prices say. It does not
+// override the main fuse guard, the meter check or the battery-discharge rule;
+// see `ev_control`.
 //
 // The end time is kept in its own file, so it survives a restart and saving
 // the settings cannot revive or cancel it (same pattern as `boost.rs`).
@@ -14,8 +15,10 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
-/// How long one "Charge now" lasts, seconds.
-pub const CHARGE_NOW_SECS: u64 = 4 * 60 * 60;
+/// Default length of one "Charge now", hours.
+pub const DEFAULT_CHARGE_NOW_HOURS: u32 = 4;
+/// Longest duration the settings accept, hours.
+pub const MAX_CHARGE_NOW_HOURS: u32 = 24;
 const FILE_NAME: &str = "ev_charge_now.json";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -42,16 +45,17 @@ impl ChargeNow {
         }
     }
 
-    /// When the override ends, if it is running. An end further off than the
-    /// duration means the clock moved, and is not honoured.
-    pub fn active_until(&self, now: u64) -> Option<u64> {
+    /// When the override ends, if it is running. An end further off than
+    /// `duration_secs` means the clock moved (or the configured duration was
+    /// shortened past the remaining time), and is not honoured.
+    pub fn active_until(&self, now: u64, duration_secs: u64) -> Option<u64> {
         let until = *self.until.read().unwrap_or_else(|p| p.into_inner());
-        (until > now && until - now <= CHARGE_NOW_SECS).then_some(until)
+        (until > now && until - now <= duration_secs).then_some(until)
     }
 
-    /// Start the override from `now`; returns its end time.
-    pub fn start(&self, now: u64) -> Result<u64, String> {
-        let until = now + CHARGE_NOW_SECS;
+    /// Start the override from `now` for `duration_secs`; returns its end time.
+    pub fn start(&self, now: u64, duration_secs: u64) -> Result<u64, String> {
+        let until = now + duration_secs;
         self.save(until)?;
         *self.until.write().unwrap_or_else(|p| p.into_inner()) = until;
         Ok(until)
@@ -85,18 +89,32 @@ mod tests {
         dir
     }
 
+    const FOUR_H: u64 = 4 * 3600;
+
     #[test]
-    fn runs_four_hours_and_survives_a_restart() {
+    fn runs_for_the_configured_hours_and_survives_a_restart() {
         let dir = temp_dir("restart");
         let store = ChargeNow::load(&dir);
-        let until = store.start(1_000).unwrap();
-        assert_eq!(until, 1_000 + 4 * 3600);
-        assert_eq!(ChargeNow::load(&dir).active_until(1_500), Some(until));
+        let until = store.start(1_000, FOUR_H).unwrap();
+        assert_eq!(until, 1_000 + FOUR_H);
         assert_eq!(
-            ChargeNow::load(&dir).active_until(until),
+            ChargeNow::load(&dir).active_until(1_500, FOUR_H),
+            Some(until)
+        );
+        assert_eq!(
+            ChargeNow::load(&dir).active_until(until, FOUR_H),
             None,
             "ends at the time set"
         );
+
+        // A custom duration (1 h or 12 h) sets its own end time.
+        let one_h = store.start(10_000, 3600).unwrap();
+        assert_eq!(one_h, 13_600);
+        assert_eq!(store.active_until(12_000, 3600), Some(one_h));
+        assert_eq!(store.active_until(13_600, 3600), None);
+        let twelve_h = store.start(20_000, 12 * 3600).unwrap();
+        assert_eq!(twelve_h, 20_000 + 12 * 3600);
+        assert_eq!(store.active_until(30_000, 12 * 3600), Some(twelve_h));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -104,10 +122,10 @@ mod tests {
     fn stop_ends_it_and_is_kept() {
         let dir = temp_dir("stop");
         let store = ChargeNow::load(&dir);
-        store.start(1_000).unwrap();
+        store.start(1_000, FOUR_H).unwrap();
         store.stop().unwrap();
-        assert_eq!(store.active_until(1_100), None);
-        assert_eq!(ChargeNow::load(&dir).active_until(1_100), None);
+        assert_eq!(store.active_until(1_100, FOUR_H), None);
+        assert_eq!(ChargeNow::load(&dir).active_until(1_100, FOUR_H), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -115,9 +133,9 @@ mod tests {
     fn an_end_beyond_the_duration_is_not_honoured() {
         let dir = temp_dir("clock");
         let store = ChargeNow::load(&dir);
-        store.start(1_000).unwrap();
+        store.start(1_000, FOUR_H).unwrap();
         // The clock jumped back: the stored end is more than four hours away.
-        assert_eq!(store.active_until(0), None);
+        assert_eq!(store.active_until(0, FOUR_H), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

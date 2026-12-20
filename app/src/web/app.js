@@ -1190,7 +1190,10 @@ function renderOcpp() {
       + (cn.active ? " · Charge now: " + fmtLeft(cn.left_s) + " left" : "");
   }
   if ($("ocpp-toggle")) $("ocpp-toggle").textContent = OCPP.paused ? "Resume charging" : "Pause charging";
-  if ($("ocpp-charge-now")) $("ocpp-charge-now").hidden = !!(OCPP.charge_now && OCPP.charge_now.active);
+  if ($("ocpp-charge-now")) {
+    $("ocpp-charge-now").hidden = !!(OCPP.charge_now && OCPP.charge_now.active);
+    $("ocpp-charge-now").textContent = "Charge now (" + (OCPP.charge_now_hours || 4) + " h)";
+  }
   if ($("ocpp-cancel-now")) $("ocpp-cancel-now").hidden = !(OCPP.charge_now && OCPP.charge_now.active);
 }
 
@@ -3642,6 +3645,7 @@ function fillSettingsFields(CFG) {
     if ($("cfg_ocpp_night_end")) $("cfg_ocpp_night_end").value = oc.night_end || "06:00";
     if ($("cfg_ocpp_sched_mode")) $("cfg_ocpp_sched_mode").value = oc.schedule_mode || "follow_schedule";
     if ($("cfg_ocpp_outside_mode")) $("cfg_ocpp_outside_mode").value = oc.outside_mode || "not_high";
+    if ($("cfg_ocpp_charge_now_h")) $("cfg_ocpp_charge_now_h").value = oc.charge_now_hours ?? 4;
   }
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
@@ -4212,6 +4216,7 @@ async function saveSettings() {
       night_end: $("cfg_ocpp_night_end").value || "06:00",
       schedule_mode: $("cfg_ocpp_sched_mode").value,
       outside_mode: $("cfg_ocpp_outside_mode").value,
+      charge_now_hours: Math.max(1, Math.min(24, Math.round(n("cfg_ocpp_charge_now_h", 4)))),
     } };
     const pw = $("cfg_ocpp_pw").value;
     if (pw) body.settings.ocpp_password = pw;   // empty keeps the stored one

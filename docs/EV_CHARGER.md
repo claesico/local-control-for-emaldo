@@ -105,11 +105,12 @@ Every 5 seconds it decides, from the main meter and the battery
     next 24 h of VAT-inclusive import prices), `avoid_high` (anything except
     the dearest 20 %), or `follow_schedule` (whenever the window is open).
   - Outside the window, `outside_mode` is `low`, `not_high`, or `off`.
-- **Charge now (4 h)**: the Overview card's *Charge now (4 h)* button
+- **Charge now**: the Overview card's *Charge now (N h)* button
   (`POST /api/v1/ocpp {"action":"charge_now"}` / `"cancel_charge_now"`)
-  skips the night window and price rules for four hours. It still obeys the
-  main fuse, the fresh-meter check and the battery-discharge rule, and is
-  kept in `ev_charge_now.json` beside the config across restarts.
+  skips the night window and price rules for the configured duration
+  (`charge_now_hours`, 1–24 h, default 4 h). It still obeys the main fuse,
+  the fresh-meter check and the battery-discharge rule, and is kept in
+  `ev_charge_now.json` beside the config across restarts.
 - **No car connected**: when the charge point reports `Available`,
   `Faulted`, `Unavailable` or `Unknown`, the driver holds instead of
   re-sending a start every 60 s (which makes a Zaptec beep each time). A
@@ -148,7 +149,7 @@ Below the min current there is no charge.
 `POST /api/v1/ocpp` — `{"action":"pause"|"resume"|"charge_now"|"cancel_charge_now"}` or
 `{"settings":{enabled, max_current_a, min_current_a, phases, priority,
 charge_from_battery_discharge, in_grid_meter, night_start, night_end,
-schedule_mode, outside_mode, ocpp_port, ocpp_password}}`.
+schedule_mode, outside_mode, charge_now_hours, ocpp_port, ocpp_password}}`.
 Admin only. `GET /api/v1/config` shows the section with the password masked.
 
 ## Provenance

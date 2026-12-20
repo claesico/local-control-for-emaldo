@@ -72,7 +72,7 @@ impl WebServer {
         let charge_now_left_s = self
             .cfg
             .charge_now()
-            .active_until(now)
+            .active_until(now, u64::from(ev.charge_now_hours) * 3600)
             .map_or(0, |until| until - now);
         json!({
             "enabled": ev.enabled,
@@ -87,6 +87,7 @@ impl WebServer {
             "night_end": ev.night_end,
             "schedule_mode": ev.schedule_mode,
             "outside_mode": ev.outside_mode,
+            "charge_now_hours": ev.charge_now_hours,
             "charge_now": { "active": charge_now_left_s > 0, "left_s": charge_now_left_s },
             "ocpp_port": ev.ocpp_port,
             "password_set": !ev.ocpp_password.is_empty(),
@@ -132,20 +133,25 @@ impl WebServer {
         self.ocpp_update(|ev| parsed.apply(ev))
     }
 
-    /// Start or cancel "Charge now" (four hours). It needs the charger switched
-    /// on; the fuse guard and the other safety rules still apply while it runs.
+    /// Start or cancel "Charge now" (for the configured hours). It needs the
+    /// charger switched on; the fuse guard and the other safety rules still
+    /// apply while it runs.
     fn charge_now(&self, start: bool) -> Outcome {
         if start {
+            let hours = self.cfg.get().policy.ocpp_charger.charge_now_hours;
             if !self.cfg.get().policy.ocpp_charger.enabled {
                 return Err(bad_request("switch the car charger on first"));
             }
             let until = self
                 .cfg
                 .charge_now()
-                .start(now_unix())
+                .start(now_unix(), u64::from(hours) * 3600)
                 .map_err(|e| (500, e))?;
-            self.telem
-                .add_event("info", "ocpp", format!("charge now started, until {until}"));
+            self.telem.add_event(
+                "info",
+                "ocpp",
+                format!("charge now started for {hours} h, until {until}"),
+            );
         } else {
             self.cfg.charge_now().stop().map_err(|e| (500, e))?;
             self.telem.add_event("info", "ocpp", "charge now cancelled");
@@ -186,12 +192,16 @@ struct Settings {
     night_end: Option<String>,
     schedule_mode: Option<ScheduleMode>,
     outside_mode: Option<OutsideMode>,
+    charge_now_hours: Option<u32>,
 }
 
 impl Settings {
     fn apply(&self, ev: &mut OcppChargerConfig) {
         if let Some(v) = self.min_current_a {
             ev.min_current_a = v;
+        }
+        if let Some(v) = self.charge_now_hours {
+            ev.charge_now_hours = v;
         }
         if let Some(v) = &self.night_start {
             ev.night_start = v.clone();
@@ -280,6 +290,18 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
             )));
         }
         s.min_current_a = Some(a as u32);
+    }
+    if let Some(n) = v.get("charge_now_hours") {
+        let h = n
+            .as_u64()
+            .ok_or_else(|| bad_request("charge_now_hours must be a whole number"))?;
+        if !(1..=u64::from(crate::ev_charge_now::MAX_CHARGE_NOW_HOURS)).contains(&h) {
+            return Err(bad_request(format!(
+                "charge_now_hours must be 1 to {} hours",
+                crate::ev_charge_now::MAX_CHARGE_NOW_HOURS
+            )));
+        }
+        s.charge_now_hours = Some(h as u32);
     }
     for (key, field) in [
         ("night_start", &mut s.night_start),
@@ -388,18 +410,22 @@ mod tests {
         assert!(parse_settings(&json!({ "schedule_mode": "sometimes" })).is_err());
         assert!(parse_settings(&json!({ "outside_mode": "always" })).is_err());
         assert!(parse_settings(&json!({ "min_current_a": 5 })).is_err());
+        assert!(parse_settings(&json!({ "charge_now_hours": 0 })).is_err());
+        assert!(parse_settings(&json!({ "charge_now_hours": 25 })).is_err());
         let ok = parse_settings(&json!({
             "night_start": "22:30",
             "night_end": "07:00",
             "schedule_mode": "cheap_only",
             "outside_mode": "off",
             "min_current_a": 10,
+            "charge_now_hours": 8,
         }))
         .unwrap();
         assert_eq!(ok.night_start.as_deref(), Some("22:30"));
         assert_eq!(ok.schedule_mode, Some(ScheduleMode::CheapOnly));
         assert_eq!(ok.outside_mode, Some(OutsideMode::Off));
         assert_eq!(ok.min_current_a, Some(10));
+        assert_eq!(ok.charge_now_hours, Some(8));
     }
 
     #[test]

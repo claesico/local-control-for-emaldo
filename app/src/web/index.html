@@ -1342,6 +1342,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="help">Unchecked if the box sits on a metering point or circuit this meter does not see: the charger's own reported currents are then added to the fuse watch, and its power to the shown grid and house figures.</div></div>
       <div class="srow"><label for="cfg_ocpp_night_start">Night window (local time)</label><div class="f"><input id="cfg_ocpp_night_start" type="time" value="23:00"> – <input id="cfg_ocpp_night_end" type="time" value="06:00"></div>
         <div class="help">May cross midnight. Equal start and end means no window.</div></div>
+      <div class="srow"><label for="cfg_ocpp_charge_now_h">"Charge now" duration (hours)</label><div class="f"><input id="cfg_ocpp_charge_now_h" type="number" min="1" max="24" step="1" value="4"></div>
+        <div class="help">How long the Overview's Charge now button overrides the night window and price rules (1–24 h, default 4).</div></div>
       <div class="srow"><label for="cfg_ocpp_sched_mode">Inside the night window</label><div class="f"><select id="cfg_ocpp_sched_mode">
         <option value="cheap_only">Only at low prices (cheapest 30 % of 24 h)</option>
         <option value="avoid_high">At any price except high (dearest 20 %)</option>

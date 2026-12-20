@@ -736,6 +736,8 @@ pub struct OcppChargerConfig {
     pub schedule_mode: crate::ev_schedule::ScheduleMode,
     /// Outside the night window: which price level may still charge.
     pub outside_mode: crate::ev_schedule::OutsideMode,
+    /// How long one "Charge now" overrides the schedule and prices, hours.
+    pub charge_now_hours: u32,
 }
 
 pub const OCPP_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
@@ -757,6 +759,7 @@ impl Default for OcppChargerConfig {
             night_end: "06:00".into(),
             schedule_mode: crate::ev_schedule::ScheduleMode::FollowSchedule,
             outside_mode: crate::ev_schedule::OutsideMode::NotHigh,
+            charge_now_hours: crate::ev_charge_now::DEFAULT_CHARGE_NOW_HOURS,
         }
     }
 }
@@ -771,6 +774,9 @@ impl OcppChargerConfig {
         self.min_current_a = self
             .min_current_a
             .clamp(crate::ev_control::MIN_CURRENT_A, self.max_current_a);
+        self.charge_now_hours = self
+            .charge_now_hours
+            .clamp(1, crate::ev_charge_now::MAX_CHARGE_NOW_HOURS);
         // Times that do not parse fall back to the default window.
         let defaults = OcppChargerConfig::default();
         if crate::ev_schedule::parse_hhmm(&self.night_start).is_none() {

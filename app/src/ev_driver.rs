@@ -167,7 +167,7 @@ impl EvHub {
         let clock = Clock::read(&config.policy, &st, now);
         let charge_now_left_s = cfg
             .charge_now()
-            .active_until(now)
+            .active_until(now, u64::from(ev.charge_now_hours) * 3600)
             .map_or(0, |until| until - now);
         let (decision, readings) = {
             let mut link = self.link();

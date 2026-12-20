@@ -188,7 +188,7 @@ impl Reason {
             Reason::Schedule(gate) => gate.text(),
             Reason::NoRoom => "Not enough room under the main fuse for the minimal car current",
             Reason::Charging => "Charging",
-            Reason::ChargeNow => "Charge now: charging, for up to 4 hours",
+            Reason::ChargeNow => "Charge now: charging, ignoring schedule and prices",
             Reason::Finished => "Charge complete: waiting for the car to draw power",
             Reason::CarRequest => {
                 "The car is drawing power: charging regardless of price and battery"

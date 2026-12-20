@@ -124,7 +124,10 @@ impl Counters {
     }
 
     /// Integrate a new reading (trapezoid between last and current power).
-    pub fn integrate(&mut self, r: &MeterReading, offset: i64) {
+    /// `extra_car_w` is the average draw of a wallbox wired in front of the
+    /// meter: real upstream import the meter cannot see, so it nets against
+    /// the export first and any remainder counts as import.
+    pub fn integrate(&mut self, r: &MeterReading, offset: i64, extra_car_w: f64) {
         self.roll_if_needed(r.at, offset);
         if self.last_at > 0 && r.at > self.last_at {
             let dt_h = (r.at - self.last_at) as f64 / 3600.0;
@@ -133,8 +136,10 @@ impl Counters {
             let prev = &self.reading;
             let imp = (prev.import_w as f64 + r.import_w as f64) / 2.0;
             let exp = (prev.export_w as f64 + r.export_w as f64) / 2.0;
-            self.import_wh += imp * dt_h;
-            self.export_wh += exp * dt_h;
+            let car = extra_car_w.max(0.0);
+            let offset_export = exp.min(car);
+            self.import_wh += (imp + car - offset_export) * dt_h;
+            self.export_wh += (exp - offset_export) * dt_h;
         }
         self.last_at = r.at;
         self.reading = r.clone();
@@ -186,6 +191,7 @@ pub fn start(
             // fast reset on large real steps (Joel Agrell's fork approach).
             let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
             let mut smooth = 0.0f64;
+            let mut prev_car = 0.0f64;
             loop {
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
@@ -193,7 +199,15 @@ pub fn start(
                             telem.add_event("info", "meter", format!("{port} available again"));
                         }
                         misses = 0;
-                        counters.integrate(&r, tz_offset);
+                        // A wallbox wired in front of the meter draws real
+                        // grid energy the meter cannot see: it nets into the
+                        // bought/sold ledgers (trapezoid over the car too).
+                        let car_w = {
+                            let st = telem.current();
+                            crate::telemetry::display_car_w(&st)
+                        };
+                        counters.integrate(&r, tz_offset, (prev_car + car_w) / 2.0);
+                        prev_car = car_w;
                         if r.at.saturating_sub(stored_at) >= interval_secs {
                             counters.store(&dir);
                             stored_at = r.at;
@@ -201,12 +215,13 @@ pub fn start(
                         let net = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
                         smooth = smooth_net(&mut recent, net, smooth);
                         // Quarter-hour table: the phase-summed net, split
-                        // into import and export inside each slot.
+                        // into import and export inside each slot. The car's
+                        // own draw nets in the same way.
                         let (aim, spot) = {
                             let st = telem.current();
                             (st.policy.zero_aim, crate::history::spot_now(&st, r.at as i64))
                         };
-                        let slot = crate::slotnet::note(&dir, r.at, net, aim, spot);
+                        let slot = crate::slotnet::note(&dir, r.at, net + car_w, aim, spot);
                         publish(&telem, &counters, &r, smooth, slot.as_ref());
                     }
                     None => {
@@ -328,7 +343,7 @@ mod tests {
             export_w: 0,
             ..Default::default()
         };
-        c.integrate(&r1, 3600);
+        c.integrate(&r1, 3600, 0.0);
         assert_eq!(c.import_wh, 0.0); // first sample sets baseline only
         let r2 = MeterReading {
             at: 1_000 + 1800, // 0.5 h later
@@ -336,7 +351,7 @@ mod tests {
             export_w: 0,
             ..Default::default()
         };
-        c.integrate(&r2, 3600);
+        c.integrate(&r2, 3600, 0.0);
         // 0.5 h gap but dt is capped at 0.25 h -> 250 Wh
         assert!((c.import_wh - 250.0).abs() < 1.0, "wh {}", c.import_wh);
         // Export branch
@@ -346,7 +361,7 @@ mod tests {
             export_w: 2000,
             ..Default::default()
         };
-        c.integrate(&r3, 3600);
+        c.integrate(&r3, 3600, 0.0);
         assert!(c.export_wh > 0.0);
     }
 
@@ -360,6 +375,7 @@ mod tests {
                 ..Default::default()
             },
             3600,
+            0.0,
         );
         // 5 h gap: capped to 0.25 h
         c.integrate(
@@ -369,7 +385,77 @@ mod tests {
                 ..Default::default()
             },
             3600,
+            0.0,
         );
         assert!(c.import_wh <= 250.0 + 1.0, "wh {}", c.import_wh);
+    }
+
+    #[test]
+    fn front_of_meter_car_nets_against_export_first() {
+        let mut c = Counters::default();
+        let r1 = MeterReading {
+            at: 1_000,
+            import_w: 0,
+            export_w: 3000, // PV exporting 3 kW
+            ..Default::default()
+        };
+        c.integrate(&r1, 3600, 0.0);
+        // Car draws 5 kW in front of the meter: the connection imports 2 kW.
+        let r2 = MeterReading {
+            at: 1_000 + 3600,
+            import_w: 0,
+            export_w: 3000,
+            ..Default::default()
+        };
+        c.integrate(&r2, 3600, 5000.0);
+        // dt capped to 0.25 h: (0 kW meter + 5 kW car − 3 kW export) × 0.25 h
+        assert!((c.import_wh - 500.0).abs() < 1.0, "import {}", c.import_wh);
+        assert_eq!(c.export_wh, 0.0, "the car offsets the export entirely");
+    }
+
+    #[test]
+    fn front_of_meter_car_smaller_than_export_leaves_export() {
+        let mut c = Counters::default();
+        let r1 = MeterReading {
+            at: 1_000,
+            import_w: 0,
+            export_w: 3000,
+            ..Default::default()
+        };
+        c.integrate(&r1, 3600, 0.0);
+        // Car draws 1 kW: the connection still exports 2 kW.
+        let r2 = MeterReading {
+            at: 1_000 + 3600,
+            import_w: 0,
+            export_w: 3000,
+            ..Default::default()
+        };
+        c.integrate(&r2, 3600, 1000.0);
+        assert_eq!(c.import_wh, 0.0);
+        // dt capped to 0.25 h: (3 kW export − 1 kW car) × 0.25 h
+        assert!((c.export_wh - 500.0).abs() < 1.0, "wh {}", c.export_wh);
+    }
+
+    #[test]
+    fn front_of_meter_car_while_importing_adds_up() {
+        let mut c = Counters::default();
+        let r1 = MeterReading {
+            at: 1_000,
+            import_w: 2000,
+            export_w: 0,
+            ..Default::default()
+        };
+        c.integrate(&r1, 3600, 0.0);
+        // 2 kW house + 5 kW car = 7 kW at the connection.
+        let r2 = MeterReading {
+            at: 1_000 + 3600,
+            import_w: 2000,
+            export_w: 0,
+            ..Default::default()
+        };
+        c.integrate(&r2, 3600, 5000.0);
+        // dt capped to 0.25 h: (2 kW meter + 5 kW car) × 0.25 h
+        assert!((c.import_wh - 1750.0).abs() < 1.0, "wh {}", c.import_wh);
+        assert_eq!(c.export_wh, 0.0);
     }
 }

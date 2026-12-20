@@ -27,11 +27,14 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
         .or_else(|| st.prices.next_slots.last());
     Some(serde_json::json!({
         "pv_w": st.pv.power_w,
-        "grid_w": st.grid.net_w,
+        // Display figures: a front-of-meter wallbox's draw is added to the
+        // shown grid and house consumption, so the diagram reads the same
+        // either way (the EV node lifts it back out via `ev_w`).
+        "grid_w": st.grid.net_w + crate::telemetry::display_car_w(st),
         "grid_phase_w": grid_phase_w(st),
         "grid_phase_a": grid_phase_a(st),
         "battery_w": st.battery.power_w,
-        "load_w": st.load.net_w,
+        "load_w": st.load.net_w + crate::telemetry::display_car_w(st),
         "keepon_w": st.keepon_w,
         "ev_w": st.vehicle_w,
         "ev_enabled": st.ev.enabled,

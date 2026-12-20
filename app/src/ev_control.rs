@@ -51,7 +51,7 @@ pub enum Priority {
 }
 
 /// When the external OCPP charger starts on its own (matching the built-in
-/// gun's manual / pv_excess / scheduled modes).
+/// gun's manual / pv_excess / cheapest / scheduled modes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OcppChargeMode {
@@ -60,6 +60,12 @@ pub enum OcppChargeMode {
     Schedule,
     /// Only from export surplus, never buying grid power for the car.
     PvExcess,
+    /// The cheapest hours before the ready-by time cover the energy target.
+    Cheapest,
+    /// Charge whenever a car is plugged in, whatever the price: the charge
+    /// point announces the plug-in (OCPP StatusNotification) and the driver
+    /// remote-starts on its next tick.
+    Direct,
     /// Only when started by hand (Start button or Charge now).
     Manual,
 }
@@ -83,6 +89,11 @@ pub struct EvSettings {
     pub schedule: Schedule,
     /// When to start automatically.
     pub mode: OcppChargeMode,
+    /// `cheapest` mode: be ready (target delivered) by this local time,
+    /// "HH:MM". Empty = no deadline (charge the cheapest hours greedily).
+    pub ready_by: String,
+    /// `cheapest` mode: kWh to deliver to the car by `ready_by`; 0 = none.
+    pub target_kwh: f64,
 }
 
 impl Default for EvSettings {
@@ -102,6 +113,8 @@ impl Default for EvSettings {
                 outside: OutsideMode::NotHigh,
             },
             mode: OcppChargeMode::Schedule,
+            ready_by: String::new(),
+            target_kwh: 0.0,
         }
     }
 }
@@ -142,6 +155,10 @@ pub struct Inputs {
     pub minute: u32,
     /// Price level of the current quarter-hour.
     pub price_level: Level,
+    /// Now (unix, s) and the tariff-adjusted price slots ahead, for the
+    /// `cheapest` mode's target plan.
+    pub now_unix: u64,
+    pub prices: Vec<crate::telemetry::PriceSlot>,
     /// "Charge now" is running: the schedule and prices are not checked.
     pub charge_now: bool,
     /// The car has finished its charge in the open transaction: it stopped
@@ -188,6 +205,9 @@ pub enum Reason {
     BatteryDischarging,
     /// The night schedule or the price rule does not allow charging now.
     Schedule(Gate),
+    /// `cheapest` mode: the current slot is not among the cheapest that
+    /// cover the target before the ready-by time.
+    CheapestWait,
     /// Less room under the main fuse than the minimal current needs.
     NoRoom,
     /// Charging, with the current set by the room under the main fuse.
@@ -218,6 +238,9 @@ impl Reason {
             Reason::FuseExceeded => "Main fuse limit reached: charging stopped",
             Reason::BatteryDischarging => "Battery is supplying the house: charging waits",
             Reason::Schedule(gate) => gate.text(),
+            Reason::CheapestWait => {
+                "Cheapest hours: waiting for one of the cheap slots before the ready-by time"
+            }
             Reason::NoRoom => "Not enough room under the main fuse for the minimal car current",
             Reason::Charging => "Charging",
             Reason::ChargeNow => "Charge now: charging, ignoring schedule and prices",
@@ -331,6 +354,38 @@ impl EvController {
                                 hold(reason)
                             };
                         }
+                        Reason::Charging
+                    }
+                    OcppChargeMode::Cheapest => {
+                        // Same plan as the built-in gun's cheapest mode: the
+                        // cheapest slots before the ready-by time must cover
+                        // the target, and only a slot at or below the price
+                        // threshold charges now.
+                        let watts_per_amp = phases_w;
+                        let amps = settings.max_current_a.max(floor_a);
+                        let allowed = ev_schedule::cheapest_should_charge(
+                            inputs.now_unix,
+                            inputs.minute * 60,
+                            &settings.ready_by,
+                            settings.target_kwh,
+                            amps as u8,
+                            &inputs.prices,
+                            watts_per_amp,
+                        );
+                        if !allowed {
+                            let reason = Reason::CheapestWait;
+                            return if inputs.charging {
+                                stop(reason)
+                            } else {
+                                hold(reason)
+                            };
+                        }
+                        Reason::Charging
+                    }
+                    OcppChargeMode::Direct => {
+                        // No condition of its own: the plug-in push is the
+                        // start trigger. The fuse, meter and battery rules
+                        // above still apply.
                         Reason::Charging
                     }
                     OcppChargeMode::Manual => {
@@ -473,6 +528,8 @@ mod tests {
             meter_ok: true,
             minute: 12 * 60,
             price_level: Level::Normal,
+            now_unix: 0,
+            prices: Vec::new(),
             charge_now: false,
             finished: false,
             surplus_w: 0.0,
@@ -1157,5 +1214,127 @@ mod tests {
         // Turning one charger off silences it.
         cfg.hardware.ev_enabled = false;
         assert_eq!(dual_charger_warning(&cfg), None);
+    }
+
+    /// Cheapest-hours settings: 12 kWh by 07:00, 16 A cap.
+    fn cheapest() -> EvSettings {
+        EvSettings {
+            mode: OcppChargeMode::Cheapest,
+            ready_by: "07:00".into(),
+            target_kwh: 12.0,
+            max_current_a: 16,
+            ..on()
+        }
+    }
+
+    /// Price slots over two days: 0.10 before noon, 0.50 after, with
+    /// `now_price` in the slot containing `now` (unix day 0).
+    fn slots(now: u64, now_price: f64) -> Vec<crate::telemetry::PriceSlot> {
+        let day0 = now - (now % 86_400);
+        let mut out = Vec::new();
+        for i in 0..192usize {
+            let start = day0 + (i as u64) * 900;
+            let cheap = i % 96 < 48;
+            let price = if start == day0 + (now % 86_400) {
+                now_price
+            } else if cheap {
+                0.10
+            } else {
+                0.50
+            };
+            out.push(crate::telemetry::PriceSlot {
+                start,
+                local_hhmm: String::new(),
+                eur_kwh: price,
+                estimated: false,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn cheapest_mode_charges_in_a_cheap_slot_and_waits_outside_them() {
+        let ctl = EvController;
+        // 07:00 local (minute 420), current slot cheap (0.10) and among the
+        // cheapest slots reserved for the target.
+        let mut inp = inputs();
+        inp.minute = 7 * 60;
+        inp.now_unix = 7 * 3600;
+        inp.prices = slots(inp.now_unix, 0.10);
+        assert!(matches!(
+            ctl.decide(&cheapest(), &inp).action,
+            Action::Start { .. }
+        ));
+        // The same minute but a dear current slot: it does not rank among the
+        // cheapest needed slots, so the car waits.
+        inp.prices = slots(inp.now_unix, 0.50);
+        assert_eq!(ctl.decide(&cheapest(), &inp).reason, Reason::CheapestWait);
+        // Charging stops for a dear slot, too.
+        inp.charging = true;
+        inp.offered_a = Some(16);
+        assert_eq!(
+            ctl.decide(&cheapest(), &inp).action,
+            Action::Stop,
+            "a dear slot must not keep the charge running"
+        );
+    }
+
+    #[test]
+    fn cheapest_mode_finishes_when_the_deadline_leaves_no_room() {
+        let ctl = EvController;
+        // One hour before the deadline with 2 kWh still to go: charge
+        // regardless of the price.
+        let mut inp = inputs();
+        inp.minute = 6 * 60;
+        inp.now_unix = 6 * 3600;
+        inp.prices = slots(inp.now_unix, 0.50);
+        assert!(matches!(
+            ctl.decide(&cheapest(), &inp).action,
+            Action::Start { .. }
+        ));
+    }
+
+    #[test]
+    fn charge_now_overrides_the_cheapest_plan() {
+        let ctl = EvController;
+        let mut inp = inputs();
+        inp.minute = 12 * 60;
+        inp.now_unix = 12 * 3600;
+        inp.prices = slots(inp.now_unix, 0.50);
+        assert_eq!(ctl.decide(&cheapest(), &inp).reason, Reason::CheapestWait);
+        inp.charge_now = true;
+        assert_eq!(ctl.decide(&cheapest(), &inp).reason, Reason::ChargeNow);
+    }
+
+    #[test]
+    fn direct_mode_charges_whenever_a_car_is_connected() {
+        let ctl = EvController;
+        let settings = EvSettings {
+            mode: OcppChargeMode::Direct,
+            ..on()
+        };
+        // Midnight, dearest slot of the day, dear half of the day: still a
+        // start — the plug-in is the only trigger, not the price.
+        let mut inp = inputs();
+        inp.minute = 0;
+        inp.now_unix = 0;
+        inp.prices = slots(0, 0.50);
+        inp.price_level = Level::High;
+        assert!(matches!(
+            ctl.decide(&settings, &inp).action,
+            Action::Start { .. }
+        ));
+        // An open direct charge keeps running; the current simply tracks the
+        // fuse room (11 040 W room − 2 000 W house → 13 A here).
+        inp.charging = true;
+        inp.offered_a = Some(13);
+        assert_eq!(ctl.decide(&settings, &inp).action, Action::Hold);
+        // The battery rule still binds in direct mode: while the battery
+        // feeds the house the car waits.
+        inp.battery_w = -3000.0;
+        assert_eq!(
+            ctl.decide(&settings, &inp).reason,
+            Reason::BatteryDischarging
+        );
     }
 }

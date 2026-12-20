@@ -573,8 +573,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <h2>Grid per quarter-hour · last 48 hours</h2>
     <p class="small" id="gs_now"></p>
     <p class="small" id="gs_summary">Loading…</p>
-    <p class="muted small">Energy bought and sold inside each quarter-hour, measured at the grid meter
-      with the three phases added up. Where the bill nets bought against sold inside the
+    <p class="muted small">Energy bought and sold inside each quarter-hour, at the grid connection
+      point with the three phases added up — a wallbox wired in front of the meter is counted here
+      too, netted against the export. Where the bill nets bought against sold inside the
       quarter-hour, only “Net” costs or earns anything. “Followed the house” is the share of the
       quarter-hour in which the battery was covering the house or storing the solar surplus,
       so the aim was zero at the meter; what such a quarter-hour still ends with is what
@@ -638,6 +639,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <button id="ocpp-charge-now" class="ghost">Charge now (4 h)</button>
       <button id="ocpp-cancel-now" class="ghost" hidden>Cancel charge now</button>
       <span class="muted small" id="ocpp_msg"></span></p>
+  </section>
+
+  <section class="card" id="ev_both_card" data-pane="driver" hidden>
+    <h2>Charging with both chargers</h2>
+    <div class="srow"><label for="cfg_ev_allow_both">Allow both chargers at once</label><div class="f"><input id="cfg_ev_allow_both" type="checkbox"></div>
+      <div class="help">Applies only when both the built-in charger and the external charger are enabled. Unticked: only one charges at a time (an OCPP Charge now still pauses built-in automatic charging). Tick to let both charge simultaneously, each capped by the fuse limit. Saved as soon as you tick it.</div>
+      <div class="help warn" id="ev_dual_warn" hidden></div></div>
+    <p class="muted small" id="ev_both_msg" hidden></p>
   </section>
 </section>
 
@@ -959,10 +968,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_ev_present">Built-in EV charger (RS485 gun)</label><div class="f"><input id="cfg_ev_present" type="checkbox"></div>
           <div class="help">Polls the Emaldo's own EV gun over its serial link and adds EV to the overview graph and e-ink screen.</div></div>
         <div class="srow"><label for="cfg_ocpp_on">External car charger (OCPP 1.6J)</label><div class="f"><input id="cfg_ocpp_on" type="checkbox"></div>
-          <div class="help">Runs an OCPP server on the LAN for an external wallbox such as a Zaptec Go/Pro. While off no OCPP port is opened. Port and password are in the EV charger tab.</div></div>
-        <div class="srow"><label for="cfg_ev_allow_both">Allow both chargers at once</label><div class="f"><input id="cfg_ev_allow_both" type="checkbox"></div>
-          <div class="help">Applies when both chargers above are enabled. Unticked: only one charges at a time (an OCPP Charge now pauses built-in automatic charging). Tick to let both charge simultaneously under the fuse limit.</div>
-          <div class="help warn" id="ev_dual_warn" hidden></div></div>
+          <div class="help">Runs an OCPP server on the LAN for an external wallbox such as a Zaptec Go/Pro. While off no OCPP port is opened. Port, password and whether both chargers may run at once are in the EV charger / EV charging tab.</div></div>
       </div>
       <h3>Overview page</h3>
       <div class="sgrid">
@@ -1314,7 +1320,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="srow"><label for="cfg_grid_fuse">Main fuse / grid connection (A)</label><div class="f"><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16"></div>
         <div class="help">Your house's main fuse, per phase (e.g. 16 A in Sweden). House load plus the built-in gun never exceed it. 0 disables this limit (the external OCPP charger uses Setup → Battery fuse guard).</div></div>
       <div class="srow"><label for="cfg_fuse_reserve">Fuse safety margin (A)</label><div class="f"><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2"></div>
-        <div class="help">Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A.</div></div>
+        <div class="help">Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A. These two fuse rows are saved by either Save button on this tab.</div></div>
     </div>
 
     <div id="ev_gun_settings" hidden>
@@ -1327,8 +1333,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <option value="manual">Manual — only when I press Start</option>
           <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
           <option value="cheapest">Cheapest hours — be ready by a time</option>
+          <option value="scheduled">Scheduled — window and price rules</option>
         </select></div>
-        <div class="help">Manual charges only after you press Start; PV excess and Cheapest hours start by themselves when their condition is met. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
+        <div class="help">Manual charges only after you press Start; the other modes start by themselves when their condition is met. The charger can only see the car while the inverters are on, so a plugged-in car is picked up once they are powered.</div></div>
       <div class="srow" id="ev_target_box" style="display:none"><label>Ready by (local time)</label><div class="f">
         <input id="ev_ready_by" type="time" value="07:00">
         <label class="cb" style="margin-left:12px">Energy to add (kWh) <input id="ev_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px"></label></div>
@@ -1338,7 +1345,20 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="srow"><label for="ev_max_a">Max current cap (A, 0 = charger/fuse)</label><div class="f"><input id="ev_max_a" type="number" min="0" max="16" step="1" value="0" style="width:80px"></div>
         <div class="help">The most the car may draw (up to 16 A); 0 lets the charger and the main fuse decide.</div></div>
       <div class="srow"><label for="ev_window">Allowed auto-start window</label><div class="f"><input id="ev_window" type="text" placeholder="HH:MM-HH:MM (empty = anytime)" style="width:180px"></div>
-        <div class="help">Optional local-time window for automatic starts, e.g. 22:00-06:00. May cross midnight; manual starts are always allowed.</div></div>
+        <div class="help">Optional local-time window for automatic starts, e.g. 22:00-06:00. May cross midnight; manual starts are always allowed. In Scheduled mode this is the charge window: empty means the price rules below apply all day.</div></div>
+      <div id="ev_sched_box" style="display:none">
+      <div class="srow"><label for="ev_sched_mode">Inside the window</label><div class="f"><select id="ev_sched_mode">
+        <option value="cheap_only">Only at low prices (cheapest 30 % of 24 h)</option>
+        <option value="avoid_high">At any price except high (dearest 20 %)</option>
+        <option value="follow_schedule">Whenever the window is open</option>
+      </select></div>
+        <div class="help">Same rules as on the external charger: a price is low when it is among the cheapest 30 % of the next 24 h, high when among the dearest 20 %.</div></div>
+      <div class="srow"><label for="ev_outside_mode">Outside the window</label><div class="f"><select id="ev_outside_mode">
+        <option value="low">Only at low prices</option>
+        <option value="not_high">At any price except high</option>
+        <option value="off">Never</option>
+      </select></div></div>
+      </div>
       <div class="srow"><label for="ev_charge_now_h">"Charge now" duration (hours)</label><div class="f"><input id="ev_charge_now_h" type="number" min="1" max="24" step="1" value="4" style="width:80px"></div>
         <div class="help">How long the EV charging tab's Charge now button runs a built-in manual session (1–24 h, default 4).</div></div>
       <div class="srow"><label for="ev_iot_button">IoT button (front panel)</label><div class="f">
@@ -1349,7 +1369,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div class="srow"><label for="ev_iot_hold">Press time to trigger (s)</label><div class="f"><input id="ev_iot_hold" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:80px"></div>
         <div class="help">Hold the IoT button at least this long to start charging; a shorter tap is ignored.</div></div>
     </div>
-    <p><button id="ev_save_settings" class="primary">Save built-in gun settings</button>
+    <p><button id="ev_save_settings" class="primary">Save built-in charger settings</button>
       <span id="ev_settings_msg" class="small muted"></span></p>
     </div>
 
@@ -1358,11 +1378,17 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div class="sgrid">
       <div class="srow"><label for="cfg_ocpp_mode">When plugged in</label><div class="f">
         <select id="cfg_ocpp_mode">
-          <option value="schedule">Scheduled — night window and price rules</option>
-          <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
           <option value="manual">Manual — only when I press Start</option>
+          <option value="pv_excess">Only PV excess — never buy grid power for the car</option>
+          <option value="cheapest">Cheapest hours — be ready by a time</option>
+          <option value="schedule">Scheduled — window and price rules</option>
+          <option value="direct">Charge directly — as soon as the car is plugged in</option>
         </select></div>
-        <div class="help">Scheduled uses the night window and price rules below; PV excess charges only from export surplus; Manual waits for Start or Charge now on the EV charging tab.</div></div>
+        <div class="help">Manual waits for Start or Charge now on the EV charging tab; Charge directly starts on its own the moment the charger reports a plugged-in car (a push from the charger, whatever the price); the other modes start by themselves when their condition is met. Cheapest hours and Scheduled use the same rules as on the built-in charger.</div></div>
+      <div class="srow" id="ocpp_target_box" style="display:none"><label>Ready by (local time)</label><div class="f">
+        <input id="cfg_ocpp_ready_by" type="time" value="07:00">
+        <label class="cb" style="margin-left:12px">Energy to add (kWh) <input id="cfg_ocpp_target_kwh" type="number" min="0" step="0.5" value="0" style="width:80px"></label></div>
+        <div class="help">Cheapest hours: be ready by this time with this much energy added to the car.</div></div>
       <div class="srow"><label for="cfg_ocpp_port">OCPP port (ws://, restart to change)</label><div class="f"><input id="cfg_ocpp_port" type="number" min="1024" max="65535" step="1" value="8887"></div></div>
       <div class="srow"><label for="cfg_ocpp_pw">Charge-point password</label><div class="f"><input id="cfg_ocpp_pw" type="password" autocomplete="off" placeholder="empty: any device on the LAN"></div></div>
       <div class="srow"><label for="cfg_ocpp_a">Max current (A per phase)</label><div class="f"><input id="cfg_ocpp_a" type="number" min="6" max="32" step="1" value="16"></div></div>
@@ -1374,16 +1400,16 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="help">Unchecked: the car waits while the battery is discharging (beyond ~138 W, so normal idle drain does not stop it).</div></div>
       <div class="srow"><label for="cfg_ocpp_metered">The charger's draw passes the grid meter the battery reads</label><div class="f"><input id="cfg_ocpp_metered" type="checkbox" checked></div>
         <div class="help">Unchecked if the box sits on a metering point or circuit this meter does not see: the charger's own reported currents are then added to the fuse watch, and its power to the shown grid and house figures.</div></div>
-      <div class="srow"><label for="cfg_ocpp_night_start">Night window (local time)</label><div class="f"><input id="cfg_ocpp_night_start" type="time" value="23:00"> – <input id="cfg_ocpp_night_end" type="time" value="06:00"></div>
+      <div class="srow" id="ocpp_window_row"><label for="cfg_ocpp_night_start">Night window (local time)</label><div class="f"><input id="cfg_ocpp_night_start" type="time" value="23:00"> – <input id="cfg_ocpp_night_end" type="time" value="06:00"></div>
         <div class="help">May cross midnight. Equal start and end means no window.</div></div>
       <div class="srow"><label for="cfg_ocpp_charge_now_h">"Charge now" duration (hours)</label><div class="f"><input id="cfg_ocpp_charge_now_h" type="number" min="1" max="24" step="1" value="4"></div>
         <div class="help">How long the EV charging tab's Charge now button overrides the mode, night window and price rules (1–24 h, default 4).</div></div>
-      <div class="srow"><label for="cfg_ocpp_sched_mode">Inside the night window</label><div class="f"><select id="cfg_ocpp_sched_mode">
+      <div class="srow" id="ocpp_sched_mode_row"><label for="cfg_ocpp_sched_mode">Inside the night window</label><div class="f"><select id="cfg_ocpp_sched_mode">
         <option value="cheap_only">Only at low prices (cheapest 30 % of 24 h)</option>
         <option value="avoid_high">At any price except high (dearest 20 %)</option>
         <option value="follow_schedule">Whenever the window is open</option>
       </select></div></div>
-      <div class="srow"><label for="cfg_ocpp_outside_mode">Outside the night window</label><div class="f"><select id="cfg_ocpp_outside_mode">
+      <div class="srow" id="ocpp_outside_mode_row"><label for="cfg_ocpp_outside_mode">Outside the night window</label><div class="f"><select id="cfg_ocpp_outside_mode">
         <option value="low">Only at low prices</option>
         <option value="not_high">At any price except high</option>
         <option value="off">Never</option>
@@ -1391,7 +1417,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
     <p class="muted small" id="ocpp_status">–</p>
     <p class="muted small">Point the charger's OCPP server at <code>ws://this-box:8887/ocpp</code>, sub-protocol <code>ocpp1.6</code>; Zaptec appends the serial number itself, so do not put it in the URL. The password goes in as HTTP Basic (security profile 1). Zaptec Go needs OCPP-capable firmware and "Allow OCPP 1.6J" in the Zaptec Portal user group; Pro needs box firmware 7.5.4.0 or later. See docs/EV_CHARGER.md.</p>
-    <p data-admin><button id="save-evcfg" class="primary">Save settings</button> <span id="evcfg_msg" class="muted small"></span></p>
+    <p data-admin><button id="save-evcfg" class="primary">Save all settings on this tab</button> <span id="evcfg_msg" class="muted small"></span></p>
     <details id="ocpp_ref">
       <summary>OCPP 1.6J reference (settings, readings and messages)</summary>
       <p class="muted small">What the driver does with each OCPP 1.6J configuration key, measurand and message. Read-only.</p>

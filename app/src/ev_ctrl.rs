@@ -443,8 +443,12 @@ impl Ctx {
             // is the source of the vehicle sink, so the load/display/planner
             // see the charge instead of a permanent 0. Below a few watts treat
             // it as idle to avoid noise driving the `ev_no_discharge` gate.
+            // The car's draw is the two chargers together: behind the meter
+            // (`in_grid_meter`) the wallbox's draw is already inside the grid
+            // reading; in front of it the display figures add it instead
+            // (see `display_car_w`).
             if hw.ev_enabled {
-                st.vehicle_w = if charging_w > 50.0 { charging_w } else { 0.0 };
+                st.vehicle_w = vehicle_draw_w(charging_w, st.ocpp_ev.charging, st.ocpp_ev.power_w);
                 // Surface the main-fuse headroom in every mode so the operator
                 // (and the UI) can see how much the fuse allows right now, not
                 // just in auto mode via `desired_current_a`.
@@ -753,8 +757,53 @@ fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::Stat
             );
             (change && cap >= floor, cap)
         }
+        "scheduled" => {
+            // Same rules as the external OCPP charger's Scheduled mode: charge
+            // inside the window per the price rule, outside per the outside
+            // rule. No window set: the inside rule applies all day.
+            let minute =
+                ((telemetry::now_unix() as i64 + tz as i64).rem_euclid(86_400) / 60) as u32;
+            let window = parse_window(&hw.ev_window);
+            let mode = crate::ev_schedule::parse_schedule_mode(&hw.ev_sched_mode)
+                .unwrap_or(crate::ev_schedule::ScheduleMode::FollowSchedule);
+            let outside = crate::ev_schedule::parse_outside_mode(&hw.ev_outside_mode)
+                .unwrap_or(crate::ev_schedule::OutsideMode::NotHigh);
+            let gate = crate::ev_schedule::scheduled_gate(
+                window,
+                mode,
+                outside,
+                minute,
+                telemetry::now_unix(),
+                &st.prices.next_slots,
+            );
+            (gate.allowed() && cap >= floor, cap)
+        }
         _ => (false, 0), // manual
     }
+}
+
+/// "HH:MM-HH:MM" into minutes of day; empty or malformed = no window (all day).
+fn parse_window(window: &str) -> Option<(u32, u32)> {
+    let (start, end) = window.trim().split_once('-')?;
+    let (start, end) = (
+        crate::ev_schedule::parse_hhmm(start.trim())?,
+        crate::ev_schedule::parse_hhmm(end.trim())?,
+    );
+    Some((start, end))
+}
+
+/// The car's total draw: the two chargers together (with
+/// single-charger-at-a-time only one is nonzero, so that one *is* the car's
+/// draw). A charger below the idle threshold counts as 0 so meter noise does
+/// not drive the `ev_no_discharge` gate.
+fn vehicle_draw_w(gun_w: f64, ocpp_charging: bool, ocpp_w: f64) -> f64 {
+    let gun = if gun_w > 50.0 { gun_w } else { 0.0 };
+    let ocpp = if ocpp_charging && ocpp_w > 50.0 {
+        ocpp_w
+    } else {
+        0.0
+    };
+    gun + ocpp
 }
 
 fn auto_step(
@@ -827,6 +876,8 @@ fn auto_step(
                 &sent,
                 if mode == "cheapest" {
                     "cheapest-hours charging"
+                } else if mode == "scheduled" {
+                    "scheduled charging"
                 } else {
                     "PV-excess charging"
                 },
@@ -1122,11 +1173,12 @@ pub fn start(
                 }
                 // Off in the settings: no polling, and the UI drops the car at
                 // once. A session still running when it was switched off keeps
-                // its watchdog and stop until it ends.
+                // its watchdog and stop until it ends. The OCPP wallbox's own
+                // draw (it may be charging with the gun switched off) is kept.
                 if !ctx.hw().ev_enabled && session.is_none() {
                     ctx.telem.update(|st| {
                         st.ev.enabled = false;
-                        st.vehicle_w = 0.0;
+                        st.vehicle_w = vehicle_draw_w(0.0, st.ocpp_ev.charging, st.ocpp_ev.power_w);
                     });
                     continue;
                 }
@@ -1275,6 +1327,21 @@ mod tests {
         s.grid.net_w = 670.0;
         s.ev.charging_w = 0.0;
         assert_eq!(fuse_headroom_amps(&h, &s), Some(10));
+    }
+
+    #[test]
+    fn vehicle_draw_is_the_two_chargers_together() {
+        // Neither charging.
+        assert_eq!(vehicle_draw_w(0.0, false, 0.0), 0.0);
+        // Gun only.
+        assert_eq!(vehicle_draw_w(4200.0, false, 0.0), 4200.0);
+        // OCPP wallbox only (the usual single-charger case).
+        assert_eq!(vehicle_draw_w(0.0, true, 5500.0), 5500.0);
+        // Both at once (allow-both mode): the sum is the car's draw.
+        assert_eq!(vehicle_draw_w(4200.0, true, 5500.0), 9700.0);
+        // Below the idle threshold a charger counts as nothing.
+        assert_eq!(vehicle_draw_w(30.0, false, 0.0), 0.0);
+        assert_eq!(vehicle_draw_w(0.0, true, 20.0), 0.0);
     }
 
     #[test]

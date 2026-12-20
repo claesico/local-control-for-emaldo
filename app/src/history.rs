@@ -587,9 +587,13 @@ pub fn start(
                         t: slot,
                         soc: st.battery.soc_percent,
                         bat: st.battery.power_w,
-                        grid: st.grid.net_w,
+                        // Display figures: a front-of-meter wallbox's draw is
+                        // added to grid and house exactly as if it were
+                        // wired behind the meter, so the graphs read the
+                        // same either way (raw `st.grid` stays for control).
+                        grid: st.grid.net_w + crate::telemetry::display_car_w(&st),
                         pv: st.pv.power_w,
-                        load: st.load.net_w,
+                        load: st.load.net_w + crate::telemetry::display_car_w(&st),
                         price: current_price(&telem),
                         keepon: st.keepon_w,
                         veh: st.vehicle_w,

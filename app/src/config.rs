@@ -284,8 +284,20 @@ pub struct HardwareConfig {
     ///   the car); current tracks surplus, capped by the fuse.
     /// - `cheapest`: charge in the cheapest hours so `ev_target_kwh` is
     ///   delivered by `ev_ready_by` (prices required).
+    /// - `scheduled`: charge inside `ev_window` subject to price rules
+    ///   (`ev_sched_mode` inside, `ev_outside_mode` outside), like the
+    ///   external OCPP charger's Scheduled mode. Empty window: the price
+    ///   rule applies at all times.
     #[serde(default = "default_ev_charge_mode")]
     pub ev_charge_mode: String,
+    /// `scheduled` mode: which prices may charge inside the window
+    /// (cheap_only | avoid_high | follow_schedule).
+    #[serde(default = "default_ev_sched_mode")]
+    pub ev_sched_mode: String,
+    /// `scheduled` mode: which prices may charge outside the window
+    /// (low | not_high | off).
+    #[serde(default = "default_ev_outside_mode")]
+    pub ev_outside_mode: String,
     /// Start automatically once a car is plugged in and the mode allows,
     /// versus waiting for the operator to press Start in the web UI.
     #[serde(default = "default_true")]
@@ -749,9 +761,19 @@ pub struct OcppChargerConfig {
     pub outside_mode: crate::ev_schedule::OutsideMode,
     /// How long one "Charge now" overrides the schedule and prices, hours.
     pub charge_now_hours: u32,
-    /// When the charger starts on its own: schedule | pv_excess | manual.
+    /// When the charger starts on its own: schedule | cheapest | pv_excess | manual.
     #[serde(default)]
     pub charge_mode: crate::ev_control::OcppChargeMode,
+    /// `cheapest` mode: be ready (target delivered) by this local time, "HH:MM".
+    #[serde(default = "default_ocpp_ready_by")]
+    pub ready_by: String,
+    /// `cheapest` mode: kWh to deliver to the car by `ready_by`.
+    #[serde(default)]
+    pub target_kwh: f64,
+}
+
+fn default_ocpp_ready_by() -> String {
+    "07:00".into()
 }
 
 pub const OCPP_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
@@ -775,6 +797,8 @@ impl Default for OcppChargerConfig {
             outside_mode: crate::ev_schedule::OutsideMode::NotHigh,
             charge_now_hours: crate::ev_charge_now::DEFAULT_CHARGE_NOW_HOURS,
             charge_mode: crate::ev_control::OcppChargeMode::default(),
+            ready_by: "07:00".into(),
+            target_kwh: 0.0,
         }
     }
 }
@@ -792,6 +816,15 @@ impl OcppChargerConfig {
         self.charge_now_hours = self
             .charge_now_hours
             .clamp(1, crate::ev_charge_now::MAX_CHARGE_NOW_HOURS);
+        // A ready-by time that does not parse falls back to the default.
+        if crate::ev_schedule::parse_hhmm(&self.ready_by).is_none() {
+            self.ready_by = "07:00".into();
+        }
+        // The car cannot store an arbitrary amount: cap the target.
+        if !self.target_kwh.is_finite() || self.target_kwh < 0.0 {
+            self.target_kwh = 0.0;
+        }
+        self.target_kwh = self.target_kwh.min(100.0);
         // Times that do not parse fall back to the default window.
         let defaults = OcppChargerConfig::default();
         if crate::ev_schedule::parse_hhmm(&self.night_start).is_none() {
@@ -1839,6 +1872,12 @@ fn default_ev_fuse_reserve() -> u32 {
 fn default_ev_charge_mode() -> String {
     "manual".to_string()
 }
+fn default_ev_sched_mode() -> String {
+    "follow_schedule".to_string()
+}
+fn default_ev_outside_mode() -> String {
+    "not_high".to_string()
+}
 fn default_ev_min_current() -> u32 {
     6
 }
@@ -2105,6 +2144,8 @@ impl Default for HardwareConfig {
             ev_window: String::new(),
             ev_require_inverters: default_ev_require_inverters(),
             ev_charge_mode: default_ev_charge_mode(),
+            ev_sched_mode: default_ev_sched_mode(),
+            ev_outside_mode: default_ev_outside_mode(),
             ev_auto_start: true,
             ev_iot_button: default_ev_iot_button(),
             ev_iot_hold_s: default_ev_iot_hold(),

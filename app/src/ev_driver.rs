@@ -300,6 +300,7 @@ impl EvHub {
                 power_w: state.power_w,
                 charge_now_left_s: state.charge_now_left_s,
                 reason: state.reason.clone(),
+                unmetered: !ev.in_grid_meter,
             };
         });
         self.set_status(state);
@@ -397,6 +398,8 @@ struct Clock {
     level: Level,
     /// Import price now, EUR/kWh with VAT, when a price is known.
     price_eur_kwh: Option<f64>,
+    /// The tariff-adjusted price slots ahead, for the `cheapest` mode.
+    slots: Vec<crate::telemetry::PriceSlot>,
 }
 
 impl Clock {
@@ -425,10 +428,20 @@ impl Clock {
             .iter()
             .find(|(start, _)| *start <= now && now < *start + SLOT_SECS)
             .map(|(_, p)| *p);
+        let slots = upcoming
+            .iter()
+            .map(|&(start, eur_kwh)| crate::telemetry::PriceSlot {
+                start,
+                local_hhmm: String::new(),
+                eur_kwh,
+                estimated: false,
+            })
+            .collect();
         Clock {
             minute: hour * 60 + minute,
             level: price_now.map_or(Level::Unknown, |p| ev_schedule::level(p, cutoffs)),
             price_eur_kwh: price_now,
+            slots,
         }
     }
 }
@@ -471,6 +484,8 @@ fn settings_from(ev: &OcppChargerConfig) -> EvSettings {
         min_current_a: ev.min_current_a,
         schedule: schedule_from(ev),
         mode: ev.charge_mode,
+        ready_by: ev.ready_by.clone(),
+        target_kwh: ev.target_kwh,
     }
 }
 
@@ -548,6 +563,8 @@ fn inputs_from(
         meter_ok: fuse::meter_usable(st, now),
         minute: ctx.clock.minute,
         price_level: ctx.clock.level,
+        now_unix: now,
+        prices: ctx.clock.slots.clone(),
         charge_now: ctx.charge_now,
         finished: point.session_finished,
         surplus_w,

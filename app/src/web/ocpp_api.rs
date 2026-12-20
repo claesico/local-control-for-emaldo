@@ -91,6 +91,8 @@ impl WebServer {
             "outside_mode": ev.outside_mode,
             "charge_now_hours": ev.charge_now_hours,
             "charge_mode": ev.charge_mode,
+            "ready_by": ev.ready_by,
+            "target_kwh": ev.target_kwh,
             "manual_start_a": hub.and_then(|h| h.manual_start_a()),
             "charge_now": { "active": charge_now_left_s > 0, "left_s": charge_now_left_s },
             "ocpp_port": ev.ocpp_port,
@@ -241,6 +243,8 @@ struct Settings {
     outside_mode: Option<OutsideMode>,
     charge_now_hours: Option<u32>,
     charge_mode: Option<OcppChargeMode>,
+    ready_by: Option<String>,
+    target_kwh: Option<f64>,
 }
 
 impl Settings {
@@ -259,6 +263,12 @@ impl Settings {
         }
         if let Some(v) = &self.night_end {
             ev.night_end = v.clone();
+        }
+        if let Some(v) = &self.ready_by {
+            ev.ready_by = v.clone();
+        }
+        if let Some(v) = self.target_kwh {
+            ev.target_kwh = v;
         }
         if let Some(v) = self.schedule_mode {
             ev.schedule_mode = v;
@@ -357,14 +367,34 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
     if let Some(m) = v.get("charge_mode") {
         s.charge_mode = Some(match m.as_str() {
             Some("schedule") => OcppChargeMode::Schedule,
+            Some("cheapest") => OcppChargeMode::Cheapest,
+            Some("direct") => OcppChargeMode::Direct,
             Some("pv_excess") => OcppChargeMode::PvExcess,
             Some("manual") => OcppChargeMode::Manual,
             _ => {
                 return Err(bad_request(
-                    "charge_mode must be schedule, pv_excess or manual",
+                    "charge_mode must be schedule, cheapest, direct, pv_excess or manual",
                 ))
             }
         });
+    }
+    if let Some(text) = v.get("ready_by") {
+        let text = text
+            .as_str()
+            .ok_or_else(|| bad_request("ready_by must be text"))?;
+        if !text.is_empty() && ev_schedule::parse_hhmm(text).is_none() {
+            return Err(bad_request("ready_by must be a time as HH:MM (or empty)"));
+        }
+        s.ready_by = Some(text.to_string());
+    }
+    if let Some(n) = v.get("target_kwh") {
+        let k = n
+            .as_f64()
+            .ok_or_else(|| bad_request("target_kwh must be a number"))?;
+        if !k.is_finite() || !(0.0..=100.0).contains(&k) {
+            return Err(bad_request("target_kwh must be 0 to 100 kWh"));
+        }
+        s.target_kwh = Some(k);
     }
     for (key, field) in [
         ("night_start", &mut s.night_start),

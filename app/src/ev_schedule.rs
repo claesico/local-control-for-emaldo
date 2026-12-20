@@ -277,6 +277,63 @@ pub fn gate(schedule: &Schedule, minute: u32, level: Level) -> Gate {
     }
 }
 
+/// `scheduled` mode for either charger kind: the window and price rules of
+/// this minute, judged from the price slots ahead. `None` as the window means
+/// the rules apply all day (the built-in gun's window is optional; the OCPP
+/// charger always has one). Pure logic so both chargers decide identically.
+pub fn scheduled_gate(
+    window: Option<(u32, u32)>,
+    mode: ScheduleMode,
+    outside: OutsideMode,
+    minute: u32,
+    now_unix: u64,
+    slots: &[PriceSlot],
+) -> Gate {
+    let (start_min, end_min) = window.unwrap_or((0, 24 * 60));
+    // Slot length from the data (15 min = 900 s typical); fall back to 900.
+    let slot_len = if slots.len() >= 2 {
+        slots[1].start.saturating_sub(slots[0].start).max(60)
+    } else {
+        900
+    };
+    let cuts = cutoffs(&slots.iter().map(|s| s.eur_kwh).collect::<Vec<_>>());
+    let lvl = slots
+        .iter()
+        .find(|s| s.start <= now_unix && now_unix < s.start + slot_len)
+        .map_or(Level::Unknown, |s| level(s.eur_kwh, cuts));
+    gate(
+        &Schedule {
+            start_min,
+            end_min,
+            mode,
+            outside,
+        },
+        minute,
+        lvl,
+    )
+}
+
+/// Mode name to enum, for settings saved as text (the built-in gun stores its
+/// settings as strings).
+pub fn parse_schedule_mode(text: &str) -> Option<ScheduleMode> {
+    match text.trim() {
+        "cheap_only" => Some(ScheduleMode::CheapOnly),
+        "avoid_high" => Some(ScheduleMode::AvoidHigh),
+        "follow_schedule" => Some(ScheduleMode::FollowSchedule),
+        _ => None,
+    }
+}
+
+/// Outside-the-window rule name to enum.
+pub fn parse_outside_mode(text: &str) -> Option<OutsideMode> {
+    match text.trim() {
+        "low" => Some(OutsideMode::Low),
+        "not_high" => Some(OutsideMode::NotHigh),
+        "off" => Some(OutsideMode::Off),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +546,111 @@ mod tests {
         assert!(Gate::OutsideAllowed.allowed());
         assert!(!Gate::NotCheap.allowed());
         assert!(!Gate::OutsideOff.allowed());
+    }
+
+    /// The same night window as `NIGHT`, slots starting at midnight local so
+    /// a minute-of-day picks the slot by hour.
+    fn day_slots() -> Vec<PriceSlot> {
+        let day0 = 1_800_000_000u64 - (1_800_000_000u64 % 86_400);
+        (0..96)
+            .map(|i| slot(day0 + i * 900, if i < 48 { 0.10 } else { 0.50 }))
+            .collect()
+    }
+
+    #[test]
+    fn scheduled_gate_mirrors_the_window_and_price_rules() {
+        let slots = day_slots();
+        let day0 = slots[0].start;
+        // 01:00 local (minute 60) is inside 23:00-06:00, cheap half of the day.
+        let night_minute = 60u32;
+        // 12:00 is outside the window, dear half of the day.
+        let noon_minute = 12 * 60;
+        let now_night = day0 + 60 * 60;
+        let now_noon = day0 + 12 * 60 * 60;
+        assert_eq!(
+            scheduled_gate(
+                Some(NIGHT),
+                ScheduleMode::CheapOnly,
+                OutsideMode::Off,
+                night_minute,
+                now_night,
+                &slots
+            ),
+            Gate::InWindow
+        );
+        assert_eq!(
+            scheduled_gate(
+                Some(NIGHT),
+                ScheduleMode::CheapOnly,
+                OutsideMode::Off,
+                noon_minute,
+                now_noon,
+                &slots
+            ),
+            Gate::OutsideOff
+        );
+        // Outside rule "low" still refuses the dear midday price.
+        assert_eq!(
+            scheduled_gate(
+                Some(NIGHT),
+                ScheduleMode::FollowSchedule,
+                OutsideMode::Low,
+                noon_minute,
+                now_noon,
+                &slots
+            ),
+            Gate::OutsideNotLow
+        );
+    }
+
+    #[test]
+    fn scheduled_gate_without_a_window_applies_the_rule_all_day() {
+        let slots = day_slots();
+        let day0 = slots[0].start;
+        // Dear half of the day, minute in no explicit window: cheap_only waits.
+        assert_eq!(
+            scheduled_gate(
+                None,
+                ScheduleMode::CheapOnly,
+                OutsideMode::Off,
+                12 * 60,
+                day0 + 12 * 60 * 60,
+                &slots
+            ),
+            Gate::NotCheap
+        );
+        // Follow schedule without a window allows it whatever the price.
+        assert_eq!(
+            scheduled_gate(
+                None,
+                ScheduleMode::FollowSchedule,
+                OutsideMode::Off,
+                12 * 60,
+                day0 + 12 * 60 * 60,
+                &slots
+            ),
+            Gate::InWindow
+        );
+    }
+
+    #[test]
+    fn schedule_mode_names_round_trip() {
+        assert_eq!(
+            parse_schedule_mode("cheap_only"),
+            Some(ScheduleMode::CheapOnly)
+        );
+        assert_eq!(
+            parse_schedule_mode("avoid_high"),
+            Some(ScheduleMode::AvoidHigh)
+        );
+        assert_eq!(
+            parse_schedule_mode("follow_schedule"),
+            Some(ScheduleMode::FollowSchedule)
+        );
+        assert_eq!(parse_schedule_mode("sometimes"), None);
+        assert_eq!(parse_outside_mode("low"), Some(OutsideMode::Low));
+        assert_eq!(parse_outside_mode("not_high"), Some(OutsideMode::NotHigh));
+        assert_eq!(parse_outside_mode("off"), Some(OutsideMode::Off));
+        assert_eq!(parse_outside_mode("never"), None);
     }
 }

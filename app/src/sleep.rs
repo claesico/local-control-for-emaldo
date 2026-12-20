@@ -145,6 +145,9 @@ impl SleepController {
         // is running or the charger is ready, keep the inverters on. Turning
         // them off would drop the gun controller (it then needs ~5 s to come
         // back), so an EV session overrides any sleep request.
+        // (The external OCPP wallbox is wired on the house side: it keeps its
+        // grid power through sleep, so its charging does not depend on the
+        // inverters and does not hold them on.)
         let ev_busy = {
             let st = self.telem.current();
             let s = st.ev.session.as_str();

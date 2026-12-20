@@ -377,7 +377,7 @@ pub struct PricesState {
     pub price_forecast: Vec<(i64, f64)>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct PriceSlot {
     pub start: u64,
     pub local_hhmm: String,
@@ -474,7 +474,7 @@ pub struct EvState {
     /// Seconds left of a timed "Charge now" session on the built-in gun.
     #[serde(default)]
     pub charge_now_left_s: u64,
-    /// Charge mode: manual | pv_excess | cheapest.
+    /// Charge mode: manual | pv_excess | cheapest | scheduled.
     pub mode: String,
     pub session_started_at: u64,
     /// `hardware.ev_enabled`: whether the driver polls an EV gun at all.
@@ -504,6 +504,24 @@ pub struct OcppEvState {
     pub charge_now_left_s: u64,
     #[serde(default)]
     pub reason: String,
+    /// The wallbox is wired in front of the grid meter
+    /// (`in_grid_meter = false`): the meter's grid reading does not
+    /// contain the car, so display figures add its draw as if it were
+    /// behind the meter. Raw `grid`/`load` stay untouched for control.
+    #[serde(default)]
+    pub unmetered: bool,
+}
+
+/// The wallbox draw the grid meter cannot see (front-of-meter wiring): the
+/// amount display figures add to the shown grid and household consumption.
+/// Zero unless the car is actually drawing; an open but finished
+/// transaction adds nothing.
+pub fn display_car_w(st: &State) -> f64 {
+    if st.ocpp_ev.unmetered && st.ocpp_ev.charging && st.ocpp_ev.power_w > 50.0 {
+        st.ocpp_ev.power_w
+    } else {
+        0.0
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -794,6 +812,27 @@ impl Store {
 #[cfg(test)]
 mod derive_load_tests {
     use super::*;
+
+    #[test]
+    fn display_car_addition_follows_the_setting_and_the_draw() {
+        let mut st = State::default();
+        // Behind the meter: the grid reading already contains the car —
+        // nothing is added.
+        st.ocpp_ev.unmetered = false;
+        st.ocpp_ev.charging = true;
+        st.ocpp_ev.power_w = 5500.0;
+        assert_eq!(display_car_w(&st), 0.0);
+        // In front of the meter: the draw is added while the car draws.
+        st.ocpp_ev.unmetered = true;
+        assert_eq!(display_car_w(&st), 5500.0);
+        // An open but finished transaction (no draw) adds nothing.
+        st.ocpp_ev.power_w = 0.0;
+        assert_eq!(display_car_w(&st), 0.0);
+        // Idle-level noise does not either.
+        st.ocpp_ev.charging = true;
+        st.ocpp_ev.power_w = 20.0;
+        assert_eq!(display_car_w(&st), 0.0);
+    }
 
     #[test]
     fn load_accounts_for_battery_disregarding_order() {

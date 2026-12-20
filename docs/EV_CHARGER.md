@@ -58,26 +58,37 @@ Zaptec's own requirements (docs.zaptec.com, Nov 2026):
 
 ## Is the charger behind the grid meter? (the important question)
 
-Settings asks whether the charger's draw passes the same grid meter the
-battery reads (`policy.ocpp_charger.in_grid_meter`, default: yes — the
-usual wiring).
+The external wallbox can be wired two ways, and Settings asks which:
+**"The charger's draw passes the grid meter"**
+(`policy.ocpp_charger.in_grid_meter`, default: yes).
 
-- **Metered (default).** The meter already sees the car: the fuse math
-  removes the car's own power from the meter reading, and the shown grid
-  and house figures need no correction.
-- **Not metered** (separate metering point or a circuit the meter does not
-  see). The meter reading excludes the car. The driver then:
-  - does not subtract the car's power when computing the house load (the
-    car never makes the house look negative);
+- **Behind the meter (default).** The meter already sees the car, so the
+  shown grid and household figures include it automatically — nothing is
+  added and nothing needs correcting. The fuse math removes the car's own
+  power from the meter reading so the car does not count against itself.
+- **In front of the meter** (a separate feed the grid meter does not see).
+  The meter reading excludes the car, so the driver adds the charger's
+  reported draw to the *display* figures — the grid and household
+  consumption on the Overview and the grid/load lines of the history
+  graphs — making them read exactly as with behind-the-meter wiring. After
+  the setting, the wiring is invisible in every graph and number.
+
+  Control paths keep the raw measured figures and add the car where their
+  rules need it:
+  - does not subtract the car's power when computing the raw house load
+    (the car never makes the house look negative);
   - adds the charge point's reported per-phase currents to the fuse watch
     (meter + charger per phase must stay under the fuse limit); and
-  - adds the charge point's power to the **shown** grid import and house
-    figures on the Overview.
+  - the PV-excess and fuse-room math for the car itself does not count the
+    car against its own draw.
 
   Note: the fuse watch can only see the charger's current when the charge
   point reports `Current.Import` per phase; where it does not, the metered
-  check plus the configured maximum current are the guards. Energy history
-  (the meter's kWh counters) never includes an unmetered charger.
+  check plus the configured maximum current are the guards. The bought/sold
+  ledgers — the quarter-hour table and the daily imported/exported
+  counters — are **connection-point** figures: a front-of-meter wallbox's
+  draw nets into them (against export first), so they show what the grid
+  connection actually exchanged.
 
 ## What the driver does
 
@@ -86,13 +97,28 @@ Every 5 seconds it decides, from the main meter and the battery
 
 - **Pause charging**: stops the running charge and holds the car until
   resumed (EV charging tab or `POST /api/v1/ocpp {"action":"resume"}`).
-- **Charge mode** (`charge_mode`, matching the built-in gun's modes):
+- **Charge mode** (`charge_mode`, matching the built-in gun's modes plus one
+  of its own):
   - `schedule` (default): the night window and price rules below.
+  - `cheapest`: charge in the cheapest hours of the next 24 h so
+    `target_kwh` is delivered by `ready_by` (local time, `HH:MM`; empty
+    ready-by = no deadline). Same greedy plan as the built-in gun's
+    Cheapest hours mode.
   - `pv_excess`: charges only from export surplus (never buying grid power
     for the car), tracking surplus between the min and max current.
   - `manual`: waits for **Start** (with the per-phase current slider) or
     **Charge now** on the EV charging tab (`{"action":"start","current_a":N}`
     / `{"action":"stop"}`).
+  - `direct`: charge whenever a car is plugged in, whatever the price. The
+    charge point *pushes* its plug-in state (OCPP `StatusNotification`,
+    `Preparing`); the driver remote-starts (`RemoteStartTransaction`) on its
+    next 5 s tick, so charging begins seconds after plugging in. The fuse,
+    fresh-meter and battery-discharge safeguards still apply. A house-side
+    wallbox keeps its own grid power through inverter sleep, so plug-in and
+    start also work while the battery sleeps. (The built-in gun has no
+    equivalent: it is powered from the inverter rail and its serial link is
+    polled, not pushed, so during sleep it reports nothing and a plugged-in
+    car is picked up only once the inverters wake.)
 - **Priority**: "Battery first" gives the car what the battery's grid
   charging leaves; "Car first" gives the car the room and the fuse guard
   cuts the battery back.
@@ -155,16 +181,36 @@ When both chargers are enabled in **Base information → General**, the
 - **On:** both chargers may charge at the same time, each capped by its own
   fuse limiter. If the household main fuse is unset or smaller than the two
   chargers' combined maximum current (e.g. 16 A fuse with two 16 A
-  chargers), a warning is shown in Base information and the EV charger tab,
-  and logged in Events.
+  chargers), a warning is shown in the EV charger tab and next to the
+  toggle on the EV charging tab, and logged in Events.
 
-Shared settings across both chargers: Manual / PV-excess / scheduled modes,
+The toggle itself (**Allow both chargers at once**, `hardware.ev_allow_both`,
+default **off**) sits on the **EV charging** tab under *Charging with both
+chargers*, shown once both chargers are enabled; it saves as soon as it is
+ticked.
+
+Shared settings across both chargers: the same price/schedule modes —
+Manual / PV excess / Cheapest hours (`ev_ready_by` + `ev_target_kwh` on the
+gun, `ready_by` + `target_kwh` on OCPP) / Scheduled (window and price rules) —
 min current (`ev_min_current_a` 6–16 A on the built-in gun, `min_current_a`
 6–32 A on OCPP), max current (`ev_max_current_a` up to 16 A on the built-in
 gun, `max_current_a` up to 32 A on OCPP), phases, and a configurable
 **Charge now** duration (`ev_charge_now_hours` / `charge_now_hours`, 1–24 h,
-default 4 h). The built-in gun also exposes its auto-start window
-(`ev_window`, `HH:MM-HH:MM`) in the EV charger tab.
+default 4 h). The built-in gun's Scheduled mode reuses its auto-start window
+(`ev_window`, `HH:MM-HH:MM`) as the charge window, with the same price rules
+as OCPP (`ev_sched_mode` inside, `ev_outside_mode` outside; an empty window
+applies the inside rule all day). The gun also exposes `ev_window` for the
+other auto modes as before.
+
+The car's shown draw (`vehicle_w` on the overview and e-ink row, and the
+figure the EV-from-battery rules work on) is **both chargers together**:
+with single-charger-at-a-time the running charger's power *is* the car's
+draw, and with "allow both" the two are summed. The wallbox's own draw is
+included in the shown grid and household figures either way (see the
+metering section above). Sleep is only
+held off by the **built-in gun** (it is powered from the inverter rail);
+the external wallbox keeps its own grid power through sleep, so its
+charging neither needs the inverters nor blocks sleep.
 
 ## Limits
 
@@ -183,7 +229,7 @@ default 4 h). The built-in gun also exposes its auto-start window
 `GET /api/v1/ocpp` — status, charge point, vehicle, settings.
 `POST /api/v1/ocpp` — `{"action":"pause"|"resume"|"start"|"stop"|"charge_now"|"cancel_charge_now"}`
 (`"start"` takes optional `"current_a"`) or
-`{"settings":{enabled, charge_mode, max_current_a, min_current_a, phases, priority,
+`{"settings":{enabled, charge_mode, ready_by, target_kwh, max_current_a, min_current_a, phases, priority,
 charge_from_battery_discharge, in_grid_meter, night_start, night_end,
 schedule_mode, outside_mode, charge_now_hours, ocpp_port, ocpp_password}}`.
 Admin only. `GET /api/v1/config` shows the section with the password masked.

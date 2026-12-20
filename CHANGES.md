@@ -1,19 +1,28 @@
+## v0.32.2 — 2026-12-20
+
+Patch release fixing the remaining release-CI test failure:
+
+- **Keep the PTY master open until the slave has read the reply**
+  (`bus::tests::fast_setpoint_write_preserves_template_and_skips_preread`).
+  The fake-slave thread returned immediately after `write_all`, dropping the
+  master fd before the main thread was scheduled to read on a 4-vCPU runner.
+  On Linux, closing the last PTY master discards unread slave input
+  (`POLLHUP` / EOF), which surfaced as `fast write: timeout` or
+  `tx drain stalled`. Returning `master` in the `JoinHandle` keeps it open
+  until after `join()` (the same pattern `mcu_proto.rs` already used).
+  Verified with 100/100 single-test runs and 5/5 full-suite runs pinned to
+  4 CPUs (`taskset -c 0-3`), plus both release builds and packaging.
+
 ## v0.32.1 — 2026-12-20
 
-Patch release fixing the `v0.32.0` release CI failure:
+Patch release hardening PTY test helpers:
 
 - **Thread-safe PTY creation in tests (`ptytest::open_pty`).** `open_pty`
-  used `libc::ptsname()`, which returns a pointer to a shared static buffer;
-  under parallel `cargo test` threads, another thread could overwrite the
-  path before it was copied, handing a test another test's slave port
-  (`bus::tests::fast_setpoint_write_preserves_template_and_skips_preread`
-  failed on CI with `timeout` / `tx drain stalled`). It now queries the PTY
-  number directly from the kernel (`TIOCGPTN`), and the duplicate `ptsname()`
-  helpers in `modbus.rs` and `ev.rs` tests use the same helper. Added an
-  8-thread concurrent PTY regression test.
-- **Tests.** 828 app tests (including the concurrent PTY test) + 39 `bridge`
-  crate tests; both `x86_64-unknown-linux-gnu` and
-  `armv7-unknown-linux-gnueabihf` release builds and packaging verified.
+  used `libc::ptsname()`, which returns a pointer to a shared static buffer
+  that concurrent callers can overwrite before copying it. It now queries
+  the PTY number directly from the kernel (`TIOCGPTN`), and the duplicate
+  `ptsname()` helpers in `modbus.rs` and `ev.rs` tests use the same helper.
+  Added an 8-thread concurrent PTY regression test.
 
 ## v0.32.0 — 2026-12-20
 

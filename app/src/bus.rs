@@ -662,7 +662,10 @@ mod tests {
             let mut echo = hdr.to_vec();
             echo.extend(crate::modbus::crc16(&echo));
             master.write_all(&echo).unwrap();
-            tail[..12].to_vec()
+            // Keep the master open in the JoinHandle until the main thread
+            // has joined: closing a PTY master discards unread slave input,
+            // which raced the slave's read on 4-vCPU runners (POLLHUP / EOF).
+            (tail[..12].to_vec(), master)
         });
         let tpl = [300u16, 5000, 560, 0, 0, 300];
         let res = b.write_setpoint_fast(
@@ -676,7 +679,7 @@ mod tests {
         );
         assert_eq!(res.len(), 1);
         assert!(res[0].1.is_ok(), "{:?}", res[0].1);
-        let data = srv.join().unwrap();
+        let (data, _master_kept_open) = srv.join().unwrap();
         let words: Vec<i16> = data
             .as_chunks::<2>()
             .0

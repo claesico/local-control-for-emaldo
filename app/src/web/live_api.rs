@@ -37,6 +37,13 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
         "load_w": st.load.net_w + crate::telemetry::display_car_w(st),
         "keepon_w": st.keepon_w,
         "ev_w": st.vehicle_w,
+        "ev_phase_a": st.ocpp_ev.phase_a,
+        "ev_unmetered": st.ocpp_ev.unmetered,
+        "ev_phases": if st.ocpp_ev.charging && st.ocpp_ev.phases > 0 {
+            st.ocpp_ev.phases
+        } else {
+            cfg.hardware.ev_phases.max(1)
+        },
         "ev_enabled": st.ev.enabled,
         "soc_percent": st.battery.soc_percent,
         "price_eur_kwh": price.map(|s| s.eur_kwh),
@@ -98,6 +105,9 @@ mod tests {
                 "battery_w",
                 "devices",
                 "ev_enabled",
+                "ev_phase_a",
+                "ev_phases",
+                "ev_unmetered",
                 "ev_w",
                 "grid_phase_a",
                 "grid_phase_w",

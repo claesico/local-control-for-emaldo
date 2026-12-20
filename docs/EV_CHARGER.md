@@ -262,6 +262,11 @@ charge_from_battery_discharge, in_grid_meter, night_start, night_end,
 schedule_mode, outside_mode, charge_now_hours, ocpp_port, ocpp_password}}`.
 Admin only. `GET /api/v1/config` shows the section with the password masked.
 
+For bench or first-charge checks, `scripts/ocpp_field_test.py` runs a
+read-only `preflight`, a live `watch` of grid phases vs OCPP `MeterValues`
+(with an automatic front-/behind-the-meter wiring cross-check once the car
+draws > 1 kW), and a Markdown `report` of the OCPP exchange over SSH.
+
 ## Provenance
 
 Protocol, server, control and driver modules (`ocpp.rs`, `ocpp_server.rs`,
@@ -270,4 +275,47 @@ Hannes Westman's fork (github.com/klaparp/local-control-for-emaldo, the
 OCPP commits of 2026-12-10) and adapted: config section renamed to
 `policy.ocpp_charger`, endpoint `/api/v1/ocpp`, and the meter-inclusion
 question (`in_grid_meter`) added to the control math, the fuse watch and
-the UI. Not yet tested on real hardware.
+the UI.
+
+## Hardware validation (2026-12-20)
+
+**Tested on real hardware** (`emaldo-battery`, SE4, v0.32.3) with a **Zaptec
+wallbox (`GPN032403`, OCPP firmware)** wired **in front of the grid meter**
+(`in_grid_meter = false`), a **16 A main fuse** (80 % guard = 12.8 A), and a
+**Volvo EX40** (3-phase 11 kW onboard charger):
+
+- **Link & metering:** WebSocket connect to `ws://<driver>:8887/ocpp/<serial>`
+  re-arms `MeterValueSampleInterval=10` and `MeterValuesSampledData`
+  (`Energy.Active.Import.Register,Power.Active.Import,Current.Import,Current.Offered`)
+  on every connect, with or without a new `BootNotification`; both answered
+  `Accepted`. `TriggerMessage(MeterValues)` every 5 s while charging was
+  accepted and answered within ~200 ms.
+- **Zaptec profile unit (open question resolved):** `SetChargingProfile` with
+  `chargingProfilePurpose: "TxDefaultProfile"`, `chargingProfileKind: "Absolute"`,
+  `chargingRateUnit: "A"`, `startSchedule`, and `numberPhases: 3` is **amperes
+  per phase**. A 6 A profile drew `5.9 A` per phase (~4.07 kW); a 10 A profile
+  drew `9.5–9.6 A` per phase (~6.6 kW, normal EV regulation margin below the
+  limit). `Current.Offered` reported the profile limit exactly (6.0 A / 10.0 A).
+- **Volvo EX40 phase ramp:** on a fresh start the EX40 first draws ~0.5–5.9 A
+  on a single phase (L3) for ~20 s while its onboard charger checks in, then
+  engages L1 and L2 for full 3-phase charging.
+- **Plug / unplug / `Finishing`:** plugging in pushes `StatusNotification:
+  Preparing`; unplugging mid-charge pushes `SuspendedEV` →
+  `StopTransaction(reason: "EVDisconnected")` → `Finishing`, and the driver
+  clears the open transaction and live power/current while keeping the energy
+  register. After a ~10 s unplug it reports `Available` (driver holds with "No
+  car connected") then `Preparing`. A quick re-plug right as `StopTransaction`
+  is processed can leave the box in `Finishing`; Zaptec accepts
+  `RemoteStartTransaction` directly from `Finishing` as well as `Preparing`.
+- **Fuse guard & dwell:** with a ~2 kW house load on L3 (8.8 A), an armed 6 A
+  start held with "Not enough room under the main fuse for the minimal car
+  current" and fired automatically once L3 freed up; while charging, the car
+  was capped to 10 A by the busiest phase (12.8 − ~2.1 A). Pause, web Stop,
+  unplug and schedule stops all start the 2-minute restart dwell.
+- **Display & statistics:** front-of-meter draw is added to the Overview and
+  history grid/load figures; Vehicle, Grid and House/Addition in `ampere` mode
+  show true per-phase amps on both the web Overview and the e-ink panel.
+- **Known limits on Zaptec:** OCPP 1.6 does not report the car's SoC (charge
+  completion is detected via `SuspendedEV` with < 100 W for 60 s, keeping the
+  transaction open for preheating), and `BootNotification` vendor/model fields
+  are only populated if the wallbox reboots while connected.

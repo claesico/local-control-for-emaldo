@@ -522,6 +522,12 @@ pub struct OcppEvState {
     /// behind the meter. Raw `grid`/`load` stay untouched for control.
     #[serde(default)]
     pub unmetered: bool,
+    /// Measured per-phase car current reported by the wallbox (L1–L3), A.
+    #[serde(default)]
+    pub phase_a: [Option<f64>; 3],
+    /// Configured car phases (1 or 3); 0 = unknown.
+    #[serde(default)]
+    pub phases: u32,
 }
 
 /// The wallbox draw the grid meter cannot see (front-of-meter wiring): the
@@ -534,6 +540,91 @@ pub fn display_car_w(st: &State) -> f64 {
     } else {
         0.0
     }
+}
+
+/// The car's current per phase, A, for the "ampere" flow unit. Prefer the
+/// wallbox's measured per-phase currents; otherwise spread `vehicle_w` over
+/// the active charger's phases. Dividing 3-phase watts by 230 V alone reads
+/// as 3x the real per-phase current (18 A shown for a 6 A 3-phase charge).
+pub fn vehicle_amps(st: &State, gun_phases: u32) -> Option<f64> {
+    if st.vehicle_w.abs() <= 50.0 {
+        return None;
+    }
+    let ocpp_only = st.ocpp_ev.charging && st.ev.charging_w <= 50.0;
+    if ocpp_only {
+        if let Some(car) = ocpp_car_phase_a(st) {
+            return Some(car.iter().copied().fold(0.0_f64, f64::max));
+        }
+    }
+    let phases = if ocpp_only && st.ocpp_ev.phases > 0 {
+        st.ocpp_ev.phases
+    } else {
+        gun_phases.max(1)
+    };
+    Some(st.vehicle_w.abs() / (230.0 * f64::from(phases)))
+}
+
+/// Measured car current per phase (L1–L3), A, while an OCPP wallbox is
+/// charging; a phase without a reading falls back to `power_w / (230 * phases)`.
+fn ocpp_car_phase_a(st: &State) -> Option<[f64; 3]> {
+    if !st.ocpp_ev.charging || st.ocpp_ev.power_w <= 50.0 {
+        return None;
+    }
+    let phases = f64::from(st.ocpp_ev.phases.max(1));
+    let est = st.ocpp_ev.power_w / (230.0 * phases);
+    Some(std::array::from_fn(|i| {
+        st.ocpp_ev.phase_a[i].filter(|a| *a >= 0.5).unwrap_or(est)
+    }))
+}
+
+/// Signed per-phase current at the grid connection (+ import, - export), A.
+/// A front-of-meter wallbox's draw is added because the meter cannot see it;
+/// behind the meter the reading already includes the car. None without a meter.
+pub fn connection_phase_a(st: &State) -> Option<[f64; 3]> {
+    if !st.meter.available {
+        return None;
+    }
+    let car = if st.ocpp_ev.unmetered {
+        ocpp_car_phase_a(st)
+    } else {
+        None
+    };
+    Some(std::array::from_fn(|i| {
+        let m = if st.meter.power_w[i] < 0 {
+            -st.meter.current_a[i]
+        } else {
+            st.meter.current_a[i]
+        };
+        m + car.map_or(0.0, |c| c[i])
+    }))
+}
+
+/// Current on the busiest phase at the grid connection, A, in the direction
+/// of `grid_display_w` (import by default, export when below -20 W).
+pub fn grid_phase_amps(st: &State, grid_display_w: f64) -> Option<f64> {
+    let p = connection_phase_a(st)?;
+    let a = if grid_display_w < -20.0 {
+        -p.iter().copied().fold(f64::INFINITY, f64::min)
+    } else {
+        p.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    };
+    Some(a.max(0.0))
+}
+
+/// Current on the busiest phase of the household load (connection minus the
+/// car), A. This is what the panel's "Addition" row shows in ampere mode.
+pub fn house_phase_amps(st: &State) -> Option<f64> {
+    let p = connection_phase_a(st)?;
+    let car = ocpp_car_phase_a(st);
+    let max_a = (0..3)
+        .map(|i| {
+            // `connection_phase_a` adds the car when front-of-meter and the
+            // meter already includes it when behind, so subtract it either way.
+            let c = car.map_or(0.0, |c| c[i]);
+            (p[i] - c).max(0.0)
+        })
+        .fold(0.0_f64, f64::max);
+    Some(max_a)
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -123,6 +123,14 @@ impl Link {
         self.attach(outbox);
     }
 
+    /// For tests: a charge point is connected, and its commands can be read.
+    #[cfg(test)]
+    pub fn connect_for_test_rx(&mut self) -> mpsc::Receiver<String> {
+        let (outbox, inbox) = mpsc::channel();
+        self.attach(outbox);
+        inbox
+    }
+
     /// For tests: the charge point has refused a 0 A limit.
     #[cfg(test)]
     pub fn refuse_pause(&mut self) {

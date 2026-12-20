@@ -104,10 +104,11 @@ function renderHero(pv, grid, bat, load, soc, meta, keepon) {
   HERO_LAST = [pv, grid, bat, load, soc, meta, keepon];
   // The configured unit — watts, amps or cost per hour — with the sign kept.
   const f = (w) => fiVal(w, true);
+  const houseW = Math.max(0, (load || 0) - (HERO_EV.on && HERO_EV.inLoad ? HERO_EV.w : 0));
   $("v_pv").textContent = f(pv);
-  $("v_grid").textContent = f(grid);
+  $("v_grid").textContent = FLOW_UNIT === "ampere" ? fiGridVal(grid) : f(grid);
   $("v_bat").textContent = f(bat);
-  $("v_load").textContent = f(load);
+  $("v_load").textContent = FLOW_UNIT === "ampere" ? fiHouseVal(houseW) : f(load);
   if ($("v_keepon")) $("v_keepon").textContent = f(keepon || 0);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " % charged";
   $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
@@ -140,7 +141,8 @@ function renderHero(pv, grid, bat, load, soc, meta, keepon) {
 let FLOW_STYLE = "illustrated";
 let FLOW_UNIT = "watt";                           // "watt" (default), "ampere" or "cost"
 let HERO_PRICE = null;                            // current slot: { eur_kwh, currency }, market currency
-let HERO_EV = { on: false, w: 0, inLoad: false }; // set by the role renderers
+let HERO_EV = { on: false, w: 0, inLoad: false, phaseA: null, phases: 3, inMeter: true }; // set by the role renderers
+let HERO_GRID = { phaseA: null, phaseW: null }; // meter per-phase readings, when present
 let HERO_DEVICES = { solar: true, ev: false, keepon: false }; // set from status/live `devices`
 let HERO_LAST = null;                               // last renderHero figures
 const FI = {};                                      // element refs once built
@@ -283,12 +285,15 @@ function fiKw(w) {
   return a < 1000 ? Math.round(a) + " W" : (a / 1000).toFixed(1).replace(/\.0$/, "") + " kW";
 }
 
-// Watts -> amps at the mains voltage; below 10 A two decimals keep the
-// small flows readable that whole amps would flatten.
+// Watts -> per-phase AC amps on the 3-phase system; below 10 A two decimals
+// keep the small flows readable that whole amps would flatten.
 const FLOW_VOLTAGE = 230;
-function fiAmp(w) {
-  const a = Math.abs(w) / FLOW_VOLTAGE;
+const FLOW_PHASES = 3;
+function fiFormatAmp(a) {
   return (a >= 10 ? Math.round(a) : +a.toFixed(2)) + " A";
+}
+function fiAmp(w) {
+  return fiFormatAmp(Math.abs(w) / (FLOW_VOLTAGE * FLOW_PHASES));
 }
 
 // The diagram's current price, in the shown currency; converted once the
@@ -330,6 +335,55 @@ function fiVal(w, signed) {
   // house; watts are the natural unit there. Keep fmtkW's minus sign.
   if (signed) return Math.abs(w) < 1000 ? (w < 0 ? "−" : "") + Math.round(Math.abs(w)) + " W" : fmtkW(w);
   return fiKw(w);
+}
+
+// The EV node's ampere figure is per phase (like the EV card and the car),
+// not 3-phase watts / 230 V which reads as 3x the per-phase current.
+function fiVehicleVal(w, phaseA, phases) {
+  if (FLOW_UNIT === "ampere" && w !== null && w !== undefined) {
+    const c = carCurrent(phaseA, w, phases);
+    if (c.amps !== null && c.amps !== undefined) {
+      return (c.amps >= 10 ? Math.round(c.amps) : +c.amps.toFixed(2)) + " A";
+    }
+  }
+  return fiVal(w, false);
+}
+
+function carPhaseArray(phaseA, watts, phases) {
+  if (Array.isArray(phaseA) && phaseA.some((a) => typeof a === "number" && a >= CAR_PHASE_MIN_A)) {
+    return [0, 1, 2].map((i) => Math.max(0, phaseA[i] || 0));
+  }
+  const est = watts / (FLOW_VOLTAGE * (phases === 1 ? 1 : FLOW_PHASES));
+  return phases === 1 ? [est, 0, 0] : [est, est, est];
+}
+
+// Signed per-phase current at the house's main connection (+ import, - export),
+// adding a front-of-meter wallbox's draw that the grid meter cannot see.
+function heroConnectionPhaseA() {
+  const mA = HERO_GRID.phaseA, mW = HERO_GRID.phaseW;
+  if (!Array.isArray(mA) || mA.length < 3 || !mA.every((a) => typeof a === "number")) return null;
+  const carA = HERO_EV.w > 20 ? carPhaseArray(HERO_EV.phaseA, HERO_EV.w, HERO_EV.phases) : [0, 0, 0];
+  return [0, 1, 2].map((i) => (Array.isArray(mW) && mW[i] < 0 ? -mA[i] : mA[i]) + (HERO_EV.inMeter ? 0 : carA[i]));
+}
+
+// Busiest phase at the grid connection (what the main fuse actually feels),
+// falling back to 3-phase W / 690 V when no per-phase meter reading exists.
+function fiGridVal(grid) {
+  if (FLOW_UNIT !== "ampere" || grid === null || grid === undefined) return fiVal(grid, false);
+  const p = heroConnectionPhaseA();
+  if (!p) return fiAmp(grid);
+  const a = grid < -20 ? -Math.min.apply(null, p) : Math.max.apply(null, p);
+  return fiFormatAmp(Math.max(0, a));
+}
+
+// Busiest phase of the household load (connection minus the car).
+function fiHouseVal(house) {
+  if (FLOW_UNIT !== "ampere" || house === null || house === undefined) return fiVal(house, false);
+  const p = heroConnectionPhaseA();
+  if (!p) return fiAmp(house);
+  const carA = HERO_EV.w > 20 ? carPhaseArray(HERO_EV.phaseA, HERO_EV.w, HERO_EV.phases) : [0, 0, 0];
+  const a = Math.max.apply(null, [0, 1, 2].map((i) => Math.max(0, p[i] - carA[i])));
+  return fiFormatAmp(a);
 }
 
 /// Split the figures into flows. Solar covers the house first, then the
@@ -390,9 +444,12 @@ function renderIllustrated(pv, grid, bat, load, soc, keepon) {
   const setVal = (id, w, colour) => { FI[id].textContent = fiVal(w, false); FI[id].setAttribute("fill", colour); };
   setVal("fi_v_bat", known ? b : null, charging ? "#38BDF8" : discharging ? "#10B981" : dim);
   setVal("fi_v_grid", known ? grid : null, grid > 20 ? "#F59E0B" : grid < -20 ? "#FB7185" : dim);
+  if (known) FI.fi_v_grid.textContent = fiGridVal(grid);
   setVal("fi_v_pv", known ? pv : null, pv > 20 ? "#FACC15" : dim);
   setVal("fi_v_ev", known ? ev : null, ev > 20 ? "#38BDF8" : dim);
+  if (known) FI.fi_v_ev.textContent = fiVehicleVal(ev, HERO_EV.phaseA, HERO_EV.phases);
   setVal("fi_v_load", house, house > 20 ? "#38BDF8" : dim);
+  if (known) FI.fi_v_load.textContent = fiHouseVal(house);
   if (FI.fi_v_keepon) setVal("fi_v_keepon", known ? (keepon || 0) : null, (keepon || 0) > 20 ? "#F472B6" : dim);
 
   const pct = Math.max(0, Math.min(100, soc || 0));
@@ -1300,7 +1357,8 @@ async function refreshLive() {
   // The car is one of the figures like any other; the sign-in view shows it
   // when the live figures say there is one (see web.live_without_login for
   // whether there are any figures at all before login).
-  HERO_EV = { on: !!live.ev_enabled, w: live.ev_w || 0, inLoad: true };
+  HERO_EV = { on: !!live.ev_enabled, w: live.ev_w || 0, inLoad: true, phaseA: live.ev_phase_a || null, phases: live.ev_phases || 3, inMeter: live.ev_unmetered !== true };
+  HERO_GRID = { phaseA: live.grid_phase_a || null, phaseW: live.grid_phase_w || null };
   HERO_PRICE = live.price_eur_kwh === undefined || live.price_eur_kwh === null
     ? null : { eur_kwh: live.price_eur_kwh, currency: live.price_currency || "EUR" };
   applyDevices(live.devices);
@@ -1678,11 +1736,16 @@ function renderDriverState(st) {
   const veh = st.vehicle_w || 0;
   const nEv = $("n_ev");
   if (nEv) nEv.toggleAttribute("hidden", !evOn);
-  if ($("v_ev")) $("v_ev").textContent = fiVal(veh, false);
+  const ocppOnly = OCPP && OCPP.enabled && (!st.ev || !st.ev.charging_w);
+  const evPhaseA = ocppOnly && OCPP.vehicle ? OCPP.vehicle.phase_a : null;
+  const evPhases = ocppOnly && OCPP.phases ? OCPP.phases : ((CFG && CFG.hardware && CFG.hardware.ev_phases) || 3);
+  HERO_EV = { on: veh > 20, w: veh, inLoad: true, phaseA: evPhaseA, phases: evPhases, inMeter: !(OCPP && OCPP.in_grid_meter === false) };
+  HERO_GRID = {
+    phaseA: st.meter && st.meter.available ? st.meter.current_a : null,
+    phaseW: st.meter && st.meter.available ? st.meter.power_w : null,
+  };
+  if ($("v_ev")) $("v_ev").textContent = fiVehicleVal(veh, evPhaseA, evPhases);
   setArc("a_ev", evOn && Math.abs(veh) > 20);
-  // load counts the car too (see fuse_headroom_amps); the flow grid figure
-  // already includes a front-of-meter wallbox's draw (live_api).
-  HERO_EV = { on: veh > 20, w: veh, inLoad: true };
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +

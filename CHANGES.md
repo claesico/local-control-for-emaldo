@@ -1,3 +1,40 @@
+## v0.32.3 — 2026-12-20
+
+Patch release fixing the OCPP deadlock found on first real-hardware charge and
+making the ampere flow unit show true per-phase currents:
+
+- **OCPP control-loop self-deadlock (`ev_driver.rs`).** `EvHub::tick` locked
+  `self.link()` to send the decided commands and then called `self.link()`
+  again for `TriggerMessage(MeterValues)` while the first `MutexGuard` was
+  still in scope. As soon as a `StartTransaction` arrived (`charging = true`),
+  the next 5 s tick locked the non-reentrant `Mutex<Link>` twice on the same
+  thread, freezing `ev-control`, every `ocpp-session` thread, and the web OCPP
+  endpoints while the wallbox kept charging on its `TxDefaultProfile`. The
+  tick now reuses the single guard; regression test
+  `a_charging_tick_sends_meter_trigger_without_deadlocking` runs a full tick
+  with an open transaction and writes enabled.
+- **Restart dwell after any stop (`ev_driver.rs`).** `track_stop` starts the
+  2-minute settle dwell whenever an open transaction ends — web Stop/Pause,
+  schedule/stall stop, or EV-side disconnect — and clears the last start and
+  sent limit so the UI no longer shows a stale `sent` current after a stop.
+- **True per-phase ampere readouts (e-ink panel + web Overview).** In
+  `flow_unit = "ampere"`, Vehicle now uses the wallbox's measured per-phase
+  `Current.Import` (or `W / (230 V × phases)`), Grid shows the busiest phase at
+  the connection (meter ± front-of-meter wallbox draw), and House / Addition
+  shows the busiest household phase (connection minus car). Solar, Battery and
+  Keep-On fall back to `W / 690 V` instead of `W / 230 V`, which had shown 3×
+  the real per-phase current on 3-phase flows (e.g. `18 A` for a 6 A 3-phase
+  car and `31 A` on a 16 A fuse).
+- **Live hardware validation (`emaldo-battery`, SE4).** Tested end-to-end with
+  a Zaptec (`GPN032403`, front-of-meter wiring, 16 A main fuse at 80% guard)
+  and a Volvo EX40: WebSocket auth/config (`MeterValueSampleInterval=10`,
+  `MeterValuesSampledData`, 5 s `TriggerMessage`), plug-in / unplug /
+  re-plug, per-phase fuse-cap hold when L3 had < 6 A room, manual starts at
+  6 A (~4.07 kW) and 10 A (~6.6 kW), `SetChargingProfile` unit check
+  (amps per phase), RemoteStop, Pause/Resume, Charge now / cancel, restart
+  dwell, driver-restart recovery with an open transaction, and the
+  23:00–06:00 scheduled night window. 828 app tests pass.
+
 ## v0.32.2 — 2026-12-20
 
 Patch release fixing the remaining release-CI test failure:

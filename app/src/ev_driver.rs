@@ -211,6 +211,7 @@ impl EvHub {
             let mut link = self.link();
             track_finished(memory, now, &mut link);
             track_stalled(memory, now, &link);
+            track_stop(memory, now, link.point().transaction_id);
             let ctx = TickContext {
                 clock: &clock,
                 charge_now: charge_now_left_s > 0,
@@ -263,9 +264,10 @@ impl EvHub {
             // While the car draws, ask for a fresh meter reading each tick:
             // the fuse watch on an unmetered charger depends on the charge
             // point's own current, and charge points do not all sample alone.
+            // Reuse `link`: `self.link()` here would lock the same non-reentrant
+            // mutex a second time while the guard above is still alive.
             if readings.charging {
-                self.link()
-                    .command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
+                link.command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
             }
         } else {
             for (action, _) in &commands {
@@ -321,6 +323,8 @@ impl EvHub {
                 charge_now_left_s: state.charge_now_left_s,
                 reason: state.reason.clone(),
                 unmetered: !ev.in_grid_meter,
+                phase_a: readings.phase_a,
+                phases,
             };
         });
         self.set_status(state);
@@ -393,6 +397,7 @@ struct Readings {
     offered_a: Option<u32>,
     power_w: f64,
     energy_kwh: f64,
+    phase_a: [Option<f64>; 3],
 }
 
 impl Readings {
@@ -406,6 +411,7 @@ impl Readings {
             offered_a: point.meter.current_offered_a.map(|a| a.round() as u32),
             power_w: point.meter.power_w.unwrap_or(0.0),
             energy_kwh: point.meter.energy_kwh.unwrap_or(0.0),
+            phase_a: point.meter.current_a,
         }
     }
 }
@@ -484,6 +490,8 @@ struct Memory {
     /// When the last stop was sent, and for which transaction.
     last_stop: Option<u64>,
     last_stop_tx: Option<i64>,
+    /// The open transaction seen last tick, to spot any ended transaction.
+    seen_open_tx: Option<i64>,
     /// Since when the car has been suspended with almost no draw in the open
     /// charge (see `track_finished`).
     suspended_since: Option<u64>,
@@ -855,6 +863,19 @@ fn overload_note(
     ))
 }
 
+/// Starts the restart dwell when an open transaction ends, however it ended:
+/// a web Stop, a schedule/stall stop from `stop_commands`, or the car
+/// unplugging. Clears the last start and sent limit so the next start after
+/// the dwell is not delayed again by `START_RETRY` or reported as still sent.
+fn track_stop(memory: &mut Memory, now: u64, open_tx: Option<i64>) {
+    if memory.seen_open_tx.is_some() && open_tx.is_none() {
+        memory.last_stop = Some(now);
+        memory.last_start = None;
+        memory.sent_current_a = None;
+    }
+    memory.seen_open_tx = open_tx;
+}
+
 /// Marks the open charge as finished once the car has stayed suspended with
 /// almost no draw for `FINISHED_AFTER`. The mark is kept by the charge point's
 /// state until the transaction ends, so the wait survives a restart.
@@ -952,6 +973,69 @@ mod tests {
             manual_start_a: None,
             memory,
         }
+    }
+
+    /// A tick while a transaction is open and writes are enabled sends both the
+    /// decided commands and `TriggerMessage(MeterValues)` under one link lock.
+    /// Locking `self.link()` again for the trigger used to self-deadlock here.
+    #[test]
+    fn a_charging_tick_sends_meter_trigger_without_deadlocking() {
+        let dir = std::env::temp_dir().join(format!("lce-ev-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let mut conf = cfg.get();
+        conf.control.writes_enabled = true;
+        conf.policy.ocpp_charger.enabled = true;
+        conf.policy.ocpp_charger.charge_mode = OcppChargeMode::Manual;
+        cfg.save(&conf).unwrap();
+
+        let telem = TelemStore::new();
+        telem.update(|s| {
+            s.meter.available = true;
+            s.meter.updated_at = now_unix();
+            s.meter.voltage_v = [230.0; 3];
+        });
+        let link: SharedLink = Arc::new(Mutex::new(Link::restored(TransactionState {
+            last_issued: 1,
+            open: Some(1),
+            finished: false,
+        })));
+        let rx = link.lock().unwrap().connect_for_test_rx();
+        let hub = Arc::new(EvHub {
+            link,
+            listen_port: 8887,
+            status: Mutex::new(EvStatus::default()),
+            manual_start: Mutex::new(Some(6)),
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = {
+            let hub = Arc::clone(&hub);
+            let cfg = Arc::clone(&cfg);
+            let telem = Arc::clone(&telem);
+            std::thread::spawn(move || {
+                let mut memory = Memory::default();
+                hub.tick(&cfg, &telem, &mut memory);
+                let _ = done_tx.send(());
+            })
+        };
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tick deadlocked while charging with writes enabled");
+        worker.join().unwrap();
+
+        let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|f| f.contains("\"TriggerMessage\"") && f.contains("\"MeterValues\"")),
+            "expected a MeterValues trigger, got {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|f| f.contains("\"SetChargingProfile\"")),
+            "expected the manual 6 A profile, got {sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1232,6 +1316,27 @@ mod tests {
         assert!(inputs_from(&policy, &st, now, &link, &ctx_for(&clock, &memory)).settling);
         memory.last_stop = Some(now - 120);
         assert!(!inputs_from(&policy, &st, now, &link, &ctx_for(&clock, &memory)).settling);
+    }
+
+    #[test]
+    fn any_ended_transaction_starts_the_restart_dwell() {
+        let mut memory = Memory {
+            last_start: Some(4900),
+            sent_current_a: Some(10),
+            ..Memory::default()
+        };
+        track_stop(&mut memory, 4990, Some(3));
+        assert_eq!(memory.last_stop, None, "still open: no dwell yet");
+        // A web Stop or unplug ends transaction 3 without stop_commands().
+        track_stop(&mut memory, 5000, None);
+        assert_eq!(memory.last_stop, Some(5000));
+        assert_eq!(memory.last_start, None);
+        assert_eq!(memory.sent_current_a, None);
+        // Restoring an already-open transaction on startup is not a stop.
+        let mut restored = Memory::default();
+        track_stop(&mut restored, 6000, Some(7));
+        track_stop(&mut restored, 6005, Some(7));
+        assert_eq!(restored.last_stop, None);
     }
 
     #[test]

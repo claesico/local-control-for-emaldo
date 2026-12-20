@@ -61,7 +61,11 @@ pub fn start(telem: Arc<TelemStore>) {
                         });
                     }
                     st.inverters[0].running = pv > 1.0 || bat.abs() > 1.0;
-                    st.inverters[0].frequency_hz = 50.0;
+                    // Synthetic 50 Hz with a slow ±0.08 Hz swing so grid
+                    // frequency telemetry and frequency-responsive demos move.
+                    let freq = 50.0 + 0.08 * (t * 37.0).sin();
+                    st.inverters[0].frequency_hz = freq;
+                    st.inverters[0].balancing_freq_hz = freq;
                     st.inverters[0].power_w = pv - bat;
                 });
             }

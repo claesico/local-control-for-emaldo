@@ -1,3 +1,164 @@
+## v0.32.3 — 2026-12-20
+
+Patch release fixing the OCPP deadlock found on first real-hardware charge and
+making the ampere flow unit show true per-phase currents:
+
+- **OCPP control-loop self-deadlock (`ev_driver.rs`).** `EvHub::tick` locked
+  `self.link()` to send the decided commands and then called `self.link()`
+  again for `TriggerMessage(MeterValues)` while the first `MutexGuard` was
+  still in scope. As soon as a `StartTransaction` arrived (`charging = true`),
+  the next 5 s tick locked the non-reentrant `Mutex<Link>` twice on the same
+  thread, freezing `ev-control`, every `ocpp-session` thread, and the web OCPP
+  endpoints while the wallbox kept charging on its `TxDefaultProfile`. The
+  tick now reuses the single guard; regression test
+  `a_charging_tick_sends_meter_trigger_without_deadlocking` runs a full tick
+  with an open transaction and writes enabled.
+- **Restart dwell after any stop (`ev_driver.rs`).** `track_stop` starts the
+  2-minute settle dwell whenever an open transaction ends — web Stop/Pause,
+  schedule/stall stop, or EV-side disconnect — and clears the last start and
+  sent limit so the UI no longer shows a stale `sent` current after a stop.
+- **True per-phase ampere readouts (e-ink panel + web Overview).** In
+  `flow_unit = "ampere"`, Vehicle now uses the wallbox's measured per-phase
+  `Current.Import` (or `W / (230 V × phases)`), Grid shows the busiest phase at
+  the connection (meter ± front-of-meter wallbox draw), and House / Addition
+  shows the busiest household phase (connection minus car). Solar, Battery and
+  Keep-On fall back to `W / 690 V` instead of `W / 230 V`, which had shown 3×
+  the real per-phase current on 3-phase flows (e.g. `18 A` for a 6 A 3-phase
+  car and `31 A` on a 16 A fuse).
+- **Live hardware validation (`emaldo-battery`, SE4).** Tested end-to-end with
+  a Zaptec (`GPN032403`, front-of-meter wiring, 16 A main fuse at 80% guard)
+  and a Volvo EX40: WebSocket auth/config (`MeterValueSampleInterval=10`,
+  `MeterValuesSampledData`, 5 s `TriggerMessage`), plug-in / unplug /
+  re-plug, per-phase fuse-cap hold when L3 had < 6 A room, manual starts at
+  6 A (~4.07 kW) and 10 A (~6.6 kW), `SetChargingProfile` unit check
+  (amps per phase), RemoteStop, Pause/Resume, Charge now / cancel, restart
+  dwell, driver-restart recovery with an open transaction, and the
+  23:00–06:00 scheduled night window. 828 app tests pass.
+
+## v0.32.2 — 2026-12-20
+
+Patch release fixing the remaining release-CI test failure:
+
+- **Keep the PTY master open until the slave has read the reply**
+  (`bus::tests::fast_setpoint_write_preserves_template_and_skips_preread`).
+  The fake-slave thread returned immediately after `write_all`, dropping the
+  master fd before the main thread was scheduled to read on a 4-vCPU runner.
+  On Linux, closing the last PTY master discards unread slave input
+  (`POLLHUP` / EOF), which surfaced as `fast write: timeout` or
+  `tx drain stalled`. Returning `master` in the `JoinHandle` keeps it open
+  until after `join()` (the same pattern `mcu_proto.rs` already used).
+  Verified with 100/100 single-test runs and 5/5 full-suite runs pinned to
+  4 CPUs (`taskset -c 0-3`), plus both release builds and packaging.
+
+## v0.32.1 — 2026-12-20
+
+Patch release hardening PTY test helpers:
+
+- **Thread-safe PTY creation in tests (`ptytest::open_pty`).** `open_pty`
+  used `libc::ptsname()`, which returns a pointer to a shared static buffer
+  that concurrent callers can overwrite before copying it. It now queries
+  the PTY number directly from the kernel (`TIOCGPTN`), and the duplicate
+  `ptsname()` helpers in `modbus.rs` and `ev.rs` tests use the same helper.
+  Added an 8-thread concurrent PTY regression test.
+
+## v0.32.0 — 2026-12-20
+
+OCPP car charger (ported from `@klaparp` `53a53a7`):
+
+- **Pause instead of stop on low room / PV dips, per-phase fuse cap, and
+  stalled-charger recovery.** An overload with known car phase currents now
+  lowers the car's limit by exactly what the phase is over (respecting phases
+  the car does not use, and front-of-meter wiring); below the min current (or
+  on a passing cloud in `pv_excess` mode) a running charge is paused with a
+  0 A `SetChargingProfile` instead of stopped, keeping the session open.
+  Chargers that refuse a 0 A limit fall back to stop until reconnect. Current
+  cuts are sent at once; raises require ≥ 2 A and 60 s since the last profile;
+  a start waits 2 min after a stop; unconfirmed stops repeat once a minute;
+  and a session offering 0 A (`SuspendedEVSE` / `Current.Offered` 0 A with
+  < 100 W draw) for 15 min is restarted (3 tries, then hourly). `ocpp:` log
+  lines carry UTC timestamps, `MeterValues` logs a one-line summary, and fuse
+  overloads log a rate-limited summary with grid/car amps, phase cap and decision.
+- **Dual-charger setting moved.** The *Charging with both chargers* card
+  (*Allow both chargers at once*) moved from the EV charging tab to the
+  **EV charger** settings tab.
+
+Grid rewards (FCR / mFRR) for the driver role, built so the feature can be
+removed as one folder (`app/src/gridrewards/`) if it never goes to production.
+Off by default (`driver.gridrewards.enabled = false`), and live-validated on a
+2-inverter HiSolar PowerCore 2 (`emaldo-battery`, SE4).
+
+- **Task engine, SOC preparation & LER (`app/src/gridrewards/`).** Persistent
+  balancing task store (`gridrewards_tasks.json`, atomic 0600), scheduler and
+  state machine (`Off / Idle / Preparing / Activated / Busy / Error`), SOC
+  preparation windows, Limited Energy Reservoir (LER) endurance clamps,
+  `mFRR Up/Down` ramp/hold curves, and FCR-N / FCR-D Up / Down / Complex droop
+  curves with activation hysteresis and optional deterministic dither.
+- **Real-time write lane (`control.rs` / `bus.rs`).** `WriteRequest.fast` and
+  `Actuator::apply_fast` bypass the planner rate limits while keeping every
+  safety gate (bounds, `writes_enabled`, pre-write snapshot, startup-zero,
+  hard limits, BAK freshness, fuse guard, derate and dead-man). Between
+  periodic full verifications (`control.fast_verify_secs`, default 10 s) fast
+  writes use the cached `0x0FD8..0x0FDD` block template so MPPT and
+  charge-voltage registers are never clobbered and no FC03 pre-read is needed.
+  While fast FCR is active, the policy loop ticks at `gridrewards.fast_tick_ms`
+  (default 1000 ms, down to 200 ms) and the Modbus poller reads only the
+  `0x0FB2` mHz frequency register (full sweep every 30 s).
+- **Benchmark & prequalification harness.** `gridrewards_benchmark` measures
+  real 3-phase round-trip latency by re-writing the current setpoint on the
+  wire in Auto/Idle mode (`WriteRequest.force_bus`). `gridrewards_prequal_start`
+  / `gridrewards_prequal_stop` run sine/step/ramp rehearsals (dry-run setpoint
+  loopback by default; live requires `allow_fast_fcr` and writes enabled).
+  Live runs score baseline-corrected pack DC power (immune to house-load
+  steps, conversion-loss aware) and report true AC error/rise on meter
+  plateaus with a stable before/after baseline, while the meter samples at
+  1 s on its own UART (`control.fast_meter_poll`).
+- **AI co-optimisation (`planner-api` / `dp.rs` / `optimizer.rs`).**
+  Backward-compatible `BalancingWindow` contract (`PlannerInput.balancing`,
+  `Plan.balancing_revenue_eur`, per-slot reserved W; serde-defaulted): the DP
+  planner reserves SOC endurance headroom for FCR/mFRR windows, never sleeps
+  in or just before a window, pins mFRR delivery blocks, and weighs contract
+  capacity + energy prices against spot arbitrage, PV, EV and battery wear.
+  Greedy also honours mFRR blocks and balancing no-sleep windows.
+- **Settlement & aggregator uplink.** Every finished/aborted task is settled
+  once into `gridrewards_settlement.jsonl` (capacity + energy − wear) with
+  `GET /api/v1/gridrewards/settlement` and `.csv` export, plus an optional
+  background webhook uplink (bearer token masked in config API, bounded queue
+  and exponential backoff, `gridrewards_uplink_test`). Per-task availability
+  subtracts the inverter standby draw latched at activation start.
+- **Shared, general-purpose hooks (kept outside `gridrewards/`).** HiSolar
+  `0x0FB2` mHz grid-frequency decode (`InverterState.balancing_freq_hz` and
+  `State::grid_freq_hz`), a dead-man-guarded `SleepController::inhibit`, a
+  generic `PolicySource::external_directive` hook so `policy::Engine` stays
+  the single bus writer (external directives still pass through the fuse
+  guard, hard limits and protection derate, force symmetric 3-phase delivery,
+  and zero the setpoint on release in hands-off `auto` mode), a 10 W non-fast
+  write deadband (`WRITE_DEADBAND_W`) so BMS current-share derate wobble
+  cannot exhaust the planner write budget, and built-in EV *auto* sessions
+  yielding while balancing is active.
+- **Safety diagnostics (`control.rs`).** `ensure_startup_zero` names
+  unpopulated/missing/duplicated configured inverter ports in `writes.log`
+  and emits a rate-limited `error` event instead of silently blocking all
+  non-zero writes (`STOP_ZERO`) when e.g. `USB0` is listed on a 2-inverter unit.
+- **Operator surface.** Driver-only "Grid rewards" web tab, authenticated
+  `GET /api/v1/gridrewards*`, MQTT/HA entities (state, pause switch, grid
+  frequency — only when enabled), and `gridrewards_*` commands alongside the
+  vendor's `set_fcr_schedule`, `set_complex_fcr_schedule`, `set_mfrr_schedule`
+  and `del_fcr_tasks` verbs over MQTT/REST. Downward balancing charges the
+  battery, so the hard-limits fuse guard requires `meter_enabled = true`.
+- **Live hardware validation (`emaldo-battery`, SE4).** `0x0FB2` tracked
+  49.98–50.01 Hz; forced on-wire 3-phase writes took 100.0 ms min / 110.3 ms
+  median / 112.3 ms p95; a live `fcr-d-up` −450 W prequalification passed
+  (100 % availability, ~456 W AC on the clean meter plateau); a real 15 min
+  1000 W `mFRR Up` window ramped up/down cleanly, exported ~450 W at the
+  meter, handed back to the planner at 0 W, settled once (280.9 Wh), and
+  POSTed the settlement batch over the authenticated webhook.
+- **Tests.** 827 app tests (including OCPP phase-cap / pause / stall recovery,
+  3-phase PTY fast-lane no-preread, forced-bus benchmark writes,
+  prequalification DC/AC scoring, standby-aware availability, write deadband,
+  DP headroom/mFRR/no-sleep, uplink HTTP and settlement CSV) + 39 `bridge`
+  crate tests; clippy `-D warnings`, rustfmt, JS syntax check and ARMv7
+  cross-check all pass.
+
 ## v0.31.2 — 2026-12-19
 
 Patch release: two driver-mode safety fixes around active BAK polling — the

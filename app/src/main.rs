@@ -43,6 +43,8 @@ mod extpv;
 mod font;
 mod fuse;
 mod geo;
+// [gridrewards] self-contained grid-rewards / FCR / mFRR module.
+mod gridrewards;
 mod hardlimits;
 mod hardware;
 mod history;
@@ -1304,6 +1306,7 @@ fn main() {
             self_consumption_w: o.self_consumption_w,
             forced_idle: &[],
             forced: &[],
+            balancing: &[],
             estimated_from: None,
             sleep_min_slots: if c.policy.sleep.enabled {
                 c.policy.sleep.min_slots
@@ -2581,6 +2584,9 @@ fn main() {
         Some(sleep),
     );
     let _ = engine;
+    // [gridrewards] seam: balancing scheduler/metering; publishes directives
+    // consumed by the policy engine above (no direct bus writes).
+    gridrewards::Controller::start(store.clone(), telem.clone(), dev_id.clone());
 
     // ---- Display ----
     if cfg0.hardware.display_enabled {

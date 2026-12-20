@@ -372,6 +372,21 @@ Note `InverterFcr` and `WriteM2p2ChargePower` are **`0x0016`/`0x0015`** — cont
 `0x10xx`. The read poll set our driver uses (`0x1000/0x1003/0x1004/0x1005/0x100A/0x100E`) is
 correct.
 
+`0x0016 InverterFcr` (`bmtpsdk.(*bmtpSdk).InverterFcr` @ `0x607cb4`, dispatched by
+`fcrctrl/adapter/bmtp` → `base.ExecuteFcr` → `sendCommand`) carries
+`bmtp.InverterFcrReq` (embedded `InverterNotComplexFcrReq{Select, MaxPower u16,
+FcrKind u16, OutputLimit u16, InputLimit u16, FcrTestCase u16, SineCycleTime u16,
+SineTotalCycles u16}`, `MaxDComplexPower map[MCUFcrKind]u16`, `IsComplex bool`,
+`GroupId string`, `LogFormat`, `PQFrequency`, `StartTime`/`EndTime time.Time`,
+`MFRRLogExtendDuration`/`RampUp`/`RampDown time.Duration`) and returns
+`bmtp.InverterFcrRsp` (per inverter 1..3: `NemToggle`, `AemToggle`, `FcrValue`,
+`FcrTestCase`, `FcrTestSineCycleTime`, `FcrTestSineTotalCycles`). `bmtp/encoding`
+is a reflection encoder (`(*Encoder).write` @ `0x5f8508`) over structs, maps,
+slices, strings and little-endian ints. `lce`'s grid-rewards fast path drives
+the HiSolar/BST setpoint registers directly over Modbus instead (see
+[`GRID_REWARDS.md`](GRID_REWARDS.md) §5, Option A vs B); a live/bench capture of
+`0x0016` is still needed before implementing an MCU-offload backend.
+
 ## 8b. Module reset (`ResetModule`, 0x000b) — the vendor's stuck-battery remedy
 
 Status: **confirmed statically (Go type metadata + `cloudr` route chain) and

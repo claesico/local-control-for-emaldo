@@ -54,6 +54,8 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
         "ev_switch" => "action",
         "set_mode" => "mode",
         "heat_film" => "mode",
+        // [gridrewards] seam: HA switch sends bare "true"/"false"/"on"/"off".
+        "gridrewards_pause" => "paused",
         _ => return args.clone(),
     };
     serde_json::json!({ key: args })
@@ -123,6 +125,17 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "cmd",
         format!("{cmd} {}", truncate(&args.to_string(), 120)),
     );
+    // [gridrewards] seam: balancing schedule/config verbs (incl. vendor names).
+    if crate::gridrewards::commands::handles(cmd) {
+        return crate::gridrewards::commands::dispatch(
+            cmd,
+            args,
+            ctx.cfg.gridrewards(),
+            &ctx.cfg,
+            &ctx.ctrl,
+            &ctx.telem,
+        );
+    }
     match cmd {
         "set_mode" => {
             let mode = args["mode"].as_str().ok_or("missing mode")?;

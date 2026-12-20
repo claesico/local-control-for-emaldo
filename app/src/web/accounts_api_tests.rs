@@ -151,6 +151,10 @@ fn a_viewer_can_look_but_not_change() {
         ("/api/v1/schedule", json!({"enable": 0})),
         ("/api/v1/boost", json!({"minutes": 0})),
         ("/api/v1/cmd", json!({"cmd": "walk"})),
+        (
+            "/api/v1/cmd",
+            json!({"cmd": "gridrewards_configure", "args": {"enabled": true}}),
+        ),
         ("/api/v1/role", json!({"role": "bridge"})),
         (
             "/api/v1/users",
@@ -456,4 +460,109 @@ fn status_says_which_devices_the_overview_draws() {
         status["devices"],
         json!({ "solar": true, "ev": true, "keepon": true })
     );
+}
+
+/// [gridrewards] Full HTTP path: auth gate, snapshot endpoint, and admin
+/// commands scheduling/cancelling a balancing task through commands::dispatch.
+#[test]
+fn gridrewards_http_snapshot_and_commands() {
+    let server = server("gridrewards");
+    let cfg = server.cfg.clone();
+    let telem = server.telem.clone();
+    let ctrl = crate::control::Controller::new(
+        cfg.clone(),
+        telem.clone(),
+        crate::bus::Bus::new(),
+        cfg.dir(),
+    );
+    server.set_on_cmd(Arc::new(move |cmd, args| {
+        let ctx = crate::commands::CmdCtx {
+            cfg: cfg.clone(),
+            telem: telem.clone(),
+            ctrl: ctrl.clone(),
+            walk: None,
+            ev: None,
+            source: "api",
+        };
+        crate::commands::dispatch(cmd, args, &ctx)
+    }));
+    let admin = login(&server, "", ADMIN_PW);
+
+    // Unauthenticated read is refused.
+    assert_eq!(
+        send(&server, "GET", "/api/v1/gridrewards", "", Value::Null).0,
+        401
+    );
+    assert_eq!(
+        send(
+            &server,
+            "GET",
+            "/api/v1/gridrewards/settlement",
+            "",
+            Value::Null
+        )
+        .0,
+        401
+    );
+    let (code, snap) = send(&server, "GET", "/api/v1/gridrewards", &admin, Value::Null);
+    assert_eq!(code, 200);
+    assert_eq!(snap["config"]["enabled"], json!(false));
+    assert_eq!(snap["tasks"], json!([]));
+
+    let (code, r) = send(
+        &server,
+        "POST",
+        "/api/v1/cmd",
+        &admin,
+        json!({"cmd": "gridrewards_configure", "args": {"enabled": true, "reward_mode": "ai"}}),
+    );
+    assert_eq!(code, 200, "{r}");
+    let now = crate::telemetry::now_unix() as i64;
+    let act = (now + 900 + 899) / 900 * 900;
+    let (code, r) = send(
+        &server,
+        "POST",
+        "/api/v1/cmd",
+        &admin,
+        json!({"cmd": "set_mfrr_schedule", "args": {
+            "id": "http-mfrr", "kind": 11, "max_power": 1800,
+            "start_time": act, "minutes": 15, "soc_preparation": true
+        }}),
+    );
+    assert_eq!(code, 200, "{r}");
+
+    let (_, snap) = send(&server, "GET", "/api/v1/gridrewards", &admin, Value::Null);
+    assert_eq!(snap["config"]["enabled"], json!(true));
+    assert_eq!(snap["config"]["reward_mode"], json!("ai"));
+    assert_eq!(snap["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snap["tasks"][0]["id"], json!("http-mfrr"));
+    assert_eq!(snap["tasks"][0]["preparation"]["enabled"], json!(true));
+
+    let (code, _) = send(
+        &server,
+        "POST",
+        "/api/v1/cmd",
+        &admin,
+        json!({"cmd": "gridrewards_task_cancel", "args": {"id": "http-mfrr"}}),
+    );
+    assert_eq!(code, 200);
+    let (_, snap) = send(&server, "GET", "/api/v1/gridrewards", &admin, Value::Null);
+    assert_eq!(snap["tasks"][0]["aborted"], json!(true));
+
+    // Phase 4: settlement JSON + CSV endpoints answer for authenticated users.
+    let (code, st) = send(
+        &server,
+        "GET",
+        "/api/v1/gridrewards/settlement",
+        &admin,
+        Value::Null,
+    );
+    assert_eq!(code, 200);
+    assert_eq!(st["count"], json!(0));
+    let (code, _ctype, csv) = send_plain(
+        &server,
+        format!("GET /api/v1/gridrewards/settlement.csv HTTP/1.1\r\nAuthorization: Bearer {admin}\r\n\r\n"),
+    );
+    assert_eq!(code, 200);
+    assert!(csv.starts_with("task_id,kind,start_unix"), "{csv}");
 }

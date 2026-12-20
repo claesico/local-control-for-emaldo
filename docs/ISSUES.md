@@ -5,13 +5,13 @@ deleted: their mechanics go into the current-state docs (`EV_PROTOCOL.md`,
 `REGISTERS.md`, `FINDINGS.md`, `DRIVER_OPERATION.md`) and the change history into
 `CHANGES.md`.
 
-_Last reviewed 2026-12-17._
+_Last reviewed 2026-12-20._
 
 ## 1. Unvalidated fields in the 0x0FA0 gauge block
-- `0x0FB2` (constant ≈ −1550, purpose unknown), `0x0FBE` (temperature-ish,
-  scale unconfirmed), `0x0FA5..0x0FAD` (names unknown), and the SOC candidate
-  at byte `0x36` are still unvalidated (`REGISTERS.md` checklist). None feed
-  live control; battery/grid truth is CAN + b-sensor. Low priority.
+- `0x0FBE` (temperature-ish, scale unconfirmed), `0x0FA5..0x0FAD` (names
+  unknown), and the SOC candidate at byte `0x36` are still unvalidated
+  (`REGISTERS.md` checklist). None feed live control; battery/grid truth is
+  CAN + b-sensor. Low priority.
 
 ## 2. EV auto modes: not yet run through a full scheduled night
 - The PV-excess and cheapest-hours-to-deadline EV modes are unit-tested and
@@ -41,3 +41,24 @@ _Last reviewed 2026-12-17._
   disk-logging `candump` *before* the next vendor recommissioning (steps in
   `STUCK_MODULE_RECOVERY.md` §6). Do **not** factory-reset an `lce`-hardened
   unit to test this (`RECOVERY_HARDWARE.md`, `FACTORY_RESET_RESTORE.md`).
+
+## 4. Grid rewards: aggregator contract & TSO prequalification (external)
+
+**Current capabilities, usage, module layout & live validation:**
+[`GRID_REWARDS.md`](GRID_REWARDS.md).
+
+The local driver implementation is complete and live-validated; what remains
+is external to `lce`:
+
+- **Aggregator / BRP agreement & TSO-witnessed prequalification:** paid FCR or
+  mFRR participation requires an operator contract with an aggregator /
+  balance-responsible party and a witnessed AC power-quality prequalification
+  on the target installation. `gridrewards.allow_fast_fcr` defaults to
+  `false` until the operator enables it after `gridrewards_benchmark` and a
+  live rehearsal. Downward balancing (charging) requires a fresh grid meter
+  (`hardware.meter_enabled = true`) for the hard-limits fuse guard.
+- **Optional MCU `0x0016 InverterFcr` offload (not implemented):** only needed
+  for units whose RS485 latency cannot meet FCR-D slew over Modbus (the
+  tested 2-inverter HiSolar unit measured 100–112 ms verified writes).
+- **Bridge role limitation:** preserves the vendor app's FCR stack only when
+  a vendor-cloud path exists (vendor app ≤ v2.35.x only).

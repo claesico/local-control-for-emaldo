@@ -133,7 +133,14 @@ impl Sink {
         let n = self.backlog.len().min(BATCH);
         let lines: Vec<&Line> = self.backlog.iter().take(n).map(|l| l.as_ref()).collect();
         let body = otlp_body(&lines, meta, &s.resource);
-        match post(target, "/v1/logs", "application/json", &s.headers, &body) {
+        match post(
+            target,
+            "/v1/logs",
+            "application/json",
+            &s.headers,
+            &body,
+            false,
+        ) {
             Ok(()) => {
                 self.backlog.drain(..n);
                 self.first_at = if self.backlog.is_empty() {
@@ -262,7 +269,7 @@ fn parse_pairs(s: &str) -> Vec<(String, String)> {
 }
 
 #[derive(Debug, PartialEq)]
-struct Target {
+pub(crate) struct Target {
     tls: bool,
     host: String,
     port: u16,
@@ -271,7 +278,7 @@ struct Target {
 }
 
 impl Target {
-    fn parse(url: &str) -> Option<Target> {
+    pub(crate) fn parse(url: &str) -> Option<Target> {
         let url = url.trim();
         let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(r), _) => (true, r),
@@ -298,12 +305,13 @@ impl Target {
     }
 }
 
-fn post(
+pub(crate) fn post(
     t: &Target,
     path: &str,
     content_type: &str,
     headers: &[(String, String)],
     body: &str,
+    tls_insecure: bool,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
@@ -332,7 +340,7 @@ fn post(
     let mut resp = Vec::new();
     if t.tls {
         let conn = rustls::ClientConnection::new(
-            crate::tls::client_config(false),
+            crate::tls::client_config(tls_insecure),
             crate::tls::server_name(&t.host)?,
         )
         .map_err(|e| format!("tls: {e}"))?;
@@ -466,7 +474,8 @@ mod tests {
             &meta(),
             &parse_pairs("deployment.environment=test"),
         );
-        post(&t, "/v1/logs", "application/json", &[], &body).expect("collector accepts the batch");
+        post(&t, "/v1/logs", "application/json", &[], &body, false)
+            .expect("collector accepts the batch");
     }
 
     #[test]

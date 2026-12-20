@@ -408,6 +408,65 @@ pub fn remote_stop(transaction_id: i64) -> (String, Value) {
     )
 }
 
+/// The limit, A, a SetChargingProfile call sets in its first period; None for
+/// any other call. A limit of 0 is how the driver pauses a charge.
+/// (Ported from @klaparp.)
+pub fn profile_limit(action: &str, payload: &Value) -> Option<u32> {
+    if action != "SetChargingProfile" {
+        return None;
+    }
+    let limit = payload
+        .pointer("/csChargingProfiles/chargingSchedule/chargingSchedulePeriod/0/limit")?
+        .as_f64()?;
+    Some(limit.max(0.0).round() as u32)
+}
+
+/// A short log line for a MeterValues call: the time and the newest value of
+/// each measurand, with its phase and unit. The raw frame is long and gets
+/// clipped in the log before the energy reading, so the session's energy
+/// could not be read from it. (Ported from @klaparp.)
+pub fn meter_summary(payload: &Value) -> String {
+    let mut time = String::new();
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for block in payload
+        .get("meterValue")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = block.get("timestamp").and_then(Value::as_str) {
+            time = t.to_string();
+        }
+        for sample in block
+            .get("sampledValue")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = sample
+                .get("measurand")
+                .and_then(Value::as_str)
+                .unwrap_or("Energy.Active.Import.Register");
+            let label = match sample.get("phase").and_then(Value::as_str) {
+                Some(phase) => format!("{name}.{phase}"),
+                None => name.to_string(),
+            };
+            let value = sample.get("value").and_then(Value::as_str).unwrap_or("?");
+            let unit = sample.get("unit").and_then(Value::as_str).unwrap_or("");
+            let text = format!("{value}{unit}");
+            match parts.iter_mut().find(|(l, _)| *l == label) {
+                Some(part) => part.1 = text,
+                None => parts.push((label, text)),
+            }
+        }
+    }
+    let values: Vec<String> = parts
+        .iter()
+        .map(|(label, text)| format!("{label}={text}"))
+        .collect();
+    format!("t={time} {}", values.join(" "))
+}
+
 /// Sets one OCPP configuration key (Core profile). Zaptec's Go defaults
 /// `MeterValueSampleInterval` to 0: nothing but transaction events arrives
 /// unless the central system asks for a sample interval.
@@ -433,6 +492,43 @@ mod tests {
     use super::*;
 
     const NOW: &str = "2026-12-10T12:00:00Z";
+
+    #[test]
+    fn a_meter_values_call_is_summarised_with_its_energy() {
+        let payload = json!({
+            "connectorId": 1,
+            "meterValue": [{
+                "timestamp": "2026-12-20T00:51:21Z",
+                "sampledValue": [
+                    { "context": "Sample.Periodic", "measurand": "Power.Active.Import", "unit": "W", "value": "1712.5" },
+                    { "context": "Sample.Periodic", "measurand": "Current.Import", "phase": "L1", "unit": "A", "value": "6.9" },
+                    { "context": "Sample.Periodic", "measurand": "Current.Offered", "unit": "A", "value": "13" },
+                    { "context": "Sample.Periodic", "measurand": "Energy.Active.Import.Register", "unit": "Wh", "value": "18407872" },
+                ]
+            }]
+        });
+        let line = meter_summary(&payload);
+        assert!(line.starts_with("t=2026-12-20T00:51:21Z "), "{line}");
+        for part in [
+            "Power.Active.Import=1712.5W",
+            "Current.Import.L1=6.9A",
+            "Current.Offered=13A",
+            "Energy.Active.Import.Register=18407872Wh",
+        ] {
+            assert!(line.contains(part), "{part} missing from {line}");
+        }
+        assert!(line.len() < 200, "short enough for one log line: {line}");
+    }
+
+    #[test]
+    fn only_a_charging_profile_has_a_limit() {
+        let profile = set_charging_profile(1, 0, 3, 1, "2026-12-20T00:51:41Z");
+        assert_eq!(profile_limit(&profile.0, &profile.1), Some(0));
+        let profile = set_charging_profile(1, 13, 3, 1, "2026-12-20T00:51:41Z");
+        assert_eq!(profile_limit(&profile.0, &profile.1), Some(13));
+        let stop = remote_stop(7);
+        assert_eq!(profile_limit(&stop.0, &stop.1), None);
+    }
 
     #[test]
     fn parses_call_result_and_error_frames() {

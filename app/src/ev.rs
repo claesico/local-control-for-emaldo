@@ -443,7 +443,6 @@ pub fn read_once(port: &str, baud: u32, timeout: Duration) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::io::FromRawFd;
 
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
@@ -649,17 +648,7 @@ mod tests {
     }
 
     fn open_pty() -> (std::fs::File, String) {
-        unsafe {
-            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-            assert!(master >= 0);
-            assert_eq!(libc::grantpt(master), 0);
-            assert_eq!(libc::unlockpt(master), 0);
-            let name = libc::ptsname(master);
-            let path = std::ffi::CStr::from_ptr(name)
-                .to_string_lossy()
-                .into_owned();
-            (std::fs::File::from_raw_fd(master), path)
-        }
+        crate::ptytest::open_pty()
     }
 
     fn pull(m: &mut std::fs::File, rest: &mut Vec<u8>, want: usize) -> bool {

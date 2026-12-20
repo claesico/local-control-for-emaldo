@@ -55,6 +55,20 @@ pub const HS_BLOCK_COUNT: u16 = 0x2B;
 pub const HS_FAST_ADDR: u16 = 0x0FAF;
 pub const HS_FAST_COUNT: u16 = 0x12;
 
+/// HiSolar balancing grid-frequency register (`0x0FB2`, mHz), readable on
+/// its own during fast-FCR windows.
+pub const HS_BALANCING_FREQ_REG: u16 = 0x0FB2;
+
+/// Byte offsets inside the HiSolar `0x0FA0` block (big-endian u16/s16).
+pub mod hs_field {
+    /// `0x0FB2` (byte 0x24): grid frequency in mHz (u16 × 0.001 Hz; 50000 =
+    /// 50.000 Hz). This is the register the vendor's FCR/balancing path reads
+    /// (`hisolar.ReadBalancingData` @ 0xc5b1ac in iot v2.35.x), unlike 0x0FBD
+    /// (byte 0x3A, ×0.01 Hz) used for display telemetry. As a signed s16,
+    /// 50000 reads as -15536 — the old "≈ -1550, purpose unknown" entry.
+    pub const BALANCING_FREQ: usize = 0x24;
+}
+
 /// HiSolar control (holding) registers — PHASE 2 ONLY, never written in
 /// Phase 1. Units/semantics per the vendor functions named above.
 #[allow(dead_code)] // consumed by the Phase-2 control module

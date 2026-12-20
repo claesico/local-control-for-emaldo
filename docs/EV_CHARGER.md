@@ -45,11 +45,14 @@ Zaptec's own requirements (docs.zaptec.com, Nov 2026):
 - Metering: the Go/Go2 and Pro report `Energy.Active.Import.Register`,
   `Power.Active.Import` and `Current.Offered` (not `Power.Offered`, not
   SoC). The Go's `MeterValueSampleInterval` defaults to 0 — silent — so
-  the driver sets it to 10 s at boot and additionally sends
-  `TriggerMessage(MeterValues)` each tick while a session runs. Charge
-  points on native OCPP answer with `Current.Import` per phase when the
-  sampled-data list requests it; if a model refuses the list, that
-  refusal is written to the driver's event log.
+  the driver sets it to 10 s (with `MeterValuesSampledData`) once on every
+  connection — even one that reconnects without a new `BootNotification` —
+  and additionally sends `TriggerMessage(MeterValues)` each tick while a
+  session runs. Charge points on native OCPP answer with `Current.Import`
+  per phase when the sampled-data list requests it; if a model refuses the
+  list, that refusal is written to the driver's event log. Charging profiles
+  carry a `startSchedule` (Zaptec rejects profiles without one), and
+  `SecurityEventNotification` is acknowledged so the box does not resend it.
 
 ## Is the charger behind the grid meter? (the important question)
 
@@ -84,17 +87,48 @@ Every 5 seconds it decides, from the main meter and the battery
 - **Priority**: "Battery first" gives the car what the battery's grid
   charging leaves; "Car first" gives the car the room and the fuse guard
   cuts the battery back.
-- **Charge speed**: the car's current limit, 6 to 32 A, sent as a charging
-  profile (`TxDefaultProfile`, unit A).
+- **Max / min current**: the car's limit is the fuse room, capped at the
+  configured max current (6 to 32 A, `TxDefaultProfile` in A). When the room
+  falls below the configured min current (default 6 A), the car waits (or
+  stops if already charging) instead of trickle-charging.
 - **Main fuse watch**: the car is limited to the room under the fuse
   guard's limit, and stops at once if any phase is over that limit (meter,
   plus the charger's own current when unmetered) or the meter is stale.
 - **Charge from battery discharge** (off by default): while the battery is
-  supplying the house, the car waits unless ticked. With the charger wired
-  outside the battery this is a policy choice, not a physical one — the
-  car cannot drain the battery either way.
+  supplying the house beyond 0.2 A (~138 W — normal ~70 W idle drain does
+  not count), the car waits unless ticked. With the charger wired outside
+  the battery this is a policy choice, not a physical one — the car cannot
+  drain the battery either way.
+- **Night window and price rules** (`night_start`/`night_end`, local time,
+  may cross midnight; equal start and end = no window):
+  - Inside the window, `schedule_mode` is `cheap_only` (cheapest 30 % of the
+    next 24 h of VAT-inclusive import prices), `avoid_high` (anything except
+    the dearest 20 %), or `follow_schedule` (whenever the window is open).
+  - Outside the window, `outside_mode` is `low`, `not_high`, or `off`.
+- **Charge now (4 h)**: the Overview card's *Charge now (4 h)* button
+  (`POST /api/v1/ocpp {"action":"charge_now"}` / `"cancel_charge_now"`)
+  skips the night window and price rules for four hours. It still obeys the
+  main fuse, the fresh-meter check and the battery-discharge rule, and is
+  kept in `ev_charge_now.json` beside the config across restarts.
+- **No car connected**: when the charge point reports `Available`,
+  `Faulted`, `Unavailable` or `Unknown`, the driver holds instead of
+  re-sending a start every 60 s (which makes a Zaptec beep each time). A
+  start refused by the charger (`Rejected` or a CallError) is shown as
+  "start refused by the charger".
+- **Open and finished transactions**: the open transaction id, id counter
+  and "finished" mark are kept in `ev_transactions.json` beside the config
+  and across reconnects, so a reconnect or driver restart never issues a
+  duplicate start or loses the ability to stop the session. When the car
+  reports `SuspendedEV` with under 100 W draw for 60 s, the charge counts as
+  finished: the transaction stays open (skipping schedule, price and
+  battery-discharge stops) so the car can ask for power later (e.g.
+  preheating), still under the fuse and meter safeguards. Live power and
+  current readings are cleared when the transaction actually ends.
+- **Read-only mode**: with `control.writes_enabled = false` (or
+  `--read-only`), no OCPP commands (settings, profiles, starts, stops or
+  triggers) are sent to the charge point.
 
-Below 6 A there is no charge.
+Below the min current there is no charge.
 
 ## Limits
 
@@ -111,9 +145,10 @@ Below 6 A there is no charge.
 ## Endpoints
 
 `GET /api/v1/ocpp` — status, charge point, vehicle, settings.
-`POST /api/v1/ocpp` — `{"action":"pause"|"resume"}` or
-`{"settings":{enabled, max_current_a, phases, priority,
-charge_from_battery_discharge, in_grid_meter, ocpp_port, ocpp_password}}`.
+`POST /api/v1/ocpp` — `{"action":"pause"|"resume"|"charge_now"|"cancel_charge_now"}` or
+`{"settings":{enabled, max_current_a, min_current_a, phases, priority,
+charge_from_battery_discharge, in_grid_meter, night_start, night_end,
+schedule_mode, outside_mode, ocpp_port, ocpp_password}}`.
 Admin only. `GET /api/v1/config` shows the section with the password masked.
 
 ## Provenance

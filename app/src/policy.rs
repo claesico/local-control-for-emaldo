@@ -2434,7 +2434,7 @@ fn compute_setpoint_balanced(
     )
 }
 
-fn local_hour_min() -> (u32, u32) {
+pub(crate) fn local_hour_min() -> (u32, u32) {
     unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();

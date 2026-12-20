@@ -11,12 +11,18 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::config::{FuseGuardConfig, OcppChargerConfig, PolicyConfig, Store as ConfigStore};
-use crate::ev_control::{Action, EvController, EvSettings, Inputs};
+use crate::ev_control::{Action, EvController, EvSettings, Inputs, BATTERY_IDLE_W, CAR_IDLE_W};
+use crate::ev_schedule::{self, Level, Schedule};
 use crate::fuse;
 use crate::ocpp::{self, ChargePoint};
 use crate::ocpp_server::{self, Link, ServerConfig, SharedLink};
+use crate::policy::{local_hour, local_hour_min};
 use crate::telemetry::{now_unix, State, Store as TelemStore};
 
+/// Length of one settlement slot, s: the price slots are quarter-hours.
+const SLOT_SECS: u64 = 900;
+/// The price levels look this far ahead, s.
+const PRICE_HORIZON_SECS: u64 = 24 * 60 * 60;
 /// How often the decision is made.
 const TICK: Duration = Duration::from_secs(5);
 /// Nominal phase voltage used to turn the fuse rating into power, V.
@@ -36,8 +42,14 @@ const ID_TAG: &str = "lce-local";
 const CONNECTOR: u32 = 1;
 /// Profile id of the charge limit this system installs.
 const PROFILE_ID: i32 = 1;
+/// The car must stay suspended with almost no draw this long before the charge
+/// counts as finished. A moment's pause, such as the charge point changing its
+/// limit, is not the end of a charge.
+const FINISHED_AFTER: Duration = Duration::from_secs(60);
+/// The decision is logged at least this often, s, even when nothing changed.
+const LOG_EVERY_S: u64 = 60;
 
-/// Latest decision, for the web UI.
+/// Latest decision and charge-point readings, for the web UI.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct EvStatus {
     pub reason: String,
@@ -45,6 +57,19 @@ pub struct EvStatus {
     /// Current last sent to the charge point, A (0 when none).
     pub sent_current_a: u32,
     pub updated_at: u64,
+    pub connected: bool,
+    pub charging: bool,
+    pub connector_status: String,
+    pub offered_current_a: u32,
+    pub min_current_a: u32,
+    pub max_current_a: u32,
+    pub power_w: f64,
+    pub energy_kwh: f64,
+    pub window_active: bool,
+    pub schedule_allowed: bool,
+    pub price_level: String,
+    pub price_eur_kwh: Option<f64>,
+    pub charge_now_left_s: u64,
 }
 
 /// Shared between the control thread, the OCPP server and the web UI.
@@ -64,7 +89,9 @@ impl EvHub {
             port: ev.ocpp_port,
             password: (!ev.ocpp_password.is_empty()).then(|| ev.ocpp_password.clone()),
         };
-        let link: SharedLink = Arc::new(Mutex::new(Link::default()));
+        // The transaction state is kept beside the config, so a driver restart
+        // neither forgets an open transaction nor repeats a transaction id.
+        let link: SharedLink = Arc::new(Mutex::new(Link::with_state_dir(cfg.dir())));
         // Not listening while the charger is off: an open port on the LAN would
         // accept a charge point with nothing to say about it. Turning it on takes
         // a driver restart, which the web UI reports.
@@ -135,55 +162,240 @@ impl EvHub {
         let config = cfg.get();
         let now = now_unix();
         let st = telem.current();
-        let settings = settings_from(&config.policy.ocpp_charger);
-        let decision = {
-            let link = self.link();
-            let inputs = inputs_from(&config.policy, &st, now, &link, memory.sent_current_a);
-            EvController.decide(&settings, &inputs)
-        };
-        let label = format!(
-            "{} ({})",
-            action_name(decision.action),
-            decision.reason.text()
-        );
-        if memory.last_label.as_deref() != Some(label.as_str()) {
-            eprintln!(
-                "{} ocpp: decision changed: {label}",
-                ocpp_server::now_rfc3339()
-            );
-            memory.last_label = Some(label);
-        }
-        let commands = {
-            let link = self.link();
-            commands_for(
-                decision.action,
-                &link,
-                memory,
+        let ev = &config.policy.ocpp_charger;
+        let settings = settings_from(ev);
+        let clock = Clock::read(&config.policy, &st, now);
+        let charge_now_left_s = cfg
+            .charge_now()
+            .active_until(now)
+            .map_or(0, |until| until - now);
+        let (decision, readings) = {
+            let mut link = self.link();
+            track_finished(memory, now, &mut link);
+            let inputs = inputs_from(
+                &config.policy,
+                &st,
                 now,
-                config.policy.ocpp_charger.phases,
-            )
+                &link,
+                memory.sent_current_a,
+                &clock,
+                charge_now_left_s > 0,
+            );
+            (EvController.decide(&settings, &inputs), Readings::of(&link))
         };
-        if !commands.is_empty() {
+        // Writes switched off (also the read-only trial) means no command
+        // reaches the charge point either: the car is hardware.
+        let writes = config.control.writes_enabled;
+        let phases = ev.phases;
+        let commands = {
+            let mut link = self.link();
+            let mut commands = if writes {
+                link.startup_commands()
+            } else {
+                Vec::new()
+            };
+            commands.extend(commands_for(decision.action, &link, memory, now, phases));
+            commands
+        };
+        if writes {
             let mut link = self.link();
             for command in commands {
                 if !link.command(command) {
                     break;
                 }
             }
+            // While the car draws, ask for a fresh meter reading each tick:
+            // the fuse watch on an unmetered charger depends on the charge
+            // point's own current, and charge points do not all sample alone.
+            if readings.charging {
+                self.link()
+                    .command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
+            }
+        } else {
+            for (action, _) in &commands {
+                eprintln!(
+                    "{} ocpp: writes are off, not sent to the charge point: {action}",
+                    ocpp_server::now_rfc3339()
+                );
+            }
         }
-        // While the car draws, ask for a fresh meter reading each tick: the
-        // fuse watch on an unmetered charger depends on the charge point's
-        // own current, and charge points do not all sample by themselves.
-        if self.link().point().transaction_id.is_some() {
-            self.link()
-                .command(ocpp::trigger_message(CONNECTOR, "MeterValues"));
-        }
-        self.set_status(EvStatus {
-            reason: decision.reason.text().into(),
+        let state = EvStatus {
+            updated_at: now,
+            connected: readings.connected,
+            charging: readings.charging,
+            reason: shown_reason(
+                decision.reason.text(),
+                decision.action,
+                readings.start_refused,
+            ),
+            connector_status: readings.connector_status.clone(),
             action: action_name(decision.action).into(),
             sent_current_a: memory.sent_current_a.unwrap_or(0),
-            updated_at: now,
-        });
+            offered_current_a: readings.offered_a.unwrap_or(0),
+            min_current_a: settings.min_current_a,
+            max_current_a: settings.max_current_a,
+            power_w: readings.power_w,
+            energy_kwh: readings.energy_kwh,
+            window_active: ev_schedule::in_window(
+                clock.minute,
+                settings.schedule.start_min,
+                settings.schedule.end_min,
+            ),
+            schedule_allowed: charge_now_left_s > 0
+                || ev_schedule::gate(&settings.schedule, clock.minute, clock.level).allowed(),
+            price_level: level_name(clock.level).into(),
+            price_eur_kwh: clock.price_eur_kwh,
+            charge_now_left_s,
+        };
+        let before = self.status();
+        if state.reason != before.reason {
+            telem.add_event("info", "ocpp", format!("car charger: {}", state.reason));
+        }
+        if state.connector_status != before.connector_status && !state.connector_status.is_empty() {
+            telem.add_event(
+                "info",
+                "ocpp",
+                format!("charger connector: {}", state.connector_status),
+            );
+        }
+        log_decision(memory, now, &state, &clock, &settings);
+        self.set_status(state);
+    }
+}
+
+/// The reason shown for the car. A start the charger refused is shown as such:
+/// the decision alone would still say "Charging" while nothing charges.
+fn shown_reason(decided: &str, action: Action, start_refused: bool) -> String {
+    match action {
+        Action::Start { .. } if start_refused => "start refused by the charger".into(),
+        _ => decided.into(),
+    }
+}
+
+/// Writes one line to the driver log with the decision and its inputs. A line
+/// is written when the action, reason or connector status changes, and at least
+/// once a minute, so the log shows why the car did or did not charge.
+fn log_decision(
+    memory: &mut Memory,
+    now: u64,
+    state: &EvStatus,
+    clock: &Clock,
+    settings: &EvSettings,
+) {
+    let text = format!(
+        "action={} reason=\"{}\" connector={} connected={} charging={} sent={}A offered={}A power={:.0}W \
+         window={} schedule_allowed={} price={}{} charge_now_left={}s min={}A max={}A",
+        state.action,
+        state.reason,
+        state.connector_status,
+        state.connected,
+        state.charging,
+        state.sent_current_a,
+        state.offered_current_a,
+        state.power_w,
+        state.window_active,
+        state.schedule_allowed,
+        state.price_level,
+        state
+            .price_eur_kwh
+            .map_or(String::new(), |p| format!(" {p:.3}EUR/kWh")),
+        state.charge_now_left_s,
+        state.min_current_a,
+        state.max_current_a,
+    );
+    let changed =
+        text.split(" charge_now_left").next() != memory.logged.split(" charge_now_left").next();
+    if !changed && now.saturating_sub(memory.logged_at) < LOG_EVERY_S {
+        return;
+    }
+    memory.logged_at = now;
+    memory.logged = text.clone();
+    eprintln!(
+        "{} ocpp: {text} local_minute={} window={}-{} mode={:?}/{:?}",
+        ocpp_server::now_rfc3339(),
+        clock.minute,
+        settings.schedule.start_min,
+        settings.schedule.end_min,
+        settings.schedule.mode,
+        settings.schedule.outside
+    );
+}
+
+/// What the car and charge point report this tick, copied out of the link.
+struct Readings {
+    connector_status: String,
+    start_refused: bool,
+    connected: bool,
+    charging: bool,
+    offered_a: Option<u32>,
+    power_w: f64,
+    energy_kwh: f64,
+}
+
+impl Readings {
+    fn of(link: &Link) -> Readings {
+        let point = link.point();
+        Readings {
+            connector_status: point.connector_status.clone(),
+            start_refused: link.start_refused(),
+            connected: link.connected(),
+            charging: point.transaction_id.is_some(),
+            offered_a: point.meter.current_offered_a.map(|a| a.round() as u32),
+            power_w: point.meter.power_w.unwrap_or(0.0),
+            energy_kwh: point.meter.energy_kwh.unwrap_or(0.0),
+        }
+    }
+}
+
+/// The local clock and the price level now, read once per tick.
+struct Clock {
+    /// Local minute of the day, 0..1439.
+    minute: u32,
+    level: Level,
+    /// Import price now, EUR/kWh with VAT, when a price is known.
+    price_eur_kwh: Option<f64>,
+}
+
+impl Clock {
+    /// The price levels come from the next 24 h of import prices: the cheapest
+    /// 30 % are low, the dearest 20 % high (see `ev_schedule`).
+    fn read(policy: &PolicyConfig, st: &State, now: u64) -> Clock {
+        let (hour, minute) = local_hour_min();
+        let upcoming: Vec<(u64, f64)> = st
+            .prices
+            .next_slots
+            .iter()
+            .filter(|s| s.start + SLOT_SECS > now && s.start < now + PRICE_HORIZON_SECS)
+            .map(|s| {
+                (
+                    s.start,
+                    policy
+                        .optimizer
+                        .tariff
+                        .import_price_at(s.eur_kwh, Some(local_hour(s.start as i64))),
+                )
+            })
+            .collect();
+        let prices: Vec<f64> = upcoming.iter().map(|(_, p)| *p).collect();
+        let cutoffs = ev_schedule::cutoffs(&prices);
+        let price_now = upcoming
+            .iter()
+            .find(|(start, _)| *start <= now && now < *start + SLOT_SECS)
+            .map(|(_, p)| *p);
+        Clock {
+            minute: hour * 60 + minute,
+            level: price_now.map_or(Level::Unknown, |p| ev_schedule::level(p, cutoffs)),
+            price_eur_kwh: price_now,
+        }
+    }
+}
+
+fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Low => "low",
+        Level::Normal => "normal",
+        Level::High => "high",
+        Level::Unknown => "unknown",
     }
 }
 
@@ -197,8 +409,12 @@ struct Memory {
     /// When the last stop was sent, and for which transaction.
     last_stop: Option<u64>,
     last_stop_tx: Option<i64>,
-    /// The last decision logged, so a change is visible in the log.
-    last_label: Option<String>,
+    /// Since when the car has been suspended with almost no draw in the open
+    /// charge (see `track_finished`).
+    suspended_since: Option<u64>,
+    /// When the decision was last written to the log, and its text.
+    logged_at: u64,
+    logged: String,
 }
 
 fn settings_from(ev: &OcppChargerConfig) -> EvSettings {
@@ -209,6 +425,19 @@ fn settings_from(ev: &OcppChargerConfig) -> EvSettings {
         phases: ev.phases,
         priority: ev.priority,
         charge_from_battery_discharge: ev.charge_from_battery_discharge,
+        min_current_a: ev.min_current_a,
+        schedule: schedule_from(ev),
+    }
+}
+
+/// The night window in minutes. The config was checked on load, so the
+/// defaults only cover a value that somehow did not parse.
+fn schedule_from(ev: &OcppChargerConfig) -> Schedule {
+    Schedule {
+        start_min: ev_schedule::parse_hhmm(&ev.night_start).unwrap_or(23 * 60),
+        end_min: ev_schedule::parse_hhmm(&ev.night_end).unwrap_or(6 * 60),
+        mode: ev.schedule_mode,
+        outside: ev.outside_mode,
     }
 }
 
@@ -218,6 +447,8 @@ fn inputs_from(
     now: u64,
     link: &Link,
     sent_current_a: Option<u32>,
+    clock: &Clock,
+    charge_now: bool,
 ) -> Inputs {
     let point = link.point();
     let fuse_cfg = &policy.fuse_guard;
@@ -227,7 +458,6 @@ fn inputs_from(
     } else {
         f64::INFINITY
     };
-    // The car is inside the grid import, so the house load is what remains.
     let offered_a = point
         .meter
         .current_offered_a
@@ -247,7 +477,7 @@ fn inputs_from(
         ev_w: point.meter.power_w.unwrap_or(0.0),
         grid_w: st.grid.net_w,
         battery_w: st.battery.power_w,
-        battery_grid_w: (st.battery.power_w - st.pv.power_w).max(0.0),
+        battery_grid_w: battery_grid_w(st),
         fuse_room_w,
         fuse_exceeded: if policy.ocpp_charger.in_grid_meter {
             fuse::overloaded(fuse_cfg, st, now)
@@ -256,7 +486,20 @@ fn inputs_from(
         },
         meter_includes_ev: policy.ocpp_charger.in_grid_meter,
         meter_ok: fuse::meter_usable(st, now),
+        minute: clock.minute,
+        price_level: clock.level,
+        charge_now,
+        finished: point.session_finished,
     }
+}
+
+/// Battery charging taken from the grid, W. Inside the idle band the battery
+/// is neither charging nor discharging, so that counts as nothing.
+fn battery_grid_w(st: &State) -> f64 {
+    if st.battery.power_w <= BATTERY_IDLE_W {
+        return 0.0;
+    }
+    (st.battery.power_w - st.pv.power_w).max(0.0)
 }
 
 /// The fuse watch for a charger the grid meter cannot see: the meter shows
@@ -295,20 +538,35 @@ fn commands_for(
         Action::SetCurrent { current_a } => {
             memory.sent_current_a = Some(current_a);
             vec![ocpp::set_charging_profile(
-                CONNECTOR, current_a, phases, PROFILE_ID,
+                CONNECTOR,
+                current_a,
+                phases,
+                PROFILE_ID,
+                &start_time(now),
             )]
         }
         Action::Start { current_a } => {
+            // A session is already open (the state changed since the decision
+            // was made): the next decision sets its limit. Never a second start.
+            if link.point().transaction_id.is_some() {
+                return Vec::new();
+            }
             let retry_due = memory
                 .last_start
                 .is_none_or(|at| now.saturating_sub(at) >= START_RETRY.as_secs());
-            if !retry_due || link.point().transaction_id.is_some() {
+            if !retry_due {
                 return Vec::new();
             }
             memory.last_start = Some(now);
             memory.sent_current_a = Some(current_a);
             vec![
-                ocpp::set_charging_profile(CONNECTOR, current_a, phases, PROFILE_ID),
+                ocpp::set_charging_profile(
+                    CONNECTOR,
+                    current_a,
+                    phases,
+                    PROFILE_ID,
+                    &start_time(now),
+                ),
                 ocpp::remote_start(CONNECTOR, ID_TAG),
             ]
         }
@@ -335,11 +593,153 @@ fn commands_for(
     }
 }
 
+/// Marks the open charge as finished once the car has stayed suspended with
+/// almost no draw for `FINISHED_AFTER`. The mark is kept by the charge point's
+/// state until the transaction ends, so the wait survives a restart.
+fn track_finished(memory: &mut Memory, now: u64, link: &mut Link) {
+    let point = link.point();
+    let suspended = point.transaction_id.is_some()
+        && point.connector_status == "SuspendedEV"
+        && point.meter.power_w.is_some_and(|w| w < CAR_IDLE_W);
+    if !suspended {
+        memory.suspended_since = None;
+        return;
+    }
+    let since = *memory.suspended_since.get_or_insert(now);
+    let due = now.saturating_sub(since) >= FINISHED_AFTER.as_secs();
+    if due && !point.session_finished {
+        link.mark_session_finished();
+        eprintln!(
+            "{} ocpp: the car has finished its charge; the session stays open for it",
+            ocpp_server::now_rfc3339()
+        );
+    }
+}
+
+/// When a charging profile starts: now, in UTC, as the charge point expects it.
+fn start_time(now: u64) -> String {
+    crate::timectl::rfc3339_utc(now as i64)
+}
+
 fn action_name(action: Action) -> &'static str {
     match action {
         Action::Hold => "hold",
         Action::Start { .. } => "start",
         Action::SetCurrent { .. } => "set_current",
         Action::Stop => "stop",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocpp::TransactionState;
+
+    #[test]
+    fn a_refused_start_is_shown_instead_of_charging() {
+        let start = Action::Start { current_a: 10 };
+        assert_eq!(
+            shown_reason("Charging", start, true),
+            "start refused by the charger"
+        );
+        assert_eq!(shown_reason("Charging", start, false), "Charging");
+    }
+
+    #[test]
+    fn other_actions_keep_their_reason_even_after_a_refusal() {
+        assert_eq!(shown_reason("Charging", Action::Hold, true), "Charging");
+        assert_eq!(
+            shown_reason("waiting for room", Action::Stop, true),
+            "waiting for room"
+        );
+    }
+
+    #[test]
+    fn a_start_never_opens_a_second_transaction() {
+        let link = Link::restored(TransactionState {
+            last_issued: 1,
+            open: Some(1),
+            finished: false,
+        });
+        let mut memory = Memory::default();
+        let start = Action::Start { current_a: 10 };
+        assert!(commands_for(start, &link, &mut memory, 0, 3).is_empty());
+        assert!(commands_for(start, &link, &mut memory, 3600, 3).is_empty());
+    }
+
+    #[test]
+    fn a_car_suspended_with_no_draw_for_a_minute_finishes_the_charge() {
+        let mut link = Link::restored(TransactionState {
+            last_issued: 1,
+            open: Some(1),
+            finished: false,
+        });
+        link.point_mut().connector_status = "SuspendedEV".into();
+        link.point_mut().meter.power_w = Some(0.0);
+        let mut memory = Memory::default();
+        track_finished(&mut memory, 100, &mut link);
+        track_finished(&mut memory, 150, &mut link);
+        assert!(!link.point().session_finished, "a minute is not over yet");
+        track_finished(&mut memory, 160, &mut link);
+        assert!(
+            link.point().session_finished,
+            "suspended for a minute: finished"
+        );
+    }
+
+    #[test]
+    fn a_moment_of_suspension_does_not_finish_the_charge() {
+        let mut link = Link::restored(TransactionState {
+            last_issued: 1,
+            open: Some(1),
+            finished: false,
+        });
+        link.point_mut().meter.power_w = Some(0.0);
+        let mut memory = Memory::default();
+        link.point_mut().connector_status = "SuspendedEV".into();
+        track_finished(&mut memory, 100, &mut link);
+        link.point_mut().connector_status = "Charging".into();
+        track_finished(&mut memory, 130, &mut link);
+        link.point_mut().connector_status = "SuspendedEV".into();
+        track_finished(&mut memory, 140, &mut link);
+        track_finished(&mut memory, 180, &mut link);
+        assert!(
+            !link.point().session_finished,
+            "the wait began again at 140"
+        );
+    }
+
+    #[test]
+    fn a_car_drawing_power_or_no_open_charge_is_not_finished() {
+        let mut memory = Memory::default();
+        let mut drawing = Link::restored(TransactionState {
+            last_issued: 1,
+            open: Some(1),
+            finished: false,
+        });
+        drawing.point_mut().connector_status = "Charging".into();
+        drawing.point_mut().meter.power_w = Some(1400.0);
+        track_finished(&mut memory, 100, &mut drawing);
+        track_finished(&mut memory, 300, &mut drawing);
+        assert!(
+            !drawing.point().session_finished,
+            "a car drawing power is charging"
+        );
+        let mut none = Link::default();
+        none.point_mut().connector_status = "SuspendedEV".into();
+        none.point_mut().meter.power_w = Some(0.0);
+        track_finished(&mut memory, 100, &mut none);
+        track_finished(&mut memory, 300, &mut none);
+        assert!(!none.point().session_finished, "no open charge to finish");
+    }
+
+    #[test]
+    fn battery_idle_band_ignores_small_grid_charging() {
+        let mut st = State::default();
+        st.battery.power_w = 100.0;
+        st.pv.power_w = 0.0;
+        assert_eq!(battery_grid_w(&st), 0.0);
+        st.battery.power_w = 500.0;
+        assert_eq!(battery_grid_w(&st), 500.0);
     }
 }

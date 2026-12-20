@@ -5,22 +5,39 @@
 // meters and sends the resulting OCPP commands.
 //
 // Rules, in the order they are checked:
-//   1. Off, paused, or no charge point connected: stop.
-//   2. The fuse watch: a phase over its limit stops charging at once.
-//   3. The battery is discharging and "charge EV from battery" is not ticked:
-//      stop, so the battery does not feed the car (default).
-//   4. Otherwise the car gets the grid room left under the main fuse limit.
-//      With priority "battery", the battery's grid charging is served first;
-//      with priority "EV", the car is served first and the fuse guard cuts the
-//      battery back to what is left.
-//   5. Below the standard minimum of 6 A the car is not charged.
+//   1. Off, paused, or no charge point connected: stop or hold.
+//   2. No car connected (reported by the charge point): hold instead of
+//      retrying a remote start the charge point cannot fulfil.
+//   3. No fresh meter reading, or a phase over its fuse limit: stop at once.
+//      These are safeguards: no later rule overrides them.
+//   4. A charge the car has finished stays open, and rules 5 and 6 are skipped.
+//      The car gets power whenever it asks (a preheat, say), regardless of
+//      price and battery. Rules 3 and 7 still apply.
+//   5. The battery is discharging (beyond the 0.2 A idle band) and "charge EV
+//      from battery" is not ticked: stop, so the battery does not feed the car.
+//   6. "Charge now" is not running and the night schedule does not allow
+//      charging at this time and price: stop or wait (see `ev_schedule`).
+//      "Charge now" skips this rule, not the ones above.
+//   7. Otherwise the car gets the grid room left under the main fuse limit,
+//      capped at the maximal current. With priority "battery", the battery's
+//      grid charging is served first; with priority "EV", the car is served
+//      first and the fuse guard cuts the battery back to what is left.
+//      Below the minimal current the car is not charged: it waits.
+
+use crate::ev_schedule::{self, Gate, Level, OutsideMode, Schedule, ScheduleMode};
 
 /// Lowest current a car is charged at (IEC 61851 / OCPP practice), A.
 pub const MIN_CURRENT_A: u32 = 6;
 /// Highest current the settings allow, A (single-phase or 3 x 32 A wallboxes).
 pub const MAX_CURRENT_A: u32 = 32;
-/// Battery discharge below this, W, counts as discharging.
-const DISCHARGE_W: f64 = -50.0;
+/// Battery power inside this band, W either way, is idle: neither charging nor
+/// discharging. It is 0.2 A on the scale the screens use (690 W per A, 3 x 230 V).
+/// The battery idles at about 70 W, which is inside the band, so a small drain
+/// must not stop the car.
+pub const BATTERY_IDLE_W: f64 = 0.2 * 690.0;
+/// A car drawing less than this, W, has stopped taking power. A charge the car
+/// has finished is recognised by this together with the charge point's status.
+pub const CAR_IDLE_W: f64 = 100.0;
 /// Nominal phase voltage, V (the fuse guard uses the same 230 V).
 const NOMINAL_VOLTS: f64 = 230.0;
 
@@ -46,6 +63,10 @@ pub struct EvSettings {
     pub priority: Priority,
     /// Allow the car to charge while the battery is discharging.
     pub charge_from_battery_discharge: bool,
+    /// Lowest current the car is charged at, A; below it the car waits.
+    pub min_current_a: u32,
+    /// The night window and the price rules (see `ev_schedule`).
+    pub schedule: Schedule,
 }
 
 impl Default for EvSettings {
@@ -57,6 +78,13 @@ impl Default for EvSettings {
             phases: 3,
             priority: Priority::Battery,
             charge_from_battery_discharge: false,
+            min_current_a: MIN_CURRENT_A,
+            schedule: Schedule {
+                start_min: 23 * 60,
+                end_min: 6 * 60,
+                mode: ScheduleMode::FollowSchedule,
+                outside: OutsideMode::NotHigh,
+            },
         }
     }
 }
@@ -93,6 +121,15 @@ pub struct Inputs {
     pub fuse_exceeded: bool,
     /// The main meter reading is fresh and usable. Without it, no charging.
     pub meter_ok: bool,
+    /// Local minute of the day, 0..1439.
+    pub minute: u32,
+    /// Price level of the current quarter-hour.
+    pub price_level: Level,
+    /// "Charge now" is running: the schedule and prices are not checked.
+    pub charge_now: bool,
+    /// The car has finished its charge in the open transaction: it stopped
+    /// drawing and the charge stays open for it (see rule 4 in the module comment).
+    pub finished: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +160,19 @@ pub enum Reason {
     NoMeter,
     FuseExceeded,
     BatteryDischarging,
+    /// The night schedule or the price rule does not allow charging now.
+    Schedule(Gate),
+    /// Less room under the main fuse than the minimal current needs.
     NoRoom,
+    /// Charging, with the current set by the room under the main fuse.
     Charging,
-    Idle,
+    /// "Charge now" is running.
+    ChargeNow,
+    /// The car has finished its charge; the session is kept open for it.
+    Finished,
+    /// The car is drawing power in a finished charge: it is delivered regardless of
+    /// the schedule, the price and the battery.
+    CarRequest,
 }
 
 impl Reason {
@@ -138,9 +185,14 @@ impl Reason {
             Reason::NoMeter => "No fresh grid meter reading: charging stopped",
             Reason::FuseExceeded => "Main fuse limit reached: charging stopped",
             Reason::BatteryDischarging => "Battery is supplying the house: charging waits",
-            Reason::NoRoom => "Not enough room under the main fuse for the car",
+            Reason::Schedule(gate) => gate.text(),
+            Reason::NoRoom => "Not enough room under the main fuse for the minimal car current",
             Reason::Charging => "Charging",
-            Reason::Idle => "Waiting for room under the main fuse",
+            Reason::ChargeNow => "Charge now: charging, for up to 4 hours",
+            Reason::Finished => "Charge complete: waiting for the car to draw power",
+            Reason::CarRequest => {
+                "The car is drawing power: charging regardless of price and battery"
+            }
         }
     }
 }
@@ -197,20 +249,46 @@ impl EvController {
         if inputs.fuse_exceeded {
             return stop(Reason::FuseExceeded);
         }
-        if inputs.battery_w < DISCHARGE_W && !settings.charge_from_battery_discharge {
-            return if inputs.charging {
-                stop(Reason::BatteryDischarging)
+        // A finished charge is kept open, so the schedule, the price and the
+        // battery rules must not end it: a car that asks for power later gets it.
+        let reason = if inputs.charging && inputs.finished {
+            if inputs.ev_w >= CAR_IDLE_W {
+                Reason::CarRequest
             } else {
-                hold(Reason::BatteryDischarging)
-            };
-        }
+                Reason::Finished
+            }
+        } else {
+            if inputs.battery_w < -BATTERY_IDLE_W && !settings.charge_from_battery_discharge {
+                return if inputs.charging {
+                    stop(Reason::BatteryDischarging)
+                } else {
+                    hold(Reason::BatteryDischarging)
+                };
+            }
+            // "Charge now" lifts the schedule and the price rule only.
+            if inputs.charge_now {
+                Reason::ChargeNow
+            } else {
+                let gate = ev_schedule::gate(&settings.schedule, inputs.minute, inputs.price_level);
+                if !gate.allowed() {
+                    let reason = Reason::Schedule(gate);
+                    return if inputs.charging {
+                        stop(reason)
+                    } else {
+                        hold(reason)
+                    };
+                }
+                Reason::Charging
+            }
+        };
 
         let budget_w = room_for_car(settings, inputs);
         let full_w = f64::from(settings.max_current_a) * f64::from(settings.phases) * NOMINAL_VOLTS;
         let target_w = budget_w.min(full_w).max(0.0);
         let target_a = (target_w / (f64::from(settings.phases) * NOMINAL_VOLTS)).floor() as u32;
 
-        if target_a < MIN_CURRENT_A {
+        let floor_a = settings.min_current_a.max(MIN_CURRENT_A);
+        if target_a < floor_a {
             return if inputs.charging {
                 stop(Reason::NoRoom)
             } else {
@@ -222,7 +300,7 @@ impl EvController {
                 action: Action::Start {
                     current_a: target_a,
                 },
-                reason: Reason::Idle,
+                reason,
             };
         }
         // Only send a new limit when it differs from the one in force.
@@ -233,10 +311,7 @@ impl EvController {
                 current_a: target_a,
             }
         };
-        Decision {
-            action,
-            reason: Reason::Charging,
-        }
+        Decision { action, reason }
     }
 }
 
@@ -276,6 +351,10 @@ mod tests {
             fuse_room_w: 11040.0, // 16 A x 3 x 230 V
             fuse_exceeded: false,
             meter_ok: true,
+            minute: 12 * 60,
+            price_level: Level::Normal,
+            charge_now: false,
+            finished: false,
         }
     }
 
@@ -283,6 +362,35 @@ mod tests {
         EvSettings {
             enabled: true,
             ..EvSettings::default()
+        }
+    }
+
+    /// Settings with a night window 23:00-06:00 and the given rules.
+    fn scheduled(mode: ScheduleMode, outside: OutsideMode) -> EvSettings {
+        EvSettings {
+            schedule: Schedule {
+                start_min: 23 * 60,
+                end_min: 6 * 60,
+                mode,
+                outside,
+            },
+            ..on()
+        }
+    }
+
+    fn at_night(price_level: Level) -> Inputs {
+        Inputs {
+            minute: 2 * 60,
+            price_level,
+            ..inputs()
+        }
+    }
+
+    fn by_day(price_level: Level) -> Inputs {
+        Inputs {
+            minute: 14 * 60,
+            price_level,
+            ..inputs()
         }
     }
 
@@ -389,6 +497,30 @@ mod tests {
     }
 
     #[test]
+    fn a_small_battery_drain_is_idle_not_discharging() {
+        let ctl = EvController;
+        // The battery idles at about 70 W: inside the 0.2 A band, so the car charges.
+        let idle = Inputs {
+            battery_w: -70.0,
+            ..inputs()
+        };
+        assert!(matches!(
+            ctl.decide(&on(), &idle).action,
+            Action::Start { .. }
+        ));
+        // Just outside the band (0.2 A = 138 W) the battery counts as discharging.
+        let outside = Inputs {
+            battery_w: -BATTERY_IDLE_W - 1.0,
+            charging: true,
+            ..inputs()
+        };
+        assert_eq!(
+            ctl.decide(&on(), &outside).reason,
+            Reason::BatteryDischarging
+        );
+    }
+
+    #[test]
     fn battery_discharge_pauses_the_car_unless_allowed() {
         let ctl = EvController;
         let discharging = Inputs {
@@ -407,6 +539,259 @@ mod tests {
             ctl.decide(&allowed, &discharging).action,
             Action::Stop
         ));
+    }
+
+    #[test]
+    fn cheap_only_at_night_waits_for_a_low_price() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        let d = ctl.decide(&s, &at_night(Level::Normal));
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::Schedule(Gate::NotCheap));
+        let d = ctl.decide(&s, &at_night(Level::Low));
+        assert!(matches!(d.action, Action::Start { .. }));
+    }
+
+    #[test]
+    fn a_running_charge_stops_when_the_price_rule_closes() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::AvoidHigh, OutsideMode::Off);
+        let running = Inputs {
+            charging: true,
+            offered_a: Some(16),
+            ..at_night(Level::High)
+        };
+        let d = ctl.decide(&s, &running);
+        assert_eq!(d.action, Action::Stop);
+        assert_eq!(d.reason, Reason::Schedule(Gate::HighPrice));
+    }
+
+    #[test]
+    fn outside_the_window_the_outside_rule_applies() {
+        let ctl = EvController;
+        let off = scheduled(ScheduleMode::FollowSchedule, OutsideMode::Off);
+        assert_eq!(ctl.decide(&off, &by_day(Level::Low)).action, Action::Hold);
+        let low = scheduled(ScheduleMode::FollowSchedule, OutsideMode::Low);
+        assert_eq!(
+            ctl.decide(&low, &by_day(Level::Normal)).reason,
+            Reason::Schedule(Gate::OutsideNotLow)
+        );
+        assert!(matches!(
+            ctl.decide(&low, &by_day(Level::Low)).action,
+            Action::Start { .. }
+        ));
+    }
+
+    #[test]
+    fn charge_now_skips_the_schedule_and_the_price_rule() {
+        let ctl = EvController;
+        let off = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        let now = Inputs {
+            charge_now: true,
+            ..by_day(Level::High)
+        };
+        let d = ctl.decide(&off, &now);
+        assert!(matches!(d.action, Action::Start { .. }));
+        assert_eq!(d.reason, Reason::ChargeNow);
+    }
+
+    #[test]
+    fn charge_now_keeps_the_fuse_meter_and_discharge_rules() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        let over = Inputs {
+            charge_now: true,
+            charging: true,
+            fuse_exceeded: true,
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &over).action, Action::Stop);
+        let blind = Inputs {
+            charge_now: true,
+            charging: true,
+            meter_ok: false,
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &blind).reason, Reason::NoMeter);
+        let discharging = Inputs {
+            charge_now: true,
+            battery_w: -800.0,
+            ..by_day(Level::High)
+        };
+        assert_eq!(
+            ctl.decide(&s, &discharging).reason,
+            Reason::BatteryDischarging
+        );
+    }
+
+    #[test]
+    fn the_car_is_charged_between_the_minimal_and_maximal_current() {
+        let ctl = EvController;
+        // Room 6040 W is 8 A: above the minimal 6 A, so it is used as it is.
+        let min6 = EvSettings {
+            min_current_a: 6,
+            ..on()
+        };
+        let busy = Inputs {
+            battery_grid_w: 3000.0,
+            ..inputs()
+        };
+        assert_eq!(
+            ctl.decide(&min6, &busy).action,
+            Action::Start { current_a: 8 }
+        );
+        // The same room is below a minimal 10 A: the car waits.
+        let min10 = EvSettings {
+            min_current_a: 10,
+            ..on()
+        };
+        let d = ctl.decide(&min10, &busy);
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::NoRoom);
+        // A room above the maximal 12 A is held to 12 A.
+        let max12 = EvSettings {
+            max_current_a: 12,
+            min_current_a: 10,
+            ..on()
+        };
+        assert_eq!(
+            ctl.decide(&max12, &inputs()).action,
+            Action::Start { current_a: 12 }
+        );
+    }
+
+    #[test]
+    fn a_running_charge_is_stopped_when_the_room_falls_below_the_minimum() {
+        let ctl = EvController;
+        let min10 = EvSettings {
+            min_current_a: 10,
+            ..on()
+        };
+        let squeezed = Inputs {
+            charging: true,
+            offered_a: Some(12),
+            battery_grid_w: 3000.0,
+            ..inputs()
+        };
+        let d = ctl.decide(&min10, &squeezed);
+        assert_eq!(d.action, Action::Stop);
+        assert_eq!(d.reason, Reason::NoRoom);
+    }
+
+    #[test]
+    fn a_finished_charge_is_kept_open_when_the_schedule_closes() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        let finished = Inputs {
+            charging: true,
+            finished: true,
+            offered_a: Some(13),
+            ..by_day(Level::High)
+        };
+        let d = ctl.decide(&s, &finished);
+        assert_eq!(
+            d.action,
+            Action::Hold,
+            "no stop: the session stays open for the car"
+        );
+        assert_eq!(d.reason, Reason::Finished);
+    }
+
+    #[test]
+    fn a_finished_charge_ignores_the_price_and_the_battery_discharge() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::AvoidHigh, OutsideMode::Off);
+        let finished = Inputs {
+            charging: true,
+            finished: true,
+            offered_a: Some(13),
+            battery_w: -800.0,
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &finished).action, Action::Hold);
+        assert_eq!(ctl.decide(&s, &finished).reason, Reason::Finished);
+    }
+
+    #[test]
+    fn a_car_that_draws_in_a_finished_charge_gets_the_room_current() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        // The car asks for a preheat (1.4 kW) while the limit is 6 A; the room is 13 A.
+        let asking = Inputs {
+            charging: true,
+            finished: true,
+            offered_a: Some(6),
+            ev_w: 1400.0,
+            grid_w: 3400.0,
+            ..by_day(Level::High)
+        };
+        let d = ctl.decide(&s, &asking);
+        assert_eq!(d.action, Action::SetCurrent { current_a: 13 });
+        assert_eq!(d.reason, Reason::CarRequest);
+    }
+
+    #[test]
+    fn the_fuse_meter_and_room_rules_still_stop_a_finished_charge() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::FollowSchedule, OutsideMode::NotHigh);
+        let finished = Inputs {
+            charging: true,
+            finished: true,
+            ..by_day(Level::Low)
+        };
+        let over = Inputs {
+            fuse_exceeded: true,
+            ..finished.clone()
+        };
+        assert_eq!(ctl.decide(&s, &over).reason, Reason::FuseExceeded);
+        let blind = Inputs {
+            meter_ok: false,
+            ..finished.clone()
+        };
+        assert_eq!(ctl.decide(&s, &blind).reason, Reason::NoMeter);
+        // 2 kW of house load on a 16 A main fuse leaves no room for the minimal 6 A.
+        let tight = Inputs {
+            fuse_room_w: 2000.0,
+            ..finished.clone()
+        };
+        let d = ctl.decide(&s, &tight);
+        assert_eq!(d.action, Action::Stop);
+        assert_eq!(d.reason, Reason::NoRoom);
+    }
+
+    #[test]
+    fn pause_and_off_still_stop_a_finished_charge() {
+        let ctl = EvController;
+        let finished = Inputs {
+            charging: true,
+            finished: true,
+            ..by_day(Level::Low)
+        };
+        let paused = EvSettings {
+            paused: true,
+            ..on()
+        };
+        assert_eq!(ctl.decide(&paused, &finished).action, Action::Stop);
+        let off = EvSettings {
+            enabled: false,
+            ..on()
+        };
+        assert_eq!(ctl.decide(&off, &finished).action, Action::Stop);
+    }
+
+    #[test]
+    fn an_unfinished_charge_still_stops_when_the_schedule_closes() {
+        let ctl = EvController;
+        let s = scheduled(ScheduleMode::CheapOnly, OutsideMode::Off);
+        let running = Inputs {
+            charging: true,
+            finished: false,
+            offered_a: Some(13),
+            ..by_day(Level::High)
+        };
+        let d = ctl.decide(&s, &running);
+        assert_eq!(d.action, Action::Stop);
+        assert!(matches!(d.reason, Reason::Schedule(_)));
     }
 
     #[test]

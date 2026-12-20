@@ -157,6 +157,9 @@
   @media (max-width:640px) { .cells { grid-template-columns:repeat(4,minmax(0,1fr)); } }
   .hw-scroll { overflow-x:auto; }
   .card .hw-scroll table { table-layout:auto; font-size:12px; }
+  #ocpp_ref .table-wrap { overflow-x:auto; }
+  #ocpp_ref table { table-layout:auto; font-size:12px; }
+  #ocpp_ref summary { cursor:pointer; margin-top:10px; }
   .card .hw-scroll th, .card .hw-scroll td { max-width:340px; }
   .hw-card > summary { cursor:pointer; font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); }
   .hw-card[open] > summary { margin-bottom:8px; }
@@ -453,7 +456,10 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <section class="card" id="ocpp-card" data-pane="driver" hidden>
     <h2>External car charger <span class="mut small" id="ocpp_hdr"></span></h2>
     <div id="ocpp_body"></div>
+    <p class="muted small" id="ocpp_sched"></p>
     <p data-admin><button id="ocpp-toggle" class="ghost">Pause charging</button>
+      <button id="ocpp-charge-now" class="ghost">Charge now (4 h)</button>
+      <button id="ocpp-cancel-now" class="ghost" hidden>Cancel charge now</button>
       <span class="muted small" id="ocpp_msg"></span></p>
   </section>
   <div class="grid">
@@ -1284,17 +1290,51 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="help">For an external wallbox such as a Zaptec Go/Pro that speaks OCPP 1.6J: this driver becomes the charger's server on the LAN, so charging follows the grid meter, the main fuse and the battery. Off by default; while off no OCPP port is opened. This is for a charger wired on the house side, not the Emaldo's own EV charging gun.</div></div>
       <div class="srow"><label for="cfg_ocpp_port">OCPP port (ws://, restart to change)</label><div class="f"><input id="cfg_ocpp_port" type="number" min="1024" max="65535" step="1" value="8887"></div></div>
       <div class="srow"><label for="cfg_ocpp_pw">Charge-point password</label><div class="f"><input id="cfg_ocpp_pw" type="password" autocomplete="off" placeholder="empty: any device on the LAN"></div></div>
-      <div class="srow"><label for="cfg_ocpp_a">Charge speed (A per phase)</label><div class="f"><input id="cfg_ocpp_a" type="number" min="6" max="32" step="1" value="16"></div></div>
+      <div class="srow"><label for="cfg_ocpp_a">Max current (A per phase)</label><div class="f"><input id="cfg_ocpp_a" type="number" min="6" max="32" step="1" value="16"></div></div>
+      <div class="srow"><label for="cfg_ocpp_min_a">Min current (A per phase)</label><div class="f"><input id="cfg_ocpp_min_a" type="number" min="6" max="32" step="1" value="6"></div>
+        <div class="help">Below this the car waits instead of trickle-charging. Cannot exceed the max current.</div></div>
       <div class="srow"><label for="cfg_ocpp_phases">Car phases</label><div class="f"><select id="cfg_ocpp_phases"><option value="1">1-phase</option><option value="3">3-phase</option></select></div></div>
       <div class="srow"><label for="cfg_ocpp_prio">Who gets fuse room first</label><div class="f"><select id="cfg_ocpp_prio"><option value="battery">Battery charges first</option><option value="ev">Car charges first</option></select></div></div>
       <div class="srow"><label for="cfg_ocpp_batdis">Let the car charge while the battery feeds the house</label><div class="f"><input id="cfg_ocpp_batdis" type="checkbox"></div>
-        <div class="help">Unchecked: the car waits while the battery is discharging.</div></div>
+        <div class="help">Unchecked: the car waits while the battery is discharging (beyond ~138 W, so normal idle drain does not stop it).</div></div>
       <div class="srow"><label for="cfg_ocpp_metered">The charger's draw passes the grid meter the battery reads</label><div class="f"><input id="cfg_ocpp_metered" type="checkbox" checked></div>
         <div class="help">Unchecked if the box sits on a metering point or circuit this meter does not see: the charger's own reported currents are then added to the fuse watch, and its power to the shown grid and house figures.</div></div>
+      <div class="srow"><label for="cfg_ocpp_night_start">Night window (local time)</label><div class="f"><input id="cfg_ocpp_night_start" type="time" value="23:00"> – <input id="cfg_ocpp_night_end" type="time" value="06:00"></div>
+        <div class="help">May cross midnight. Equal start and end means no window.</div></div>
+      <div class="srow"><label for="cfg_ocpp_sched_mode">Inside the night window</label><div class="f"><select id="cfg_ocpp_sched_mode">
+        <option value="cheap_only">Only at low prices (cheapest 30 % of 24 h)</option>
+        <option value="avoid_high">At any price except high (dearest 20 %)</option>
+        <option value="follow_schedule">Whenever the window is open</option>
+      </select></div></div>
+      <div class="srow"><label for="cfg_ocpp_outside_mode">Outside the night window</label><div class="f"><select id="cfg_ocpp_outside_mode">
+        <option value="low">Only at low prices</option>
+        <option value="not_high">At any price except high</option>
+        <option value="off">Never</option>
+      </select></div></div>
     </div>
     <p class="muted small" id="ocpp_status">–</p>
     <p class="muted small">Point the charger's OCPP server at <code>ws://this-box:8887/ocpp</code>, sub-protocol <code>ocpp1.6</code>; Zaptec appends the serial number itself, so do not put it in the URL. The password goes in as HTTP Basic (security profile 1). Zaptec Go needs OCPP-capable firmware and "Allow OCPP 1.6J" in the Zaptec Portal user group; Pro needs box firmware 7.5.4.0 or later. See docs/EV_CHARGER.md.</p>
     <p data-admin><button id="save-evcfg" class="primary">Save settings</button> <span id="evcfg_msg" class="muted small"></span></p>
+    <details id="ocpp_ref">
+      <summary>OCPP 1.6J reference (settings, readings and messages)</summary>
+      <p class="muted small">What the driver does with each OCPP 1.6J configuration key, measurand and message. Read-only.</p>
+      <p><label for="ocpp_ref_filter">Filter</label> <input id="ocpp_ref_filter" type="search" placeholder="name or text"></p>
+      <h4>Configuration keys</h4>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Key</th><th>Type</th><th>Meaning</th><th>Driver</th></tr></thead>
+        <tbody id="ocpp_ref_keys"></tbody>
+      </table></div>
+      <h4>Measurands (MeterValues)</h4>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Measurand</th><th>Units</th><th>Meaning</th><th>Driver</th></tr></thead>
+        <tbody id="ocpp_ref_measurands"></tbody>
+      </table></div>
+      <h4>Messages (functions)</h4>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Message</th><th>Profile</th><th>Direction</th><th>Status</th><th>Driver</th></tr></thead>
+        <tbody id="ocpp_ref_functions"></tbody>
+      </table></div>
+    </details>
   </div>
 </section>
 

@@ -10,6 +10,7 @@
 
 use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -20,7 +21,8 @@ use tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use tungstenite::http::StatusCode;
 use tungstenite::{Error as WsError, Message};
 
-use crate::ocpp::{self, ChargePoint, Frame, SUBPROTOCOL};
+use crate::ev_transaction;
+use crate::ocpp::{self, CallError, ChargePoint, Frame, TransactionState, SUBPROTOCOL};
 
 /// How often a session checks its command queue while waiting for the charge point.
 const POLL: Duration = Duration::from_millis(200);
@@ -48,6 +50,24 @@ pub struct Link {
     next_call: u64,
     /// Open calls by id, to judge the charge point's answers.
     pending: std::collections::HashMap<String, String>,
+    /// The start-up settings were sent on this connection.
+    configured: bool,
+    /// The charge point's last answer to RemoteStartTransaction was not
+    /// "Accepted" (or was an error). Cleared by the next accepted start.
+    start_refused: bool,
+    /// Where the transaction state is saved; None keeps it in memory only (tests).
+    state_dir: Option<PathBuf>,
+}
+
+/// Longest payload written to the log; a MeterValues frame can be long.
+const LOG_PAYLOAD_CHARS: usize = 400;
+
+fn clip(text: &str) -> String {
+    if text.chars().count() <= LOG_PAYLOAD_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(LOG_PAYLOAD_CHARS).collect();
+    format!("{head}...")
 }
 
 pub type SharedLink = Arc<Mutex<Link>>;
@@ -64,6 +84,112 @@ impl Link {
 
     pub fn point(&self) -> &ChargePoint {
         &self.point
+    }
+
+    /// The charge point's state, for tests that set its readings directly.
+    #[cfg(test)]
+    pub fn point_mut(&mut self) -> &mut ChargePoint {
+        &mut self.point
+    }
+
+    pub fn start_refused(&self) -> bool {
+        self.start_refused
+    }
+
+    /// A link that starts from the transaction state saved in `dir`, and saves
+    /// every change to it there.
+    pub fn with_state_dir(dir: PathBuf) -> Link {
+        let state = ev_transaction::load(&dir);
+        Link {
+            point: ChargePoint::with_transactions(state),
+            state_dir: Some(dir),
+            ..Link::default()
+        }
+    }
+
+    /// A link that starts from `state`, without saving it.
+    #[cfg(test)]
+    pub fn restored(state: TransactionState) -> Link {
+        Link {
+            point: ChargePoint::with_transactions(state),
+            ..Link::default()
+        }
+    }
+
+    /// Answers a request from the charge point. A change of the transaction
+    /// state is saved before the answer is sent, so an id given out is never
+    /// lost.
+    fn handle_call(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        now: &str,
+    ) -> Result<Value, CallError> {
+        let before = self.point.transactions();
+        let result = self.point.handle(action, payload, now);
+        self.save_if_changed(before);
+        result
+    }
+
+    fn save_if_changed(&self, before: TransactionState) {
+        let after = self.point.transactions();
+        if before == after {
+            return;
+        }
+        if let Some(dir) = &self.state_dir {
+            if let Err(err) = ev_transaction::save(dir, after) {
+                eprintln!("ocpp: cannot save the transaction state: {err}");
+            }
+        }
+    }
+
+    /// The car has finished its charge in the open transaction. Saved like any
+    /// other change of the transaction state, so the wait survives a restart.
+    pub fn mark_session_finished(&mut self) {
+        let before = self.point.transactions();
+        self.point.mark_session_finished();
+        self.save_if_changed(before);
+    }
+
+    /// Records the charge point's answer to a call we sent.
+    fn answered(&mut self, id: &str, payload: &Value) -> Option<(String, Option<String>)> {
+        let action = self.take_pending(id)?;
+        let status = payload
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        eprintln!(
+            "{} ocpp: < {id} {action} result {}",
+            now_rfc3339(),
+            clip(&payload.to_string())
+        );
+        if action == "RemoteStartTransaction" {
+            self.start_refused = status.as_deref() != Some("Accepted");
+        }
+        Some((action, status))
+    }
+
+    /// Records a call the charge point could not carry out.
+    fn failed(&mut self, id: &str, code: &str, description: &str) -> String {
+        let action = self.take_pending(id).unwrap_or_else(|| "call".into());
+        if action == "RemoteStartTransaction" {
+            self.start_refused = true;
+        }
+        format!("charge point rejected {action} (call {id}): {code} {description}")
+    }
+
+    /// The settings this driver asks of the charge point once per connection.
+    /// Not tied to the BootNotification: a charge point that stays connected
+    /// across a driver restart may not send one again.
+    pub fn startup_commands(&mut self) -> Vec<(String, Value)> {
+        if self.configured || self.outbox.is_none() {
+            return Vec::new();
+        }
+        self.configured = true;
+        vec![
+            ocpp::change_configuration(METER_SAMPLE_INTERVAL.0, METER_SAMPLE_INTERVAL.1),
+            ocpp::change_configuration(METER_SAMPLED_DATA.0, METER_SAMPLED_DATA.1),
+        ]
     }
 
     /// Queue a command for the charge point. False when none is connected.
@@ -87,11 +213,14 @@ impl Link {
     }
 
     fn attach(&mut self, outbox: mpsc::Sender<String>) -> u64 {
-        // A new connection replaces an old one that has not noticed yet.
+        // A new connection replaces an old one that has not noticed yet, but
+        // the charge point still holds its open transaction.
         self.session += 1;
         self.outbox = Some(outbox);
-        self.point = ChargePoint::default();
+        self.point.new_connection();
         self.pending.clear();
+        self.configured = false;
+        self.start_refused = false;
         self.session
     }
 
@@ -230,44 +359,42 @@ fn handle_text(
                 "{} ocpp: received {action} from charge point: {detail}",
                 now_rfc3339()
             );
-            let (reply, booted) = {
+            let (reply, startup) = {
                 let mut link = lock(link);
                 let now = now_rfc3339();
-                match link.point.handle(&action, &payload, &now) {
+                match link.handle_call(&action, &payload, &now) {
                     Ok(result) => {
                         let booted = action == "BootNotification"
                             && result.get("status").and_then(Value::as_str) == Some("Accepted");
-                        (ocpp::encode_result(&id, &result), booted)
+                        let startup = if booted {
+                            link.startup_commands()
+                        } else {
+                            Vec::new()
+                        };
+                        (ocpp::encode_result(&id, &result), startup)
                     }
-                    Err(err) => (ocpp::encode_error(&id, err.code, &err.description), false),
+                    Err(err) => (
+                        ocpp::encode_error(&id, err.code, &err.description),
+                        Vec::new(),
+                    ),
                 }
             };
             if !ws.send(Message::Text(reply.into())).is_ok() {
                 return false;
             }
-            if booted {
-                // A charge point whose default is silence must be told to
-                // sample: without these the fuse watch and the power figures
-                // have nothing to work from during a session.
+            if !startup.is_empty() {
                 let mut link = lock(link);
-                link.command(ocpp::change_configuration(
-                    METER_SAMPLE_INTERVAL.0,
-                    METER_SAMPLE_INTERVAL.1,
-                ));
-                link.command(ocpp::change_configuration(
-                    METER_SAMPLED_DATA.0,
-                    METER_SAMPLED_DATA.1,
-                ));
+                for command in startup {
+                    link.command(command);
+                }
             }
             true
         }
         Ok(Frame::Result { id, payload }) => {
             // Answer to one of our calls: log anything the charge point
             // refused (a Rejected profile or trigger is invisible otherwise).
-            let action = lock(link).take_pending(&id);
-            if let (Some(action), Some(status)) =
-                (action, payload.get("status").and_then(Value::as_str))
-            {
+            let answered = lock(link).answered(&id, &payload);
+            if let Some((action, Some(status))) = answered {
                 if status != "Accepted" {
                     events("warn", &format!("charge point answered {action}: {status}"));
                 }
@@ -279,13 +406,8 @@ fn handle_text(
             code,
             description,
         }) => {
-            let action = lock(link)
-                .take_pending(&id)
-                .unwrap_or_else(|| "call".into());
-            events(
-                "warn",
-                &format!("charge point rejected {action} ({id}): {code} {description}"),
-            );
+            let message = lock(link).failed(&id, &code, &description);
+            events("warn", &message);
             true
         }
         Err(_) => {
@@ -491,7 +613,13 @@ mod tests {
         );
 
         // A command from the control loop reaches the charge point.
-        assert!(lock(&link).command(crate::ocpp::set_charging_profile(1, 10, 3, 1)));
+        assert!(lock(&link).command(crate::ocpp::set_charging_profile(
+            1,
+            10,
+            3,
+            1,
+            "2026-12-18T23:00:00Z"
+        )));
         let Message::Text(command) = client.read().unwrap() else {
             panic!("expected text")
         };
@@ -548,7 +676,13 @@ mod tests {
         client.read().unwrap(); // boot reply
         client.read().unwrap(); // boot-queued ChangeConfiguration
         client.read().unwrap(); // boot-queued ChangeConfiguration
-        assert!(lock(&link).command(crate::ocpp::set_charging_profile(1, 10, 3, 1)));
+        assert!(lock(&link).command(crate::ocpp::set_charging_profile(
+            1,
+            10,
+            3,
+            1,
+            "2026-12-18T23:00:00Z"
+        )));
         let Message::Text(command) = client.read().unwrap() else {
             panic!("expected text")
         };
@@ -624,5 +758,160 @@ mod tests {
         assert!(link.connected());
         link.detach(session);
         assert!(!link.connected());
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_open_transaction_in_the_link() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        link.handle_call(
+            "StartTransaction",
+            &serde_json::json!({"connectorId": 1}),
+            "t",
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert_eq!(link.point().transaction_id, Some(1));
+    }
+
+    #[test]
+    fn a_saved_transaction_survives_a_driver_restart_and_ids_do_not_repeat() {
+        let dir = std::env::temp_dir().join(format!("lce-link-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut link = Link::with_state_dir(dir.clone());
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        link.handle_call(
+            "StartTransaction",
+            &serde_json::json!({"connectorId": 1}),
+            "t",
+        )
+        .unwrap();
+        drop(link);
+
+        let mut restarted = Link::with_state_dir(dir.clone());
+        assert_eq!(
+            restarted.point().transaction_id,
+            Some(1),
+            "the open transaction is known again"
+        );
+        let (tx, _rx) = mpsc::channel();
+        restarted.attach(tx);
+        restarted
+            .handle_call(
+                "StopTransaction",
+                &serde_json::json!({"transactionId": 1}),
+                "t",
+            )
+            .unwrap();
+        restarted
+            .handle_call(
+                "StartTransaction",
+                &serde_json::json!({"connectorId": 1}),
+                "t",
+            )
+            .unwrap();
+        assert_eq!(
+            restarted.point().transactions().last_issued,
+            2,
+            "the id counter continues"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_mark_is_saved_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("lce-link-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut link = Link::with_state_dir(dir.clone());
+        link.handle_call(
+            "StartTransaction",
+            &serde_json::json!({"connectorId": 1}),
+            "t",
+        )
+        .unwrap();
+        link.mark_session_finished();
+        drop(link);
+
+        let restarted = Link::with_state_dir(dir.clone());
+        assert_eq!(restarted.point().transaction_id, Some(1));
+        assert!(
+            restarted.point().session_finished,
+            "the wait is known again after a restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_remote_start_is_remembered_until_one_is_accepted() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(link.command(crate::ocpp::remote_start(1, "tag")));
+        link.answered("1", &serde_json::json!({"status": "Rejected"}));
+        assert!(link.start_refused());
+        assert!(link.command(crate::ocpp::remote_start(1, "tag")));
+        link.answered("2", &serde_json::json!({"status": "Accepted"}));
+        assert!(!link.start_refused());
+    }
+
+    #[test]
+    fn a_call_error_on_remote_start_counts_as_refused() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(link.command(crate::ocpp::remote_start(1, "tag")));
+        link.failed("1", "FormationViolation", "bad field");
+        assert!(link.start_refused());
+    }
+
+    #[test]
+    fn an_answer_to_another_call_does_not_change_the_start_state() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(link.command(crate::ocpp::remote_start(1, "tag")));
+        assert!(link.command(crate::ocpp::set_charging_profile(
+            1,
+            10,
+            3,
+            1,
+            "2026-12-19T00:00:00Z"
+        )));
+        link.answered("2", &serde_json::json!({"status": "Accepted"}));
+        link.answered("1", &serde_json::json!({"status": "Rejected"}));
+        assert!(link.start_refused());
+    }
+
+    #[test]
+    fn a_new_connection_forgets_an_old_refusal() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(link.command(crate::ocpp::remote_start(1, "tag")));
+        link.answered("1", &serde_json::json!({"status": "Rejected"}));
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(!link.start_refused());
+    }
+
+    #[test]
+    fn start_up_settings_are_sent_once_per_connection() {
+        let mut link = Link::default();
+        assert!(link.startup_commands().is_empty(), "not connected yet");
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        let sent = link.startup_commands();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, "ChangeConfiguration");
+        assert_eq!(sent[0].1["key"], "MeterValueSampleInterval");
+        assert!(link.startup_commands().is_empty(), "once per connection");
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert_eq!(link.startup_commands().len(), 2, "re-armed on reconnect");
     }
 }

@@ -8,6 +8,7 @@
 // Units follow the OCPP defaults where the charge point omits a unit: power
 // in W, current in A, energy in Wh. Everything stored here is in kWh, W and A.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// The only sub-protocol this central system speaks.
@@ -90,6 +91,19 @@ pub struct CallError {
     pub description: String,
 }
 
+/// The transaction state that must outlive a reconnect and a driver restart.
+/// `last_issued` is the highest transaction id given out, so new ids never
+/// repeat; `open` is the transaction the charge point still holds, if any.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionState {
+    pub last_issued: i64,
+    pub open: Option<i64>,
+    /// The car has finished its charge in the open transaction. Saved, so the
+    /// wait survives a driver restart.
+    #[serde(default)]
+    pub finished: bool,
+}
+
 /// What the central system knows about its charge point, from its messages.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ChargePoint {
@@ -102,6 +116,9 @@ pub struct ChargePoint {
     pub main_status: String,
     pub connector_status: String,
     pub transaction_id: Option<i64>,
+    /// The car has finished its charge in the open transaction (see
+    /// `mark_session_finished`).
+    pub session_finished: bool,
     pub meter: Meter,
     next_transaction_id: i64,
 }
@@ -122,6 +139,40 @@ pub struct Meter {
 }
 
 impl ChargePoint {
+    /// A charge point that starts from a saved transaction state.
+    pub fn with_transactions(state: TransactionState) -> ChargePoint {
+        ChargePoint {
+            transaction_id: state.open,
+            session_finished: state.finished,
+            next_transaction_id: state.last_issued,
+            ..ChargePoint::default()
+        }
+    }
+
+    pub fn transactions(&self) -> TransactionState {
+        TransactionState {
+            last_issued: self.next_transaction_id,
+            open: self.transaction_id,
+            finished: self.session_finished,
+        }
+    }
+
+    /// The car has finished its charge. The transaction stays open, so the
+    /// charge point can deliver again when the car asks (a preheat, say)
+    /// without a new start. The mark ends with the transaction.
+    pub fn mark_session_finished(&mut self) {
+        if self.transaction_id.is_some() {
+            self.session_finished = true;
+        }
+    }
+
+    /// A new connection keeps the open transaction and the id counter: the
+    /// charge point still holds the transaction after a reconnect. Meter
+    /// readings belong to the old connection and are cleared.
+    pub fn new_connection(&mut self) {
+        self.meter = Meter::default();
+    }
+
     /// Answer a request from the charge point. `now_rfc3339` is the current
     /// UTC time, passed in so the logic stays testable.
     pub fn handle(
@@ -164,6 +215,7 @@ impl ChargePoint {
                 self.next_transaction_id += 1;
                 let id = self.next_transaction_id;
                 self.transaction_id = Some(id);
+                self.session_finished = false;
                 self.meter = Meter::default();
                 Ok(json!({
                     "transactionId": id,
@@ -174,6 +226,8 @@ impl ChargePoint {
                 // Only the transaction we know about may end the session.
                 if payload.get("transactionId").and_then(Value::as_i64) == self.transaction_id {
                     self.transaction_id = None;
+                    self.session_finished = false;
+                    self.clear_live_readings();
                 }
                 Ok(json!({ "idTagInfo": { "status": "Accepted" } }))
             }
@@ -181,11 +235,27 @@ impl ChargePoint {
                 self.record_meter_values(payload);
                 Ok(json!({}))
             }
+            // Informational only: acknowledge it so the charge point does not
+            // retry the event over and over (a CallError makes it resend).
+            "SecurityEventNotification" => Ok(json!({})),
             other => Err(CallError {
                 code: "NotImplemented",
                 description: format!("{other} is not supported by this central system"),
             }),
         }
+    }
+
+    /// Power, current and offered current only mean something while a charge
+    /// runs. The charge point sends its closing readings just before it stops
+    /// the transaction and then nothing more, so without this the last power
+    /// would stay on screen, and in the fuse calculation (house load = grid
+    /// minus the car), until the next start. The energy register is a running
+    /// total, not a live value, and stays.
+    fn clear_live_readings(&mut self) {
+        self.meter = Meter {
+            energy_kwh: self.meter.energy_kwh,
+            ..Meter::default()
+        };
     }
 
     /// Keep the newest reading of each measurand. Values without a
@@ -291,16 +361,17 @@ fn to_kwh(value: f64, unit: Option<&str>) -> Option<f64> {
     }
 }
 
-/// Command to the charge point: a limit on the current per phase, in A.
-/// `TxDefaultProfile` applies without a transaction and is what Zaptec's
-/// own documentation and evcc use; the limit holds until replaced.
+/// Limit the charge point to `limit_a` per phase. `TxDefaultProfile` applies
+/// without a transaction and holds until replaced. `start` is the RFC-3339
+/// time the schedule starts: the Zaptec rejects a profile without it
+/// (FormationViolation), although OCPP 1.6 makes it optional.
 pub fn set_charging_profile(
     connector_id: u32,
     limit_a: u32,
     phases: u32,
     profile_id: i32,
+    start: &str,
 ) -> (String, Value) {
-    let start = "2020-01-01T00:00:00Z".to_string();
     (
         "SetChargingProfile".into(),
         json!({
@@ -518,9 +589,13 @@ mod tests {
 
     #[test]
     fn charging_profile_limits_current_per_phase() {
-        let (action, payload) = set_charging_profile(1, 10, 3, 5);
+        let (action, payload) = set_charging_profile(1, 10, 3, 5, "2026-12-18T23:00:00Z");
         assert_eq!(action, "SetChargingProfile");
         let schedule = &payload["csChargingProfiles"]["chargingSchedule"];
+        assert_eq!(
+            schedule["startSchedule"], "2026-12-18T23:00:00Z",
+            "required by Zaptec"
+        );
         assert_eq!(schedule["chargingRateUnit"], "A");
         assert_eq!(schedule["chargingSchedulePeriod"][0]["limit"], 10);
         assert_eq!(schedule["chargingSchedulePeriod"][0]["numberPhases"], 3);
@@ -537,5 +612,160 @@ mod tests {
             json!({ "connectorId": 1, "idTag": "tag" })
         );
         assert_eq!(remote_stop(4).1, json!({ "transactionId": 4 }));
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_open_transaction_and_the_id_counter() {
+        let mut cp = ChargePoint::default();
+        cp.handle("StartTransaction", &json!({"connectorId": 1}), NOW)
+            .unwrap();
+        cp.new_connection();
+        assert_eq!(
+            cp.transactions(),
+            TransactionState {
+                last_issued: 1,
+                open: Some(1),
+                finished: false
+            }
+        );
+    }
+
+    #[test]
+    fn transaction_ids_continue_after_a_restore() {
+        let mut cp = ChargePoint::with_transactions(TransactionState {
+            last_issued: 5,
+            open: None,
+            finished: false,
+        });
+        let reply = cp
+            .handle("StartTransaction", &json!({"connectorId": 1}), NOW)
+            .unwrap();
+        assert_eq!(reply["transactionId"], 6);
+        assert_eq!(
+            cp.transactions(),
+            TransactionState {
+                last_issued: 6,
+                open: Some(6),
+                finished: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_finished_session_stays_open_until_its_transaction_ends() {
+        let mut cp = ChargePoint::default();
+        cp.handle("StartTransaction", &json!({"connectorId": 1}), NOW)
+            .unwrap();
+        cp.mark_session_finished();
+        assert_eq!(
+            cp.transactions(),
+            TransactionState {
+                last_issued: 1,
+                open: Some(1),
+                finished: true
+            }
+        );
+        cp.new_connection();
+        assert!(cp.session_finished, "a reconnect keeps the mark");
+        cp.handle("StopTransaction", &json!({"transactionId": 1}), NOW)
+            .unwrap();
+        assert!(!cp.session_finished, "the mark ends with the transaction");
+        assert_eq!(
+            cp.transactions(),
+            TransactionState {
+                last_issued: 1,
+                open: None,
+                finished: false
+            }
+        );
+    }
+
+    #[test]
+    fn nothing_is_finished_without_an_open_transaction_or_after_a_new_start() {
+        let mut cp = ChargePoint::default();
+        cp.mark_session_finished();
+        assert!(
+            !cp.session_finished,
+            "no open transaction, nothing to finish"
+        );
+        cp.handle("StartTransaction", &json!({"connectorId": 1}), NOW)
+            .unwrap();
+        assert!(!cp.session_finished, "a new transaction starts unfinished");
+    }
+
+    #[test]
+    fn a_saved_finished_mark_is_restored_and_an_old_file_reads_as_unfinished() {
+        let cp = ChargePoint::with_transactions(TransactionState {
+            last_issued: 3,
+            open: Some(3),
+            finished: true,
+        });
+        assert!(cp.session_finished);
+        let old: TransactionState = serde_json::from_str(r#"{"last_issued":2,"open":2}"#).unwrap();
+        assert_eq!(
+            old,
+            TransactionState {
+                last_issued: 2,
+                open: Some(2),
+                finished: false
+            }
+        );
+    }
+
+    /// Closing samples followed by StopTransaction: power 1556 W must not stay
+    /// on screen (or in the house-load balance) after the session ends.
+    fn closing_readings() -> Value {
+        json!({
+            "connectorId": 1,
+            "meterValue": [{
+                "timestamp": NOW,
+                "sampledValue": [
+                    { "context": "Transaction.End", "value": "1556.4", "measurand": "Power.Active.Import", "unit": "W" },
+                    { "context": "Transaction.End", "value": "6.8", "measurand": "Current.Import", "phase": "L1", "unit": "A" },
+                    { "context": "Transaction.End", "value": "12", "measurand": "Current.Offered", "unit": "A" },
+                    { "context": "Transaction.End", "value": "6000", "measurand": "Power.Offered", "unit": "W" },
+                    { "context": "Transaction.End", "value": "18402", "measurand": "Energy.Active.Import.Register", "unit": "Wh" }
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn live_readings_end_with_the_transaction_but_the_energy_total_stays() {
+        let mut cp = ChargePoint::default();
+        cp.handle("StartTransaction", &json!({ "connectorId": 1 }), NOW)
+            .unwrap();
+        cp.handle("MeterValues", &closing_readings(), NOW).unwrap();
+        assert_eq!(cp.meter.power_w, Some(1556.4));
+        cp.handle("StopTransaction", &json!({ "transactionId": 1 }), NOW)
+            .unwrap();
+        assert_eq!(cp.meter.power_w, None);
+        assert_eq!(cp.meter.current_a, [None, None, None]);
+        assert_eq!(cp.meter.current_offered_a, None);
+        assert_eq!(cp.meter.power_offered_w, None);
+        assert_eq!(cp.meter.energy_kwh, Some(18.402));
+    }
+
+    #[test]
+    fn a_stop_for_another_transaction_keeps_the_readings() {
+        let mut cp = ChargePoint::default();
+        cp.handle("StartTransaction", &json!({ "connectorId": 1 }), NOW)
+            .unwrap();
+        cp.handle("MeterValues", &closing_readings(), NOW).unwrap();
+        cp.handle("StopTransaction", &json!({ "transactionId": 99 }), NOW)
+            .unwrap();
+        assert_eq!(cp.meter.power_w, Some(1556.4));
+        assert_eq!(cp.meter.current_offered_a, Some(12.0));
+    }
+
+    #[test]
+    fn security_events_are_acknowledged_not_rejected() {
+        let mut cp = ChargePoint::default();
+        let payload = json!({ "type": "FirmwareUpdated", "timestamp": NOW });
+        assert_eq!(
+            cp.handle("SecurityEventNotification", &payload, NOW)
+                .unwrap(),
+            json!({})
+        );
     }
 }

@@ -4,6 +4,8 @@
 //! test; the controller calls them each poll to decide *whether* to charge and
 //! *at what current*. They never touch hardware.
 
+use serde::{Deserialize, Serialize};
+
 use crate::telemetry::PriceSlot;
 
 /// kWh delivered per hour at `amps`.
@@ -104,6 +106,177 @@ pub fn cheapest_should_charge(
     }
 }
 
+// OCPP night window and price levels, judged from the local minute of the day
+// and the import prices of the next 24 h (VAT included): "low" is the cheapest
+// 30 %, "high" the dearest 20 %. Pure logic; the caller reads the clock.
+// (Ported from Hannes Westman's fork: github.com/klaparp/local-control-for-emaldo.)
+
+/// The cheapest this share of the next 24 h counts as low, percent.
+const LOW_SHARE_PCT: usize = 30;
+/// Prices from this percentile up count as high (the dearest 20 %), percent.
+const HIGH_SHARE_PCT: usize = 80;
+
+/// Inside the night window: which prices may charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleMode {
+    /// Only at low prices.
+    CheapOnly,
+    /// At any price except high.
+    AvoidHigh,
+    /// Whenever the window is open, whatever the price.
+    FollowSchedule,
+}
+
+/// Outside the night window: the price level that still allows charging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideMode {
+    /// Only at low prices.
+    Low,
+    /// At any price except high.
+    NotHigh,
+    /// Never outside the window.
+    Off,
+}
+
+/// Price level of one quarter-hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Low,
+    Normal,
+    High,
+    /// No price known for this time: the rules that need a price do not allow charging.
+    Unknown,
+}
+
+/// The rules as the decision uses them, with the window in minutes of the day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Schedule {
+    pub start_min: u32,
+    pub end_min: u32,
+    pub mode: ScheduleMode,
+    pub outside: OutsideMode,
+}
+
+/// Why the schedule allows or stops charging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Inside the window, at a price the mode allows.
+    InWindow,
+    /// Outside the window, at a price the outside rule allows.
+    OutsideAllowed,
+    /// Inside the window, not a cheap price (cheap only).
+    NotCheap,
+    /// Inside the window, a high price (avoid high).
+    HighPrice,
+    /// Outside the window, and the outside rule is off.
+    OutsideOff,
+    /// Outside the window, and the price is not low (outside: low).
+    OutsideNotLow,
+    /// Outside the window, and the price is high (outside: not high).
+    OutsideHigh,
+}
+
+impl Gate {
+    pub fn allowed(self) -> bool {
+        matches!(self, Gate::InWindow | Gate::OutsideAllowed)
+    }
+
+    /// Text for the web UI and the event log.
+    pub fn text(self) -> &'static str {
+        match self {
+            Gate::InWindow => "Night window: charging allowed",
+            Gate::OutsideAllowed => "Outside the night window: the price allows charging",
+            Gate::NotCheap => "Night window: waiting for a cheap price",
+            Gate::HighPrice => "Night window: price is high, waiting",
+            Gate::OutsideOff => "Outside the night window: charging is off",
+            Gate::OutsideNotLow => "Outside the night window: waiting for a low price",
+            Gate::OutsideHigh => "Outside the night window: price is high, waiting",
+        }
+    }
+}
+
+/// Price cut-offs for a day, EUR/kWh import.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cutoffs {
+    /// A price at or below this is low.
+    pub low: f64,
+    /// A price at or above this is high.
+    pub high: f64,
+}
+
+/// Cut-offs from the prices of the next 24 h. None when there are no prices.
+pub fn cutoffs(prices: &[f64]) -> Option<Cutoffs> {
+    let mut sorted: Vec<f64> = prices.iter().copied().filter(|p| p.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = sorted.len();
+    // The cheapest share: the price at the last position inside it.
+    let low_index = (n * LOW_SHARE_PCT).div_ceil(100).clamp(1, n) - 1;
+    let high_index = (n * HIGH_SHARE_PCT / 100).min(n - 1);
+    Some(Cutoffs {
+        low: sorted[low_index],
+        high: sorted[high_index],
+    })
+}
+
+/// Level of one price against the cut-offs.
+pub fn level(price: f64, cutoffs: Option<Cutoffs>) -> Level {
+    match cutoffs {
+        None => Level::Unknown,
+        // Checked first: when every price is equal, the day is cheap, not dear.
+        Some(c) if price <= c.low => Level::Low,
+        Some(c) if price >= c.high => Level::High,
+        Some(_) => Level::Normal,
+    }
+}
+
+/// Parse "HH:MM" (24-hour) into minutes of the day.
+pub fn parse_hhmm(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    if hours.len() != 2 || minutes.len() != 2 {
+        return None;
+    }
+    let h: u32 = hours.parse().ok()?;
+    let m: u32 = minutes.parse().ok()?;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Whether `minute` is inside the window; the window may cross midnight.
+pub fn in_window(minute: u32, start: u32, end: u32) -> bool {
+    if start == end {
+        false
+    } else if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// The schedule's answer for this minute and price level.
+pub fn gate(schedule: &Schedule, minute: u32, level: Level) -> Gate {
+    if in_window(minute, schedule.start_min, schedule.end_min) {
+        match schedule.mode {
+            ScheduleMode::CheapOnly if level == Level::Low => Gate::InWindow,
+            ScheduleMode::CheapOnly => Gate::NotCheap,
+            ScheduleMode::AvoidHigh if level == Level::High => Gate::HighPrice,
+            ScheduleMode::AvoidHigh => Gate::InWindow,
+            ScheduleMode::FollowSchedule => Gate::InWindow,
+        }
+    } else {
+        match schedule.outside {
+            OutsideMode::Off => Gate::OutsideOff,
+            OutsideMode::Low if level == Level::Low => Gate::OutsideAllowed,
+            OutsideMode::Low => Gate::OutsideNotLow,
+            OutsideMode::NotHigh if level == Level::High => Gate::OutsideHigh,
+            OutsideMode::NotHigh => Gate::OutsideAllowed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +360,134 @@ mod tests {
     fn no_target_charges_now() {
         let slots = vec![slot(1000, 0.5)];
         assert!(cheapest_should_charge(1000, 0, "", 0.0, 6, &slots, 690.0));
+    }
+
+    const NIGHT: (u32, u32) = (23 * 60, 6 * 60);
+
+    fn schedule(mode: ScheduleMode, outside: OutsideMode) -> Schedule {
+        Schedule {
+            start_min: NIGHT.0,
+            end_min: NIGHT.1,
+            mode,
+            outside,
+        }
+    }
+
+    fn at(h: u32, m: u32) -> u32 {
+        h * 60 + m
+    }
+
+    #[test]
+    fn hhmm_is_checked() {
+        assert_eq!(parse_hhmm("23:00"), Some(1380));
+        assert_eq!(parse_hhmm("06:05"), Some(365));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("6:00"), None);
+        assert_eq!(parse_hhmm("12:60"), None);
+        assert_eq!(parse_hhmm("noon"), None);
+    }
+
+    #[test]
+    fn window_wraps_midnight() {
+        assert!(in_window(at(23, 0), NIGHT.0, NIGHT.1));
+        assert!(in_window(at(0, 30), NIGHT.0, NIGHT.1));
+        assert!(in_window(at(5, 59), NIGHT.0, NIGHT.1));
+        assert!(!in_window(at(6, 0), NIGHT.0, NIGHT.1), "end is outside");
+        assert!(!in_window(at(12, 0), NIGHT.0, NIGHT.1));
+        // A window inside one day.
+        assert!(in_window(at(1, 0), at(0, 30), at(2, 0)));
+        assert!(!in_window(at(2, 0), at(0, 30), at(2, 0)));
+        // Equal start and end: no window at all.
+        assert!(!in_window(at(12, 0), at(12, 0), at(12, 0)));
+    }
+
+    #[test]
+    fn cutoffs_are_the_cheapest_30_and_dearest_20_percent() {
+        let prices: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        let c = cutoffs(&prices).unwrap();
+        assert_eq!(c.low, 3.0, "3 of 10 prices are at or below the low cut");
+        assert_eq!(
+            c.high, 9.0,
+            "the dearest 2 of 10 are at or above the high cut"
+        );
+        assert_eq!(cutoffs(&[]), None);
+    }
+
+    #[test]
+    fn levels_follow_the_cutoffs() {
+        let c = Some(Cutoffs {
+            low: 0.1,
+            high: 0.3,
+        });
+        assert_eq!(level(0.05, c), Level::Low);
+        assert_eq!(level(0.2, c), Level::Normal);
+        assert_eq!(level(0.35, c), Level::High);
+        assert_eq!(level(0.35, None), Level::Unknown);
+        // A flat day is cheap, not dear.
+        let flat = cutoffs(&[0.2, 0.2, 0.2]);
+        assert_eq!(level(0.2, flat), Level::Low);
+    }
+
+    #[test]
+    fn cheap_only_inside_the_window_needs_a_low_price() {
+        let s = schedule(ScheduleMode::CheapOnly, OutsideMode::Off);
+        assert_eq!(gate(&s, at(1, 0), Level::Low), Gate::InWindow);
+        assert_eq!(gate(&s, at(1, 0), Level::Normal), Gate::NotCheap);
+        assert_eq!(
+            gate(&s, at(1, 0), Level::Unknown),
+            Gate::NotCheap,
+            "no price: no charge"
+        );
+    }
+
+    #[test]
+    fn avoid_high_blocks_only_high_prices_inside_the_window() {
+        let s = schedule(ScheduleMode::AvoidHigh, OutsideMode::Off);
+        assert_eq!(gate(&s, at(1, 0), Level::Normal), Gate::InWindow);
+        assert_eq!(gate(&s, at(1, 0), Level::High), Gate::HighPrice);
+        assert_eq!(gate(&s, at(1, 0), Level::Unknown), Gate::InWindow);
+    }
+
+    #[test]
+    fn follow_schedule_ignores_the_price_inside_the_window() {
+        let s = schedule(ScheduleMode::FollowSchedule, OutsideMode::Off);
+        assert_eq!(gate(&s, at(1, 0), Level::High), Gate::InWindow);
+    }
+
+    #[test]
+    fn outside_the_window_the_outside_rule_decides() {
+        let day = |outside| schedule(ScheduleMode::FollowSchedule, outside);
+        assert_eq!(
+            gate(&day(OutsideMode::Off), at(12, 0), Level::Low),
+            Gate::OutsideOff
+        );
+        assert_eq!(
+            gate(&day(OutsideMode::Low), at(12, 0), Level::Low),
+            Gate::OutsideAllowed
+        );
+        assert_eq!(
+            gate(&day(OutsideMode::Low), at(12, 0), Level::Normal),
+            Gate::OutsideNotLow
+        );
+        assert_eq!(
+            gate(&day(OutsideMode::NotHigh), at(12, 0), Level::Normal),
+            Gate::OutsideAllowed
+        );
+        assert_eq!(
+            gate(&day(OutsideMode::NotHigh), at(12, 0), Level::High),
+            Gate::OutsideHigh
+        );
+        assert_eq!(
+            gate(&day(OutsideMode::NotHigh), at(12, 0), Level::Unknown),
+            Gate::OutsideAllowed
+        );
+    }
+
+    #[test]
+    fn only_the_two_allowed_outcomes_allow_charging() {
+        assert!(Gate::InWindow.allowed());
+        assert!(Gate::OutsideAllowed.allowed());
+        assert!(!Gate::NotCheap.allowed());
+        assert!(!Gate::OutsideOff.allowed());
     }
 }

@@ -12,7 +12,9 @@ use super::{respond_json, WebServer};
 use crate::config::OcppChargerConfig;
 use crate::ev_control::{Priority, MAX_CURRENT_A, MIN_CURRENT_A};
 use crate::ev_driver::EvHub;
+use crate::ev_schedule::{self, OutsideMode, ScheduleMode};
 use crate::ocpp_server;
+use crate::telemetry::now_unix;
 
 type Outcome = Result<Value, (u16, String)>;
 
@@ -66,14 +68,26 @@ impl WebServer {
             }
             None => (false, json!({}), json!({})),
         };
+        let now = now_unix();
+        let charge_now_left_s = self
+            .cfg
+            .charge_now()
+            .active_until(now)
+            .map_or(0, |until| until - now);
         json!({
             "enabled": ev.enabled,
             "paused": ev.paused,
             "max_current_a": ev.max_current_a,
+            "min_current_a": ev.min_current_a,
             "phases": ev.phases,
             "priority": ev.priority,
             "charge_from_battery_discharge": ev.charge_from_battery_discharge,
             "in_grid_meter": ev.in_grid_meter,
+            "night_start": ev.night_start,
+            "night_end": ev.night_end,
+            "schedule_mode": ev.schedule_mode,
+            "outside_mode": ev.outside_mode,
+            "charge_now": { "active": charge_now_left_s > 0, "left_s": charge_now_left_s },
             "ocpp_port": ev.ocpp_port,
             "password_set": !ev.ocpp_password.is_empty(),
             "listening_port": hub.map_or(0, |h| h.listen_port),
@@ -108,6 +122,8 @@ impl WebServer {
                         .add_event("info", "ocpp", "charging resumed from the web");
                     self.ocpp_update(|ev| ev.paused = false)
                 }
+                "charge_now" => self.charge_now(true),
+                "cancel_charge_now" => self.charge_now(false),
                 other => Err(bad_request(format!("unknown action {other}"))),
             };
         }
@@ -116,11 +132,37 @@ impl WebServer {
         self.ocpp_update(|ev| parsed.apply(ev))
     }
 
-    /// Change the charger settings and save the whole document. Refuses nothing
-    /// the parsing did not already accept.
+    /// Start or cancel "Charge now" (four hours). It needs the charger switched
+    /// on; the fuse guard and the other safety rules still apply while it runs.
+    fn charge_now(&self, start: bool) -> Outcome {
+        if start {
+            if !self.cfg.get().policy.ocpp_charger.enabled {
+                return Err(bad_request("switch the car charger on first"));
+            }
+            let until = self
+                .cfg
+                .charge_now()
+                .start(now_unix())
+                .map_err(|e| (500, e))?;
+            self.telem
+                .add_event("info", "ocpp", format!("charge now started, until {until}"));
+        } else {
+            self.cfg.charge_now().stop().map_err(|e| (500, e))?;
+            self.telem.add_event("info", "ocpp", "charge now cancelled");
+        }
+        Ok(self.ocpp_view())
+    }
+
+    /// Change the charger settings and save the whole document. The minimal
+    /// current may not exceed the maximal one; the other values were checked.
     fn ocpp_update(&self, change: impl FnOnce(&mut OcppChargerConfig)) -> Outcome {
         let mut config = self.cfg.get();
         change(&mut config.policy.ocpp_charger);
+        if config.policy.ocpp_charger.min_current_a > config.policy.ocpp_charger.max_current_a {
+            return Err(bad_request(
+                "the minimal current cannot be above the maximal current",
+            ));
+        }
         config.policy.clamp_power_limits();
         self.cfg.save(&config).map_err(|e| (500, e))?;
         Ok(self.ocpp_view())
@@ -139,10 +181,30 @@ struct Settings {
     ocpp_port: Option<u16>,
     /// Some("") clears the password; the masked placeholder keeps the stored one.
     ocpp_password: Option<String>,
+    min_current_a: Option<u32>,
+    night_start: Option<String>,
+    night_end: Option<String>,
+    schedule_mode: Option<ScheduleMode>,
+    outside_mode: Option<OutsideMode>,
 }
 
 impl Settings {
     fn apply(&self, ev: &mut OcppChargerConfig) {
+        if let Some(v) = self.min_current_a {
+            ev.min_current_a = v;
+        }
+        if let Some(v) = &self.night_start {
+            ev.night_start = v.clone();
+        }
+        if let Some(v) = &self.night_end {
+            ev.night_end = v.clone();
+        }
+        if let Some(v) = self.schedule_mode {
+            ev.schedule_mode = v;
+        }
+        if let Some(v) = self.outside_mode {
+            ev.outside_mode = v;
+        }
         if let Some(v) = self.enabled {
             ev.enabled = v;
         }
@@ -208,6 +270,51 @@ fn parse_settings(v: &Value) -> Result<Settings, (u16, String)> {
         }
         s.max_current_a = Some(a as u32);
     }
+    if let Some(n) = v.get("min_current_a") {
+        let a = n
+            .as_u64()
+            .ok_or_else(|| bad_request("min_current_a must be a whole number"))?;
+        if !(u64::from(MIN_CURRENT_A)..=u64::from(MAX_CURRENT_A)).contains(&a) {
+            return Err(bad_request(format!(
+                "min_current_a must be {MIN_CURRENT_A} to {MAX_CURRENT_A} A"
+            )));
+        }
+        s.min_current_a = Some(a as u32);
+    }
+    for (key, field) in [
+        ("night_start", &mut s.night_start),
+        ("night_end", &mut s.night_end),
+    ] {
+        if let Some(text) = v.get(key) {
+            let text = text
+                .as_str()
+                .ok_or_else(|| bad_request(format!("{key} must be text")))?;
+            if ev_schedule::parse_hhmm(text).is_none() {
+                return Err(bad_request(format!("{key} must be a time as HH:MM")));
+            }
+            *field = Some(text.to_string());
+        }
+    }
+    if let Some(m) = v.get("schedule_mode") {
+        s.schedule_mode = Some(match m.as_str() {
+            Some("cheap_only") => ScheduleMode::CheapOnly,
+            Some("avoid_high") => ScheduleMode::AvoidHigh,
+            Some("follow_schedule") => ScheduleMode::FollowSchedule,
+            _ => {
+                return Err(bad_request(
+                    "schedule_mode must be cheap_only, avoid_high or follow_schedule",
+                ))
+            }
+        });
+    }
+    if let Some(m) = v.get("outside_mode") {
+        s.outside_mode = Some(match m.as_str() {
+            Some("low") => OutsideMode::Low,
+            Some("not_high") => OutsideMode::NotHigh,
+            Some("off") => OutsideMode::Off,
+            _ => return Err(bad_request("outside_mode must be low, not_high or off")),
+        });
+    }
     if let Some(n) = v.get("phases") {
         match n.as_u64() {
             Some(p @ (1 | 3)) => s.phases = Some(p as u32),
@@ -272,6 +379,27 @@ mod tests {
             parse_settings(&json!({ "ocpp_port": 80 })).is_err(),
             "privileged ports refused"
         );
+    }
+
+    #[test]
+    fn the_night_window_and_modes_are_checked() {
+        assert!(parse_settings(&json!({ "night_start": "25:00" })).is_err());
+        assert!(parse_settings(&json!({ "night_end": "6am" })).is_err());
+        assert!(parse_settings(&json!({ "schedule_mode": "sometimes" })).is_err());
+        assert!(parse_settings(&json!({ "outside_mode": "always" })).is_err());
+        assert!(parse_settings(&json!({ "min_current_a": 5 })).is_err());
+        let ok = parse_settings(&json!({
+            "night_start": "22:30",
+            "night_end": "07:00",
+            "schedule_mode": "cheap_only",
+            "outside_mode": "off",
+            "min_current_a": 10,
+        }))
+        .unwrap();
+        assert_eq!(ok.night_start.as_deref(), Some("22:30"));
+        assert_eq!(ok.schedule_mode, Some(ScheduleMode::CheapOnly));
+        assert_eq!(ok.outside_mode, Some(OutsideMode::Off));
+        assert_eq!(ok.min_current_a, Some(10));
     }
 
     #[test]

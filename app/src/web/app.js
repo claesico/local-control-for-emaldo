@@ -983,6 +983,29 @@ async function loadOcpp() {
   renderOcpp();
 }
 
+// The car's own current, per phase. Dividing the car's watts over three
+// phases shows a single-phase car at a third of its real current: 1370 W on
+// L1 alone is 6.1 A, not 2.0 A. Without per-phase readings, falls back to
+// watts spread over the phases the charger is set to use.
+const CAR_PHASE_MIN_A = 0.5;
+function carCurrent(phaseA, watts, phases) {
+  const measured = Array.isArray(phaseA) ? phaseA.filter((a) => typeof a === "number") : [];
+  if (measured.length) {
+    const used = [];
+    phaseA.forEach((a, i) => { if (typeof a === "number" && a >= CAR_PHASE_MIN_A) used.push("L" + (i + 1)); });
+    return { amps: Math.max.apply(null, measured), phases: used.length === 3 ? "3 phases" : used.join("+") };
+  }
+  if (typeof watts === "number") return { amps: watts / (230 * (phases === 1 ? 1 : 3)), phases: "" };
+  return { amps: null, phases: "" };
+}
+function fmtCarA(amps) {
+  return amps === null || amps === undefined ? "–" : amps.toFixed(1) + " A";
+}
+function fmtLeft(s) {
+  const h = Math.floor(s / 3600), m = Math.ceil((s % 3600) / 60);
+  return h > 0 ? h + " h " + m + " min" : m + " min";
+}
+
 function renderOcpp() {
   const card = $("ocpp-card");
   if (card) card.hidden = !(OCPP && OCPP.enabled);
@@ -996,17 +1019,29 @@ function renderOcpp() {
   }
   if (!OCPP || !OCPP.enabled) return;
   const cp = OCPP.charge_point || {}, v = OCPP.vehicle || {}, s = OCPP.status || {};
+  const cur = carCurrent(v.phase_a, v.power_w, OCPP.phases);
   if ($("ocpp_hdr")) $("ocpp_hdr").textContent = [cp.vendor, cp.model].filter(Boolean).join(" ");
   if ($("ocpp_body")) $("ocpp_body").innerHTML = kv([
     ["charge point", OCPP.connected ? "connected" : "not connected"],
     ["connector", cp.connector_status || "–"],
     ["charging", cp.charging ? "yes" : "no"],
     ["power", v.power_w != null ? fmtkW(v.power_w) : "–"],
+    ["car current", fmtCarA(cur.amps) + (cur.phases ? " (" + cur.phases + ")" : "")],
     ["meter register", v.energy_kwh != null ? v.energy_kwh.toFixed(1) + " kWh" : "–"],
-    ["limit sent", (s.sent_current_a || 0) + " A"],
+    ["limit sent", (s.sent_current_a || 0) + " A (min " + (OCPP.min_current_a ?? 6) + " A)"],
+    ["price", s.price_eur_kwh != null ? s.price_level + " · " + s.price_eur_kwh.toFixed(3) + " EUR/kWh" : (s.price_level || "–")],
     ["decision", (s.reason || "–") + (OCPP.paused ? " — paused" : "")],
   ]);
+  if ($("ocpp_sched")) {
+    const cn = OCPP.charge_now || {};
+    $("ocpp_sched").textContent = "Night window " + (OCPP.night_start || "23:00") + "–" + (OCPP.night_end || "06:00")
+      + " (" + (s.window_active ? "active" : "inactive") + ") · "
+      + (s.schedule_allowed ? "schedule allows charging" : "schedule waits")
+      + (cn.active ? " · Charge now: " + fmtLeft(cn.left_s) + " left" : "");
+  }
   if ($("ocpp-toggle")) $("ocpp-toggle").textContent = OCPP.paused ? "Resume charging" : "Pause charging";
+  if ($("ocpp-charge-now")) $("ocpp-charge-now").hidden = !!(OCPP.charge_now && OCPP.charge_now.active);
+  if ($("ocpp-cancel-now")) $("ocpp-cancel-now").hidden = !(OCPP.charge_now && OCPP.charge_now.active);
 }
 
 async function ocppToggle() {
@@ -1017,9 +1052,18 @@ async function ocppToggle() {
   renderOcpp();
 }
 
+async function ocppChargeNow(start) {
+  if (!OCPP) return;
+  const r = await call("/api/v1/ocpp", { action: start ? "charge_now" : "cancel_charge_now" });
+  if (r.ok) OCPP = r.j;
+  msg("ocpp_msg", r.ok ? (start ? "charging for 4 hours" : "charge now cancelled") : "failed: " + ((r.j || {}).error || r.status), r.ok ? "" : "warn");
+  renderOcpp();
+}
+
 async function startApp() {
   // Deep link: /plan/ (etc.) opens that tab; a fresh visit opens Overview.
   openTab(tabOfPath(location.pathname));
+  renderOcppReference();
   await loadStatus();
   loadOcpp();
   if (!app.ocppTimer) app.ocppTimer = setInterval(loadOcpp, 5000);
@@ -3432,10 +3476,15 @@ function fillSettingsFields(CFG) {
     $("cfg_ocpp_pw").value = "";
     $("cfg_ocpp_pw").placeholder = oc.password_set ? "set (empty keeps it)" : "empty: any device on the LAN";
     $("cfg_ocpp_a").value = oc.max_current_a ?? 16;
+    if ($("cfg_ocpp_min_a")) $("cfg_ocpp_min_a").value = oc.min_current_a ?? 6;
     $("cfg_ocpp_phases").value = String(oc.phases === 1 ? 1 : 3);
     $("cfg_ocpp_prio").value = oc.priority === "ev" ? "ev" : "battery";
     $("cfg_ocpp_batdis").checked = !!oc.charge_from_battery_discharge;
     $("cfg_ocpp_metered").checked = oc.in_grid_meter !== false;
+    if ($("cfg_ocpp_night_start")) $("cfg_ocpp_night_start").value = oc.night_start || "23:00";
+    if ($("cfg_ocpp_night_end")) $("cfg_ocpp_night_end").value = oc.night_end || "06:00";
+    if ($("cfg_ocpp_sched_mode")) $("cfg_ocpp_sched_mode").value = oc.schedule_mode || "follow_schedule";
+    if ($("cfg_ocpp_outside_mode")) $("cfg_ocpp_outside_mode").value = oc.outside_mode || "not_high";
   }
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
@@ -3992,10 +4041,15 @@ async function saveSettings() {
       enabled: $("cfg_ocpp_on").checked,
       ocpp_port: Math.max(1024, Math.min(65535, Math.round(n("cfg_ocpp_port", 8887)))),
       max_current_a: Math.max(6, Math.min(32, Math.round(n("cfg_ocpp_a", 16)))),
+      min_current_a: Math.max(6, Math.min(32, Math.round(n("cfg_ocpp_min_a", 6)))),
       phases: parseInt($("cfg_ocpp_phases").value, 10) === 1 ? 1 : 3,
       priority: $("cfg_ocpp_prio").value === "ev" ? "ev" : "battery",
       charge_from_battery_discharge: $("cfg_ocpp_batdis").checked,
       in_grid_meter: $("cfg_ocpp_metered").checked,
+      night_start: $("cfg_ocpp_night_start").value || "23:00",
+      night_end: $("cfg_ocpp_night_end").value || "06:00",
+      schedule_mode: $("cfg_ocpp_sched_mode").value,
+      outside_mode: $("cfg_ocpp_outside_mode").value,
     } };
     const pw = $("cfg_ocpp_pw").value;
     if (pw) body.settings.ocpp_password = pw;   // empty keeps the stored one
@@ -4404,6 +4458,8 @@ function wireDriverSettings() {
   $("cfg_solar_strings").addEventListener("input", recountSolarStrings);
   $("save-settings").addEventListener("click", saveSettings);
   if ($("ocpp-toggle")) $("ocpp-toggle").addEventListener("click", ocppToggle);
+  if ($("ocpp-charge-now")) $("ocpp-charge-now").addEventListener("click", () => ocppChargeNow(true));
+  if ($("ocpp-cancel-now")) $("ocpp-cancel-now").addEventListener("click", () => ocppChargeNow(false));
   if ($("save-solar")) $("save-solar").addEventListener("click", async () => {
     await saveSettings();
     msg("solar_msg", "saved ✓");
@@ -4823,6 +4879,144 @@ $("save-pw").addEventListener("click", async () => {
 });
 $("log-refresh").addEventListener("click", loadLogs);
 $("logq").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs(); });
+
+// ---- OCPP 1.6J reference (static; read-only) ----
+// Configuration keys, measurands and messages from the OCPP 1.6 Edition 2
+// specification, with what this driver does with each.
+// (Ported from Hannes Westman's fork: github.com/klaparp/local-control-for-emaldo.)
+const OCPP_CONFIG_KEYS = [
+  ["AllowOfflineTxForUnknownId", "boolean", "Accept transactions with tags the charge point does not know while offline."],
+  ["AuthorizationCacheEnabled", "boolean", "Keep a cache of accepted tags."],
+  ["AuthorizeRemoteTxRequests", "boolean", "Require authorization before a remote start."],
+  ["BlinkRepeat", "integer", "Times the indicator blinks when the charge point is identified."],
+  ["ClockAlignedDataInterval", "integer, s", "Seconds between clock-aligned meter values (0 = off)."],
+  ["ConnectionTimeOut", "integer, s", "Time before an unfinished plug-in session is closed."],
+  ["ConnectorPhaseRotation", "list", "Phase rotation of each connector, e.g. 0.RST, 1.RTS."],
+  ["ConnectorPhaseRotationMaxLength", "integer", "Max entries in ConnectorPhaseRotation."],
+  ["GetConfigurationMaxKeys", "integer", "Max keys returned by one GetConfiguration."],
+  ["HeartbeatInterval", "integer, s", "Seconds between heartbeats."],
+  ["LightIntensity", "integer, %", "Indicator light intensity."],
+  ["LocalAuthorizeOffline", "boolean", "Authorize from the local list while offline."],
+  ["LocalPreAuthorize", "boolean", "Start charging for tags in the local list before the central system answers."],
+  ["MeterValuesAlignedData", "list", "Measurands sent at each clock-aligned interval."],
+  ["MeterValuesAlignedDataMaxLength", "integer", "Max entries in MeterValuesAlignedData."],
+  ["MeterValuesSampledData", "list", "Measurands sent at each sample interval."],
+  ["MeterValuesSampledDataMaxLength", "integer", "Max entries in MeterValuesSampledData."],
+  ["MeterValueSampleInterval", "integer, s", "Seconds between meter samples (0 = off)."],
+  ["MinimumStatusDuration", "integer, s", "Time a status must last before it is reported."],
+  ["NumberOfConnectors", "integer", "Number of connectors on the charge point."],
+  ["ResetRetries", "integer", "Attempts made to reset the charge point."],
+  ["StopTransactionOnEVSideDisconnect", "boolean", "Stop the transaction when the car is unplugged."],
+  ["StopTransactionOnInvalidId", "boolean", "Stop the transaction when the central system rejects the tag."],
+  ["StopTxnAlignedData", "list", "Measurands in the StopTransaction message (clock-aligned)."],
+  ["StopTxnAlignedDataMaxLength", "integer", "Max entries in StopTxnAlignedData."],
+  ["StopTxnSampledData", "list", "Measurands in the StopTransaction message (samples)."],
+  ["StopTxnSampledDataMaxLength", "integer", "Max entries in StopTxnSampledData."],
+  ["SupportedFeatureProfiles", "list", "Feature profiles supported: Core, FirmwareManagement, LocalAuthListManagement, Reservation, SmartCharging, RemoteTrigger."],
+  ["SupportedFeatureProfilesMaxLength", "integer", "Max entries in SupportedFeatureProfiles."],
+  ["TransactionMessageAttempts", "integer", "Attempts to send a transaction message."],
+  ["TransactionMessageRetryInterval", "integer, s", "Seconds between transaction message retries."],
+  ["UnlockConnectorOnEVSideDisconnect", "boolean", "Unlock the cable when the car is unplugged."],
+  ["WebSocketPingInterval", "integer, s", "Seconds between WebSocket pings (0 = off)."],
+  ["LocalAuthListEnabled", "boolean", "Use the local authorization list."],
+  ["LocalAuthListMaxLength", "integer", "Max entries in the local list."],
+  ["SendLocalListMaxLength", "integer", "Max entries in one SendLocalList."],
+  ["ReserveConnectorZeroSupported", "boolean", "Connector 0 can be reserved."],
+  ["ChargeProfileMaxStackLevel", "integer", "Max stack level of charging profiles."],
+  ["ChargingScheduleAllowedChargingRateUnit", "list", "Units allowed in charging schedules: Current, Power."],
+  ["ChargingScheduleMaxPeriods", "integer", "Max periods in a charging schedule."],
+  ["ConnectorSwitch3to1PhaseSupported", "boolean", "Can switch between 3-phase and 1-phase charging."],
+  ["MaxChargingProfilesInstalled", "integer", "Max charging profiles installed at once."],
+];
+
+const OCPP_MEASURANDS = [
+  ["Energy.Active.Import.Register", "Wh, kWh", "Total energy taken from the grid.", "Used: session energy (kept after stop)"],
+  ["Energy.Active.Export.Register", "Wh, kWh", "Total energy fed back to the grid.", "Not stored"],
+  ["Energy.Reactive.Import.Register", "varh, kvarh", "Total reactive energy taken.", "Not stored"],
+  ["Energy.Reactive.Export.Register", "varh, kvarh", "Total reactive energy fed back.", "Not stored"],
+  ["Energy.Active.Import.Interval", "Wh, kWh", "Energy taken in the last interval.", "Not stored"],
+  ["Energy.Active.Export.Interval", "Wh, kWh", "Energy fed back in the last interval.", "Not stored"],
+  ["Energy.Reactive.Import.Interval", "varh, kvarh", "Reactive energy taken in the last interval.", "Not stored"],
+  ["Energy.Reactive.Export.Interval", "varh, kvarh", "Reactive energy fed back in the last interval.", "Not stored"],
+  ["Power.Active.Import", "W, kW", "Power taken by the car.", "Used: car power (without a phase); cleared on stop"],
+  ["Power.Active.Export", "W, kW", "Power fed back.", "Not stored"],
+  ["Power.Reactive.Import", "var, kvar", "Reactive power taken.", "Not stored"],
+  ["Power.Reactive.Export", "var, kvar", "Reactive power fed back.", "Not stored"],
+  ["Power.Offered", "W, kW", "Power the charge point offers the car.", "Used; cleared on stop"],
+  ["Power.Factor", "(none)", "Power factor.", "Not stored"],
+  ["Current.Import", "A", "Current taken, per phase.", "Used: per phase (fuse watch and car current); cleared on stop"],
+  ["Current.Export", "A", "Current fed back, per phase.", "Not stored"],
+  ["Current.Offered", "A", "Current the charge point offers the car.", "Used; cleared on stop"],
+  ["Voltage", "V", "Voltage, per phase.", "Not stored"],
+  ["Frequency", "Hz", "Grid frequency.", "Not stored"],
+  ["Temperature", "Celsius, Fahrenheit, K", "Temperature of the charge point or cable.", "Not stored"],
+  ["SoC", "Percent", "State of charge of the car battery.", "Not stored"],
+  ["RPM", "(none)", "Fan speed.", "Not stored"],
+];
+
+const OCPP_FUNCTIONS = [
+  ["Authorize", "Core", "Charge point to driver", "Handled", "Accepts every tag."],
+  ["BootNotification", "Core", "Charge point to driver", "Handled", "Accepts the charge point; heartbeat interval 120 s; asks for meter sampling."],
+  ["Heartbeat", "Core", "Charge point to driver", "Handled", "Replies with the current time."],
+  ["MeterValues", "Core", "Charge point to driver", "Handled", "Stores the measurands in the table above."],
+  ["StartTransaction", "Core", "Charge point to driver", "Handled", "Assigns a persisted transaction id; accepts every tag."],
+  ["StatusNotification", "Core", "Charge point to driver", "Handled", "Stores connector status (connector 0 kept apart); logged on change."],
+  ["StopTransaction", "Core", "Charge point to driver", "Handled", "Ends the known transaction and clears its live power/current readings."],
+  ["SecurityEventNotification", "Security whitepaper", "Charge point to driver", "Acknowledged", "Acknowledged with an empty reply, so it is not resent."],
+  ["RemoteStartTransaction", "Core", "Driver to charge point", "Sent", "Starts a charge when writes are enabled and a car is present; refusals are shown."],
+  ["RemoteStopTransaction", "Core", "Driver to charge point", "Sent", "Stops the open transaction when writes are enabled."],
+  ["SetChargingProfile", "SmartCharging", "Driver to charge point", "Sent", "Per-phase current limit in A, TxDefaultProfile with startSchedule."],
+  ["ChangeConfiguration", "Core", "Driver to charge point", "Sent", "Sets MeterValueSampleInterval=10 and MeterValuesSampledData once per connection."],
+  ["TriggerMessage", "RemoteTrigger", "Driver to charge point", "Sent", "Asks for MeterValues every 5 s while a transaction runs and writes are enabled."],
+  ["GetConfiguration", "Core", "Driver to charge point", "Not implemented", "The driver does not read the charger's settings."],
+  ["ChangeAvailability", "Core", "Driver to charge point", "Not implemented", "Cannot make a connector unavailable."],
+  ["ClearCache", "Core", "Driver to charge point", "Not implemented", "No authorization cache is kept."],
+  ["DataTransfer", "Core", "Both ways", "Not implemented", "Vendor messages are refused with NotImplemented."],
+  ["Reset", "Core", "Driver to charge point", "Not implemented", "Cannot restart the charge point."],
+  ["UnlockConnector", "Core", "Driver to charge point", "Not implemented", "Cannot unlock the cable."],
+  ["GetLocalListVersion", "LocalAuthListManagement", "Driver to charge point", "Not implemented", "No local list is kept."],
+  ["SendLocalList", "LocalAuthListManagement", "Driver to charge point", "Not implemented", "No local list is kept."],
+  ["ReserveNow", "Reservation", "Driver to charge point", "Not implemented", "No reservations."],
+  ["CancelReservation", "Reservation", "Driver to charge point", "Not implemented", "No reservations."],
+  ["ClearChargingProfile", "SmartCharging", "Driver to charge point", "Not implemented", "Profiles are replaced by SetChargingProfile, not cleared."],
+  ["GetCompositeSchedule", "SmartCharging", "Driver to charge point", "Not implemented", "The driver does not read the schedule back."],
+  ["GetDiagnostics", "FirmwareManagement", "Driver to charge point", "Not implemented", "No log upload."],
+  ["UpdateFirmware", "FirmwareManagement", "Driver to charge point", "Not implemented", "No firmware updates from here."],
+  ["DiagnosticsStatusNotification", "FirmwareManagement", "Charge point to driver", "Not implemented", "Refused with NotImplemented."],
+  ["FirmwareStatusNotification", "FirmwareManagement", "Charge point to driver", "Not implemented", "Refused with NotImplemented."],
+];
+
+function ocppKeyDriver(key) {
+  if (key === "HeartbeatInterval") return "Sent as 120 s in the BootNotification reply";
+  if (key === "MeterValueSampleInterval" || key === "MeterValuesSampledData") {
+    return "Set on each connection (10 s; power, per-phase current, offered current, energy register)";
+  }
+  return "Not read or changed by the driver";
+}
+
+function ocppRow(cells) {
+  const tr = document.createElement("tr");
+  cells.forEach((text) => {
+    const td = document.createElement("td");
+    td.textContent = text;
+    tr.appendChild(td);
+  });
+  return tr;
+}
+
+function renderOcppReference() {
+  const keys = $("ocpp_ref_keys"), measurands = $("ocpp_ref_measurands"), functions = $("ocpp_ref_functions");
+  if (!keys || !measurands || !functions || keys.childElementCount) return;
+  OCPP_CONFIG_KEYS.forEach(([key, type, meaning]) => keys.appendChild(ocppRow([key, type, meaning, ocppKeyDriver(key)])));
+  OCPP_MEASURANDS.forEach(([name, units, meaning, driver]) => measurands.appendChild(ocppRow([name, units, meaning, driver])));
+  OCPP_FUNCTIONS.forEach(([name, profile, direction, status, driver]) => functions.appendChild(ocppRow([name, profile, direction, status, driver])));
+  $("ocpp_ref_filter").addEventListener("input", () => {
+    const term = $("ocpp_ref_filter").value.trim().toLowerCase();
+    document.querySelectorAll("#ocpp_ref tbody tr").forEach((tr) => {
+      tr.hidden = term !== "" && tr.textContent.toLowerCase().indexOf(term) < 0;
+    });
+  });
+}
 
 wireBridgeSettings();
 wireDriverSettings();

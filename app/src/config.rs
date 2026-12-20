@@ -720,6 +720,17 @@ pub struct OcppChargerConfig {
     /// not see: its own reported current is then added to the fuse watch,
     /// and its power added to the shown grid and load figures.
     pub in_grid_meter: bool,
+    /// Lowest current the car is charged at, A. Below it the car waits, since
+    /// a car at a trickle is not worth the session.
+    pub min_current_a: u32,
+    /// Start of the night window, "HH:MM" local time.
+    pub night_start: String,
+    /// End of the night window, "HH:MM" local time; may be before the start.
+    pub night_end: String,
+    /// Inside the night window: which prices may charge.
+    pub schedule_mode: crate::ev_schedule::ScheduleMode,
+    /// Outside the night window: which price level may still charge.
+    pub outside_mode: crate::ev_schedule::OutsideMode,
 }
 
 pub const OCPP_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
@@ -736,6 +747,11 @@ impl Default for OcppChargerConfig {
             priority: crate::ev_control::Priority::Battery,
             charge_from_battery_discharge: false,
             in_grid_meter: true,
+            min_current_a: crate::ev_control::MIN_CURRENT_A,
+            night_start: "23:00".into(),
+            night_end: "06:00".into(),
+            schedule_mode: crate::ev_schedule::ScheduleMode::FollowSchedule,
+            outside_mode: crate::ev_schedule::OutsideMode::NotHigh,
         }
     }
 }
@@ -747,6 +763,17 @@ impl OcppChargerConfig {
             crate::ev_control::MIN_CURRENT_A,
             crate::ev_control::MAX_CURRENT_A,
         );
+        self.min_current_a = self
+            .min_current_a
+            .clamp(crate::ev_control::MIN_CURRENT_A, self.max_current_a);
+        // Times that do not parse fall back to the default window.
+        let defaults = OcppChargerConfig::default();
+        if crate::ev_schedule::parse_hhmm(&self.night_start).is_none() {
+            self.night_start = defaults.night_start;
+        }
+        if crate::ev_schedule::parse_hhmm(&self.night_end).is_none() {
+            self.night_end = defaults.night_end;
+        }
         if self.phases != 1 {
             self.phases = 3;
         }
@@ -2068,6 +2095,8 @@ pub struct Store {
     path: PathBuf,
     boost: crate::boost::BoostStore,
     limits: crate::hardlimits::LimitStore,
+    /// The car's "Charge now" override, also in its own file.
+    charge_now: crate::ev_charge_now::ChargeNow,
     /// Serializes save() end to end (read-modify-write). Web handlers,
     /// MQTT/HA commands and the policy engine all save; without this lock two
     /// concurrent "read current, change one field, write" sequences can
@@ -2789,6 +2818,9 @@ impl Store {
             limits: crate::hardlimits::LimitStore::load(
                 path.parent().unwrap_or_else(|| Path::new(".")),
             ),
+            charge_now: crate::ev_charge_now::ChargeNow::load(
+                path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
             save_lock: std::sync::Mutex::new(()),
         }))
     }
@@ -2815,6 +2847,11 @@ impl Store {
     /// loosen them).
     pub fn limits(&self) -> &crate::hardlimits::LimitStore {
         &self.limits
+    }
+
+    /// The car's "Charge now" override.
+    pub fn charge_now(&self) -> &crate::ev_charge_now::ChargeNow {
+        &self.charge_now
     }
 
     /// Accounts from the bridge role's legacy user table in the shared

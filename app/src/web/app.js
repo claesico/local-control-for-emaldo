@@ -706,7 +706,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "batteries", "schedule", "gridrewards", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"] // [gridrewards]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -751,6 +751,7 @@ function applyRolePanes() {
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
                (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
+               (b.dataset.tab === "gridrewards" && ROLE !== "driver") || // [gridrewards]
                (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
@@ -1771,6 +1772,7 @@ function renderDriverState(st) {
   }
   renderGridSlotNow(st);
   renderEv(st.ev);
+  renderGridRewards(st); // [gridrewards]
   if (!$("batteries").hidden) renderBatteries(st);
 }
 
@@ -2206,7 +2208,8 @@ function renderPolicy(o, bridgeSnap) {
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.
-  $("c_reason").textContent = pol.summary || pol.reason || "";
+  const grRev = pol.plan && pol.plan.balancing_revenue_eur > 0.004 ? " · expected balancing revenue " + pol.plan.balancing_revenue_eur.toFixed(2) + " €" : ""; // [gridrewards]
+  $("c_reason").textContent = (pol.summary || pol.reason || "") + grRev;
   setHeroHint(pol.summary || "");
   $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
   renderLoadForecast(pol);
@@ -5086,7 +5089,7 @@ function stopHardware() {
 // path here. Login keeps the URL, so /plan/ lands on the Plan tab once
 // signed in.
 
-const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"];
+const APP_TABS = ["overview", "history", "plan", "ev", "batteries", "schedule", "gridrewards", "settings", "base", "solar", "evcfg", "authentication", "hardware", "system", "logs"];
 
 function tabOfPath(path) {
   const p = path || "/";
@@ -5131,6 +5134,7 @@ function openTab(tab, pushUrl) {
   if (tab === "plan") loadStatus();
   if (tab === "history") loadGridSlots();
   if (tab === "ev") { loadStatus(); loadEvConfig(); }
+  if (tab === "gridrewards") { loadStatus(); loadGridRewards(); } // [gridrewards]
   if (tab === "batteries") openBatteries();
 }
 
@@ -5356,8 +5360,311 @@ function renderOcppReference() {
   });
 }
 
+// [gridrewards] ------------------------------------------------ grid rewards UI
+const GR_KIND_LABEL = {
+  off: "off",
+  fcr_n: "FCR-N", "fcr-n": "FCR-N",
+  fcr_d_down: "FCR-D Down", "fcr-d down": "FCR-D Down",
+  fcr_d_up: "FCR-D Up", "fcr-d up": "FCR-D Up",
+  fcr_d_complex: "FCR-D Up+Down", "fcr-d complex": "FCR-D Up+Down",
+  mfrr_up: "mFRR Up", "mfrr-up": "mFRR Up",
+  mfrr_down: "mFRR Down", "mfrr-down": "mFRR Down",
+};
+let GR_SNAP = null;
+let GR_CFG_LOADED = false;
+
+function updateGridRewardsTab() {
+  const btn = document.querySelector('nav button[data-tab="gridrewards"]');
+  if (!btn) return;
+  btn.hidden = ROLE !== "driver";
+  if (btn.hidden && btn.classList.contains("on")) show("overview");
+}
+
+function grFmtTs(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
+}
+
+function renderGridRewards(st) {
+  updateGridRewardsTab();
+  const pane = $("gridrewards");
+  if (!pane || ROLE !== "driver") return;
+  const gr = (st && st.gridrewards) || (GR_SNAP && GR_SNAP.status) || {};
+  const enabled = !!gr.enabled;
+  const pill = $("gr_state_pill");
+  if (pill) {
+    pill.textContent = !enabled ? "disabled" : gr.paused ? "paused" : (gr.state || "idle");
+    pill.style.background = gr.last_error ? "var(--bad-bg)" : (gr.state === "activated" ? "var(--ok-bg)" : "var(--glass3)");
+  }
+  if ($("gr_pause_btn")) {
+    $("gr_pause_btn").textContent = gr.paused ? "Resume rewards" : "Pause rewards";
+    $("gr_pause_btn").disabled = !enabled;
+  }
+  const kvEl = $("gr_status_kv");
+  if (kvEl) {
+    const freq = (st && st.grid_freq_hz) || gr.grid_freq_hz || 0;
+    kvEl.innerHTML = kv([
+      ["Grid frequency", freq > 0 ? freq.toFixed(3) + " Hz" : "unknown"],
+      ["Balancing state", gr.state || (enabled ? "idle" : "off")],
+      ["Reward mode", gr.reward_mode || ((CFG && CFG.gridrewards && CFG.gridrewards.reward_mode) || "traditional")],
+      ["Active task", gr.active_task_id ? gr.active_task_id + " (" + (GR_KIND_LABEL[gr.active_kind] || gr.active_kind || "") + ")" : "none"],
+      ["Next task", gr.next_task_id ? gr.next_task_id + " at " + grFmtTs(gr.next_start_unix) : "none"],
+      ["Balancing setpoint", gr.setpoint_w !== undefined && gr.setpoint_w !== null ? fmtkW(gr.setpoint_w) : "0 W (planner owns battery)"],
+      ["SOC window (LER)", gr.soc_lower_percent !== undefined && gr.soc_lower_percent !== null ? gr.soc_lower_percent.toFixed(1) + "% – " + gr.soc_upper_percent.toFixed(1) + "%" : undefined],
+      ["Reason", gr.reason || undefined],
+      ["Error", gr.last_error || undefined],
+    ]);
+  }
+  if ($("gr_bus_latency")) {
+    const ms = gr.bus_write_ms !== undefined && gr.bus_write_ms !== null ? gr.bus_write_ms : (st && st.control && st.control.last_write_ms);
+    $("gr_bus_latency").textContent = "Bus write latency: " + (ms !== undefined && ms !== null ? ms.toFixed(1) + " ms (last 3-phase write)" : "not measured yet")
+      + (gr.fast_active ? " · FAST LANE ACTIVE (" + (gr.fast_tick_ms || 1000) + " ms tick)" : "");
+  }
+  if ($("gr_pq_status")) {
+    const pq = gr.prequal;
+    if (!pq) {
+      $("gr_pq_status").textContent = "No prequalification run yet";
+    } else {
+      const rep = pq.report;
+      $("gr_pq_status").innerHTML = kv([
+        ["Run", pq.id + " · " + (GR_KIND_LABEL[pq.kind] || pq.kind) + " · " + (pq.dry_run ? "dry-run" : "LIVE")],
+        ["Progress", pq.running ? pq.elapsed_secs + " / " + pq.duration_secs + " s" : "finished"],
+        ["Last sample", pq.last_freq_hz != null ? pq.last_freq_hz.toFixed(3) + " Hz → " + pq.last_target_w + " W" : "–"],
+        ["Result", rep ? rep.summary : undefined],
+        ["RMSE / max error", rep ? rep.rmse_w.toFixed(1) + " W / " + rep.max_abs_error_w.toFixed(1) + " W" : undefined],
+        ["Scored signal", rep && rep.measurement ? rep.measurement + " (baseline " + (rep.baseline_w || 0).toFixed(0) + " W)" : undefined],
+      ]);
+    }
+  }
+  if ($("gr_up_status")) {
+    const up = gr.uplink;
+    $("gr_up_status").textContent = !up || !up.enabled ? "Uplink disabled"
+      : "Uplink " + (up.last_error ? "error: " + up.last_error
+        : up.last_success_unix ? "OK at " + grFmtTs(up.last_success_unix) + " (" + up.sent_batches + " batches)"
+        : "waiting for first batch")
+        + (up.queued ? " · " + up.queued + " queued" : "");
+  }
+}
+
+async function loadGridRewards() {
+  updateGridRewardsTab();
+  if (ROLE !== "driver") return;
+  const r = await call("/api/v1/gridrewards");
+  const j = r.j || {};
+  if (!r.ok) { msg("gr_status_msg", j.error || ("HTTP " + r.status), "warn"); return; }
+  GR_SNAP = j;
+  const c = j.config || {};
+  if (!GR_CFG_LOADED || !document.activeElement || !document.activeElement.closest("#gridrewards")) {
+    if ($("gr_enabled")) $("gr_enabled").checked = !!c.enabled;
+    if ($("gr_reward_mode")) $("gr_reward_mode").value = c.reward_mode || "traditional";
+    if ($("gr_max_power")) $("gr_max_power").value = c.max_power_w || 0;
+    if ($("gr_preempt_ev")) $("gr_preempt_ev").checked = c.preempt_ev !== false;
+    if ($("gr_allow_fast")) $("gr_allow_fast").checked = !!c.allow_fast_fcr;
+    if ($("gr_prep_lead")) $("gr_prep_lead").value = c.prepare_lead_secs || 900;
+    if ($("gr_deadband")) $("gr_deadband").value = c.fcr_deadband_hz !== undefined ? c.fcr_deadband_hz : 0.05;
+    if ($("gr_endurance")) $("gr_endurance").value = (c.ler && c.ler.min_endurance_minutes) || 60;
+    if ($("gr_soc_margin")) $("gr_soc_margin").value = (c.ler && c.ler.soc_margin_percent) !== undefined ? c.ler.soc_margin_percent : 2;
+    if ($("gr_prep_enabled")) $("gr_prep_enabled").checked = !!(c.preparation && c.preparation.enabled);
+    if ($("gr_prep_upper")) $("gr_prep_upper").value = (c.preparation && c.preparation.upper_percent) || 80;
+    if ($("gr_prep_lower")) $("gr_prep_lower").value = (c.preparation && c.preparation.lower_percent) || 40;
+    const pr = c.pricing || {};
+    if ($("gr_price_fcr_cap")) $("gr_price_fcr_cap").value = pr.fcr_capacity_eur_per_kw_h || 0;
+    if ($("gr_price_fcr_energy")) $("gr_price_fcr_energy").value = pr.fcr_energy_eur_per_kwh || 0;
+    if ($("gr_price_fcr_tp")) $("gr_price_fcr_tp").value = pr.expected_fcr_throughput_w !== undefined ? pr.expected_fcr_throughput_w : 200;
+    if ($("gr_price_mfrr_cap")) $("gr_price_mfrr_cap").value = pr.mfrr_capacity_eur_per_kw_h || 0;
+    if ($("gr_price_mfrr_energy")) $("gr_price_mfrr_energy").value = pr.mfrr_energy_eur_per_kwh || 0;
+    if ($("gr_fast_tick")) $("gr_fast_tick").value = c.fast_tick_ms || 1000;
+    if ($("gr_hysteresis")) $("gr_hysteresis").value = c.fcr_hysteresis_hz !== undefined ? c.fcr_hysteresis_hz : 0.02;
+    if ($("gr_dither")) $("gr_dither").value = c.fcr_dither_w || 0;
+    const up = c.uplink || {};
+    if ($("gr_up_enabled")) $("gr_up_enabled").checked = !!up.enabled;
+    if ($("gr_up_url")) $("gr_up_url").value = up.url || "";
+    if ($("gr_up_token")) $("gr_up_token").value = up.bearer_token || "";
+    if ($("gr_up_interval")) $("gr_up_interval").value = up.interval_secs || 60;
+    if ($("gr_up_on_complete")) $("gr_up_on_complete").checked = up.send_on_complete !== false;
+    if ($("gr_up_insecure")) $("gr_up_insecure").checked = !!up.tls_insecure;
+    GR_CFG_LOADED = true;
+  }
+  renderGridRewards((window.LASTSTATE) || { gridrewards: j.status });
+  renderGridRewardsTasks(j.tasks || [], j.server_time || Math.floor(Date.now() / 1000));
+  loadGridRewardsSettlement();
+}
+
+async function loadGridRewardsSettlement() {
+  const body = $("gr_settle_body");
+  if (!body) return;
+  const r = await call("/api/v1/gridrewards/settlement");
+  const j = r.j || {};
+  if (!r.ok || !j.records || !j.records.length) {
+    if ($("gr_settle_totals")) $("gr_settle_totals").textContent = "No settled tasks yet";
+    body.innerHTML = '<tr><td colspan="9" class="muted">no settlement records</td></tr>';
+    return;
+  }
+  if ($("gr_settle_totals")) {
+    $("gr_settle_totals").textContent = j.count + " tasks · throughput " + (j.throughput_wh / 1000).toFixed(2) +
+      " kWh · gross " + j.gross_revenue_eur.toFixed(2) + " € · wear " + j.wear_cost_eur.toFixed(2) +
+      " € · net " + j.net_revenue_eur.toFixed(2) + " €";
+  }
+  body.innerHTML = "";
+  j.records.slice().reverse().forEach((rec) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      "<td><code>" + esc(rec.task_id) + "</code>" + (rec.aborted ? " (aborted)" : "") + "</td>" +
+      "<td>" + esc(GR_KIND_LABEL[rec.kind] || rec.kind) + "</td>" +
+      "<td class=\"small\">" + grFmtTs(rec.completed_unix) + "</td>" +
+      "<td>" + rec.measured_wh.toFixed(1) + "</td>" +
+      "<td>" + rec.throughput_wh.toFixed(1) + "</td>" +
+      "<td>" + (rec.availability_percent != null ? rec.availability_percent.toFixed(0) + "%" : "–") + "</td>" +
+      "<td>" + rec.gross_revenue_eur.toFixed(3) + "</td>" +
+      "<td>" + rec.wear_cost_eur.toFixed(3) + "</td>" +
+      "<td><b>" + rec.net_revenue_eur.toFixed(3) + "</b></td>";
+    body.appendChild(tr);
+  });
+}
+
+function cancelGridRewardsTask(id) {
+  if (!id || !confirm("Cancel balancing task " + id + "?")) return;
+  grCmd("gridrewards_task_cancel", { id }, "gr_list_msg");
+}
+
+function renderGridRewardsTasks(tasks, now) {
+  const body = $("gr_tasks_body");
+  if (!body) return;
+  if (!tasks.length) {
+    body.innerHTML = '<tr><td colspan="7" class="muted">no balancing tasks scheduled</td></tr>';
+    return;
+  }
+  const sorted = tasks.slice().sort((a, b) => (a.activation_unix || a.start_unix) - (b.activation_unix || b.start_unix));
+  body.innerHTML = "";
+  sorted.forEach((t) => {
+    const act = t.activation_unix || t.start_unix;
+    const state = t.aborted ? "aborted" : now >= t.end_unix ? "finished" : now >= act ? "active" : "scheduled";
+    const m = t.metering || {};
+    const avail = m.activated_secs > 0 ? Math.round(100 * (m.on_target_secs || 0) / m.activated_secs) + " %" : "–";
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      "<td><code>" + esc(t.id) + "</code><br><span class=\"muted small\">" + state + (t.dry_run ? " · dry-run" : "") + "</span></td>" +
+      "<td>" + esc(GR_KIND_LABEL[t.kind] || t.kind) + (t.preparation && t.preparation.enabled ? "<br><span class=\"muted small\">SOC prep</span>" : "") + "</td>" +
+      "<td class=\"small\">" + grFmtTs(act) + "<br>→ " + grFmtTs(t.end_unix) + "</td>" +
+      "<td>" + (t.max_power_w || 0) + " W" + (t.down_power_w ? " / " + t.down_power_w + " W down" : "") + "</td>" +
+      "<td class=\"small\">" + (m.measured_wh || 0).toFixed(1) + " / " + (m.commanded_wh || 0).toFixed(1) + " Wh</td>" +
+      "<td>" + avail + "</td>" +
+      "<td>" + (state === "scheduled" || state === "active" ? '<button class="ghost gr-cancel" data-admin data-id="' + esc(t.id) + '">Cancel</button>' : "") + "</td>";
+    body.appendChild(tr);
+  });
+  body.querySelectorAll(".gr-cancel").forEach((b) => b.addEventListener("click", () => cancelGridRewardsTask(b.dataset.id)));
+}
+
+async function grCmd(cmd, args, msgId, okText) {
+  msg(msgId, "…");
+  const r = await call("/api/v1/cmd", { cmd, args: args || {} });
+  const j = r.j || {};
+  const ok = r.ok && j.ok !== false;
+  msg(msgId, ok ? (okText || j.result || "ok") : "failed: " + (j.error || ("HTTP " + r.status)), ok ? "" : "warn");
+  if (ok) { loadGridRewards(); loadStatus(); }
+  return ok;
+}
+
+function grSaveSettings(msgId) {
+  return grCmd("gridrewards_configure", {
+    enabled: $("gr_enabled").checked,
+    reward_mode: $("gr_reward_mode").value,
+    max_power_w: +$("gr_max_power").value || 0,
+    preempt_ev: $("gr_preempt_ev").checked,
+    allow_fast_fcr: $("gr_allow_fast").checked,
+    prepare_lead_secs: +$("gr_prep_lead").value || 900,
+    fcr_deadband_hz: parseFloat($("gr_deadband").value) || 0,
+    min_endurance_minutes: +$("gr_endurance").value || 60,
+    soc_margin_percent: parseFloat($("gr_soc_margin").value) || 0,
+    prep_enabled: $("gr_prep_enabled").checked,
+    prep_upper_percent: +$("gr_prep_upper").value || 80,
+    prep_lower_percent: +$("gr_prep_lower").value || 40,
+    fcr_capacity_eur_per_kw_h: parseFloat($("gr_price_fcr_cap").value) || 0,
+    fcr_energy_eur_per_kwh: parseFloat($("gr_price_fcr_energy").value) || 0,
+    expected_fcr_throughput_w: parseFloat($("gr_price_fcr_tp").value) || 0,
+    mfrr_capacity_eur_per_kw_h: parseFloat($("gr_price_mfrr_cap").value) || 0,
+    mfrr_energy_eur_per_kwh: parseFloat($("gr_price_mfrr_energy").value) || 0,
+    fast_tick_ms: +$("gr_fast_tick").value || 1000,
+    fcr_hysteresis_hz: parseFloat($("gr_hysteresis").value) || 0,
+    fcr_dither_w: +$("gr_dither").value || 0,
+  }, msgId, "settings saved");
+}
+
+function wireGridRewards() {
+  if (!$("gr_save_cfg")) return;
+  $("gr_save_cfg").addEventListener("click", () => grSaveSettings("gr_cfg_msg"));
+  $("gr_save_fast").addEventListener("click", () => grSaveSettings("gr_fast_msg"));
+  $("gr_bench_btn").addEventListener("click", async () => {
+    msg("gr_fast_msg", "measuring…");
+    const r = await call("/api/v1/cmd", { cmd: "gridrewards_benchmark", args: { samples: 8 } });
+    const j = r.j || {};
+    if (!r.ok || j.ok === false) { msg("gr_fast_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn"); return; }
+    try {
+      const b = JSON.parse(j.result);
+      msg("gr_fast_msg", "median " + b.median_ms + " ms · p95 " + b.p95_ms + " ms · max " + b.max_ms + " ms — " + b.verdict, "");
+    } catch (e) { msg("gr_fast_msg", j.result || "done", ""); }
+    loadGridRewards();
+  });
+  $("gr_pq_start").addEventListener("click", () => {
+    const shape = $("gr_pq_shape").value;
+    const delta = parseFloat($("gr_pq_delta").value) || -0.4;
+    const period = +$("gr_pq_period").value || 20;
+    let waveform;
+    if (shape === "sine") waveform = { waveform: "sine", center_hz: 50.0, amplitude_hz: Math.abs(delta), period_secs: period };
+    else if (shape === "ramp") waveform = { waveform: "ramp", start_hz: 50.0, end_hz: 50.0 + delta, duration_secs: period };
+    else waveform = { waveform: "step", base_hz: 50.0, step_hz: delta, period_secs: period, duty_percent: 50 };
+    grCmd("gridrewards_prequal_start", {
+      kind: $("gr_pq_kind").value,
+      max_power_w: +$("gr_pq_power").value || 2000,
+      duration_secs: +$("gr_pq_duration").value || 120,
+      dry_run: $("gr_pq_dry").checked,
+      waveform,
+    }, "gr_pq_msg");
+  });
+  $("gr_pq_stop").addEventListener("click", () => grCmd("gridrewards_prequal_stop", {}, "gr_pq_msg"));
+  $("gr_up_save").addEventListener("click", () => grCmd("gridrewards_configure", {
+    uplink_enabled: $("gr_up_enabled").checked,
+    uplink_url: $("gr_up_url").value,
+    uplink_bearer_token: $("gr_up_token").value || "********",
+    uplink_interval_secs: +$("gr_up_interval").value || 60,
+    uplink_send_on_complete: $("gr_up_on_complete").checked,
+    uplink_tls_insecure: $("gr_up_insecure").checked,
+  }, "gr_up_msg", "uplink saved"));
+  $("gr_up_test").addEventListener("click", () => grCmd("gridrewards_uplink_test", {}, "gr_up_msg", "test delivered (HTTP 2xx)"));
+  $("gr_pause_btn").addEventListener("click", () => {
+    const paused = !(GR_SNAP && GR_SNAP.status && GR_SNAP.status.paused);
+    grCmd(paused ? "gridrewards_pause" : "gridrewards_resume", {}, "gr_status_msg");
+  });
+  $("gr_add_task").addEventListener("click", () => {
+    const kind = $("gr_kind").value;
+    const minutes = +$("gr_task_minutes").value || 15;
+    const ramp = +$("gr_task_ramp").value || 0;
+    const body = {
+      id: "gr-" + kind.replace(/_/g, "-") + "-" + Math.floor(Date.now() / 1000),
+      kind,
+      max_power_w: +$("gr_task_power").value || 0,
+      minutes,
+      soc_preparation: $("gr_task_prep").checked,
+      dry_run: $("gr_task_dry").checked,
+    };
+    if (kind === "fcr-d-complex" && +$("gr_task_down_power").value > 0) body.down_power_w = +$("gr_task_down_power").value;
+    if ($("gr_task_start").value) {
+      const ts = Math.floor(new Date($("gr_task_start").value).getTime() / 1000);
+      body.start_time = ts;
+      if (kind.startsWith("mfrr")) body.activation_time = ts;
+    }
+    if (kind.startsWith("mfrr") && ramp > 0) {
+      body.ramp_up_duration_sec = ramp;
+      body.ramp_down_duration_sec = ramp;
+    }
+    grCmd("gridrewards_task_add", body, "gr_task_msg");
+  });
+  $("gr_clear_finished").addEventListener("click", () => grCmd("gridrewards_clear_finished", {}, "gr_list_msg"));
+}
+// [/gridrewards]
+
 wireBridgeSettings();
 wireDriverSettings();
 wireEv();
+wireGridRewards(); // [gridrewards]
 try { setAdv(localStorage.getItem("emaldo_adv") === "1"); } catch (e) {}
 boot();

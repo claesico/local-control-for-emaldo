@@ -76,7 +76,7 @@ block (live-validated; names confirmed against the vendor
 | Reg | Byte | Meaning | Evidence |
 |---|---|---|---|
 | 0x0FB1 | 0x22 | u16 echo of the 0x0FD8 setpoint | 3 → 1500 right after FC16 |
-| 0x0FB2 | 0x24 | vendor float field (s16×0.1), ≈ −1550 constant | purpose unknown |
+| 0x0FB2 | 0x24 | **grid frequency ×1000 (mHz, u16; 50000 = 50.000 Hz)** — the vendor's FCR/balancing frequency input (as s16, 50000 reads −15536 ≈ −1550). Decoded into `InverterState.balancing_freq_hz` | `hisolar.ReadBalancingData` @ `0xc5b1ac` (iot v2.35.x); `GRID_REWARDS.md` |
 | 0x0FB4 | 0x28 | battery voltage ×10 (0.1 V). Doubles as the **charge-path diagnostic**: with the pack connected it reads pack voltage (52–54 V); with the BAK charge MOS open it reads the charger open-circuit voltage ≈ 0x0FDA/10 (55.6–55.8 V at 560) while current stays 0 | 52.8 → 53.6 V while charging; 55.8 V at 0 A on 2026-12-03 = open charge MOS |
 | 0x0FB5 | 0x2A | battery current ×10 (0.1 A), **+ = charge** | −1.0 → +25.3 A at +1.5 kW |
 | 0x0FB6 | 0x2C | battery power W, **+ = charge** (vendor negates internally: its struct field is + = discharge) | −53 → +1356 W ≈ V×I |

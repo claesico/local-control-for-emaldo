@@ -63,6 +63,7 @@ fn fake_slave(master: std::fs::File, rounds: usize) -> std::fs::File {
             put(0x28, 531); // battery V x10 (0x0FB4)
             put(0x2A, 253); // battery A x10 (0x0FB5)
             put(0x2C, 1356); // battery W charging (0x0FB6)
+            put(0x24, 50040u16 as i16); // 50.040 Hz balancing freq (0x0FB2, mHz)
             put(0x3A, 5001); // 50.01 Hz (0x0FBD)
             put(0x3C, 45); // temperature-ish (0x0FBE)
             put(0x3E, 230); // line out W (0x0FBF, decoded in poll read_once)
@@ -90,6 +91,7 @@ fn modbus_over_pty_end_to_end() {
     assert_eq!(p.setpoint_w, 1500.0);
     assert_eq!(p.battery_w, 1356.0);
     assert_eq!(p.grid_freq, 50.01);
+    assert!((p.balancing_freq_hz - 50.04).abs() < 1e-9);
     assert_eq!(p.dc_temp, 45.0);
 
     // Second read: fast block 0x0FAF (zeros in the fake).

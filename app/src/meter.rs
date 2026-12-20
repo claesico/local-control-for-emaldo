@@ -235,7 +235,15 @@ pub fn start(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(SAMPLE_SECS));
+                // [gridrewards] seam: a real-time rehearsal on the inverter
+                // bus asks for 1 s AC grid-power resolution on this separate
+                // meter UART; counter flash writes still honour interval_secs.
+                let pace = if telem.current().control.fast_meter_poll {
+                    1
+                } else {
+                    SAMPLE_SECS
+                };
+                std::thread::sleep(Duration::from_secs(pace));
             }
         })
         .expect("spawn meter sampler");

@@ -1,3 +1,81 @@
+## Unreleased — 2026-12-20
+
+Grid rewards (FCR / mFRR) for the driver role, built so the feature can be
+removed as one folder (`app/src/gridrewards/`) if it never goes to production.
+Off by default (`driver.gridrewards.enabled = false`), and live-validated on a
+2-inverter HiSolar PowerCore 2 (`emaldo-battery`, SE4).
+
+- **Task engine, SOC preparation & LER (`app/src/gridrewards/`).** Persistent
+  balancing task store (`gridrewards_tasks.json`, atomic 0600), scheduler and
+  state machine (`Off / Idle / Preparing / Activated / Busy / Error`), SOC
+  preparation windows, Limited Energy Reservoir (LER) endurance clamps,
+  `mFRR Up/Down` ramp/hold curves, and FCR-N / FCR-D Up / Down / Complex droop
+  curves with activation hysteresis and optional deterministic dither.
+- **Real-time write lane (`control.rs` / `bus.rs`).** `WriteRequest.fast` and
+  `Actuator::apply_fast` bypass the planner rate limits while keeping every
+  safety gate (bounds, `writes_enabled`, pre-write snapshot, startup-zero,
+  hard limits, BAK freshness, fuse guard, derate and dead-man). Between
+  periodic full verifications (`control.fast_verify_secs`, default 10 s) fast
+  writes use the cached `0x0FD8..0x0FDD` block template so MPPT and
+  charge-voltage registers are never clobbered and no FC03 pre-read is needed.
+  While fast FCR is active, the policy loop ticks at `gridrewards.fast_tick_ms`
+  (default 1000 ms, down to 200 ms) and the Modbus poller reads only the
+  `0x0FB2` mHz frequency register (full sweep every 30 s).
+- **Benchmark & prequalification harness.** `gridrewards_benchmark` measures
+  real 3-phase round-trip latency by re-writing the current setpoint on the
+  wire in Auto/Idle mode (`WriteRequest.force_bus`). `gridrewards_prequal_start`
+  / `gridrewards_prequal_stop` run sine/step/ramp rehearsals (dry-run setpoint
+  loopback by default; live requires `allow_fast_fcr` and writes enabled).
+  Live runs score baseline-corrected pack DC power (immune to house-load
+  steps, conversion-loss aware) and report true AC error/rise on meter
+  plateaus with a stable before/after baseline, while the meter samples at
+  1 s on its own UART (`control.fast_meter_poll`).
+- **AI co-optimisation (`planner-api` / `dp.rs` / `optimizer.rs`).**
+  Backward-compatible `BalancingWindow` contract (`PlannerInput.balancing`,
+  `Plan.balancing_revenue_eur`, per-slot reserved W; serde-defaulted): the DP
+  planner reserves SOC endurance headroom for FCR/mFRR windows, never sleeps
+  in or just before a window, pins mFRR delivery blocks, and weighs contract
+  capacity + energy prices against spot arbitrage, PV, EV and battery wear.
+  Greedy also honours mFRR blocks and balancing no-sleep windows.
+- **Settlement & aggregator uplink.** Every finished/aborted task is settled
+  once into `gridrewards_settlement.jsonl` (capacity + energy − wear) with
+  `GET /api/v1/gridrewards/settlement` and `.csv` export, plus an optional
+  background webhook uplink (bearer token masked in config API, bounded queue
+  and exponential backoff, `gridrewards_uplink_test`). Per-task availability
+  subtracts the inverter standby draw latched at activation start.
+- **Shared, general-purpose hooks (kept outside `gridrewards/`).** HiSolar
+  `0x0FB2` mHz grid-frequency decode (`InverterState.balancing_freq_hz` and
+  `State::grid_freq_hz`), a dead-man-guarded `SleepController::inhibit`, a
+  generic `PolicySource::external_directive` hook so `policy::Engine` stays
+  the single bus writer (external directives still pass through the fuse
+  guard, hard limits and protection derate, force symmetric 3-phase delivery,
+  and zero the setpoint on release in hands-off `auto` mode), a 10 W non-fast
+  write deadband (`WRITE_DEADBAND_W`) so BMS current-share derate wobble
+  cannot exhaust the planner write budget, and built-in EV *auto* sessions
+  yielding while balancing is active.
+- **Safety diagnostics (`control.rs`).** `ensure_startup_zero` names
+  unpopulated/missing/duplicated configured inverter ports in `writes.log`
+  and emits a rate-limited `error` event instead of silently blocking all
+  non-zero writes (`STOP_ZERO`) when e.g. `USB0` is listed on a 2-inverter unit.
+- **Operator surface.** Driver-only "Grid rewards" web tab, authenticated
+  `GET /api/v1/gridrewards*`, MQTT/HA entities (state, pause switch, grid
+  frequency — only when enabled), and `gridrewards_*` commands alongside the
+  vendor's `set_fcr_schedule`, `set_complex_fcr_schedule`, `set_mfrr_schedule`
+  and `del_fcr_tasks` verbs over MQTT/REST. Downward balancing charges the
+  battery, so the hard-limits fuse guard requires `meter_enabled = true`.
+- **Live hardware validation (`emaldo-battery`, SE4).** `0x0FB2` tracked
+  49.98–50.01 Hz; forced on-wire 3-phase writes took 100.0 ms min / 110.3 ms
+  median / 112.3 ms p95; a live `fcr-d-up` −450 W prequalification passed
+  (100 % availability, ~456 W AC on the clean meter plateau); a real 15 min
+  1000 W `mFRR Up` window ramped up/down cleanly, exported ~450 W at the
+  meter, handed back to the planner at 0 W, settled once (280.9 Wh), and
+  POSTed the settlement batch over the authenticated webhook.
+- **Tests.** 800 app tests (including 3-phase PTY fast-lane no-preread,
+  forced-bus benchmark writes, prequalification DC/AC scoring, standby-aware
+  availability, write deadband, DP headroom/mFRR/no-sleep, uplink HTTP and
+  settlement CSV) + 39 `bridge` crate tests; clippy `-D warnings`, rustfmt,
+  JS syntax check and ARMv7 cross-check all pass.
+
 ## v0.31.2 — 2026-12-19
 
 Patch release: two driver-mode safety fixes around active BAK polling — the

@@ -39,6 +39,22 @@ pub trait PolicySource: Send + Sync {
     fn boost(&self) -> Option<&crate::boost::BoostStore> {
         None
     }
+    /// A fresh setpoint request from an external controller (e.g. a grid
+    /// balancing / demand-response engine). The engine stays the single bus
+    /// writer and still applies fuse, hard-limit and derate gates on top.
+    fn external_directive(&self, _now: u64) -> Option<ExternalDirective> {
+        None
+    }
+    /// When an external real-time controller needs sub-5s updates, return
+    /// its desired tick period in ms (clamped to 200..=5000). None = 5 s.
+    fn fast_tick_ms(&self) -> Option<u64> {
+        None
+    }
+    /// Reserved balancing windows (FCR / mFRR) for the planner to plan
+    /// around. Empty by default.
+    fn balancing_windows(&self, _now: i64) -> Vec<lce_planner_api::BalancingWindow> {
+        Vec::new()
+    }
     /// The hard safety limits. The bridge role has none.
     fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
         None
@@ -68,6 +84,24 @@ pub trait PolicySource: Send + Sync {
     }
 }
 
+/// Stable hash of the planner's balancing windows, so the plan cache
+/// refreshes as soon as a balancing task is added, moved or cancelled.
+pub fn balancing_fingerprint(windows: &[lce_planner_api::BalancingWindow]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for w in windows {
+        w.id.hash(&mut h);
+        w.start.hash(&mut h);
+        w.end.hash(&mut h);
+        w.up_power_w.to_bits().hash(&mut h);
+        w.down_power_w.to_bits().hash(&mut h);
+        w.fixed_power_w.hash(&mut h);
+        w.min_soc_percent.to_bits().hash(&mut h);
+        w.max_soc_percent.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 /// What external planners get beyond the policy and telemetry: the history
 /// directory (for `history` and their `state_dir`) and the site.
 #[derive(Clone, Debug, Default)]
@@ -78,6 +112,8 @@ pub struct PlannerContext {
     /// same slot), so a replan inside the slot does not flip it on a near
     /// tie (dp::Inputs::running_w). None for previews.
     pub running_w: Option<i32>,
+    /// Reserved balancing windows (from `PolicySource::balancing_windows`).
+    pub balancing: Vec<lce_planner_api::BalancingWindow>,
 }
 
 /// Site for external planners, from the solar section (None while PV is off).
@@ -135,11 +171,36 @@ fn planner_state_dir(dir: &std::path::Path, id: &str) -> Option<String> {
     Some(p.to_string_lossy().into_owned())
 }
 
+/// A time-limited setpoint request from an external controller (such as the
+/// grid-rewards balancing engine). Overrides planner, schedule, boost and
+/// sleep while fresh, then hands control back cleanly (writing 0 once in
+/// hands-off `auto` mode so a latched setpoint never outlives its owner).
+#[derive(Clone, Debug)]
+pub struct ExternalDirective {
+    pub source: String,
+    /// Whole-bank watts (+ = charge, − = discharge).
+    pub watts: i32,
+    pub reason: String,
+    /// Keep the inverters powered (needed for balancing activation/ramping).
+    pub inhibit_sleep: bool,
+    pub updated_unix: u64,
+    /// Use the actuator's real-time write lane (no planner rate limits).
+    pub fast: bool,
+}
+
+/// Maximum age of an external directive before the policy engine ignores it,
+/// even if the producing controller failed to expire it itself.
+pub const EXTERNAL_DIRECTIVE_TTL_SECS: u64 = 15;
+
 pub struct Engine {
     src: Arc<dyn PolicySource>,
     telem: Arc<TelemStore>,
     act: Arc<dyn Actuator>,
     sleep: Option<Arc<crate::sleep::SleepController>>,
+    /// Persistent state for `tick_once_for_test`, mirroring the background
+    /// loop's `state` across synchronous test ticks.
+    #[cfg(test)]
+    test_state: std::sync::Mutex<EngineState>,
 }
 
 impl Engine {
@@ -154,6 +215,8 @@ impl Engine {
             telem,
             act,
             sleep,
+            #[cfg(test)]
+            test_state: std::sync::Mutex::new(EngineState::new()),
         });
         let e2 = e.clone();
         std::thread::Builder::new()
@@ -165,10 +228,45 @@ impl Engine {
 
     fn run(&self) {
         let mut state = EngineState::new();
+        let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
         loop {
-            std::thread::sleep(Duration::from_secs(5));
-            self.tick(&mut state);
+            let period = self
+                .src
+                .fast_tick_ms()
+                .map(|ms| Duration::from_millis(ms.clamp(200, 5000)))
+                .unwrap_or(Duration::from_secs(5));
+            let elapsed = last_tick.elapsed();
+            if elapsed >= period {
+                last_tick = std::time::Instant::now();
+                self.tick(&mut state);
+            } else {
+                std::thread::sleep((period - elapsed).min(Duration::from_millis(200)));
+            }
         }
+    }
+
+    /// Test constructor without the 5 s background thread.
+    #[cfg(test)]
+    pub(crate) fn new_detached(
+        src: Arc<dyn PolicySource>,
+        telem: Arc<TelemStore>,
+        act: Arc<dyn Actuator>,
+        sleep: Option<Arc<crate::sleep::SleepController>>,
+    ) -> Self {
+        Self {
+            src,
+            telem,
+            act,
+            sleep,
+            test_state: std::sync::Mutex::new(EngineState::new()),
+        }
+    }
+
+    /// Synchronous single-tick hook for cross-module integration tests.
+    #[cfg(test)]
+    pub(crate) fn tick_once_for_test(&self) {
+        let mut state = self.test_state.lock().unwrap();
+        self.tick(&mut state);
     }
 
     /// One policy iteration, separated from the 5 s sleep so tests can drive
@@ -335,6 +433,20 @@ impl Engine {
         self.telem
             .update(|s| s.policy.boost_until = boost_until.unwrap_or(0));
 
+        // External controller directive (e.g. grid rewards): beats boost,
+        // plan, schedule and sleep while fresh. When it ends, zero a latched
+        // setpoint once so hands-off `auto` mode never keeps running it.
+        let ext = self.src.external_directive(now).filter(|d| {
+            d.updated_unix <= now.saturating_add(2)
+                && now.saturating_sub(d.updated_unix) <= EXTERNAL_DIRECTIVE_TTL_SECS
+        });
+        if state.external_active && ext.is_none() {
+            self.act
+                .apply_safety(0, "external override ended: stop setpoint");
+            state.last_sent = None;
+        }
+        state.external_active = ext.is_some();
+
         // Bleed measurement. Two sampling windows, both skipped while
         // sleeping (a powered-down inverter loses nothing, and 0-samples
         // would drag the EMA toward zero — that poisoning once left the
@@ -386,7 +498,8 @@ impl Engine {
                 state.plan_cache = None;
                 return;
             }
-            let key = PlanKey::new(&cfg, &st, now);
+            let gr_fp = balancing_fingerprint(&self.src.balancing_windows(now as i64));
+            let key = PlanKey::new(&cfg, &st, now, gr_fp);
             // What the slot runs on now, when this is a replan inside it.
             let running_w = state
                 .plan_cache
@@ -420,6 +533,7 @@ impl Engine {
                         history_dir: self.src.history_dir(),
                         site: self.src.site(),
                         running_w,
+                        balancing: self.src.balancing_windows(now as i64),
                     };
                     let (_, _, p) = compute_optimized_with_load(
                         &cfg,
@@ -556,14 +670,19 @@ impl Engine {
             Some(d) if setpoint_w < d.power_w => (d.power_w, d.reason),
             _ => (setpoint_w, reason),
         };
-        // A manual charge beats everything the mode, plan or schedule say.
-        let (mut setpoint_w, mut reason) = if state.boosting {
+        // An external directive (balancing) beats boost; a manual charge
+        // beats everything the mode, plan or schedule say.
+        let (mut setpoint_w, mut reason) = if let Some(d) = &ext {
+            (d.watts, format!("{}: {}", d.source, d.reason))
+        } else if state.boosting {
             crate::boost::setpoint(&cfg, &st, &reason)
         } else {
             (setpoint_w, reason)
         };
-        // Both kinds of forced charge need the inverters, so they beat sleep.
-        let mut want_sleep = want_sleep && !state.recharging && !state.boosting && !reserving;
+        // Both kinds of forced charge and an external directive need the
+        // inverters, so they beat sleep.
+        let mut want_sleep =
+            want_sleep && !state.recharging && !state.boosting && !reserving && ext.is_none();
         // Daylight gate: the single PV-vs-overhead thermostat for the
         // inverter switches. Run beats a planned sleep onto harvestable
         // PV (the measured surplus is stored); Doze switches an idle unit
@@ -574,6 +693,7 @@ impl Engine {
             && !state.boosting
             && !reserving
             && !override_active
+            && ext.is_none()
             && cfg.mode == "optimize";
         match state.pv_gate.decide(
             &cfg.sleep,
@@ -593,7 +713,7 @@ impl Engine {
                 reason = why;
             }
             Gate::Doze(why) => {
-                want_sleep = true;
+                want_sleep = ext.is_none();
                 sleep_why = why;
             }
             Gate::Abstain => {}
@@ -631,13 +751,24 @@ impl Engine {
             None => (setpoint_w, reason),
         };
         if let Some(sc) = &self.sleep {
+            if let Some(d) = &ext {
+                if d.inhibit_sleep {
+                    sc.inhibit(&format!("{}: {}", d.source, d.reason));
+                }
+            }
             sc.set_desired(want_sleep, &reason);
         }
         let cs = self.act.status();
         let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
         // Anything that replaced the followed setpoint (forced charge,
-        // sleep, fuse or hard limit) ends the zero aim for this tick.
-        if state.recharging || state.boosting || reserving || want_sleep || setpoint_w != followed_w
+        // external directive, sleep, fuse or hard limit) ends the zero aim
+        // for this tick.
+        if state.recharging
+            || state.boosting
+            || reserving
+            || want_sleep
+            || ext.is_some()
+            || setpoint_w != followed_w
         {
             balance = Balance::default();
         }
@@ -658,6 +789,7 @@ impl Engine {
             s.control.snapshot_taken = cs.snapshot_taken;
         });
         if !state.boosting
+            && ext.is_none()
             && cfg.mode == "auto"
             && cfg.override_slots.is_empty()
             && cfg.override_default == 0x80
@@ -725,7 +857,13 @@ impl Engine {
         // and retry every ~10 s while writes are enabled but the last
         // attempt has not been verified (rate-limited, bus reconnect,
         // or externally changed hardware).
-        let verified = cs.confirmed_w == Some(reg);
+        let fast_ext = ext.as_ref().is_some_and(|d| d.fast);
+        // A same-direction value within WRITE_DEADBAND_W of the confirmed
+        // setpoint is intentionally held (see small_refinement below), not
+        // an unverified write — otherwise `retry` would re-send it anyway.
+        let verified = cs
+            .confirmed_w
+            .is_some_and(|c| c == reg || (!fast_ext && within_write_deadband(c, reg)));
         let retry = control.writes_enabled && !verified && state.ticks_since_send >= 2;
         let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
         // How the total is shared over the phases; None = equal thirds.
@@ -734,6 +872,11 @@ impl Engine {
         // the re-probe lands last, and an unre-keyed map would drive the
         // phases apart until a restart.
         let mut split_cfg = cfg.phase_balance;
+        // Balancing services require symmetric 3-phase delivery; house-load
+        // phase balancing must not skew an external balancing setpoint.
+        if ext.is_some() {
+            split_cfg.enabled = false;
+        }
         split_cfg.inverter_phases = self
             .act
             .resolve_phase_map(&cfg.phase_balance.inverter_phases);
@@ -749,7 +892,16 @@ impl Engine {
                 None => Vec::new(),
             };
         });
-        if state.last_sent != Some(reg)
+        // Hold tiny (< 10 W) same-direction refinements on non-fast loops:
+        // pack-current-share derating follows the BMS's ~5 s quantized pack
+        // currents and otherwise wobbles the setpoint by a few watts every
+        // update, exhausting the planner write budget. Zero crossings, real
+        // steps (≥ 10 W), fast FCR, retries and keepalives still write at once.
+        let small_refinement = !fast_ext
+            && state
+                .last_sent
+                .is_some_and(|last| within_write_deadband(last, reg));
+        if (state.last_sent != Some(reg) && !small_refinement)
             || state.ticks_since_send >= keepalive_ticks
             || retry
             || split_moved
@@ -767,6 +919,7 @@ impl Engine {
                         state.phases.wrote(now);
                     }
                 }
+                None if ext.as_ref().is_some_and(|d| d.fast) => self.act.apply_fast(reg, &reason),
                 None => self.act.apply(reg, &reason),
             }
         }
@@ -813,6 +966,9 @@ struct EngineState {
     /// Latched so the end of a manual charge writes a final 0 even when
     /// the normal path would not write at all (auto mode, policy off).
     boosting: bool,
+    /// Whether the previous tick ran an external directive (used to stop a
+    /// latched setpoint once the external owner releases control).
+    external_active: bool,
     /// (Ported from Hannes Westman's fork.) Hysteresis around the reserve:
     /// let the pack sink a little, then bring it back at higher power.
     reserve_recharge: crate::reserve::ReserveRecharge,
@@ -837,6 +993,7 @@ impl EngineState {
             pv_gate: DaylightGate::default(),
             recharging: false,
             boosting: false,
+            external_active: false,
             reserve_recharge: crate::reserve::ReserveRecharge::default(),
             phases: crate::phasebal::PhaseBalancer::default(),
             last_split: None,
@@ -922,14 +1079,22 @@ struct PlanKey {
     reserve_milli: i32,
     sleep_min: u32,
     balancing: bool,
+    /// Fingerprint of reserved grid-balancing windows (task set / powers).
+    gr_fingerprint: u64,
     /// Outdoor-temperature term of the load forecast: its settings and the
     /// age of the temperature forecast.
     load_temp: (bool, i64, i64, u64),
 }
 
 impl PlanKey {
-    fn new(cfg: &crate::config::PolicyConfig, st: &crate::telemetry::State, now: u64) -> PlanKey {
+    fn new(
+        cfg: &crate::config::PolicyConfig,
+        st: &crate::telemetry::State,
+        now: u64,
+        gr_fingerprint: u64,
+    ) -> PlanKey {
         PlanKey {
+            gr_fingerprint,
             slot: now as i64 / 900,
             prices_at: st.prices.updated_at,
             solar_at: st.solar.updated_at,
@@ -1203,6 +1368,17 @@ fn plain_summary(
     }
     if reason.starts_with("sleep:") {
         return "Sleeping: the inverters are switched off, so the battery loses no energy at all. It wakes for the next planned slot.".into();
+    }
+    // [gridrewards] seam
+    if let Some(detail) = reason.strip_prefix("gridrewards: ") {
+        let verb = if setpoint_w > 0 {
+            format!("charging at {}", power(setpoint_w))
+        } else if setpoint_w < 0 {
+            format!("discharging at {}", power(setpoint_w))
+        } else {
+            "holding at 0 W".to_string()
+        };
+        return format!("Grid rewards ({detail}): battery is {verb} (now {soc:.0}%).");
     }
     if reason.starts_with("wake: hourly") {
         return "The plan sleeps here, but the sun is up: the inverters are awake for a moment to check the PV.".into();
@@ -1598,6 +1774,13 @@ impl HouseFollower {
 
 /// A per-phase split is rewritten when a phase moved at least this far, W.
 const SPLIT_STEP_W: i32 = 25;
+/// Minimum same-direction setpoint change (W) that triggers an immediate
+/// non-fast write; smaller refinements wait for keepalive or a real step.
+const WRITE_DEADBAND_W: i32 = 10;
+
+fn within_write_deadband(a: i32, b: i32) -> bool {
+    a != 0 && b != 0 && a.signum() == b.signum() && (a - b).abs() < WRITE_DEADBAND_W
+}
 
 /// What a tick knows about the world, for the daylight gate.
 #[derive(Debug, Clone, Copy)]
@@ -2031,6 +2214,9 @@ fn compute_plan(
         .find(|s| s.estimated)
         .map(|s| s.start as i64)
         .or(profile_estimated_from);
+    // Reserved balancing windows (empty unless a provider such as grid
+    // rewards is enabled).
+    let balancing_windows = ctx.balancing.clone();
 
     // Only trust a forecast that actually learned something from the
     // history; otherwise both planners fall back to the current load.
@@ -2090,6 +2276,7 @@ fn compute_plan(
             forced_idle: forced_idle.clone(),
             forced: forced_actions.clone(),
             ev_slots,
+            balancing: balancing_windows.clone(),
             now,
             slot_secs: 900,
             sleep_min_slots: if policy.sleep.enabled {
@@ -2159,6 +2346,7 @@ fn compute_plan(
             forced_idle: &forced_idle,
             forced: &forced_actions,
             ev_slots: &ev_slots,
+            balancing: &balancing_windows,
             sell_from_battery: o.sell_from_battery,
             estimated_from,
             now,
@@ -2217,6 +2405,7 @@ fn compute_plan(
         // the time, which the plan cannot know).
         forced_idle: &forced_idle,
         forced: &forced_actions,
+        balancing: &balancing_windows,
         estimated_from,
         sell_from_battery: o.sell_from_battery,
         sleep_min_slots: if policy.sleep.enabled {
@@ -4571,6 +4760,7 @@ Connection: close
             history_dir: Some(dir.clone()),
             site: Some(site.clone()),
             running_w: None,
+            balancing: Vec::new(),
         };
         let plan = preview_plan_with_inputs(&cfg_opt(), &s, &url, None, None, &ctx);
         assert!(plan.is_some(), "the greedy fallback still plans");
@@ -4819,17 +5009,22 @@ mod bank_tests {
     use std::sync::Mutex;
 
     struct StaticSource {
-        policy: PolicyConfig,
+        policy: std::sync::RwLock<PolicyConfig>,
         control: ControlConfig,
+        ext: std::sync::RwLock<Option<ExternalDirective>>,
     }
 
     impl PolicySource for StaticSource {
         fn policy(&self) -> PolicyConfig {
-            self.policy.clone()
+            self.policy.read().unwrap().clone()
         }
 
         fn control(&self) -> ControlConfig {
             self.control.clone()
+        }
+
+        fn external_directive(&self, _now: u64) -> Option<ExternalDirective> {
+            self.ext.read().unwrap().clone()
         }
     }
 
@@ -4894,6 +5089,7 @@ mod bank_tests {
         telem: Arc<TelemStore>,
         act: Arc<RecordingActuator>,
         sleep: Arc<crate::sleep::SleepController>,
+        src: Arc<StaticSource>,
         engine: Engine,
         run: EngineState,
     }
@@ -4944,19 +5140,21 @@ mod bank_tests {
             };
             let act = RecordingActuator::new(writes_enabled);
             let sleep = crate::sleep::SleepController::new_detached(cfg, telem.clone());
+            let src = Arc::new(StaticSource {
+                policy: std::sync::RwLock::new(policy),
+                control,
+                ext: std::sync::RwLock::new(None),
+            });
             // Construct without Engine::new so no 5 s background thread runs.
-            let engine = Engine {
-                src: Arc::new(StaticSource { policy, control }),
-                telem: telem.clone(),
-                act: act.clone(),
-                sleep: Some(sleep.clone()),
-            };
+            let engine =
+                Engine::new_detached(src.clone(), telem.clone(), act.clone(), Some(sleep.clone()));
             Self {
                 dir,
                 mcu,
                 telem,
                 act,
                 sleep,
+                src,
                 engine,
                 run: EngineState::new(),
             }
@@ -5134,6 +5332,127 @@ mod bank_tests {
             bank_events(&f.telem),
             ["error: BAK bank incomplete or stale; holding zero"]
         );
+        f.cleanup();
+    }
+
+    #[test]
+    fn external_directive_drives_auto_mode_wakes_inverters_and_stops_on_release() {
+        let mut f = Fixture::new("ext-auto", true);
+        f.src.policy.write().unwrap().mode = "auto".into();
+        // Hands-off auto: no writes on tick.
+        f.tick();
+        assert!(f.act.state.lock().unwrap().calls.is_empty());
+
+        // Active balancing directive in hands-off auto writes its setpoint
+        // and keeps the inverters awake even when sleep was requested.
+        f.sleep.set_desired(true, "planned sleep");
+        f.sleep.tick_for_test();
+        assert!(f.sleep.sleeping());
+        *f.src.ext.write().unwrap() = Some(ExternalDirective {
+            source: "gridrewards".into(),
+            watts: -2000,
+            reason: "m1 mfrr-up: -2000 W".into(),
+            inhibit_sleep: true,
+            updated_unix: crate::telemetry::now_unix(),
+            fast: false,
+        });
+        f.tick();
+        f.sleep.tick_for_test();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 1);
+            assert_eq!(st.calls[0].0, -2000);
+            assert!(st.calls[0].1.contains("gridrewards"));
+        }
+        assert!(!f.sleep.sleeping(), "inhibit wakes sleeping inverters");
+        assert_eq!(f.switch_states(), ["1", "1", "1"]);
+        // Steady directive: no duplicate writes.
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 1);
+
+        // Directive ends (task finished): one safety 0 W write stops the
+        // latched setpoint in hands-off auto mode, then silence again.
+        *f.src.ext.write().unwrap() = None;
+        f.tick();
+        f.tick();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 2);
+            assert_eq!(st.calls[1].0, 0);
+            assert!(st.calls[1].2, "release uses the safety path");
+            assert!(st.calls[1].1.contains("external override ended"));
+        }
+        f.cleanup();
+    }
+
+    #[test]
+    fn small_nonfast_refinements_wait_for_keepalive_but_real_steps_write() {
+        let mut f = Fixture::new("ext-deadband", true);
+        f.src.policy.write().unwrap().mode = "auto".into();
+        let set_ext = |slot: &std::sync::RwLock<Option<ExternalDirective>>, w: i32| {
+            *slot.write().unwrap() = Some(ExternalDirective {
+                source: "gridrewards".into(),
+                watts: w,
+                reason: "m1 mfrr-up".into(),
+                inhibit_sleep: true,
+                updated_unix: crate::telemetry::now_unix(),
+                fast: false,
+            });
+        };
+        set_ext(&f.src.ext, -1000);
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 1);
+        for w in [-995, -1004, -998, -1002] {
+            set_ext(&f.src.ext, w);
+            f.tick();
+        }
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 1);
+        // A real 15 W step from last_sent (-1000) writes immediately.
+        set_ext(&f.src.ext, -985);
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 2);
+        assert_eq!(f.act.state.lock().unwrap().calls[1].0, -985);
+        // Zero always writes immediately.
+        set_ext(&f.src.ext, 0);
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls.len(), 3);
+        assert_eq!(f.act.state.lock().unwrap().calls[2].0, 0);
+        f.cleanup();
+    }
+
+    #[test]
+    fn stale_external_directive_is_ignored_and_bak_loss_still_wins() {
+        let mut f = Fixture::new("ext-stale", true);
+        f.src.policy.write().unwrap().mode = "auto".into();
+        // 60 s old directive: ignored.
+        *f.src.ext.write().unwrap() = Some(ExternalDirective {
+            source: "gridrewards".into(),
+            watts: -2000,
+            reason: "stale".into(),
+            inhibit_sleep: true,
+            updated_unix: crate::telemetry::now_unix() - 60,
+            fast: false,
+        });
+        f.tick();
+        assert!(f.act.state.lock().unwrap().calls.is_empty());
+
+        // Fresh directive while a BAK seat goes stale: the bank watchdog
+        // still holds 0 W through the safety path.
+        *f.src.ext.write().unwrap() = Some(ExternalDirective {
+            source: "gridrewards".into(),
+            watts: -2000,
+            reason: "live".into(),
+            inhibit_sleep: true,
+            updated_unix: crate::telemetry::now_unix(),
+            fast: false,
+        });
+        set_bank(&f.telem, false);
+        f.tick();
+        let st = f.act.state.lock().unwrap();
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(st.calls[0].0, 0);
+        assert!(st.calls[0].2);
+        drop(st);
         f.cleanup();
     }
 }

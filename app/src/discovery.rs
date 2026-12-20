@@ -210,6 +210,23 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         p("grid/export_today_kwh", st.meter.export_kwh.into());
         p("meter/day", st.meter.day.clone().into());
     }
+    if st.grid_freq_hz > 0.0 {
+        p("grid/freq_hz", st.grid_freq_hz.into());
+    }
+    // [gridrewards] seam
+    if st.gridrewards.enabled {
+        if let Some(state) = &st.gridrewards.state {
+            p("gridrewards/state", state.clone().into());
+        }
+        p(
+            "gridrewards/paused",
+            if st.gridrewards.paused { "on" } else { "off" }.into(),
+        );
+        p(
+            "gridrewards/status",
+            serde_json::to_value(&st.gridrewards).unwrap_or(serde_json::json!({})),
+        );
+    }
     if st.solar.enabled {
         p("solar/current_w", st.solar.current_w.into());
         p("solar/peak_w", st.solar.peak_w.into());
@@ -370,6 +387,43 @@ pub fn publish_discovery(
         serde_json::json!({
         "stat_t": format!("{base}/grid/net_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
     );
+    if st.grid_freq_hz > 0.0 {
+        add(
+            "sensor",
+            "grid_frequency",
+            "Grid frequency",
+            serde_json::json!({
+            "stat_t": format!("{base}/grid/freq_hz"), "unit_of_meas": "Hz", "dev_cla": "frequency", "stat_cla": "measurement"}),
+        );
+    }
+    // [gridrewards] seam
+    if st.gridrewards.enabled {
+        add(
+            "sensor",
+            "gridrewards_state",
+            "Grid rewards state",
+            serde_json::json!({
+                "stat_t": format!("{base}/gridrewards/state"),
+                "val_tpl": UNQUOTE,
+                "icon": "mdi:sine-wave",
+                "json_attributes_topic": format!("{base}/gridrewards/status"),
+            }),
+        );
+        add(
+            "switch",
+            "gridrewards_paused",
+            "Grid rewards paused",
+            serde_json::json!({
+                "cmd_t": format!("{base}/cmd/gridrewards_pause"),
+                "stat_t": format!("{base}/gridrewards/paused"),
+                "val_tpl": UNQUOTE,
+                "payload_on": "true", "payload_off": "false",
+                "state_on": "on", "state_off": "off",
+                "icon": "mdi:pause-circle-outline",
+                "entity_category": "config"
+            }),
+        );
+    }
     if !st.policy.mode.is_empty() {
         add(
             "sensor",
@@ -903,5 +957,80 @@ mod fan_tests {
         assert_eq!(st.inverters[0].fan_on(), Some(true));
         st.inverters[0].fan_raw = Some(0);
         assert_eq!(st.inverters[0].fan_on(), Some(false));
+    }
+
+    /// Capture everything published during one discovery + state pass.
+    fn capture_mqtt(st: &State) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => break,
+                }
+            }
+            let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]);
+            let _ = sock.flush();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut rest = Vec::new();
+            let _ = sock.read_to_end(&mut rest);
+            buf.extend_from_slice(&rest);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let c = Client::new(
+            &format!("mqtt://127.0.0.1:{port}"),
+            "",
+            "",
+            "HMvTESTDEVICE1",
+            false,
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pol = crate::config::PolicyConfig::default();
+        publish_discovery(
+            &c,
+            "homeassistant",
+            "HMvTESTDEVICE1",
+            "Test",
+            st,
+            "emaldo/powercore",
+            "t",
+        );
+        publish_state(&c, "emaldo/powercore", st, &pol);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        c.close();
+        handle.join().unwrap()
+    }
+
+    #[test]
+    fn gridrewards_entities_only_appear_when_enabled() {
+        let off = capture_mqtt(&State::default());
+        assert!(
+            !off.contains("gridrewards"),
+            "disabled grid rewards stays invisible"
+        );
+
+        let st = State {
+            grid_freq_hz: 50.02,
+            gridrewards: crate::gridrewards::Status {
+                enabled: true,
+                state: Some("idle".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let on = capture_mqtt(&st);
+        assert!(on.contains("gridrewards_state/config"), "{on}");
+        assert!(on.contains("gridrewards_paused/config"), "{on}");
+        assert!(on.contains("grid_frequency/config"), "{on}");
+        assert!(on.contains("emaldo/powercore/gridrewards/state"), "{on}");
+        assert!(on.contains("emaldo/powercore/grid/freq_hz"), "{on}");
     }
 }

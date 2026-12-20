@@ -1278,6 +1278,11 @@ pub struct ControlConfig {
     /// Global write budget per minute.
     #[serde(default = "default_max_writes")]
     pub max_writes_per_minute: u32,
+    /// In the real-time (`fast`) lane, do a full read-modify-write block
+    /// verification at least this often (seconds); between verifications
+    /// fast writes use the cached block template without a pre-read.
+    #[serde(default = "default_fast_verify_secs")]
+    pub fast_verify_secs: u64,
     /// If telemetry is stale longer than this while a non-auto policy is
     /// active, revert to safe setpoints (writes enabled) / alarm (dry-run).
     #[serde(default = "default_watchdog")]
@@ -1350,6 +1355,9 @@ fn default_min_write_ms() -> u64 {
 fn default_max_writes() -> u32 {
     12
 }
+fn default_fast_verify_secs() -> u64 {
+    10
+}
 fn default_watchdog() -> u64 {
     60
 }
@@ -1402,6 +1410,7 @@ impl Default for ControlConfig {
             power_scale: default_power_scale(),
             min_write_interval_ms: default_min_write_ms(),
             max_writes_per_minute: default_max_writes(),
+            fast_verify_secs: default_fast_verify_secs(),
             watchdog_secs: default_watchdog(),
             deadman_secs: default_deadman(),
             skip_noop_writes: true,
@@ -1730,6 +1739,9 @@ pub struct Config {
     pub external_pv: ExternalPvConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    // [gridrewards] seam: self-contained grid-rewards settings.
+    #[serde(default)]
+    pub gridrewards: crate::gridrewards::Config,
 }
 
 /// Remote log shipping over OTLP (logship.rs).
@@ -2179,6 +2191,8 @@ pub struct Store {
     limits: crate::hardlimits::LimitStore,
     /// The car's "Charge now" override, also in its own file.
     charge_now: crate::ev_charge_now::ChargeNow,
+    // [gridrewards] seam: balancing task list in its own file.
+    gridrewards: crate::gridrewards::TaskStore,
     /// Serializes save() end to end (read-modify-write). Web handlers,
     /// MQTT/HA commands and the policy engine all save; without this lock two
     /// concurrent "read current, change one field, write" sequences can
@@ -2641,6 +2655,25 @@ impl crate::policy::PolicySource for Store {
     fn boost(&self) -> Option<&crate::boost::BoostStore> {
         Some(Store::boost(self))
     }
+    // [gridrewards] seam
+    fn external_directive(&self, now: u64) -> Option<crate::policy::ExternalDirective> {
+        self.gridrewards
+            .directive(now, crate::gridrewards::engine::DIRECTIVE_TTL_SECS)
+            .map(Into::into)
+    }
+    // [gridrewards] seam
+    fn fast_tick_ms(&self) -> Option<u64> {
+        self.gridrewards.fast_tick_ms()
+    }
+    // [gridrewards] seam
+    fn balancing_windows(&self, now: i64) -> Vec<lce_planner_api::BalancingWindow> {
+        crate::gridrewards::optimize::windows_for_planner(
+            &self.gridrewards.list(),
+            &self.get().gridrewards,
+            &self.policy(),
+            now,
+        )
+    }
     fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
         Some(Store::limits(self))
     }
@@ -2914,6 +2947,10 @@ impl Store {
             charge_now: crate::ev_charge_now::ChargeNow::load(
                 path.parent().unwrap_or_else(|| Path::new(".")),
             ),
+            // [gridrewards] seam
+            gridrewards: crate::gridrewards::TaskStore::load(
+                path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
             save_lock: std::sync::Mutex::new(()),
         }))
     }
@@ -2945,6 +2982,12 @@ impl Store {
     /// The car's "Charge now" override.
     pub fn charge_now(&self) -> &crate::ev_charge_now::ChargeNow {
         &self.charge_now
+    }
+
+    // [gridrewards] seam
+    /// The grid-rewards balancing task list and live directive.
+    pub fn gridrewards(&self) -> &crate::gridrewards::TaskStore {
+        &self.gridrewards
     }
 
     /// Accounts from the bridge role's legacy user table in the shared
@@ -3017,6 +3060,10 @@ impl Store {
         if !m.logging.otlp_headers.is_empty() {
             m.logging.otlp_headers = "********".into();
         }
+        // [gridrewards] seam
+        if !m.gridrewards.uplink.bearer_token.is_empty() {
+            m.gridrewards.uplink.bearer_token = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -3033,6 +3080,10 @@ impl Store {
         }
         if cfg.logging.otlp_headers == "********" {
             cfg.logging.otlp_headers = cur.logging.otlp_headers.clone();
+        }
+        // [gridrewards] seam
+        if cfg.gridrewards.uplink.bearer_token == "********" {
+            cfg.gridrewards.uplink.bearer_token = cur.gridrewards.uplink.bearer_token.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }

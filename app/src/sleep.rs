@@ -41,6 +41,11 @@ pub struct SleepController {
     last_write: Mutex<Instant>,
     /// Read-only notice is emitted once per sleep request, not per tick.
     dryrun_noted: Mutex<bool>,
+    /// External keep-awake hold (`inhibit`): any controller that needs the
+    /// inverters powered (balancing preparation/activation, maintenance,
+    /// diagnostics) can hold them on. Expires after `DEADMAN_SECS` without a
+    /// refresh so a wedged caller can never keep the bleed running forever.
+    hold_awake: Mutex<Option<(Instant, String)>>,
 }
 
 impl SleepController {
@@ -56,6 +61,7 @@ impl SleepController {
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
+            hold_awake: Mutex::new(None),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -80,6 +86,26 @@ impl SleepController {
     /// True while the inverters are asserted off.
     pub fn sleeping(&self) -> bool {
         *self.sleeping.lock().unwrap()
+    }
+
+    /// Hold the inverters awake for up to `DEADMAN_SECS` (refresh each tick
+    /// while the need lasts). Useful to any controller whose work requires
+    /// live inverters even when the price plan asks for sleep.
+    pub fn inhibit(&self, reason: &str) {
+        *self.hold_awake.lock().unwrap() = Some((Instant::now(), reason.to_string()));
+    }
+
+    /// The reason for an unexpired external keep-awake hold, if any.
+    fn awake_hold_reason(&self) -> Option<String> {
+        let mut h = self.hold_awake.lock().unwrap();
+        match h.as_ref() {
+            Some((at, reason)) if at.elapsed().as_secs() <= DEADMAN_SECS => Some(reason.clone()),
+            Some(_) => {
+                *h = None;
+                None
+            }
+            None => None,
+        }
     }
 
     /// The inverter power nodes present under `mcu_dir`, sorted.
@@ -163,10 +189,13 @@ impl SleepController {
                     // could never become ready).
                     || st.ev.desired_current_a > 0)
         };
-        let want = want && !silent && !ev_busy;
+        let hold = self.awake_hold_reason();
+        let want = want && !silent && !ev_busy && hold.is_none();
         let mut sleeping = self.sleeping.lock().unwrap();
         let reason = if silent {
             "dead-man: policy silent".to_string()
+        } else if let Some(h) = hold {
+            format!("kept awake: {h}")
         } else {
             reason
         };
@@ -254,6 +283,7 @@ impl SleepController {
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
+            hold_awake: Mutex::new(None),
         })
     }
 
@@ -316,6 +346,7 @@ mod tests {
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
+            hold_awake: Mutex::new(None),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -345,6 +376,28 @@ mod tests {
     }
 
     #[test]
+    fn external_inhibit_keeps_inverters_awake_and_expires() {
+        let (dir, cfg, telem) = fixture("inhibit");
+        let mcu = dir.join("mcu");
+        let c = SleepController::new_detached(cfg, telem);
+        c.set_desired(true, "planned sleep");
+        c.inhibit("grid rewards: preparing");
+        c.tick_for_test();
+        assert!(!c.sleeping(), "inhibit overrides a sleep request");
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+
+        // Let the hold expire while sleep is still desired: inverters turn off.
+        *c.hold_awake.lock().unwrap() = Some((
+            Instant::now() - Duration::from_secs(DEADMAN_SECS + 1),
+            "old".into(),
+        ));
+        c.set_desired(true, "planned sleep");
+        c.tick_for_test();
+        assert!(c.sleeping(), "expired inhibit no longer blocks sleep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn deadman_wakes_when_policy_goes_silent() {
         let (dir, cfg, telem) = fixture("deadman");
         let mcu = dir.join("mcu");
@@ -359,6 +412,7 @@ mod tests {
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
+            hold_awake: Mutex::new(None),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -384,6 +438,7 @@ mod tests {
             sleeping: Mutex::new(false),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
+            hold_awake: Mutex::new(None),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);

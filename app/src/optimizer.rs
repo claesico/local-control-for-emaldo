@@ -82,6 +82,14 @@ pub struct PlanSlot {
     /// powers).
     #[serde(default)]
     pub soc_end: Option<f64>,
+    /// Reserved balancing discharge / charge capacity in this slot, W.
+    #[serde(default)]
+    pub reserved_up_w: Option<f64>,
+    #[serde(default)]
+    pub reserved_down_w: Option<f64>,
+    /// Expected balancing capacity + energy revenue in this slot, EUR.
+    #[serde(default)]
+    pub balancing_revenue_eur: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -93,6 +101,9 @@ pub struct Plan {
     pub reason: String,
     /// Expected EUR saved vs. doing nothing (rough).
     pub est_saving_eur: f64,
+    /// Expected balancing capacity + energy revenue over the horizon, EUR.
+    #[serde(default)]
+    pub balancing_revenue_eur: f64,
     /// What a kWh sold from the battery earns in the current slot (the
     /// export price), EUR/kWh. 0 when the planner does not compute it.
     pub sell_eur_kwh: f64,
@@ -136,6 +147,9 @@ pub struct Inputs<'a> {
     /// "discharge to N %" (129..=255). The host runs them at full power up to
     /// the target; the plan simulates that and plans the other slots around it.
     pub forced: &'a [(i64, u8)],
+    /// Reserved balancing windows (FCR / mFRR) the plan must keep headroom
+    /// and inverter availability for. Empty = no balancing reservations.
+    pub balancing: &'a [lce_planner_api::BalancingWindow],
     /// Slots at/after this start carry estimated prices (tomorrow
     /// extrapolated from today because the day-ahead auction is not yet
     /// published). They are planned normally but flagged in the output.
@@ -241,8 +255,12 @@ pub fn plan(inp: &Inputs) -> Plan {
             estimated: inp.estimated_from.is_some_and(|f| *s >= f),
             sell_w: None,
             soc_end: None,
+            reserved_up_w: None,
+            reserved_down_w: None,
+            balancing_revenue_eur: 0.0,
         })
         .collect();
+    annotate_balancing(&mut slots, inp.balancing, inp.slot_secs);
 
     // ---- 1+2. chronological trajectory ------------------------------------
     // Walk the horizon in time order with a projected pack energy: cheap or
@@ -509,6 +527,33 @@ pub fn plan(inp: &Inputs) -> Plan {
             proj_wh = next;
             continue;
         }
+        if let Some(fw) = balancing_fixed_at(inp.balancing, slots[k].start, inp.slot_secs) {
+            // Scheduled balancing block (e.g. mFRR): pin the slot's delivery.
+            if fw > 0 {
+                let p = (fw as f64)
+                    .min(inp.charge_limit_w)
+                    .min((cap_wh_full - proj_wh).max(0.0) / slot_h);
+                slots[k].intent = if p > 1.0 {
+                    Intent::Charge
+                } else {
+                    Intent::Idle
+                };
+                slots[k].power_w = p.max(0.0);
+                proj_wh += p * slot_h * eta;
+            } else if fw < 0 {
+                let p = (-fw as f64)
+                    .min(inp.discharge_limit_w)
+                    .min((proj_wh - floor_wh).max(0.0) / slot_h);
+                slots[k].intent = if p > 1.0 {
+                    Intent::Discharge
+                } else {
+                    Intent::Idle
+                };
+                slots[k].power_w = -p.max(0.0);
+                proj_wh -= p * slot_h / eta;
+            }
+            continue;
+        }
         if forced(slots[k].start) {
             continue;
         }
@@ -596,7 +641,12 @@ pub fn plan(inp: &Inputs) -> Plan {
     // naps are not worth it.
     if inp.sleep_min_slots > 0 {
         let eligible = |s: &PlanSlot| {
-            matches!(s.intent, Intent::Idle | Intent::Hold) && s.pv_w < 50.0 && !forced(s.start)
+            matches!(s.intent, Intent::Idle | Intent::Hold)
+                && s.pv_w < 50.0
+                && !forced(s.start)
+                && s.reserved_up_w.is_none()
+                && s.reserved_down_w.is_none()
+                && !balancing_soon(inp.balancing, s.start, inp.slot_secs)
         };
         let mut i = 0;
         while i < slots.len() {
@@ -646,14 +696,79 @@ pub fn plan(inp: &Inputs) -> Plan {
         bleed,
         slots.iter().filter(|s| s.intent == Intent::Sleep).count(),
     );
+    let balancing_revenue_eur = slots.iter().map(|s| s.balancing_revenue_eur).sum();
     Plan {
         slots,
         now_power_w: now_power,
         now_intent,
         reason,
         est_saving_eur: saving,
+        balancing_revenue_eur,
         sell_eur_kwh: 0.0,
         keep_eur_kwh: 0.0,
+    }
+}
+
+/// Fixed balancing delivery (+ = charge, − = discharge) covering slot `t`,
+/// if any scheduled block (e.g. mFRR) overlaps it.
+pub(crate) fn balancing_fixed_at(
+    windows: &[lce_planner_api::BalancingWindow],
+    t: i64,
+    slot_secs: i64,
+) -> Option<i32> {
+    windows
+        .iter()
+        .filter(|w| t < w.end && w.start < t + slot_secs)
+        .filter_map(|w| w.fixed_power_w)
+        .max_by_key(|w| w.abs())
+}
+
+/// Whether a balancing window starts within the next slot (pre-wake).
+pub(crate) fn balancing_soon(
+    windows: &[lce_planner_api::BalancingWindow],
+    t: i64,
+    slot_secs: i64,
+) -> bool {
+    windows
+        .iter()
+        .any(|w| w.start >= t && w.start < t + 2 * slot_secs && w.end > t)
+}
+
+/// Fill reserved capacity and expected revenue on slots overlapping balancing
+/// windows.
+pub(crate) fn annotate_balancing(
+    slots: &mut [PlanSlot],
+    windows: &[lce_planner_api::BalancingWindow],
+    slot_secs: i64,
+) {
+    if windows.is_empty() {
+        return;
+    }
+    for s in slots.iter_mut() {
+        let mut up = 0.0f64;
+        let mut down = 0.0f64;
+        let mut rev = 0.0;
+        let mut any = false;
+        for w in windows
+            .iter()
+            .filter(|w| s.start < w.end && w.start < s.start + slot_secs)
+        {
+            any = true;
+            up = up.max(w.up_power_w);
+            down = down.max(w.down_power_w);
+            let overlap = (w.end.min(s.start + slot_secs) - w.start.max(s.start)).max(0) as f64;
+            let hrs = overlap / 3600.0;
+            let res_kw = w.up_power_w.max(w.down_power_w) / 1000.0;
+            rev += res_kw * hrs * w.capacity_eur_per_kw_h.max(0.0);
+            if let Some(fw) = w.fixed_power_w {
+                rev += (fw.abs() as f64) * hrs / 1000.0 * w.energy_eur_per_kwh.max(0.0);
+            }
+        }
+        if any {
+            s.reserved_up_w = Some(up);
+            s.reserved_down_w = Some(down);
+            s.balancing_revenue_eur = rev;
+        }
     }
 }
 
@@ -700,6 +815,7 @@ mod tests {
             self_consumption_w: 0.0,
             forced_idle: &[],
             forced: &[],
+            balancing: &[],
             estimated_from: None,
             sleep_min_slots: 0,
             sell_from_battery: true,
@@ -1391,6 +1507,7 @@ mod tests {
             self_consumption_w: 0.0,
             forced_idle: &[],
             forced: &[],
+            balancing: &[],
             estimated_from: None,
             sleep_min_slots: 0,
             sell_from_battery: false,

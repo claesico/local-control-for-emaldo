@@ -224,8 +224,10 @@ also no PV hardware on this unit.
 
 The control loop is closed end to end: the optimizer's setpoint drives
 `0x0FD8 max_power` (signed watts, + = charge) through the FC16 setpoint
-block on all three inverters (`written+verified` in
-`state/writes.log`), and the battery physically follows — `mode=charge`
+block on the attached inverters (`written+verified` in
+`state/writes.log`; this unit has **two** HiSolar inverters on
+`/dev/ttyCH9344USB2` and `USB3`, with the meter on `USB1` and EV on `USB4`),
+and the battery physically follows — `mode=charge`
 charges at the set power, `mode=discharge` reverses it, `mode=optimize`
 returns to idle between slots. `0x0FDD` is a signed hard cap that must
 mirror the setpoint's sign — see `REGISTERS.md`. Discharge setpoints
@@ -234,6 +236,15 @@ Because the inverter **latches** the setpoint register, a stopped
 driver must not leave a live command behind: the unit runs
 `lce --zero-setpoint` as `ExecStopPost=` (between crash
 restarts too) and `ExecStartPre=`.
+
+> **`hardware.inverter_ports` must list only real inverter ports.** Before
+> the first non-zero setpoint, `control.rs` (`ensure_startup_zero`, issue
+> #23) requires every *configured* inverter port to be attached and verified
+> at 0 W. Listing an unpopulated CH9344 header (e.g. `USB0` on a 2-inverter
+> unit) blocks all non-zero writes with `STOP_ZERO: configured inverter
+> port(s) missing or duplicated: …` (logged once a minute in
+> `driver-stderr.log` and in `state/writes.log`). A port that was asleep at boot re-attaches via the
+> 30 s re-probe, which bumps the bus generation and re-runs the zero check.
 
 **Setpoints are system watts, split per phase.** The FC16
 fan-out writes the same value to every phase inverter, so the bank

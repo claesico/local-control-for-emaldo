@@ -325,6 +325,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <symbol id="i-auth" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14v2.5"/></symbol>
   <symbol id="i-advanced" viewBox="0 0 24 24"><path d="M14.5 4.5a4.5 4.5 0 0 0-4.3 6L4.5 16a2 2 0 0 0 3 3l5.5-5.7a4.5 4.5 0 0 0 6-4.3l-2.6 1-2.2-.6-.6-2.2 1-2.6z"/></symbol>
   <symbol id="i-solar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke-width="1.6" stroke-linecap="round" fill="none" stroke="currentColor"/></symbol>
+  <!-- [gridrewards] -->
+  <symbol id="i-gridrewards" viewBox="0 0 24 24"><path d="M2 12c2.5-6 5.5-6 8 0s5.5 6 8 0" stroke-width="1.8" stroke-linecap="round" fill="none" stroke="currentColor"/><path d="M12 3v3M12 18v3" stroke-width="1.6" stroke-linecap="round"/></symbol>
 </defs></svg>
 <header>
   <h1 class="logo logo-sm" id="hdr-logo"><img src="/icon.svg" alt=""><span>Local Control for Emaldo</span></h1>
@@ -340,6 +342,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <button data-tab="history" data-pane="history"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span>History</span></button>
         <button data-tab="schedule" data-pane="schedule"><svg class="ico" aria-hidden="true"><use href="#i-schedule"/></svg><span>Schedule</span></button>
         <button data-tab="ev" data-pane="ev"><svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg><span>EV charging</span></button>
+        <!-- [gridrewards] -->
+        <button data-tab="gridrewards" data-pane="gridrewards"><svg class="ico" aria-hidden="true"><use href="#i-gridrewards"/></svg><span>Grid rewards</span></button>
       </div>
     </div>
     <div class="nav-grp" role="group" aria-label="System">
@@ -794,6 +798,179 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <span id="sched-msg" class="muted small"></span></p>
   </div>
 </section>
+
+<!-- [gridrewards] ------------------------------------------------ grid rewards -->
+<section id="gridrewards" hidden>
+  <div class="card" data-pane="driver">
+    <h2>Grid rewards status <span id="gr_state_pill" class="pill">off</span></h2>
+    <p class="muted small">Frequency regulation (FCR / mFRR), SOC preparation and energy bounds.
+      An active balancing window overrides the price planner, boost and inverter sleep, while the
+      main-fuse guard, hard battery limits and temperature/voltage protection still apply.</p>
+    <div id="gr_status_kv" class="muted small">loading…</div>
+    <p data-admin>
+      <button id="gr_pause_btn" class="ghost">Pause rewards</button>
+      <span id="gr_status_msg" class="muted small"></span>
+    </p>
+  </div>
+
+  <div class="card" data-pane="driver" data-admin>
+    <h2>Programme settings</h2>
+    <div class="row">
+      <label>Enable grid rewards <input id="gr_enabled" type="checkbox"></label>
+      <label>Reward mode
+        <select id="gr_reward_mode">
+          <option value="traditional">Traditional (scheduled windows)</option>
+          <option value="ai">AI (condition SOC ahead of windows)</option>
+        </select>
+      </label>
+      <label>Balancing power cap (W, 0 = task limit) <input id="gr_max_power" type="number" min="0" max="10000" step="100" value="0"></label>
+    </div>
+    <div class="row">
+      <label>Pause EV auto-charging during balancing <input id="gr_preempt_ev" type="checkbox" checked></label>
+      <label>Allow fast FCR actuation (experimental) <input id="gr_allow_fast" type="checkbox"></label>
+      <label>Preparation lead time (s) <input id="gr_prep_lead" type="number" min="60" max="86400" step="60" value="900"></label>
+    </div>
+    <div class="row">
+      <label>Default SOC preparation <input id="gr_prep_enabled" type="checkbox"></label>
+      <label>Prep upper SOC % (Up / FCR-N) <input id="gr_prep_upper" type="number" min="1" max="100" step="1" value="80"></label>
+      <label>Prep lower SOC % (Down) <input id="gr_prep_lower" type="number" min="0" max="99" step="1" value="40"></label>
+    </div>
+    <div class="row">
+      <label>LER endurance (min) <input id="gr_endurance" type="number" min="1" max="240" step="5" value="60"></label>
+      <label>LER extra SOC margin (%) <input id="gr_soc_margin" type="number" min="0" max="20" step="0.5" value="2"></label>
+      <label>FCR-N deadband (±Hz) <input id="gr_deadband" type="number" min="0" max="0.09" step="0.01" value="0.05"></label>
+    </div>
+    <h3>Aggregator contract prices (AI co-optimisation &amp; settlement)</h3>
+    <div class="row">
+      <label>FCR capacity (€/kW/h) <input id="gr_price_fcr_cap" type="number" min="0" step="0.01" value="0"></label>
+      <label>FCR energy (€/kWh) <input id="gr_price_fcr_energy" type="number" min="0" step="0.01" value="0"></label>
+      <label>Expected FCR throughput (W) <input id="gr_price_fcr_tp" type="number" min="0" max="5000" step="50" value="200"></label>
+    </div>
+    <div class="row">
+      <label>mFRR capacity (€/kW/h) <input id="gr_price_mfrr_cap" type="number" min="0" step="0.01" value="0"></label>
+      <label>mFRR energy (€/kWh) <input id="gr_price_mfrr_energy" type="number" min="0" step="0.01" value="0"></label>
+    </div>
+    <p class="muted small">Fast FCR (FCR-N / FCR-D) is observe-only until <i>Allow fast FCR actuation</i> is ticked:
+      the controller computes and logs the droop response without steering the inverters until sub-second
+      latency has been verified on your hardware. In <b>AI</b> mode the DP planner also keeps the SOC headroom
+      these windows need, avoids sleep before them, and plans cheap charging ahead of mFRR blocks.</p>
+    <p><button id="gr_save_cfg" class="primary">Save settings</button> <span id="gr_cfg_msg" class="muted small"></span></p>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>Fast FCR &amp; prequalification</h2>
+    <div id="gr_bus_latency" class="muted small">Bus write latency: not measured yet</div>
+    <p data-admin><button id="gr_bench_btn" class="ghost">Benchmark bus latency</button>
+      <span class="muted small">Re-writes the current setpoint (no power change) to measure 3-phase round-trip time.</span></p>
+    <div class="row" data-admin>
+      <label>Fast tick (ms) <input id="gr_fast_tick" type="number" min="250" max="2000" step="50" value="1000"></label>
+      <label>FCR-D hysteresis (Hz) <input id="gr_hysteresis" type="number" min="0" max="0.1" step="0.01" value="0.02"></label>
+      <label>FCR-N dither (±W) <input id="gr_dither" type="number" min="0" max="200" step="10" value="0"></label>
+    </div>
+    <p data-admin><button id="gr_save_fast" class="ghost">Save fast settings</button> <span id="gr_fast_msg" class="muted small"></span></p>
+    <h3>Prequalification rehearsal</h3>
+    <div class="row" data-admin>
+      <label>Product
+        <select id="gr_pq_kind">
+          <option value="fcr-d-up">FCR-D Up</option>
+          <option value="fcr-d-down">FCR-D Down</option>
+          <option value="fcr-n">FCR-N</option>
+          <option value="fcr-d-complex">FCR-D Complex</option>
+        </select>
+      </label>
+      <label>Profile
+        <select id="gr_pq_shape">
+          <option value="step">Step</option>
+          <option value="sine">Sine</option>
+          <option value="ramp">Ramp</option>
+        </select>
+      </label>
+      <label>Step / amplitude (Hz) <input id="gr_pq_delta" type="number" step="0.05" value="-0.4"></label>
+    </div>
+    <div class="row" data-admin>
+      <label>Period / ramp (s) <input id="gr_pq_period" type="number" min="1" step="1" value="20"></label>
+      <label>Power (W) <input id="gr_pq_power" type="number" min="1" max="10000" step="100" value="2000"></label>
+      <label>Total duration (s) <input id="gr_pq_duration" type="number" min="10" max="7200" step="10" value="120"></label>
+      <label>Dry-run (no bus writes) <input id="gr_pq_dry" type="checkbox" checked></label>
+    </div>
+    <p data-admin>
+      <button id="gr_pq_start" class="primary">Start rehearsal</button>
+      <button id="gr_pq_stop" class="ghost">Stop</button>
+      <span id="gr_pq_msg" class="muted small"></span>
+    </p>
+    <div id="gr_pq_status" class="muted small">No prequalification run yet</div>
+  </div>
+
+  <div class="card" data-pane="driver" data-admin>
+    <h2>Aggregator uplink (settlement webhook)</h2>
+    <p class="muted small">Optional HTTPS/HTTP webhook that receives settled task records and live balancing
+      telemetry for your own aggregator or balance-responsible agreement. Off by default; runs in the
+      background with retry/backoff and never delays battery control.</p>
+    <div class="row">
+      <label>Enable uplink <input id="gr_up_enabled" type="checkbox"></label>
+      <label>Webhook URL <input id="gr_up_url" type="url" placeholder="https://aggregator.example/ingest"></label>
+      <label>Bearer token <input id="gr_up_token" type="password" autocomplete="off" placeholder="(unchanged)"></label>
+    </div>
+    <div class="row">
+      <label>Live push interval (s) <input id="gr_up_interval" type="number" min="10" max="3600" step="10" value="60"></label>
+      <label>Send on task completion <input id="gr_up_on_complete" type="checkbox" checked></label>
+      <label>Skip TLS verify (LAN only) <input id="gr_up_insecure" type="checkbox"></label>
+    </div>
+    <p>
+      <button id="gr_up_save" class="primary">Save uplink</button>
+      <button id="gr_up_test" class="ghost">Send test</button>
+      <span id="gr_up_msg" class="muted small"></span>
+    </p>
+    <div id="gr_up_status" class="muted small"></div>
+  </div>
+
+  <div class="card" data-pane="driver" data-admin>
+    <h2>Schedule a balancing window</h2>
+    <div class="row">
+      <label>Product
+        <select id="gr_kind">
+          <option value="mfrr-up">mFRR Up (discharge on activation)</option>
+          <option value="mfrr-down">mFRR Down (charge on activation)</option>
+          <option value="fcr-n">FCR-N (symmetric frequency response)</option>
+          <option value="fcr-d-up">FCR-D Up (discharge below 49.9 Hz)</option>
+          <option value="fcr-d-down">FCR-D Down (charge above 50.1 Hz)</option>
+          <option value="fcr-d-complex">FCR-D Complex (Up + Down)</option>
+        </select>
+      </label>
+      <label>Power (W) <input id="gr_task_power" type="number" min="1" max="10000" step="100" value="2000"></label>
+      <label>Down power for Complex (W, optional) <input id="gr_task_down_power" type="number" min="1" max="10000" step="100" placeholder="same as power"></label>
+    </div>
+    <div class="row">
+      <label>Start / activation (blank = next 15-min slot) <input id="gr_task_start" type="datetime-local"></label>
+      <label>Duration (minutes) <input id="gr_task_minutes" type="number" min="1" max="10080" value="15"></label>
+      <label>Ramp up / down (s, mFRR) <input id="gr_task_ramp" type="number" min="0" max="3600" step="10" value="0"></label>
+    </div>
+    <div class="row">
+      <label>Prepare SOC before start <input id="gr_task_prep" type="checkbox"></label>
+      <label>Dry-run (meter &amp; log only) <input id="gr_task_dry" type="checkbox"></label>
+    </div>
+    <p><button id="gr_add_task" class="primary">Schedule task</button> <span id="gr_task_msg" class="muted small"></span></p>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>Balancing tasks &amp; settlement</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>ID</th><th>Product</th><th>Window</th><th>Power</th><th>Measured / commanded</th><th>Availability</th><th></th></tr></thead>
+      <tbody id="gr_tasks_body"><tr><td colspan="7" class="muted">no tasks</td></tr></tbody>
+    </table></div>
+    <p data-admin><button id="gr_clear_finished" class="ghost">Clear finished</button> <span id="gr_list_msg" class="muted small"></span></p>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>Settlement history <a id="gr_settle_csv" class="ghost" href="/api/v1/gridrewards/settlement.csv" download="gridrewards-settlement.csv" style="float:right;font-size:12px;padding:4px 10px;border-radius:8px;text-decoration:none">Download CSV</a></h2>
+    <div id="gr_settle_totals" class="muted small">No settled tasks yet</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Task</th><th>Product</th><th>Completed</th><th>Measured Wh</th><th>Throughput Wh</th><th>Avail.</th><th>Gross €</th><th>Wear €</th><th>Net €</th></tr></thead>
+      <tbody id="gr_settle_body"><tr><td colspan="9" class="muted">no settlement records</td></tr></tbody>
+    </table></div>
+  </div>
+</section>
+<!-- [/gridrewards] -->
 
 <!-- ------------------------------------------------------------ settings -->
 <section id="settings" hidden>

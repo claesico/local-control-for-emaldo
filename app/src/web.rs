@@ -553,6 +553,59 @@ impl WebServer {
                 let st = self.telem.current();
                 let _ = respond_json(stream, 200, &serde_json::json!({ "ev": st.ev }));
             }
+            // [gridrewards] seam: settlement history (JSON) and CSV export.
+            ("GET", "/api/v1/gridrewards/settlement") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let records =
+                    crate::gridrewards::settlement::SettlementLog::new(&self.cfg.dir()).load_all();
+                let sum = |f: fn(&crate::gridrewards::settlement::SettlementRecord) -> f64| -> f64 {
+                    records.iter().map(f).sum()
+                };
+                let _ = respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "count": records.len(),
+                        "throughput_wh": sum(|r| r.throughput_wh),
+                        "capacity_revenue_eur": sum(|r| r.capacity_revenue_eur),
+                        "energy_revenue_eur": sum(|r| r.energy_revenue_eur),
+                        "gross_revenue_eur": sum(|r| r.gross_revenue_eur),
+                        "wear_cost_eur": sum(|r| r.wear_cost_eur),
+                        "net_revenue_eur": sum(|r| r.net_revenue_eur),
+                        "records": records,
+                    }),
+                );
+            }
+            ("GET", "/api/v1/gridrewards/settlement.csv") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let records =
+                    crate::gridrewards::settlement::SettlementLog::new(&self.cfg.dir()).load_all();
+                let csv = crate::gridrewards::settlement::SettlementLog::to_csv(&records);
+                let _ = respond(stream, 200, "text/csv; charset=utf-8", csv.as_bytes());
+            }
+            // [gridrewards] seam: read-only snapshot; changes go through
+            // POST /api/v1/cmd (admin-gated like every other command).
+            ("GET", "/api/v1/gridrewards") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let cfg = self.cfg.get();
+                let tasks = self.cfg.gridrewards().list();
+                let _ = respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "server_time": crate::telemetry::now_unix(),
+                        "status": self.telem.current().gridrewards,
+                        "config": cfg.gridrewards,
+                        "tasks": tasks,
+                    }),
+                );
+            }
             ("POST", "/api/v1/ev") => {
                 if !self.check_auth(stream, &headers) {
                     return;
@@ -856,6 +909,10 @@ impl WebServer {
                     history_dir: Some(self.history_dir()),
                     site: crate::policy::site_of(&cfg.solar),
                     running_w: None,
+                    balancing: crate::policy::PolicySource::balancing_windows(
+                        self.cfg.as_ref(),
+                        crate::telemetry::now_unix() as i64,
+                    ),
                 };
                 match crate::policy::preview_plan_with_inputs(
                     &cfg.policy,

@@ -82,6 +82,11 @@ pub struct InverterState {
     pub mode: String,
     pub power_w: f64,
     pub frequency_hz: f64,
+    /// High-resolution grid frequency from the vendor's balancing register
+    /// (HiSolar `0x0FB2` in mHz, BST `0xFE13`), Hz; 0 = not available.
+    /// Useful for grid monitoring and frequency-responsive control.
+    #[serde(default)]
+    pub balancing_freq_hz: f64,
     pub dc_temp_c: f64,
     /// Phase (AC) voltage the inverter sees, V. HiSolar does not report it
     /// in the read block; BST does (0xFE11 x0.1, live Store captures).
@@ -261,6 +266,13 @@ pub struct ControlInfo {
     #[serde(default)]
     pub last_plain: String,
     pub snapshot_taken: bool,
+    /// Duration of the most recent setpoint write across all inverters, ms.
+    #[serde(default)]
+    pub last_write_ms: Option<f64>,
+    /// Sample the grid meter at 1 s instead of 5 s (on its own UART) while a
+    /// real-time controller needs fast AC feedback (e.g. prequalification).
+    #[serde(default)]
+    pub fast_meter_poll: bool,
 }
 
 /// Read-only SocketCAN view of the DIN cabinet/BMS bus. Filled by the
@@ -558,11 +570,19 @@ pub struct State {
     pub prices: PricesState,
     pub solar: SolarState,
     pub meter: MeterState,
+    /// Best plausible grid frequency across the meter and inverters, Hz
+    /// (0 = unknown), refreshed on every telemetry update.
+    #[serde(default)]
+    pub grid_freq_hz: f64,
     #[serde(default)]
     pub ev: EvState,
     /// External OCPP wallbox (separate from the built-in RS485 gun above).
     #[serde(default)]
     pub ocpp_ev: OcppEvState,
+    // [gridrewards] seam: remove this field (and `mod gridrewards`) to drop
+    // grid rewards entirely.
+    #[serde(default)]
+    pub gridrewards: crate::gridrewards::Status,
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,
@@ -635,6 +655,35 @@ pub fn derive_load(st: &mut State) {
 #[cfg(test)]
 pub fn addition_w(st: &State) -> f64 {
     st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w - st.keepon_w
+}
+
+/// Plausible AC grid frequency window (Hz): 50 Hz (Europe) and 60 Hz
+/// (North America) nominal bands with generous fault margins. Anything
+/// outside it (0, register garbage, comms noise) is treated as unknown so
+/// frequency-responsive control never reacts to a bad sample.
+pub fn plausible_grid_freq_hz(hz: f64) -> bool {
+    hz.is_finite() && (45.0..=65.0).contains(&hz)
+}
+
+impl State {
+    /// Best plausible grid frequency reading, Hz: the grid meter first (when
+    /// available), then an inverter's high-resolution balancing register
+    /// (mHz on HiSolar `0x0FB2`), then the inverter's display frequency.
+    pub fn best_grid_frequency_hz(&self) -> Option<f64> {
+        if self.meter.available && plausible_grid_freq_hz(self.meter.freq_hz) {
+            return Some(self.meter.freq_hz);
+        }
+        self.inverters
+            .iter()
+            .map(|i| i.balancing_freq_hz)
+            .find(|&f| plausible_grid_freq_hz(f))
+            .or_else(|| {
+                self.inverters
+                    .iter()
+                    .map(|i| i.frequency_hz)
+                    .find(|&f| plausible_grid_freq_hz(f))
+            })
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -738,6 +787,7 @@ impl Store {
             let mut g = self.inner.lock().unwrap();
             f(&mut g.state);
             g.state.updated_at = now_unix();
+            g.state.grid_freq_hz = g.state.best_grid_frequency_hz().unwrap_or(0.0);
             if g.subs.is_empty() {
                 return;
             }
@@ -812,6 +862,26 @@ impl Store {
 #[cfg(test)]
 mod derive_load_tests {
     use super::*;
+
+    #[test]
+    fn best_grid_frequency_prefers_meter_then_mhz_then_display() {
+        let mut st = State::default();
+        assert_eq!(st.best_grid_frequency_hz(), None);
+        st.inverters.push(InverterState {
+            frequency_hz: 50.01,
+            balancing_freq_hz: 50.042,
+            ..Default::default()
+        });
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.042));
+        st.inverters[0].balancing_freq_hz = 0.0; // missing mHz register
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.01));
+        st.meter.available = true;
+        st.meter.freq_hz = 49.98;
+        assert_eq!(st.best_grid_frequency_hz(), Some(49.98));
+        // Implausible register junk is rejected in favour of a sane fallback.
+        st.meter.freq_hz = 50000.0;
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.01));
+    }
 
     #[test]
     fn display_car_addition_follows_the_setting_and_the_draw() {

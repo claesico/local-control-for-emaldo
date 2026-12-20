@@ -59,6 +59,14 @@ pub struct PlanSlot {
     /// published day-ahead price.
     #[serde(default)]
     pub estimated: bool,
+    /// Reserved balancing discharge / charge capacity in this slot, W.
+    #[serde(default)]
+    pub reserved_up_w: Option<f64>,
+    #[serde(default)]
+    pub reserved_down_w: Option<f64>,
+    /// Expected balancing revenue in this slot, EUR.
+    #[serde(default)]
+    pub balancing_revenue_eur: f64,
 }
 
 /// A complete plan. This is the sole output of a planner.
@@ -74,6 +82,51 @@ pub struct Plan {
     /// Rough expected saving vs. doing nothing, EUR.
     #[serde(default)]
     pub est_saving_eur: f64,
+    /// Expected balancing capacity + energy revenue over the horizon, EUR
+    /// (0 when no balancing windows are present).
+    #[serde(default)]
+    pub balancing_revenue_eur: f64,
+}
+
+/// A reserved grid-balancing window (FCR / mFRR) the planner must plan
+/// around: keep enough SOC headroom, never sleep the inverters, and (for
+/// scheduled `fixed_power_w` blocks such as mFRR) deliver the contracted
+/// power while earning capacity and energy revenue.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BalancingWindow {
+    #[serde(default)]
+    pub id: String,
+    pub start: i64,
+    pub end: i64,
+    /// e.g. "fcr-n", "fcr-d up", "fcr-d down", "fcr-d complex", "mfrr-up", "mfrr-down".
+    pub kind: String,
+    /// Reserved discharge capability (W, positive number).
+    #[serde(default)]
+    pub up_power_w: f64,
+    /// Reserved charge capability (W, positive number).
+    #[serde(default)]
+    pub down_power_w: f64,
+    /// `Some(w)` for fixed scheduled delivery (+ = charge, − = discharge,
+    /// e.g. mFRR); `None` for frequency-driven FCR capacity reservation.
+    #[serde(default)]
+    pub fixed_power_w: Option<i32>,
+    #[serde(default)]
+    pub capacity_eur_per_kw_h: f64,
+    #[serde(default)]
+    pub energy_eur_per_kwh: f64,
+    /// SOC window (%) the balancing service needs inside this slot.
+    pub min_soc_percent: f64,
+    pub max_soc_percent: f64,
+    /// Endurance (minutes) at full reserved power used to size the SOC band.
+    #[serde(default = "default_endurance_minutes")]
+    pub endurance_minutes: u32,
+    /// Expected |power| for wear costing on symmetric FCR windows, W.
+    #[serde(default)]
+    pub expected_throughput_w: f64,
+}
+
+fn default_endurance_minutes() -> u32 {
+    60
 }
 
 /// A sample of recorded history, offered to planners that learn from it.
@@ -258,6 +311,11 @@ pub struct PlannerInput {
     pub forced: Vec<(i64, u8)>,
     /// Slot starts where the car is charging (no battery discharge).
     pub ev_slots: Vec<i64>,
+    /// Reserved grid-balancing windows (FCR / mFRR) inside the horizon.
+    /// Empty by default; planners that do not know about balancing may
+    /// ignore it (the host still enforces active balancing setpoints).
+    #[serde(default)]
+    pub balancing: Vec<BalancingWindow>,
 
     pub now: i64,
     pub slot_secs: i64,
@@ -415,6 +473,7 @@ mod tests {
             forced_idle: vec![],
             forced: vec![],
             ev_slots: vec![],
+            balancing: vec![],
             now: 0,
             slot_secs: 900,
             sleep_min_slots: 0,
@@ -485,6 +544,7 @@ mod tests {
             "state_dir",
             "history",
             "settings",
+            "balancing",
         ] {
             o.remove(k);
         }
@@ -492,6 +552,7 @@ mod tests {
         assert!(back.estimated_from.is_none() && back.pv_raw.is_empty());
         assert!(back.site.is_none() && back.state_dir.is_none());
         assert!(back.settings.is_empty());
+        assert!(back.balancing.is_empty());
     }
 
     fn specs() -> Vec<SettingSpec> {

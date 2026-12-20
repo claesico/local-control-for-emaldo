@@ -14,19 +14,68 @@ use std::time::Duration;
 
 /// Open a PTY pair: keep the master (answer the requests there), hand the
 /// slave path to the code under test as its "serial port".
+///
+/// Uses `TIOCGPTN` rather than `ptsname()`: `ptsname()` returns a pointer to
+/// a shared static buffer, so under parallel `cargo test` threads another
+/// thread can overwrite it between the call and copying the path — handing
+/// this test the *other* test's slave port (seen on CI as `tx drain stalled`
+/// / `timeout` in `bus::tests::fast_setpoint_write_preserves_template_and_skips_preread`).
 pub(crate) fn open_pty() -> (std::fs::File, String) {
     unsafe {
         let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(master >= 0, "posix_openpt");
         assert_eq!(libc::grantpt(master), 0);
         assert_eq!(libc::unlockpt(master), 0);
-        let name = libc::ptsname(master);
-        assert!(!name.is_null());
-        let path = std::ffi::CStr::from_ptr(name)
-            .to_string_lossy()
-            .into_owned();
+        let mut ptn: libc::c_uint = 0;
+        assert_eq!(
+            libc::ioctl(master, libc::TIOCGPTN, &mut ptn as *mut libc::c_uint),
+            0,
+            "TIOCGPTN"
+        );
+        let path = format!("/dev/pts/{ptn}");
         let file = std::fs::File::from_raw_fd(master);
         (file, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    /// Concurrent PTY creation must never hand one thread another thread's
+    /// slave path (regression test for the `ptsname()` static-buffer race).
+    #[test]
+    fn concurrent_open_pty_pairs_do_not_cross_paths() {
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..100u8 {
+                        let (mut master, path) = super::open_pty();
+                        // SerialPort::open puts the slave in raw mode; a plain
+                        // OpenOptions leaves ICANON on, which waits for '\n'.
+                        let mut slave = crate::serial::SerialPort::open(&path, 9600)
+                            .unwrap_or_else(|e| panic!("open {path}: {e}"));
+                        let tag = [t as u8, i];
+                        master.write_all(&tag).unwrap();
+                        let mut got = [0u8; 2];
+                        assert_eq!(
+                            slave
+                                .read_timeout(&mut got, Duration::from_secs(2))
+                                .unwrap(),
+                            2
+                        );
+                        assert_eq!(got, tag, "crossed PTY pair for {path}");
+                        slave.write_all(&tag).unwrap();
+                        master.read_exact(&mut got).unwrap();
+                        assert_eq!(got, tag);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
 

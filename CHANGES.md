@@ -1,3 +1,20 @@
+## v0.32.1 — 2026-12-20
+
+Patch release fixing the `v0.32.0` release CI failure:
+
+- **Thread-safe PTY creation in tests (`ptytest::open_pty`).** `open_pty`
+  used `libc::ptsname()`, which returns a pointer to a shared static buffer;
+  under parallel `cargo test` threads, another thread could overwrite the
+  path before it was copied, handing a test another test's slave port
+  (`bus::tests::fast_setpoint_write_preserves_template_and_skips_preread`
+  failed on CI with `timeout` / `tx drain stalled`). It now queries the PTY
+  number directly from the kernel (`TIOCGPTN`), and the duplicate `ptsname()`
+  helpers in `modbus.rs` and `ev.rs` tests use the same helper. Added an
+  8-thread concurrent PTY regression test.
+- **Tests.** 828 app tests (including the concurrent PTY test) + 39 `bridge`
+  crate tests; both `x86_64-unknown-linux-gnu` and
+  `armv7-unknown-linux-gnueabihf` release builds and packaging verified.
+
 ## v0.32.0 — 2026-12-20
 
 OCPP car charger (ported from `@klaparp` `53a53a7`):

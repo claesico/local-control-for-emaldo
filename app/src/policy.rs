@@ -33,6 +33,10 @@ use std::time::Duration;
 /// same engine: the driver takes them from its TOML store, the bridge role from
 /// the `policy` / `control` sections of its `config.json`.
 pub trait PolicySource: Send + Sync {
+    // Check configuration before the first built-in charger poll.
+    fn ev_uses_surplus(&self) -> bool {
+        false
+    }
     fn policy(&self) -> crate::config::PolicyConfig;
     fn control(&self) -> crate::config::ControlConfig;
     /// The manual "charge now" timer. The bridge role has none.
@@ -282,6 +286,7 @@ impl Engine {
             {
                 self.act.apply_safety(0, "watchdog: incomplete BAK bank");
             }
+            state.export_wake.reset();
             state.missing_bank = true;
             state.last_sent = None;
             state.last_split = None;
@@ -374,6 +379,7 @@ impl Engine {
         let mut wake_soon = false;
         // A schedule override is a hard constraint and keeps the unit awake.
         let mut override_active = false;
+        let mut store_export = false;
         // Whether this tick follows the house, and the within-slot
         // balancing offset in its setpoint.
         let mut balance;
@@ -461,12 +467,15 @@ impl Engine {
             // sleep: a sleeping battery loses nothing at all, which
             // is a better defence than the grid-paid hold — the hold
             // only runs in awake slots.
+            let cur = plan
+                .slots
+                .iter()
+                .find(|s| s.start <= now_i && s.start + 900 > now_i);
+            if cfg.sleep.daylight == "meter" {
+                store_export = cur.is_some_and(|s| can_store_export(&cfg.optimizer, &plan, s));
+            }
             if self.sleep.is_some() && cfg.sleep.enabled {
                 let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-                let cur = plan
-                    .slots
-                    .iter()
-                    .find(|s| s.start <= now_i && s.start + 900 > now_i);
                 let mut prewake = false;
                 if let Some(c) = cur {
                     let end = c.start + 900;
@@ -493,11 +502,7 @@ impl Engine {
                 .unwrap_or(false);
             // The daylight gate needs the same boot lead time before a
             // non-sleep slot as a planned sleep does.
-            wake_soon = plan.slots.iter().any(|s| {
-                s.intent != crate::optimizer::Intent::Sleep
-                    && s.start >= now_i
-                    && s.start - now_i <= cfg.sleep.prewake_secs as i64
-            });
+            wake_soon = plan_prewake(&cfg, &plan, now_i);
             setpoint_w = w;
             reason = r;
             // Sell or keep: taken from the quarter's first plan and
@@ -575,21 +580,37 @@ impl Engine {
             && !reserving
             && !override_active
             && cfg.mode == "optimize";
-        match state.pv_gate.decide(
+        let meter_mode = cfg.sleep.daylight == "meter";
+        let charge = state.export_wake.step(
+            &cfg,
+            &st,
+            now,
+            sleeping,
+            latched_w,
+            meter_mode
+                && store_export
+                && idle_now
+                && sun_up
+                && !wake_soon
+                && !self.src.ev_uses_surplus(),
+        );
+        let gate = state.pv_gate.decide(
             &cfg.sleep,
             &GateCtx {
-                sun_up,
+                // No MPPT probes for AC-only sites. Keep ordinary idle doze.
+                sun_up: sun_up && !meter_mode,
                 planned_sleep: want_sleep,
                 wake_soon,
-                idle: idle_now,
+                idle: idle_now && !(meter_mode && state.export_wake.since.is_some()),
             },
             st.pv.power_w,
             now,
-        ) {
+        );
+        match charge.map_or(gate, |_| Gate::Run("meter: sustained grid export".into())) {
             Gate::Run(why) => {
                 balance = Balance::default();
                 want_sleep = false;
-                setpoint_w = wake_setpoint(&cfg, &st);
+                setpoint_w = charge.unwrap_or_else(|| wake_setpoint(&cfg, &st));
                 reason = why;
             }
             Gate::Doze(why) => {
@@ -597,6 +618,17 @@ impl Engine {
                 sleep_why = why;
             }
             Gate::Abstain => {}
+        }
+        // Return through the normal zero-write path before sleeping again.
+        if meter_mode
+            && want_sleep
+            && !sleeping
+            && control.writes_enabled
+            && (state.last_sent.is_some_and(|w| w > 0) || latched_w != Some(0))
+        {
+            want_sleep = false;
+            setpoint_w = 0;
+            reason = "meter: awaiting zero before sleep".into();
         }
         // Sleeping replaces whatever the defence produced: a sleeping
         // battery loses nothing, so it needs no grid-paid hold — sleep
@@ -679,17 +711,7 @@ impl Engine {
         // Protection derating: temperature/cell-voltage/SOC limits are
         // applied to every setpoint that would actually be written.
         // Sleep and auto write nothing and skip this block.
-        let verdict = crate::derate::apply(
-            &cfg.derate,
-            reg,
-            st.battery.soc_percent,
-            st.battery.temp_min_c,
-            st.battery.temp_max_c,
-            st.battery.cell_min_mv,
-            st.battery.charge_blocked,
-            &crate::derate::DerateSource::Policy,
-        );
-        let verdict = crate::derate::apply_current_caps(&cfg.derate, verdict, &st, now);
+        let verdict = policy_derate(&cfg, &st, reg, now);
         let applied = verdict.watts;
         self.telem.update(|s| {
             s.derate.enabled = cfg.derate.enabled;
@@ -807,6 +829,7 @@ struct EngineState {
     /// inverter switches (wakes a planned sleep onto strong PV, dozes an
     /// idle unit when PV sinks under the inverters' own overhead).
     pv_gate: DaylightGate,
+    export_wake: ExportWake,
     /// Latched so a recharge runs to its target instead of stopping as
     /// soon as the SoC is back above the minimum.
     recharging: bool,
@@ -835,6 +858,7 @@ impl EngineState {
             missing_bank: false,
             bal_prev: false,
             pv_gate: DaylightGate::default(),
+            export_wake: ExportWake::default(),
             recharging: false,
             boosting: false,
             reserve_recharge: crate::reserve::ReserveRecharge::default(),
@@ -1598,6 +1622,250 @@ impl HouseFollower {
 
 /// A per-phase split is rewritten when a phase moved at least this far, W.
 const SPLIT_STEP_W: i32 = 25;
+
+// Use the very same protection calculation for the estimate and final order.
+fn policy_derate(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    reg: i32,
+    now: u64,
+) -> crate::derate::Verdict {
+    let verdict = crate::derate::apply(
+        &cfg.derate,
+        reg,
+        st.battery.soc_percent,
+        st.battery.temp_min_c,
+        st.battery.temp_max_c,
+        st.battery.cell_min_mv,
+        st.battery.charge_blocked,
+        &crate::derate::DerateSource::Policy,
+    );
+    crate::derate::apply_current_caps(&cfg.derate, verdict, st, now)
+}
+
+fn plan_prewake(
+    cfg: &crate::config::PolicyConfig,
+    plan: &crate::optimizer::Plan,
+    now_i: i64,
+) -> bool {
+    plan.slots.iter().any(|s| {
+        s.intent != crate::optimizer::Intent::Sleep
+            && s.start >= now_i
+            && (cfg.sleep.daylight != "meter"
+                || (s.start > now_i && !can_store_export(&cfg.optimizer, plan, s)))
+            && s.start - now_i <= cfg.sleep.prewake_secs as i64
+    })
+}
+
+// Only unexpected surplus. Never replace a scheduled action, a sale
+// or a zero SelfUse (PV routing may deliberately export).
+fn can_store_export(
+    o: &crate::config::OptimizerConfig,
+    plan: &crate::optimizer::Plan,
+    slot: &crate::optimizer::PlanSlot,
+) -> bool {
+    use crate::optimizer::Intent;
+    // Invert dp's sell-vs-keep conversion and price a new charge.
+    let wear = o.wear_eur_per_kwh.max(0.0);
+    let value = (plan.keep_eur_kwh - wear) * o.round_trip_eff.clamp(0.5, 1.0);
+    o.planner.eq_ignore_ascii_case("dp")
+        && matches!(slot.intent, Intent::Sleep | Intent::Idle)
+        && slot.power_w == 0.0
+        && slot.sell_w == Some(0.0)
+        && !slot.estimated
+        && plan.keep_eur_kwh > 0.0
+        && value > plan.sell_eur_kwh + wear + o.min_spread_eur_kwh.max(0.0)
+}
+
+#[derive(Default)]
+struct ExportWake {
+    last: u64,
+    since: Option<u64>,
+    active: bool,
+    weak: Option<u64>,
+    request: f64,
+    retry_at: u64,
+    pending: std::collections::VecDeque<(u64, i32)>,
+    previous_grid: Option<f64>,
+    expected: Option<i32>,
+    untrimmed: Option<(f64, i32)>,
+}
+
+impl ExportWake {
+    // Drop qualification and feedback without shortening a pending retry.
+    fn reset(&mut self) {
+        *self = Self {
+            retry_at: self.retry_at,
+            ..Default::default()
+        };
+    }
+
+    // Time distinct samples, not ticks over a cached meter value.
+    fn step(
+        &mut self,
+        cfg: &crate::config::PolicyConfig,
+        st: &crate::telemetry::State,
+        now: u64,
+        sleeping: bool,
+        confirmed: Option<i32>,
+        eligible: bool,
+    ) -> Option<i32> {
+        let m = &st.meter;
+        let t = m.updated_at;
+        let sc = &cfg.sleep;
+        // Do not race another surplus controller for the same export.
+        // Fixed metered loads are already included in the net reading.
+        let ev = &cfg.ocpp_charger;
+        if !eligible
+            || (ev.enabled
+                && (ev.charge_mode == crate::ev_control::OcppChargeMode::PvExcess
+                    || !ev.in_grid_meter))
+            || (st.ev.enabled && st.ev.mode == "pv_excess")
+            || (sleeping && !sc.enabled)
+            || !m.available
+            || !m.net_w.is_finite()
+            || t == 0
+            || t > now
+            || now - t > 10
+            || st.battery.modules == 0
+            || st.battery.charge_blocked
+            || !st.battery.soc_percent.is_finite()
+            || st.battery.soc_percent >= cfg.optimizer.max_soc_percent
+            || (cfg.derate.enabled && st.battery.soc_percent >= cfg.derate.soc_hard_stop_percent)
+            || cfg.charge_limit() <= 0
+        {
+            self.reset();
+            return None;
+        }
+        if self.last != 0 && (t < self.last || t - self.last > 10) {
+            self.reset();
+        }
+        let repeated = t == self.last;
+        self.last = t;
+        // Estimate steady-state DC after taper and housekeeping. Do not
+        // inflate the order to compensate for protection limits.
+        let preview =
+            |w: f64| policy_derate(cfg, st, (w.round() as i32).min(cfg.charge_limit()), now).watts;
+        let net_positive = |w: f64| {
+            let efficiency = cfg.optimizer.round_trip_eff.clamp(0.5, 1.0).sqrt();
+            let bleed = f64::from(hold_power_w(cfg, st.policy.self_consumption_w));
+            // Budget one prewake interval over one doze window. Awake
+            // inverters incur no boot cost. This is an estimate only.
+            let boot = if sleeping {
+                sc.prewake_secs as f64 / sc.doze_delay_secs.max(1) as f64
+            } else {
+                0.0
+            };
+            f64::from(preview(w)) * efficiency > bleed * (1.0 + boot)
+        };
+        if !self.active {
+            if t < self.retry_at
+                || -m.net_w < sc.wake_pv_w.max(1.0)
+                || (!sleeping && confirmed.is_some_and(|w| w != 0))
+                || !net_positive(-m.net_w)
+            {
+                self.since = None;
+                return None;
+            }
+            if t - *self.since.get_or_insert(t) < 60 {
+                return None;
+            }
+            self.active = true;
+        }
+        // Wake at zero. Use net AC feedback around the confirmed order,
+        // never DC pack power or gross per-phase export.
+        if sleeping {
+            self.request = 0.0;
+            return Some(0);
+        }
+        let base = f64::from(confirmed.unwrap_or(0).max(0));
+        // Acknowledgement can precede physical AC delivery. Reserve increases
+        // for the ten-second response window before spending export again.
+        self.pending.retain(|&(at, _)| t < at.saturating_add(10));
+        let base_w = base as i32;
+        let reserved: i32 = self.pending.iter().map(|&(_, w)| w).sum();
+        let extra = if repeated || (confirmed.is_none() && self.request > 0.0) {
+            0
+        } else {
+            ((-m.net_w).floor() as i32).saturating_sub(reserved).max(0)
+        };
+        let budget = base_w.saturating_add(extra);
+        // Reduce only. Keep the pre-taper demand if its protected output
+        // already fits. Feeding the protected watts back would taper twice.
+        let trim = |input: f64| {
+            if preview(input) <= budget {
+                return input;
+            }
+            let mut lo = 0;
+            let mut hi = input.round() as i32;
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if preview(f64::from(mid)) <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            f64::from(lo)
+        };
+        if repeated {
+            self.request = trim(self.request);
+            self.expected = Some(preview(self.request));
+            return Some(self.request.round() as i32);
+        }
+        // A confirmed tapered order is already protected. Use the signed
+        // grid residual to trim its input, never to undo the taper.
+        let raw = (base - m.net_w).clamp(0.0, f64::from(cfg.charge_limit()));
+        let prior = self.expected.unwrap_or_else(|| preview(self.request));
+        let mut reference = 0.0;
+        let available =
+            if prior > 0 && Some(prior) == confirmed && self.request.round() > base && raw > 0.0 {
+                // Only recover previous grid-driven reductions, and only while
+                // protection still predicts the acknowledged output.
+                let ceiling = self
+                    .untrimmed
+                    .filter(|&(w, v)| preview(w) == v && preview(self.request) == prior)
+                    .map_or(self.request, |(w, _)| w.max(self.request));
+                reference = ceiling;
+                let error = self
+                    .previous_grid
+                    .replace(m.net_w)
+                    .map_or(0.0, |prev| (prev + m.net_w) * 0.5);
+                let target = (self.request - error).clamp(0.0, ceiling);
+                // Fade retained demand to zero on rapid loss of surplus.
+                // Never use the taper factor as an inverse gain.
+                let keep = target.min(ceiling * (2.0 * raw / base).min(1.0));
+                raw.max(keep).min(f64::from(cfg.charge_limit()))
+            } else {
+                self.previous_grid = None;
+                raw
+            };
+        if !net_positive(available)
+            || available < sc.doze_pv_w.max(1.0)
+            || !st.battery.power_w.is_finite()
+            || st.battery.power_w <= 0.0
+        {
+            if t - *self.weak.get_or_insert(t) >= sc.doze_delay_secs {
+                *self = Self::default();
+                self.retry_at = t.saturating_add(sc.doze_delay_secs);
+                return None;
+            }
+        } else {
+            self.weak = None;
+        }
+        // Filter increases only. Do not feed a derated command back as
+        // the next request or count another increase on the same sample.
+        self.request += FOLLOW_GAIN * (available - self.request);
+        self.request = trim(self.request.min(available));
+        let output = preview(self.request);
+        if output > base_w {
+            self.pending.push_back((now, output - base_w));
+        }
+        self.expected = Some(output);
+        self.untrimmed = (reference > self.request).then(|| (reference, preview(reference)));
+        Some(self.request.round() as i32)
+    }
+}
 
 /// What a tick knows about the world, for the daylight gate.
 #[derive(Debug, Clone, Copy)]
@@ -4828,6 +5096,16 @@ mod bank_tests {
             self.policy.clone()
         }
 
+        fn site(&self) -> Option<lce_planner_api::Site> {
+            // Equatorial noon, independent of the test clock.
+            let seconds = crate::telemetry::now_unix() % 86400;
+            Some(lce_planner_api::Site {
+                latitude: 0.0,
+                longitude: 180.0 - seconds as f64 / 240.0,
+                pv_strings: vec![],
+            })
+        }
+
         fn control(&self) -> ControlConfig {
             self.control.clone()
         }
@@ -5004,6 +5282,419 @@ mod bank_tests {
             s.battery.modules = 2;
             s.battery.soc_percent = 50.0;
         });
+    }
+
+    fn meter_fixture() -> (PolicyConfig, crate::telemetry::State) {
+        let mut c = PolicyConfig::default();
+        c.sleep.daylight = "meter".into();
+        c.sleep.prewake_secs = 60;
+        c.optimizer.max_soc_percent = 100.0;
+        c.optimizer.self_consumption_w = 200.0;
+        c.derate.enabled = true;
+        c.derate.soc_full_percent = 99.5;
+        let mut s = crate::telemetry::State::default();
+        s.battery.modules = 3;
+        s.battery.soc_percent = 98.0;
+        s.battery.temp_min_c = 22.0;
+        s.battery.temp_max_c = 25.0;
+        s.battery.power_w = 65.0;
+        s.meter.available = true;
+        s.meter.net_w = -900.0;
+        (c, s)
+    }
+
+    #[test]
+    fn meter_yields_to_ev_surplus_and_tracks_competing_load() {
+        let (mut c, mut s) = meter_fixture();
+        s.battery.soc_percent = 50.;
+        s.meter.updated_at = 100;
+        let active = || ExportWake {
+            active: true,
+            request: 500.,
+            ..Default::default()
+        };
+        c.ocpp_charger.enabled = true;
+        c.ocpp_charger.in_grid_meter = true;
+        c.ocpp_charger.charge_mode = crate::ev_control::OcppChargeMode::PvExcess;
+        let mut w = active();
+        assert_eq!(w.step(&c, &s, 100, false, Some(500), true), None);
+        assert!(!w.active);
+        c.ocpp_charger.charge_mode = crate::ev_control::OcppChargeMode::Manual;
+        c.ocpp_charger.in_grid_meter = false;
+        assert_eq!(active().step(&c, &s, 100, false, Some(500), true), None);
+        c.ocpp_charger.in_grid_meter = true;
+        s.ev.enabled = true;
+        s.ev.mode = "pv_excess".into();
+        assert_eq!(active().step(&c, &s, 100, false, Some(500), true), None);
+        s.ev.mode = "manual".into();
+        s.vehicle_w = 1400.;
+        s.meter.net_w = 500.;
+        assert_eq!(active().step(&c, &s, 100, false, Some(500), true), Some(0));
+        s.meter.net_w = 200.;
+        assert_eq!(
+            active().step(&c, &s, 100, false, Some(500), true),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn meter_invalid_samples_clear_active_charge() {
+        let (c, mut s) = meter_fixture();
+        for (t, net) in [
+            (0, -900.),
+            (89, -900.),
+            (101, -900.),
+            (100, f64::NAN),
+            (100, f64::NEG_INFINITY),
+        ] {
+            let mut w = ExportWake {
+                active: true,
+                request: 500.,
+                ..Default::default()
+            };
+            s.meter.updated_at = t;
+            s.meter.net_w = net;
+            assert_eq!(w.step(&c, &s, 100, false, Some(500), true), None);
+            assert!(!w.active);
+        }
+    }
+
+    #[test]
+    fn meter_cold_start_and_ev_config_before_first_poll() {
+        let (c, mut s) = meter_fixture();
+        let mut w = ExportWake::default();
+        for t in (100..=160).step_by(5) {
+            s.meter.updated_at = t;
+            assert_eq!(w.step(&c, &s, t, false, Some(0), true).is_some(), t == 160);
+        }
+        let f = Fixture::new("meter-ev-start", true);
+        let store = ConfigStore::load(&f.dir.join("config.json")).unwrap();
+        let mut cfg = store.get();
+        cfg.hardware.ev_enabled = true;
+        cfg.hardware.ev_charge_mode = "pv_excess".into();
+        store.set_runtime(cfg);
+        assert!(store.ev_uses_surplus());
+    }
+
+    #[test]
+    fn meter_reg_noise() {
+        let (c, mut s) = meter_fixture();
+        for amplitude in [1, 5, 20, 49, 50, 51, 75, 100] {
+            let mut w = ExportWake {
+                active: true,
+                request: 900.,
+                ..Default::default()
+            };
+            let mut cmd = 300;
+            for k in 0..144 {
+                let t = 100 + k * 5;
+                s.meter.updated_at = t;
+                s.meter.net_w =
+                    (cmd - 300 + if k % 2 == 0 { amplitude } else { -amplitude }) as f64;
+                let req = w
+                    .step(&c, &s, t, false, Some(cmd), true)
+                    .unwrap_or_default();
+                cmd = policy_derate(&c, &s, req, t).watts;
+                if k == 0 {
+                    println!("noise +/-{amplitude} W, first order {cmd} W");
+                }
+                assert_eq!(cmd, 300);
+            }
+            // A persistent import must still reduce charging.
+            s.meter.net_w = 50.;
+            for t in [820, 825] {
+                s.meter.updated_at = t;
+                let req = w
+                    .step(&c, &s, t, false, Some(cmd), true)
+                    .unwrap_or_default();
+                cmd = policy_derate(&c, &s, req, t).watts;
+            }
+            assert!(cmd < 300);
+        }
+    }
+
+    #[test]
+    fn meter_release_needs_fresh_export() {
+        let (c, mut s) = meter_fixture();
+        let mut w = ExportWake {
+            active: true,
+            request: 900.,
+            ..Default::default()
+        };
+        let mut tick = |t, sample, soc, net, ack| {
+            s.meter.updated_at = sample;
+            s.meter.net_w = net;
+            s.battery.soc_percent = soc;
+            let req = w.step(&c, &s, t, false, Some(ack), true).unwrap();
+            policy_derate(&c, &s, req, t).watts
+        };
+        assert_eq!(tick(100, 100, 98., -600., 300), 300);
+        assert_eq!(tick(105, 100, 95., -600., 300), 300);
+        assert_eq!(tick(110, 110, 95., 0., 300), 300);
+        let inc = tick(115, 115, 95., -100., 300);
+        assert!(inc > 300 && inc <= 400);
+        assert!(tick(120, 120, 95., -100., inc) <= 400);
+    }
+
+    #[test]
+    fn meter_reg_duplicate() {
+        let (c, mut s) = meter_fixture();
+        s.battery.soc_percent = 50.;
+        s.meter.updated_at = 100;
+        s.meter.net_w = 100.;
+        let mut w = ExportWake {
+            active: true,
+            request: 900.,
+            ..Default::default()
+        };
+        assert_eq!(w.step(&c, &s, 100, false, Some(900), true), Some(800));
+        assert_eq!(w.step(&c, &s, 105, false, Some(800), true), Some(800));
+        assert_eq!(w.step(&c, &s, 111, false, Some(800), true), None);
+    }
+
+    #[test]
+    fn meter_reg_quarters() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let (mut c, mut s) = meter_fixture();
+        c.optimizer.planner = "dp".into();
+        let mut plan = Plan {
+            keep_eur_kwh: 1.,
+            ..Default::default()
+        };
+        for start in [0, 900, 1800] {
+            plan.slots.push(PlanSlot {
+                start,
+                intent: Intent::Idle,
+                sell_w: Some(0.),
+                ..Default::default()
+            });
+        }
+        let mut w = ExportWake::default();
+        let mut cmd = 0;
+        for t in (750..=1860).step_by(5) {
+            s.meter.updated_at = t;
+            s.meter.net_w = (cmd - 900) as f64;
+            let ok = !plan_prewake(&c, &plan, t as i64);
+            let req = w.step(&c, &s, t, false, Some(cmd), ok);
+            assert_eq!(req.is_some(), t >= 810, "t={t}");
+            cmd = policy_derate(&c, &s, req.unwrap_or_default(), t).watts;
+        }
+        plan.slots[2].sell_w = Some(500.);
+        assert!(plan_prewake(&c, &plan, 1750));
+    }
+
+    #[test]
+    fn meter_reg_retry() {
+        let (c, mut s) = meter_fixture();
+        let mut w = ExportWake {
+            active: true,
+            weak: Some(580),
+            ..Default::default()
+        };
+        s.meter.updated_at = 880;
+        s.meter.net_w = 200.;
+        assert_eq!(w.step(&c, &s, 880, false, Some(0), true), None);
+        assert_eq!(w.retry_at, 1180);
+        s.meter.net_w = -900.;
+        for t in (885..=1240).step_by(5) {
+            s.meter.updated_at = t;
+            let req = w.step(&c, &s, t, false, Some(0), t != 900);
+            assert_eq!(req.is_some(), t == 1240, "t={t}");
+        }
+    }
+
+    #[test]
+    fn meter_wake_requires_continuous_export_and_holds_through_clouds() {
+        let mut cfg = PolicyConfig::default();
+        cfg.sleep.doze_delay_secs = 30;
+        cfg.sleep.prewake_secs = 6; // scale both windows together
+        let mut wake = ExportWake::default();
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 1;
+        st.battery.soc_percent = 50.0;
+        st.meter.available = true;
+        st.battery.temp_min_c = 22.0;
+        st.meter.net_w = -500.0;
+        for t in (100..=150).step_by(5) {
+            st.meter.updated_at = t;
+            assert_eq!(wake.step(&cfg, &st, t, true, None, true), None);
+        }
+        assert_eq!(wake.step(&cfg, &st, 161, true, None, true), None);
+        for t in (165..225).step_by(5) {
+            st.meter.updated_at = t;
+            assert_eq!(wake.step(&cfg, &st, t, true, None, true), None);
+        }
+        st.meter.updated_at = 225;
+        assert_eq!(wake.step(&cfg, &st, 225, true, None, true), Some(0));
+        for t in (230..=275).step_by(5) {
+            st.meter.updated_at = t;
+            st.battery.power_w = if t == 240 { 50.0 } else { 0.0 };
+            st.meter.net_w = if t == 240 { -500.0 } else { 200.0 };
+            let expected = match t {
+                240 => Some(150),
+                275 => None,
+                _ => Some(0),
+            };
+            assert_eq!(wake.step(&cfg, &st, t, false, Some(0), true), expected);
+        }
+    }
+
+    #[test]
+    fn meter_wake_respects_charge_blocks_and_limits() {
+        let cfg = PolicyConfig::default();
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 1;
+        st.meter.available = true;
+        st.meter.net_w = -500.0;
+        st.meter.updated_at = 100;
+        let mut w = ExportWake {
+            last: 95,
+            active: true,
+            ..Default::default()
+        };
+        st.battery.soc_percent = cfg.optimizer.max_soc_percent;
+        assert_eq!(w.step(&cfg, &st, 100, false, Some(100), true), None);
+        w.active = true;
+        w.last = 95;
+        st.battery.soc_percent = 50.0;
+        st.battery.charge_blocked = true;
+        assert_eq!(w.step(&cfg, &st, 100, false, Some(100), true), None);
+    }
+
+    #[test]
+    fn meter_wake_prices_taper_and_boot_before_starting() {
+        let mut cfg = PolicyConfig::default();
+        cfg.derate.enabled = true;
+        cfg.derate.soc_full_percent = 99.5;
+        cfg.optimizer.max_soc_percent = 100.0;
+        cfg.optimizer.self_consumption_w = 200.0;
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 1;
+        st.battery.soc_percent = 98.0;
+        st.battery.temp_min_c = 22.0;
+        st.battery.temp_max_c = 25.0;
+        st.meter.available = true;
+        for (export, asleep, start) in [
+            (500.0, false, false),
+            (750.0, false, true),
+            (750.0, true, false),
+            (900.0, true, true),
+        ] {
+            let mut w = ExportWake::default();
+            st.meter.net_w = -export;
+            for t in (100..=160).step_by(5) {
+                st.meter.updated_at = t;
+                let req = w.step(&cfg, &st, t, asleep, Some(0), true);
+                assert_eq!(req.is_some(), start && t == 160);
+            }
+        }
+    }
+
+    #[test]
+    fn meter_wake_respects_planned_export() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let mut o = crate::config::OptimizerConfig::default();
+        o.planner = "dp".into();
+        let mut plan = Plan {
+            keep_eur_kwh: 1.0,
+            ..Default::default()
+        };
+        let mut slot = PlanSlot {
+            intent: Intent::Sleep,
+            sell_w: Some(0.0),
+            ..Default::default()
+        };
+        assert!(can_store_export(&o, &plan, &slot));
+        plan.sell_eur_kwh = 0.99;
+        assert!(!can_store_export(&o, &plan, &slot));
+        plan.sell_eur_kwh = 0.0;
+        slot.sell_w = Some(500.0);
+        assert!(!can_store_export(&o, &plan, &slot));
+        slot.intent = Intent::SelfUse;
+        slot.sell_w = Some(0.0);
+        assert!(!can_store_export(&o, &plan, &slot));
+    }
+
+    #[test]
+    fn meter_wake_charges_then_stops_on_meter_loss() {
+        meter_charge(true);
+    }
+
+    #[test]
+    fn meter_wake_idle_without_sleep_controller() {
+        meter_charge(false);
+    }
+
+    fn meter_charge(sleep: bool) {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let mut f = Fixture::new(if sleep { "meter-wake" } else { "meter-idle" }, true);
+        let mut policy = f.engine.src.policy();
+        policy.mode = "optimize".into();
+        policy.optimizer.planner = "dp".into();
+        policy.sleep.daylight = "meter".into();
+        policy.sleep.enabled = sleep;
+        policy.sleep.prewake_secs = 0;
+        if !sleep {
+            f.engine.sleep = None;
+        }
+        let control = f.engine.src.control();
+        f.engine.src = Arc::new(StaticSource {
+            policy: policy.clone(),
+            control,
+        });
+        f.sleep.set_desired(sleep, "test");
+        f.sleep.tick_for_test();
+        assert_eq!(f.sleep.sleeping(), sleep);
+        let now = crate::telemetry::now_unix();
+        f.telem.update(|s| {
+            s.meter.available = true;
+            s.meter.net_w = -500.0;
+            s.battery.temp_min_c = 22.0;
+            s.meter.updated_at = now - 5;
+        });
+        let plan = Plan {
+            slots: vec![PlanSlot {
+                start: (now / 900 * 900) as i64,
+                intent: if sleep { Intent::Sleep } else { Intent::Idle },
+                sell_w: Some(0.0),
+                ..Default::default()
+            }],
+            keep_eur_kwh: 1.0,
+            ..Default::default()
+        };
+        f.run.plan_cache = Some((PlanKey::new(&policy, &f.telem.current(), now), plan));
+        f.run.export_wake.since = Some(now - 65);
+        f.run.export_wake.last = now - 10;
+        f.tick();
+        f.sleep.tick_for_test();
+        assert!(!f.sleep.sleeping());
+        assert_eq!(
+            f.act.status().confirmed_w,
+            Some(if sleep { 0 } else { 150 })
+        );
+        f.telem.update(|s| {
+            s.meter.updated_at = now;
+            if !sleep {
+                s.meter.net_w = -350.0;
+            }
+        });
+        f.tick();
+        assert_eq!(
+            f.act.status().confirmed_w,
+            Some(if sleep { 150 } else { 255 })
+        );
+        f.telem.update(|s| s.meter.available = false);
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(0));
+        // A pending or failed zero cannot authorize Sleep.
+        f.act.state.lock().unwrap().confirmed_w = None;
+        f.tick();
+        f.sleep.tick_for_test();
+        assert!(!f.sleep.sleeping());
+        f.act.state.lock().unwrap().confirmed_w = Some(0);
+        f.tick();
+        f.sleep.tick_for_test();
+        assert_eq!(f.sleep.sleeping(), sleep);
     }
 
     fn bank_events(telem: &TelemStore) -> Vec<String> {

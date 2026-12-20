@@ -3686,6 +3686,7 @@ function fillSettingsFields(CFG) {
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
+  $("cfg_daylight").value = po.sleep?.daylight ?? "probe";
   const dr = po.derate || {};
   if ($("cfg_derate")) $("cfg_derate").checked = dr.enabled !== false;
   const dnum = (id, v, d) => { const e = $(id); if (e) e.value = (v === undefined || v === null) ? d : v; };
@@ -4191,6 +4192,7 @@ async function saveSettings() {
   if ($("cfg_charge_limit")) pol.charge_limit_w = Math.max(0, Math.round(n("cfg_charge_limit", 0)));
   if ($("cfg_discharge_limit")) pol.discharge_limit_w = Math.max(0, Math.round(n("cfg_discharge_limit", 0)));
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
+  if ($("cfg_daylight").value) pol.sleep.daylight = $("cfg_daylight").value;
   const der = Object.assign(pol.derate || {}, {
     enabled: $("cfg_derate").checked,
     charge_temp_min_c: n("cfg_d_charge_min", 0),

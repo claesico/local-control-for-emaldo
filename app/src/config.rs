@@ -1037,6 +1037,8 @@ pub struct SleepConfig {
     /// follows the plan. Asleep, the PV cannot be measured (the MPPTs are
     /// in the inverters), so a plan that slept on a wrong "no sun" forecast
     /// would otherwise lose the PV that comes.
+    /// "meter" replaces hourly probes for AC-only sites with a live grid
+    /// meter. Optimal can store sustained daytime export from Idle or Sleep.
     pub daylight: String,
     pub wake_pv_w: f64,
     pub probe_secs: u64,
@@ -2638,6 +2640,10 @@ pub mod shared {
 
 /// The driver's config store answers the policy loop's two sections.
 impl crate::policy::PolicySource for Store {
+    fn ev_uses_surplus(&self) -> bool {
+        let cfg = self.inner.read().unwrap();
+        cfg.hardware.ev_enabled && cfg.hardware.ev_charge_mode == "pv_excess"
+    }
     fn boost(&self) -> Option<&crate::boost::BoostStore> {
         Some(Store::boost(self))
     }

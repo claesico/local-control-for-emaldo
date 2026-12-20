@@ -1063,6 +1063,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_ev_no_discharge">Don't discharge into the car</label><div class="f"><input id="cfg_ev_no_discharge" type="checkbox"></div></div>
         <div class="srow"><label for="cfg_sleep">Sleep when idle</label><div class="f"><input id="cfg_sleep" type="checkbox"></div>
           <div class="help">Switches the inverters off in quiet hours, which saves their standby draw.</div></div>
+        <div class="srow"><label for="cfg_daylight">Daylight operation</label><div class="f">
+          <select id="cfg_daylight">
+            <option value="probe">Probe for solar production (default)</option>
+            <option value="meter">Meter external solar surplus</option>
+            <option value="awake">Stay awake during daylight</option>
+            <option value="sleep">Sleep according to plan</option>
+          </select></div>
+          <div class="help">Meter replaces hourly probes. Use only with external AC solar, a configured location and a whole-site meter that stays live during sleep. Optimal can charge from sustained export even when awake.</div></div>
         <div class="srow"><label for="cfg_rr_on">Reserve recharge</label><div class="f"><input id="cfg_rr_on" type="checkbox"></div>
           <div class="help">Lets the battery sink just below the reserve, then brings it back at a useful power in a cheap quarter-hour instead of holding it with a trickle.</div></div>
         <div class="srow"><label for="cfg_emerg">Emergency recharge below the absolute minimum</label><div class="f"><input id="cfg_emerg" type="checkbox"></div>

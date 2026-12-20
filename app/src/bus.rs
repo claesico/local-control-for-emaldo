@@ -34,6 +34,10 @@ impl Bus {
         })
     }
 
+    pub(crate) fn current_mapping(&self) -> Option<u64> {
+        self.mapping.try_lock().ok().map(|g| *g)
+    }
+
     pub(crate) fn pin_mapping(&self) -> std::sync::MutexGuard<'_, u64> {
         self.mapping.lock().unwrap()
     }

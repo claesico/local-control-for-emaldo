@@ -185,7 +185,7 @@ fn configured_ports(hw: &crate::config::HardwareConfig) -> &[String] {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ZeroCheck {
     since: u64,
     mapping: u64,
@@ -261,6 +261,12 @@ pub struct WorkerStatus {
     /// Last verified value per register (what the hardware confirmed).
     #[serde(skip)]
     pub verified: HashMap<u16, i32>,
+    // The historical map above also serves the dead-man. Keep it separate
+    // from confirmation of the latest queued setpoint.
+    #[serde(skip)]
+    pending_power: usize,
+    #[serde(skip)]
+    confirmed: Option<(ZeroCheck, i32)>,
 }
 
 impl Controller {
@@ -365,7 +371,7 @@ impl Controller {
             );
             // Through the worker so it is journaled and verified like any
             // other write; the "deadman" source bypasses the rate limit.
-            let _ = self.tx.send(WriteRequest {
+            self.enqueue(WriteRequest {
                 register: reg,
                 value: 0,
                 source: "deadman".into(),
@@ -378,7 +384,7 @@ impl Controller {
 
     /// Enqueue a write. Never blocks; returns immediately.
     pub fn request(&self, register: u16, value: i32, source: &str, reason: &str) {
-        let _ = self.tx.send(WriteRequest {
+        self.enqueue(WriteRequest {
             register,
             value,
             source: source.into(),
@@ -394,7 +400,7 @@ impl Controller {
     /// ~8 kW — the register is per-phase, so the bank delivered 3x).
     pub fn request_system(&self, register: u16, watts: i32, source: &str, reason: &str) {
         self.beat();
-        let _ = self.tx.send(WriteRequest {
+        self.enqueue(WriteRequest {
             register,
             value: watts,
             source: source.into(),
@@ -415,7 +421,7 @@ impl Controller {
         reason: &str,
     ) {
         self.beat();
-        let _ = self.tx.send(WriteRequest {
+        self.enqueue(WriteRequest {
             register,
             value: watts,
             source: source.into(),
@@ -469,7 +475,7 @@ impl Controller {
             crate::telemetry::now_unix(),
         );
         let fam = self.effective_family();
-        let _ = self.tx.send(WriteRequest {
+        self.enqueue(WriteRequest {
             register: setpoint_reg_fam(&fam),
             value: v.watts,
             source: source.into(),
@@ -495,8 +501,55 @@ impl Controller {
         s
     }
 
+    fn enqueue(&self, req: WriteRequest) {
+        if matches!(
+            req.register,
+            crate::regs::hs_control::MAX_POWER | crate::regs::bst_control::MAX_POWER
+        ) {
+            let mut st = self.status.lock().unwrap();
+            st.pending_power += 1;
+            st.confirmed = None;
+        }
+        // A disconnected worker cannot confirm a write.
+        let _ = self.tx.send(req);
+    }
+
+    fn power_context(&self) -> Option<ZeroCheck> {
+        let cfg = self.cfg.get();
+        let family = self.effective_family();
+        let slave = self.effective_slave(&family, &cfg);
+        let mapping = self.bus.current_mapping()?;
+        let configured = configured_ports(&cfg.hardware);
+        let paths = self.bus.port_paths();
+        let sleep = self.telem.current().sleep;
+        if sleep.sleeping
+            || !cfg.control.writes_enabled
+            || configured.is_empty()
+            || paths.iter().filter(|p| !p.is_empty()).count() != configured.len()
+            || configured
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p.is_empty() || configured[..i].contains(p) || !paths.contains(p))
+            || self.bus.current_mapping() != Some(mapping)
+        {
+            return None;
+        }
+        Some(ZeroCheck {
+            since: sleep.since,
+            mapping,
+            configured: configured.to_vec(),
+            family,
+            slave,
+        })
+    }
+
     fn worker(&self, rx: Receiver<WriteRequest>) {
         for req in rx {
+            let power = matches!(
+                req.register,
+                crate::regs::hs_control::MAX_POWER | crate::regs::bst_control::MAX_POWER
+            );
+            let context = if power { self.power_context() } else { None };
             let rec = self.process(&req);
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
@@ -509,6 +562,15 @@ impl Controller {
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
                 st.verified.insert(req.register, req.value);
+            }
+            if power {
+                st.pending_power -= 1;
+                if st.pending_power == 0
+                    && rec.result == "written+verified"
+                    && !(rec.value == 0 && req.phase_offsets.is_some_and(|o| o != [0; 3]))
+                {
+                    st.confirmed = context.map(|key| (key, rec.value));
+                }
             }
             let snap = st.clone();
             drop(st);
@@ -1610,9 +1672,8 @@ impl Actuator for RegisterActuator {
             last_plain: st.last_plain.clone(),
             snapshot_taken: st.snapshot_taken,
             confirmed_w: st
-                .verified
-                .get(&crate::regs::hs_control::MAX_POWER)
-                .copied(),
+                .confirmed
+                .and_then(|(key, w)| (Some(key) == self.ctrl.power_context()).then_some(w)),
         }
     }
 }
@@ -1650,6 +1711,11 @@ mod tests {
     #[test]
     fn bank_total_loss_despite_fresh_timestamp_blocks_writes() {
         check_zero_readbacks("bank-loss");
+    }
+
+    #[test]
+    fn failed_charge_and_stop_cannot_reuse_old_zero() {
+        check_zero_readbacks("stale");
     }
 
     fn check_zero_readbacks(case: &'static str) {
@@ -1791,6 +1857,41 @@ mod tests {
         }
         let result = send(300);
         assert_eq!(counts(), [1; 3], "{result}");
+        if case == "stale" {
+            let act = RegisterActuator::new(ctrl.clone());
+            assert!(send(0).contains("written+verified"));
+            assert_eq!(act.status().confirmed_w, Some(0));
+            silent.store(true, SeqCst);
+            let count = ctrl.status().write_count;
+            act.apply(600, "delayed");
+            assert_eq!(act.status().confirmed_w, None);
+            let start = Instant::now();
+            while ctrl.status().write_count == count {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!ctrl.status().last_result.contains("written+verified"));
+            assert_eq!(counts(), [1, 2, 2]);
+            assert!(!send(0).contains("written+verified"));
+            assert_eq!(act.status().confirmed_w, None);
+            silent.store(false, SeqCst);
+            assert!(send(0).contains("written+verified"));
+            assert_eq!(act.status().confirmed_w, Some(0));
+        }
+        if case == "stale" {
+            let paths = bus.port_paths();
+            let open = |p: &String| crate::serial::SerialPort::open(p, 9600).unwrap();
+            let late = open(&paths[0]);
+            let act = RegisterActuator::new(ctrl.clone());
+            bus.attach_all(paths[1..].iter().map(open).collect());
+            assert_eq!(act.status().confirmed_w, None);
+            send(0);
+            assert_eq!(act.status().confirmed_w, None);
+            bus.attach_more(late);
+            assert_eq!(act.status().confirmed_w, None);
+            send(0);
+            assert_eq!(act.status().confirmed_w, Some(0));
+        }
         if case == "reconnect" {
             // Replace the handles without changing the configured paths.
             let paths = bus.port_paths();

@@ -1,4 +1,23 @@
-## Unreleased — 2026-12-20
+## v0.32.0 — 2026-12-20
+
+OCPP car charger (ported from `@klaparp` `53a53a7`):
+
+- **Pause instead of stop on low room / PV dips, per-phase fuse cap, and
+  stalled-charger recovery.** An overload with known car phase currents now
+  lowers the car's limit by exactly what the phase is over (respecting phases
+  the car does not use, and front-of-meter wiring); below the min current (or
+  on a passing cloud in `pv_excess` mode) a running charge is paused with a
+  0 A `SetChargingProfile` instead of stopped, keeping the session open.
+  Chargers that refuse a 0 A limit fall back to stop until reconnect. Current
+  cuts are sent at once; raises require ≥ 2 A and 60 s since the last profile;
+  a start waits 2 min after a stop; unconfirmed stops repeat once a minute;
+  and a session offering 0 A (`SuspendedEVSE` / `Current.Offered` 0 A with
+  < 100 W draw) for 15 min is restarted (3 tries, then hourly). `ocpp:` log
+  lines carry UTC timestamps, `MeterValues` logs a one-line summary, and fuse
+  overloads log a rate-limited summary with grid/car amps, phase cap and decision.
+- **Dual-charger setting moved.** The *Charging with both chargers* card
+  (*Allow both chargers at once*) moved from the EV charging tab to the
+  **EV charger** settings tab.
 
 Grid rewards (FCR / mFRR) for the driver role, built so the feature can be
 removed as one folder (`app/src/gridrewards/`) if it never goes to production.
@@ -70,11 +89,12 @@ Off by default (`driver.gridrewards.enabled = false`), and live-validated on a
   1000 W `mFRR Up` window ramped up/down cleanly, exported ~450 W at the
   meter, handed back to the planner at 0 W, settled once (280.9 Wh), and
   POSTed the settlement batch over the authenticated webhook.
-- **Tests.** 800 app tests (including 3-phase PTY fast-lane no-preread,
-  forced-bus benchmark writes, prequalification DC/AC scoring, standby-aware
-  availability, write deadband, DP headroom/mFRR/no-sleep, uplink HTTP and
-  settlement CSV) + 39 `bridge` crate tests; clippy `-D warnings`, rustfmt,
-  JS syntax check and ARMv7 cross-check all pass.
+- **Tests.** 827 app tests (including OCPP phase-cap / pause / stall recovery,
+  3-phase PTY fast-lane no-preread, forced-bus benchmark writes,
+  prequalification DC/AC scoring, standby-aware availability, write deadband,
+  DP headroom/mFRR/no-sleep, uplink HTTP and settlement CSV) + 39 `bridge`
+  crate tests; clippy `-D warnings`, rustfmt, JS syntax check and ARMv7
+  cross-check all pass.
 
 ## v0.31.2 — 2026-12-19
 

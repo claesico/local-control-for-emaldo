@@ -1970,8 +1970,8 @@ async function evSaveConfig() {
   if (r.ok) { CFG = c; applyEvUi($("ev_mode").value); loadStatus(); }
 }
 
-/// "Allow both chargers at once" saves itself on change; it sits on the
-/// EV charging tab where both chargers are operated.
+/// "Allow both chargers at once" saves itself on change; it sits in the
+/// EV charger settings tab under "Charging with both chargers".
 async function evAllowBothSave() {
   const r0 = await call("/api/v1/config");
   const c = (r0.j || {});

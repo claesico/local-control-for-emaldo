@@ -123,12 +123,39 @@ Every 5 seconds it decides, from the main meter and the battery
   charging leaves; "Car first" gives the car the room and the fuse guard
   cuts the battery back.
 - **Max / min current**: the car's limit is the fuse room, capped at the
-  configured max current (6 to 32 A, `TxDefaultProfile` in A). When the room
-  falls below the configured min current (default 6 A), the car waits (or
-  stops if already charging) instead of trickle-charging.
+  configured max current (6 to 32 A, `TxDefaultProfile` in A) and at the room
+  left on each phase the car actually uses (a single-phase car is limited by
+  its own phase only; phases it does not use never limit it). A lower limit
+  is sent at once; a higher limit is sent only when it is at least 2 A above
+  the limit in force and 60 s have passed since the last profile, so house-
+  load swings and passing clouds don't make the charger flicker. When the
+  room falls below the configured min current (default 6 A), a running charge
+  is **paused** (`SetChargingProfile` with a 0 A limit — the session stays
+  open and resumes when room returns) instead of being stopped and restarted.
+  If a charger refuses a 0 A limit (`Rejected` or `CallError`), it falls back
+  to ending the session until the next reconnect. A passing cloud in
+  `pv_excess` mode also pauses rather than stops a running charge.
 - **Main fuse watch**: the car is limited to the room under the fuse
-  guard's limit, and stops at once if any phase is over that limit (meter,
-  plus the charger's own current when unmetered) or the meter is stale.
+  guard's limit. A stale meter — or a phase over its fuse limit while the
+  car's own phase currents are unknown — stops a running charge at once.
+  With the car's phase currents known, an overload lowers the car's limit by
+  exactly what the phase is over (or pauses at 0 A when that is below the
+  min current). (Per-phase cap, pause-instead-of-stop, raise rate-limiting,
+  restart dwell and stall recovery ported from `@klaparp`.)
+- **After a stop & stalled-charger recovery**: a new start waits **2 minutes**
+  after any stop so the car and charger can settle; a stop the charger
+  accepted but has not carried out is repeated once a minute (not every 5 s).
+  If a transaction is open, the car draws under 100 W, the charger reports
+  `SuspendedEVSE` or `Current.Offered` 0 A, and a current > 0 A was sent for
+  **15 minutes**, the session is restarted ("The charger offers no current:
+  restarting the session") — 3 tries in a row, then once an hour; drawing
+  power or unplugging resets the count. Deliberate 0 A pauses and
+  `SuspendedEV` (car finished) are not treated as stalls.
+- **OCPP log lines** (`driver-stderr.log`): all `ocpp:` lines start with the
+  UTC time; `MeterValues` frames are logged as a one-line summary (latest
+  power, per-phase current, offered current and energy); and a phase over its
+  fuse limit logs `fuse overload: grid L1/L2/L3 …, limit …, car …, phase cap
+  …, decision …` at most once every 10 s.
 - **Charge from battery discharge** (off by default): while the battery is
   supplying the house beyond 0.2 A (~138 W — normal ~70 W idle drain does
   not count), the car waits unless ticked. With the charger wired outside
@@ -164,7 +191,8 @@ Every 5 seconds it decides, from the main meter and the battery
   `--read-only`), no OCPP commands (settings, profiles, starts, stops or
   triggers) are sent to the charge point.
 
-Below the min current there is no charge.
+Below the min current a running charge pauses (0 A limit, session kept open)
+until enough room returns.
 
 ## Running the built-in gun and an external charger together
 
@@ -181,13 +209,13 @@ When both chargers are enabled in **Base information → General**, the
 - **On:** both chargers may charge at the same time, each capped by its own
   fuse limiter. If the household main fuse is unset or smaller than the two
   chargers' combined maximum current (e.g. 16 A fuse with two 16 A
-  chargers), a warning is shown in the EV charger tab and next to the
-  toggle on the EV charging tab, and logged in Events.
+  chargers), a warning is shown in the EV charger settings and next to the
+  toggle there, and logged in Events.
 
 The toggle itself (**Allow both chargers at once**, `hardware.ev_allow_both`,
-default **off**) sits on the **EV charging** tab under *Charging with both
-chargers*, shown once both chargers are enabled; it saves as soon as it is
-ticked.
+default **off**) sits in the **EV charger** settings tab under *Charging with
+both chargers*, shown once both chargers are enabled; it saves as soon as it
+is ticked.
 
 Shared settings across both chargers: the same price/schedule modes —
 Manual / PV excess / Cheapest hours (`ev_ready_by` + `ev_target_kwh` on the

@@ -644,14 +644,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <button id="ocpp-cancel-now" class="ghost" hidden>Cancel charge now</button>
       <span class="muted small" id="ocpp_msg"></span></p>
   </section>
-
-  <section class="card" id="ev_both_card" data-pane="driver" hidden>
-    <h2>Charging with both chargers</h2>
-    <div class="srow"><label for="cfg_ev_allow_both">Allow both chargers at once</label><div class="f"><input id="cfg_ev_allow_both" type="checkbox"></div>
-      <div class="help">Applies only when both the built-in charger and the external charger are enabled. Unticked: only one charges at a time (an OCPP Charge now still pauses built-in automatic charging). Tick to let both charge simultaneously, each capped by the fuse limit. Saved as soon as you tick it.</div>
-      <div class="help warn" id="ev_dual_warn" hidden></div></div>
-    <p class="muted small" id="ev_both_msg" hidden></p>
-  </section>
 </section>
 
 <!-- ------------------------------------------------------------ plan -->
@@ -1145,7 +1137,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_ev_present">Built-in EV charger (RS485 gun)</label><div class="f"><input id="cfg_ev_present" type="checkbox"></div>
           <div class="help">Polls the Emaldo's own EV gun over its serial link and adds EV to the overview graph and e-ink screen.</div></div>
         <div class="srow"><label for="cfg_ocpp_on">External car charger (OCPP 1.6J)</label><div class="f"><input id="cfg_ocpp_on" type="checkbox"></div>
-          <div class="help">Runs an OCPP server on the LAN for an external wallbox such as a Zaptec Go/Pro. While off no OCPP port is opened. Port, password and whether both chargers may run at once are in the EV charger / EV charging tab.</div></div>
+          <div class="help">Runs an OCPP server on the LAN for an external wallbox such as a Zaptec Go/Pro. While off no OCPP port is opened. Port, password and whether both chargers may run at once are in the EV charger settings tab.</div></div>
       </div>
       <h3>Overview page</h3>
       <div class="sgrid">
@@ -1616,6 +1608,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       </table></div>
     </details>
     </div>
+  </div>
+
+  <div class="card" id="ev_both_card" data-pane="driver" hidden>
+    <h2>Charging with both chargers</h2>
+    <div class="srow"><label for="cfg_ev_allow_both">Allow both chargers at once</label><div class="f"><input id="cfg_ev_allow_both" type="checkbox"></div>
+      <div class="help">Applies only when both the built-in charger and the external charger are enabled. Unticked: only one charges at a time (an OCPP Charge now still pauses built-in automatic charging). Tick to let both charge simultaneously, each capped by the fuse limit. Saved as soon as you tick it.</div>
+      <div class="help warn" id="ev_dual_warn" hidden></div></div>
+    <p class="muted small" id="ev_both_msg" hidden></p>
   </div>
 </section>
 

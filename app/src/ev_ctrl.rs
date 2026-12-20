@@ -271,6 +271,11 @@ fn gate(
     if vendor_app {
         return Err("vendor app running, hardware is not ours".into());
     }
+    // [gridrewards] seam: auto EV charging yields while balancing is active
+    // so the car's draw does not distort grid-meter balancing delivery.
+    if for_auto_start && st.gridrewards.preempt_ev {
+        return Err("grid rewards: balancing task active".into());
+    }
     if hw.ev_require_inverters && !inverters_healthy(st, hw.inverter_ports.len()) {
         return Err("inverters not healthy".into());
     }
@@ -973,6 +978,15 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                     ctx,
                     s,
                     "yielding to external charger Charge now",
+                    "policy",
+                ));
+            // [gridrewards] seam: pause built-in *auto* sessions during active
+            // balancing (manual sessions remain under the driver's control).
+            } else if st.gridrewards.preempt_ev && !s.manual && s.phase != Phase::Waking {
+                blocked = Some(watchdog_stop(
+                    ctx,
+                    s,
+                    "yielding to grid-rewards balancing",
                     "policy",
                 ));
             } else if s.phase == Phase::Waking {

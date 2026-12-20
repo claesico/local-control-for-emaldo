@@ -537,19 +537,7 @@ mod tests {
     #[test]
     fn one_register_read_is_refused() {
         // 7-byte request vs the inverter's 8-byte framing.
-        let (master, path) = {
-            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-            assert!(master >= 0);
-            unsafe {
-                assert_eq!(libc::grantpt(master), 0);
-                assert_eq!(libc::unlockpt(master), 0);
-                let name = std::ffi::CStr::from_ptr(libc::ptsname(master))
-                    .to_string_lossy()
-                    .into_owned();
-                (master, name)
-            }
-        };
-        let _ = master;
+        let (_master, path) = crate::ptytest::open_pty();
         let mut p = crate::serial::SerialPort::open(&path, 9600).expect("pty");
         assert!(matches!(
             read_registers_quiet(

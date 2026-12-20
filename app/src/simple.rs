@@ -358,6 +358,9 @@ impl api::Planner for SimplePlanner {
                     intent,
                     power_w: power.trunc(),
                     estimated: input.estimated_from.is_some_and(|from| start >= from),
+                    reserved_up_w: None,
+                    reserved_down_w: None,
+                    balancing_revenue_eur: 0.0,
                 });
             }
             Pass {
@@ -409,6 +412,7 @@ impl api::Planner for SimplePlanner {
                 "simple: charge at or below {:.3} EUR/kWh; stored energy averages {:.3}, sells from {:.3} EUR/kWh; now {:.3} EUR/kWh, soc={:.0}%",
                 today.low, now_average, now_breakeven, now.price, input.soc
             ),
+            balancing_revenue_eur: 0.0,
             est_saving_eur: 0.0,
             slots,
         })

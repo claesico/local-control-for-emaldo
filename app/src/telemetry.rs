@@ -82,6 +82,11 @@ pub struct InverterState {
     pub mode: String,
     pub power_w: f64,
     pub frequency_hz: f64,
+    /// High-resolution grid frequency from the vendor's balancing register
+    /// (HiSolar `0x0FB2` in mHz, BST `0xFE13`), Hz; 0 = not available.
+    /// Useful for grid monitoring and frequency-responsive control.
+    #[serde(default)]
+    pub balancing_freq_hz: f64,
     pub dc_temp_c: f64,
     /// Phase (AC) voltage the inverter sees, V. HiSolar does not report it
     /// in the read block; BST does (0xFE11 x0.1, live Store captures).
@@ -261,6 +266,13 @@ pub struct ControlInfo {
     #[serde(default)]
     pub last_plain: String,
     pub snapshot_taken: bool,
+    /// Duration of the most recent setpoint write across all inverters, ms.
+    #[serde(default)]
+    pub last_write_ms: Option<f64>,
+    /// Sample the grid meter at 1 s instead of 5 s (on its own UART) while a
+    /// real-time controller needs fast AC feedback (e.g. prequalification).
+    #[serde(default)]
+    pub fast_meter_poll: bool,
 }
 
 /// Read-only SocketCAN view of the DIN cabinet/BMS bus. Filled by the
@@ -510,6 +522,12 @@ pub struct OcppEvState {
     /// behind the meter. Raw `grid`/`load` stay untouched for control.
     #[serde(default)]
     pub unmetered: bool,
+    /// Measured per-phase car current reported by the wallbox (L1–L3), A.
+    #[serde(default)]
+    pub phase_a: [Option<f64>; 3],
+    /// Configured car phases (1 or 3); 0 = unknown.
+    #[serde(default)]
+    pub phases: u32,
 }
 
 /// The wallbox draw the grid meter cannot see (front-of-meter wiring): the
@@ -522,6 +540,91 @@ pub fn display_car_w(st: &State) -> f64 {
     } else {
         0.0
     }
+}
+
+/// The car's current per phase, A, for the "ampere" flow unit. Prefer the
+/// wallbox's measured per-phase currents; otherwise spread `vehicle_w` over
+/// the active charger's phases. Dividing 3-phase watts by 230 V alone reads
+/// as 3x the real per-phase current (18 A shown for a 6 A 3-phase charge).
+pub fn vehicle_amps(st: &State, gun_phases: u32) -> Option<f64> {
+    if st.vehicle_w.abs() <= 50.0 {
+        return None;
+    }
+    let ocpp_only = st.ocpp_ev.charging && st.ev.charging_w <= 50.0;
+    if ocpp_only {
+        if let Some(car) = ocpp_car_phase_a(st) {
+            return Some(car.iter().copied().fold(0.0_f64, f64::max));
+        }
+    }
+    let phases = if ocpp_only && st.ocpp_ev.phases > 0 {
+        st.ocpp_ev.phases
+    } else {
+        gun_phases.max(1)
+    };
+    Some(st.vehicle_w.abs() / (230.0 * f64::from(phases)))
+}
+
+/// Measured car current per phase (L1–L3), A, while an OCPP wallbox is
+/// charging; a phase without a reading falls back to `power_w / (230 * phases)`.
+fn ocpp_car_phase_a(st: &State) -> Option<[f64; 3]> {
+    if !st.ocpp_ev.charging || st.ocpp_ev.power_w <= 50.0 {
+        return None;
+    }
+    let phases = f64::from(st.ocpp_ev.phases.max(1));
+    let est = st.ocpp_ev.power_w / (230.0 * phases);
+    Some(std::array::from_fn(|i| {
+        st.ocpp_ev.phase_a[i].filter(|a| *a >= 0.5).unwrap_or(est)
+    }))
+}
+
+/// Signed per-phase current at the grid connection (+ import, - export), A.
+/// A front-of-meter wallbox's draw is added because the meter cannot see it;
+/// behind the meter the reading already includes the car. None without a meter.
+pub fn connection_phase_a(st: &State) -> Option<[f64; 3]> {
+    if !st.meter.available {
+        return None;
+    }
+    let car = if st.ocpp_ev.unmetered {
+        ocpp_car_phase_a(st)
+    } else {
+        None
+    };
+    Some(std::array::from_fn(|i| {
+        let m = if st.meter.power_w[i] < 0 {
+            -st.meter.current_a[i]
+        } else {
+            st.meter.current_a[i]
+        };
+        m + car.map_or(0.0, |c| c[i])
+    }))
+}
+
+/// Current on the busiest phase at the grid connection, A, in the direction
+/// of `grid_display_w` (import by default, export when below -20 W).
+pub fn grid_phase_amps(st: &State, grid_display_w: f64) -> Option<f64> {
+    let p = connection_phase_a(st)?;
+    let a = if grid_display_w < -20.0 {
+        -p.iter().copied().fold(f64::INFINITY, f64::min)
+    } else {
+        p.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    };
+    Some(a.max(0.0))
+}
+
+/// Current on the busiest phase of the household load (connection minus the
+/// car), A. This is what the panel's "Addition" row shows in ampere mode.
+pub fn house_phase_amps(st: &State) -> Option<f64> {
+    let p = connection_phase_a(st)?;
+    let car = ocpp_car_phase_a(st);
+    let max_a = (0..3)
+        .map(|i| {
+            // `connection_phase_a` adds the car when front-of-meter and the
+            // meter already includes it when behind, so subtract it either way.
+            let c = car.map_or(0.0, |c| c[i]);
+            (p[i] - c).max(0.0)
+        })
+        .fold(0.0_f64, f64::max);
+    Some(max_a)
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -558,11 +661,19 @@ pub struct State {
     pub prices: PricesState,
     pub solar: SolarState,
     pub meter: MeterState,
+    /// Best plausible grid frequency across the meter and inverters, Hz
+    /// (0 = unknown), refreshed on every telemetry update.
+    #[serde(default)]
+    pub grid_freq_hz: f64,
     #[serde(default)]
     pub ev: EvState,
     /// External OCPP wallbox (separate from the built-in RS485 gun above).
     #[serde(default)]
     pub ocpp_ev: OcppEvState,
+    // [gridrewards] seam: remove this field (and `mod gridrewards`) to drop
+    // grid rewards entirely.
+    #[serde(default)]
+    pub gridrewards: crate::gridrewards::Status,
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,
@@ -635,6 +746,35 @@ pub fn derive_load(st: &mut State) {
 #[cfg(test)]
 pub fn addition_w(st: &State) -> f64 {
     st.pv.power_w + st.grid.net_w - st.battery.power_w - st.vehicle_w - st.keepon_w
+}
+
+/// Plausible AC grid frequency window (Hz): 50 Hz (Europe) and 60 Hz
+/// (North America) nominal bands with generous fault margins. Anything
+/// outside it (0, register garbage, comms noise) is treated as unknown so
+/// frequency-responsive control never reacts to a bad sample.
+pub fn plausible_grid_freq_hz(hz: f64) -> bool {
+    hz.is_finite() && (45.0..=65.0).contains(&hz)
+}
+
+impl State {
+    /// Best plausible grid frequency reading, Hz: the grid meter first (when
+    /// available), then an inverter's high-resolution balancing register
+    /// (mHz on HiSolar `0x0FB2`), then the inverter's display frequency.
+    pub fn best_grid_frequency_hz(&self) -> Option<f64> {
+        if self.meter.available && plausible_grid_freq_hz(self.meter.freq_hz) {
+            return Some(self.meter.freq_hz);
+        }
+        self.inverters
+            .iter()
+            .map(|i| i.balancing_freq_hz)
+            .find(|&f| plausible_grid_freq_hz(f))
+            .or_else(|| {
+                self.inverters
+                    .iter()
+                    .map(|i| i.frequency_hz)
+                    .find(|&f| plausible_grid_freq_hz(f))
+            })
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -738,6 +878,7 @@ impl Store {
             let mut g = self.inner.lock().unwrap();
             f(&mut g.state);
             g.state.updated_at = now_unix();
+            g.state.grid_freq_hz = g.state.best_grid_frequency_hz().unwrap_or(0.0);
             if g.subs.is_empty() {
                 return;
             }
@@ -812,6 +953,26 @@ impl Store {
 #[cfg(test)]
 mod derive_load_tests {
     use super::*;
+
+    #[test]
+    fn best_grid_frequency_prefers_meter_then_mhz_then_display() {
+        let mut st = State::default();
+        assert_eq!(st.best_grid_frequency_hz(), None);
+        st.inverters.push(InverterState {
+            frequency_hz: 50.01,
+            balancing_freq_hz: 50.042,
+            ..Default::default()
+        });
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.042));
+        st.inverters[0].balancing_freq_hz = 0.0; // missing mHz register
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.01));
+        st.meter.available = true;
+        st.meter.freq_hz = 49.98;
+        assert_eq!(st.best_grid_frequency_hz(), Some(49.98));
+        // Implausible register junk is rejected in favour of a sane fallback.
+        st.meter.freq_hz = 50000.0;
+        assert_eq!(st.best_grid_frequency_hz(), Some(50.01));
+    }
 
     #[test]
     fn display_car_addition_follows_the_setting_and_the_draw() {

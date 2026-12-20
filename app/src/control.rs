@@ -120,6 +120,16 @@ pub struct WriteRequest {
     /// Per-phase split of a system-wide setpoint: the offset from the equal
     /// third for each inverter port, W (phasebal.rs). None = equal split.
     pub phase_offsets: Option<[i32; 3]>,
+    /// Real-time lane (e.g. frequency regulation): exempt from Gate 3's
+    /// planner rate limits, and uses the cached setpoint-block template to
+    /// skip the pre-write FC03 read between periodic full verifications.
+    /// Gates 1/2 (table + bounds), Gate 4 (`writes_enabled`), Gate 5
+    /// (snapshot), startup-zero and the dead-man still apply in full.
+    pub fast: bool,
+    /// Bypass the `skip_noop_writes` cache hit so the request always goes
+    /// onto the RS485 wire (used by the bus-latency benchmark to measure
+    /// real inverter round-trips rather than cache hits).
+    pub force_bus: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,6 +218,14 @@ pub struct Controller {
     heartbeat: Mutex<Instant>,
     /// Last fully verified wake cycle and inverter mapping.
     startup_zeroed: Mutex<Option<ZeroCheck>>,
+    /// Last verified 6-register `0x0FD8..0x0FDD` block (from the pre-write
+    /// snapshot / full read-modify-write), used by the fast lane so MPPT and
+    /// charge-voltage registers are preserved without a pre-read every tick.
+    setpoint_template: Mutex<Option<[u16; 6]>>,
+    /// Last time a full read-modify-write setpoint pass succeeded.
+    last_full_verify: Mutex<Option<Instant>>,
+    /// Rate-limiter for STOP_ZERO missing-port error events (message, when).
+    last_stop_zero_log: Mutex<Option<(Instant, String)>>,
 }
 
 /// The setpoint register per inverter family: HiSolar `0x0FD8` (signed
@@ -267,6 +285,12 @@ pub struct WorkerStatus {
     pending_power: usize,
     #[serde(skip)]
     confirmed: Option<(ZeroCheck, i32)>,
+    /// Duration of the most recent write attempt, ms (round-trip across all
+    /// attached inverters), and when it finished (unix s).
+    #[serde(default)]
+    pub last_write_ms: Option<f64>,
+    #[serde(default)]
+    pub last_write_unix: u64,
 }
 
 impl Controller {
@@ -290,6 +314,9 @@ impl Controller {
             }),
             heartbeat: Mutex::new(Instant::now()),
             startup_zeroed: Mutex::new(None),
+            setpoint_template: Mutex::new(None),
+            last_full_verify: Mutex::new(None),
+            last_stop_zero_log: Mutex::new(None),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -378,6 +405,8 @@ impl Controller {
                 reason: "dead-man: setpoint callers silent".into(),
                 system_watts: true,
                 phase_offsets: None,
+                fast: false,
+                force_bus: false,
             });
         }
     }
@@ -391,6 +420,8 @@ impl Controller {
             reason: reason.into(),
             system_watts: false,
             phase_offsets: None,
+            fast: false,
+            force_bus: false,
         });
     }
 
@@ -407,6 +438,49 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
             phase_offsets: None,
+            fast: false,
+            force_bus: false,
+        });
+    }
+
+    /// Real-time system-watt setpoint (frequency regulation): bypasses the
+    /// planner write rate limits and uses the cached block template between
+    /// periodic full read-modify-write verifications. When the setpoint has
+    /// not changed since the last confirmed value, skips the bus write
+    /// entirely (still beating the dead-man).
+    pub fn request_system_fast(&self, register: u16, watts: i32, source: &str, reason: &str) {
+        self.beat();
+        self.enqueue(WriteRequest {
+            register,
+            value: watts,
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
+            phase_offsets: None,
+            fast: true,
+            force_bus: false,
+        });
+    }
+
+    /// Like [`Self::request_system_fast`], but always writes on the wire
+    /// even when the setpoint is unchanged and `skip_noop_writes` is set.
+    pub fn request_system_fast_verified(
+        &self,
+        register: u16,
+        watts: i32,
+        source: &str,
+        reason: &str,
+    ) {
+        self.beat();
+        self.enqueue(WriteRequest {
+            register,
+            value: watts,
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
+            phase_offsets: None,
+            fast: true,
+            force_bus: true,
         });
     }
 
@@ -428,6 +502,8 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
             phase_offsets: Some(offsets),
+            fast: false,
+            force_bus: false,
         });
     }
 
@@ -491,6 +567,8 @@ impl Controller {
             },
             system_watts: true,
             phase_offsets: None,
+            fast: false,
+            force_bus: false,
         });
         v
     }
@@ -550,7 +628,9 @@ impl Controller {
                 crate::regs::hs_control::MAX_POWER | crate::regs::bst_control::MAX_POWER
             );
             let context = if power { self.power_context() } else { None };
+            let t0 = Instant::now();
             let rec = self.process(&req);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.journal(&rec);
             let mut st = self.status.lock().unwrap();
             st.last_result = format!(
@@ -559,6 +639,8 @@ impl Controller {
             );
             st.last_plain = plain_write_result(&rec);
             st.write_count += 1;
+            st.last_write_ms = Some(elapsed_ms);
+            st.last_write_unix = crate::telemetry::now_unix();
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
                 st.verified.insert(req.register, req.value);
@@ -580,6 +662,7 @@ impl Controller {
                 s.control.last_result = snap.last_result.clone();
                 s.control.last_plain = snap.last_plain.clone();
                 s.control.snapshot_taken = snap.snapshot_taken;
+                s.control.last_write_ms = snap.last_write_ms;
             });
         }
     }
@@ -697,12 +780,17 @@ impl Controller {
                 return rec;
             }
         };
-        // Gate 3: rate limits.
+        // Gate 3: rate limits (planner/API budget; safety and real-time
+        // balancing writes have their own cadence and are never queued
+        // behind a 5 s planner interval).
         if let Err(why) = self.rate_check(
             req.register,
             cfg.control.min_write_interval_ms,
             cfg.control.max_writes_per_minute,
-            req.source == "rollback" || req.source == "deadman" || req.source == SAFETY_SOURCE,
+            req.fast
+                || req.source == "rollback"
+                || req.source == "deadman"
+                || req.source == SAFETY_SOURCE,
         ) {
             rec.result = format!("rejected: {why}");
             self.telem.add_event(
@@ -757,12 +845,12 @@ impl Controller {
                 && req.system_watts
                 && value == req.value
                 && req.phase_offsets.is_some_and(|o| o != [0; 3]);
-            if (value != 0 || split)
-                && !self.ensure_startup_zero(&cfg, &fam, slave, timeout, *generation)
-            {
-                rec.result =
-                    "STOP_ZERO: incomplete zero verification; non-zero request blocked".into();
-                return rec;
+            if value != 0 || split {
+                if let Err(why) = self.ensure_startup_zero(&cfg, &fam, slave, timeout, *generation)
+                {
+                    rec.result = format!("STOP_ZERO: {why}; non-zero request blocked");
+                    return rec;
+                }
             }
             // Check after potentially slow startup readbacks, also for phase-only orders.
             if (value != 0 || split) && !self.telem.bank_ready(cfg.hardware.can_poll) {
@@ -880,7 +968,40 @@ impl Controller {
                 })
                 .map(|off| split_setpoints(per, off, spec.min, spec.max));
             let split_raw = split.map(|sp| sp.map(|w| (w as i64 & 0xFFFF) as u16));
-            let results = {
+            let fast_eligible = req.fast && split_raw.is_none() && req.register == 0x0FD8;
+            let template = if fast_eligible {
+                *self.setpoint_template.lock().unwrap()
+            } else {
+                None
+            };
+            let verify_due =
+                !fast_eligible
+                    || !self.last_full_verify.lock().unwrap().is_some_and(|t| {
+                        t.elapsed().as_secs() < cfg.control.fast_verify_secs.max(2)
+                    });
+            // No-op fast update: the register already holds this value from a
+            // recent verified write, so only beat the dead-man.
+            if fast_eligible
+                && !verify_due
+                && !req.force_bus
+                && cfg.control.skip_noop_writes
+                && self.status.lock().unwrap().verified.get(&req.register) == Some(&req.value)
+            {
+                rec.result = "written+verified".into();
+                return rec;
+            }
+            let use_fast = fast_eligible && !verify_due && template.is_some();
+            let results = if use_fast {
+                self.bus.write_setpoint_fast(
+                    slave,
+                    BLK_START,
+                    BLK_LEN,
+                    req.register,
+                    per_raw,
+                    &template.unwrap(),
+                    timeout,
+                )
+            } else {
                 crate::modbus::probe(&format!(
                     "write_setpoint_all enter ports={:?}",
                     self.bus.port_indices()
@@ -908,6 +1029,16 @@ impl Controller {
                 fails.push("no inverter ports attached".into());
             }
             if fails.is_empty() {
+                if !use_fast {
+                    *self.last_full_verify.lock().unwrap() = Some(Instant::now());
+                }
+                if req.register == 0x0FD8 {
+                    let mut tpl = self.setpoint_template.lock().unwrap();
+                    if let Some(t) = tpl.as_mut() {
+                        t[0] = per_raw;
+                        t[5] = per_raw;
+                    }
+                }
                 rec.result = "written+verified".into();
                 let split = match split {
                     Some(sp) => format!(" ({} / {} / {} W on the phases)", sp[0], sp[1], sp[2]),
@@ -1020,19 +1151,26 @@ impl Controller {
         slave: u8,
         timeout: Duration,
         mapping: u64,
-    ) -> bool {
+    ) -> Result<(), String> {
         let mut done = self.startup_zeroed.lock().unwrap();
         let sleep = self.telem.current().sleep;
         let paths = self.bus.port_paths();
         // Match Poller?s single-port fallback.
         let expected = configured_ports(&cfg.hardware);
         let attached = paths.iter().filter(|p| !p.is_empty()).count();
+        let missing: Vec<&str> = expected
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                !p.is_empty()
+                    && (expected[..*i].contains(p) || !paths.iter().any(|live| live == p.as_str()))
+            })
+            .map(|(_, p)| p.as_str())
+            .collect();
         let all_present = !expected.is_empty()
             && attached == expected.len()
-            && expected
-                .iter()
-                .enumerate()
-                .all(|(i, p)| !p.is_empty() && !expected[..i].contains(p) && paths.contains(p));
+            && attached > 0
+            && missing.is_empty();
         let unchanged = || {
             let live = self.cfg.get();
             let after = self.telem.current().sleep;
@@ -1045,7 +1183,35 @@ impl Controller {
         };
         if sleep.sleeping || !all_present || !unchanged() {
             *done = None;
-            return false;
+            if sleep.sleeping {
+                return Err("inverters are sleeping".into());
+            }
+            if !all_present {
+                let msg = if expected.is_empty() || attached == 0 {
+                    "no inverter ports attached".to_string()
+                } else {
+                    format!(
+                        "configured inverter port(s) missing or duplicated: {} ({attached}/{} present) — check hardware.inverter_ports or wake sleeping inverters",
+                        missing.join(", "),
+                        expected.len()
+                    )
+                };
+                // Surface the root cause in logs/MQTT at most once a minute
+                // (previously this returned false silently and hid missing
+                // or unpopulated configured ports behind generic STOP_ZEROs).
+                let mut last = self.last_stop_zero_log.lock().unwrap();
+                let due = last
+                    .as_ref()
+                    .map(|(t, prev)| t.elapsed() >= Duration::from_secs(60) || prev != &msg)
+                    .unwrap_or(true);
+                if due {
+                    self.telem
+                        .add_event("error", "control", format!("STOP_ZERO: {msg}"));
+                    *last = Some((Instant::now(), msg.clone()));
+                }
+                return Err(msg);
+            }
+            return Err("configuration, family or power state changed during zero check".into());
         }
         let key = ZeroCheck {
             since: sleep.since,
@@ -1055,7 +1221,7 @@ impl Controller {
             slave,
         };
         if done.as_ref() == Some(&key) {
-            return true;
+            return Ok(());
         }
         let mut ok = 0;
         if fam == "bst" {
@@ -1088,9 +1254,15 @@ impl Controller {
                     ),
                 }
             }
-            let complete = ok == expected.len() && unchanged();
+            let complete = ok == attached && unchanged();
             *done = complete.then_some(key);
-            return complete;
+            return if complete {
+                Ok(())
+            } else {
+                Err(format!(
+                    "BST setpoint zeroing incomplete ({ok}/{attached} verified)"
+                ))
+            };
         }
         let results = self.bus.write_setpoint_all(
             slave,
@@ -1116,7 +1288,7 @@ impl Controller {
         if results.is_empty() {
             fails.push("no inverter ports attached".into());
         }
-        let complete = unchanged() && fails.is_empty() && ok == expected.len();
+        let complete = unchanged() && fails.is_empty() && ok == attached;
         if complete {
             self.telem.add_event(
                 "info",
@@ -1128,12 +1300,18 @@ impl Controller {
                 "error",
                 "control",
                 format!(
-                    "STOP_ZERO: setpoint zeroing incomplete ({ok}/{} verified): {fails:?}; power blocked", expected.len()
+                    "STOP_ZERO: setpoint zeroing incomplete ({ok}/{attached} verified): {fails:?}; power blocked"
                 ),
             );
         }
         *done = complete.then_some(key);
-        complete
+        if complete {
+            Ok(())
+        } else {
+            Err(format!(
+                "setpoint zeroing incomplete ({ok}/{attached} verified): {fails:?}"
+            ))
+        }
     }
 
     /// The register value the hard limits allow for this request, and why it
@@ -1269,6 +1447,10 @@ impl Controller {
             .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
+        if blk_start == 0x0FD8 && words.len() >= 6 {
+            *self.setpoint_template.lock().unwrap() =
+                Some([words[0], words[1], words[2], words[3], words[4], words[5]]);
+        }
         for (addr, _name) in &writable {
             if *addr >= blk_start && *addr < blk_start + blk_len {
                 let v = words[(addr - blk_start) as usize];
@@ -1538,6 +1720,13 @@ pub trait Actuator: Send + Sync {
     /// the pre-write snapshot; the E2E path honours the same flag.
     fn apply(&self, watts: i32, reason: &str);
 
+    /// Real-time setpoint request from an external fast controller: honours
+    /// every safety gate, but bypasses the planner write rate limits on
+    /// actuators that support a fast lane. Defaults to `apply`.
+    fn apply_fast(&self, watts: i32, reason: &str) {
+        self.apply(watts, reason);
+    }
+
     /// `apply` with a per-phase split (the offset from the equal third per
     /// inverter port). Actuators without phases apply the total.
     fn apply_split(&self, watts: i32, _offsets: [i32; 3], reason: &str) {
@@ -1633,6 +1822,17 @@ impl Actuator for RegisterActuator {
         // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
             .request_system(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
+    }
+
+    fn apply_fast(&self, watts: i32, reason: &str) {
+        let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+        let reg = watts.clamp(-sys_max, sys_max);
+        self.ctrl.request_system_fast(
+            crate::regs::hs_control::MAX_POWER,
+            reg,
+            "policy-fast",
+            reason,
+        );
     }
 
     fn apply_split(&self, watts: i32, offsets: [i32; 3], reason: &str) {
@@ -1905,7 +2105,12 @@ mod tests {
             // Keep the PTY alive while it is absent from the bus.
             let late = open(&paths[0]);
             bus.attach_all(paths[1..].iter().map(open).collect());
-            assert!(send(600).contains("STOP_ZERO"));
+            let missing_res = send(600);
+            assert!(missing_res.contains("STOP_ZERO"), "{missing_res}");
+            assert!(
+                missing_res.contains(&paths[0]) && missing_res.contains("hardware.inverter_ports"),
+                "{missing_res}"
+            );
             assert_eq!(counts(), [1; 3]);
             bus.attach_more(late);
             assert!(send(600).contains("written+verified"));

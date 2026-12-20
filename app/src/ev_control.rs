@@ -8,8 +8,10 @@
 //   1. Off, paused, or no charge point connected: stop or hold.
 //   2. No car connected (reported by the charge point): hold instead of
 //      retrying a remote start the charge point cannot fulfil.
-//   3. No fresh meter reading, or a phase over its fuse limit: stop at once.
-//      These are safeguards: no later rule overrides them.
+//   3. No fresh meter reading, or a phase over its fuse limit while the car's
+//      own phase currents are unknown: stop at once. These are safeguards: no
+//      later rule overrides them. With the car's phase currents known, an
+//      overload is handled by rule 7: the car is cut back by what the phase is over.
 //   4. A charge the car has finished stays open, and rules 5 and 6 are skipped.
 //      The car gets power whenever it asks (a preheat, say), regardless of
 //      price and battery. Rules 3 and 7 still apply.
@@ -19,10 +21,19 @@
 //      charging at this time and price: stop or wait (see `ev_schedule`).
 //      "Charge now" skips this rule, not the ones above.
 //   7. Otherwise the car gets the grid room left under the main fuse limit,
-//      capped at the maximal current. With priority "battery", the battery's
-//      grid charging is served first; with priority "EV", the car is served
-//      first and the fuse guard cuts the battery back to what is left.
-//      Below the minimal current the car is not charged: it waits.
+//      capped at the maximal current and at the room on each phase the car uses
+//      (the "phase cap"). With priority "battery", the battery's grid charging
+//      is served first; with priority "EV", the car is served first and the fuse
+//      guard cuts the battery back to what is left. Below the minimal current
+//      the charge is paused (limit 0, the session stays open) and continues
+//      when room returns.
+//   8. A charge point that has offered no current for a long time while a
+//      charge is wanted is restarted (the caller limits how often).
+//
+// A new current: lower at once, higher only by `RAISE_STEP_A` and not more often
+// than `RAISE_EVERY_S`. Every change makes the charger flicker, so a swing of
+// the house load or a passing cloud must not become a stream of commands. A
+// start waits `RESTART_DWELL_S` after a stop. (Ported from @klaparp.)
 
 use crate::ev_schedule::{self, Gate, Level, OutsideMode, Schedule, ScheduleMode};
 
@@ -40,6 +51,17 @@ pub const BATTERY_IDLE_W: f64 = 0.2 * 690.0;
 pub const CAR_IDLE_W: f64 = 100.0;
 /// Nominal phase voltage, V (the fuse guard uses the same 230 V).
 const NOMINAL_VOLTS: f64 = 230.0;
+/// A start waits this long, s, after a stop was sent. A stop and a start four
+/// seconds apart (after a one-tick fuse overload) can leave a charger offering
+/// no current for hours; a car and charger need a moment to settle after a stop.
+pub const RESTART_DWELL_S: u64 = 120;
+/// A higher current is sent only when it is at least this much, A, above the one in force.
+pub const RAISE_STEP_A: u32 = 2;
+/// A higher current is sent at most this often, s. Lowering is never held back.
+pub const RAISE_EVERY_S: u64 = 60;
+/// A charge point that offers no current this long, s, while a charge is wanted
+/// counts as stalled (one slow start took 9 min 14 s to begin drawing).
+pub const STALL_AFTER_S: u64 = 15 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -173,6 +195,21 @@ pub struct Inputs {
     pub other_charger_manual: bool,
     /// Operator pressed Start in `manual` mode, with this per-phase limit, A.
     pub manual_start_a: Option<u32>,
+    /// Highest car current, A, that keeps every phase the car uses under the
+    /// fuse limit given the house load on it now (see `phase_cap_a`). None
+    /// when it cannot be known.
+    pub phase_cap_a: Option<u32>,
+    /// Current last sent to the charge point, A; None when none is in force.
+    pub sent_a: Option<u32>,
+    /// Seconds since a charging profile was last sent.
+    pub since_sent_s: u64,
+    /// A stop was sent less than `RESTART_DWELL_S` ago.
+    pub settling: bool,
+    /// Seconds the charge point has offered no current while a charge is open
+    /// and a current was sent; 0 when it does offer current.
+    pub stalled_s: u64,
+    /// A stalled session may be restarted now (the caller limits the tries).
+    pub stall_restart_ok: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +220,10 @@ pub enum Action {
     Start { current_a: u32 },
     /// Change the limit of a running charge to `current_a`.
     SetCurrent { current_a: u32 },
+    /// Pause the running charge: limit 0, the session stays open. The charge
+    /// continues with a new limit when there is room. Unlike `Stop`, no new
+    /// start is needed.
+    Pause,
     /// End the running charge.
     Stop,
 }
@@ -225,6 +266,12 @@ pub enum Reason {
     PvSurplusWait,
     /// The built-in charger is running and simultaneous charging is off.
     OtherChargerActive,
+    /// A stop was sent a moment ago: the start waits (see `RESTART_DWELL_S`).
+    Settling,
+    /// The charge point has offered no current for too long: the session is restarted.
+    Stalled,
+    /// The charge point offers no current and no restart is due now.
+    NotDelivering,
 }
 
 impl Reason {
@@ -251,6 +298,9 @@ impl Reason {
             Reason::Manual => "Manual mode: press Start or Charge now",
             Reason::PvSurplusWait => "Waiting for enough solar/export surplus",
             Reason::OtherChargerActive => "Built-in EV charger is charging: waiting",
+            Reason::Settling => "Waiting a moment after a stop before starting again",
+            Reason::Stalled => "The charger offers no current: restarting the session",
+            Reason::NotDelivering => "The charger offers no current: the car is not charging",
         }
     }
 }
@@ -304,7 +354,11 @@ impl EvController {
                 hold(Reason::NoMeter)
             };
         }
-        if inputs.fuse_exceeded {
+        // Without the car's own phase currents the car cannot be cut back by
+        // what the phase is over, so the safe answer is to stop. With them,
+        // the phase cap below lowers the current (or pauses the charge); a
+        // phase the car does not use caps nothing.
+        if inputs.fuse_exceeded && inputs.phase_cap_a.is_none() {
             return stop(Reason::FuseExceeded);
         }
         // Single-charger-at-a-time: an active built-in session blocks the OCPP
@@ -397,10 +451,15 @@ impl EvController {
                     OcppChargeMode::PvExcess => {
                         let surplus_a = (inputs.surplus_w / phases_w).floor() as u32;
                         if surplus_a < floor_a {
-                            return if inputs.charging {
-                                stop(Reason::PvSurplusWait)
-                            } else {
-                                hold(Reason::PvSurplusWait)
+                            if !inputs.charging {
+                                return hold(Reason::PvSurplusWait);
+                            }
+                            // Pause rather than stop on a passing cloud: a stop
+                            // and immediate restart can wedge a charger at 0 A.
+                            let paused = inputs.sent_a.or(inputs.offered_a) == Some(0);
+                            return Decision {
+                                action: if paused { Action::Hold } else { Action::Pause },
+                                reason: Reason::PvSurplusWait,
                             };
                         }
                         Reason::Charging
@@ -416,7 +475,10 @@ impl EvController {
                 cap_w = cap_w.min(f64::from(a) * phases_w);
             }
         }
-        let mut target_a = (budget_w.min(cap_w).max(0.0) / phases_w).floor() as u32;
+        let room_a = (budget_w.min(cap_w).max(0.0) / phases_w).floor() as u32;
+        // The room is counted in total watts; the fuses are per phase, so a
+        // car on the busiest phase is also held to what that phase has left.
+        let mut target_a = inputs.phase_cap_a.map_or(room_a, |cap| room_a.min(cap));
         if settings.mode == OcppChargeMode::PvExcess
             && !inputs.charge_now
             && !(inputs.charging && inputs.finished)
@@ -424,19 +486,36 @@ impl EvController {
             target_a = target_a.min((inputs.surplus_w / phases_w).floor() as u32);
         }
 
+        // The limit in force: what was sent, else what the charge point reports.
+        let in_force = inputs.sent_a.or(inputs.offered_a);
         if target_a < floor_a {
             let reason = if settings.mode == OcppChargeMode::PvExcess && !inputs.charge_now {
                 Reason::PvSurplusWait
             } else {
                 Reason::NoRoom
             };
-            return if inputs.charging {
-                stop(reason)
+            if !inputs.charging {
+                return hold(reason);
+            }
+            // Pause, do not end the session: a stop and a start in quick
+            // succession is what left chargers stuck at 0 A offered.
+            let paused = in_force == Some(0);
+            return Decision {
+                action: if paused { Action::Hold } else { Action::Pause },
+                reason,
+            };
+        }
+        if inputs.charging && !inputs.finished && inputs.stalled_s >= STALL_AFTER_S {
+            return if inputs.stall_restart_ok {
+                stop(Reason::Stalled)
             } else {
-                hold(reason)
+                hold(Reason::NotDelivering)
             };
         }
         if !inputs.charging {
+            if inputs.settling {
+                return hold(Reason::Settling);
+            }
             return Decision {
                 action: Action::Start {
                     current_a: target_a,
@@ -444,16 +523,73 @@ impl EvController {
                 reason,
             };
         }
-        // Only send a new limit when it differs from the one in force.
-        let action = if inputs.offered_a == Some(target_a) {
-            Action::Hold
-        } else {
-            Action::SetCurrent {
+        let action = match in_force {
+            Some(now_a) if target_a == now_a => Action::Hold,
+            // Lower at once: this is what keeps a phase under its fuse limit.
+            Some(now_a) if target_a < now_a => Action::SetCurrent {
                 current_a: target_a,
+            },
+            // Higher only by a clear step and not too often, so swings of the
+            // house load or PV are not sent on to the charger. A paused charge
+            // (limit 0) resumes this way too.
+            Some(now_a) => {
+                if target_a >= now_a + RAISE_STEP_A && inputs.since_sent_s >= RAISE_EVERY_S {
+                    Action::SetCurrent {
+                        current_a: target_a,
+                    }
+                } else {
+                    Action::Hold
+                }
             }
+            None => Action::SetCurrent {
+                current_a: target_a,
+            },
         };
         Decision { action, reason }
     }
+}
+
+/// The highest car current, A, that keeps every phase the car uses under
+/// `limit_a`, given the house load on it now. When `meter_includes_ev` is
+/// true, the house current on a phase is the grid meter's current there minus
+/// the car's own (a phase that exports carries no house load); when the
+/// charger is in front of the meter, the meter never sees the car, so its
+/// reading is already the house load. A phase the car does not use caps
+/// nothing. None when the car draws power behind the meter without reporting
+/// its own phase currents (its own current would count as house load).
+///
+/// An overload is cut back by exactly what the phase is over: the cap is the
+/// car's current minus the excess. (Ported from @klaparp, with front-of-meter
+/// wiring support.)
+pub fn phase_cap_a(
+    limit_a: f64,
+    grid_a: [f64; 3],
+    grid_w: [i32; 3],
+    car_a: [Option<f64>; 3],
+    car_phases: [bool; 3],
+    car_charging: bool,
+    meter_includes_ev: bool,
+) -> Option<u32> {
+    if meter_includes_ev && car_charging && car_a.iter().all(Option::is_none) {
+        return None;
+    }
+    // No phase seen yet: assume the car may use all three.
+    let uses = |i: usize| car_phases[i] || car_phases.iter().all(|used| !used);
+    let room = (0..3)
+        .filter(|i| uses(*i))
+        .map(|i| {
+            let house = if grid_w[i] <= 0 {
+                // Exporting (or zero) on this phase: no house import to count.
+                0.0
+            } else if !meter_includes_ev {
+                grid_a[i].max(0.0)
+            } else {
+                (grid_a[i] - car_a[i].unwrap_or(0.0)).max(0.0)
+            };
+            limit_a - house
+        })
+        .fold(f64::INFINITY, f64::min);
+    Some(room.floor().max(0.0) as u32)
 }
 
 /// Grid power left for the car, W. The car's own draw is taken out of the
@@ -536,6 +672,12 @@ mod tests {
             other_charger_active: false,
             other_charger_manual: false,
             manual_start_a: None,
+            phase_cap_a: None,
+            sent_a: None,
+            since_sent_s: 3600,
+            settling: false,
+            stalled_s: 0,
+            stall_restart_ok: true,
         }
     }
 
@@ -842,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn a_running_charge_is_stopped_when_the_room_falls_below_the_minimum() {
+    fn a_running_charge_is_paused_when_the_room_falls_below_the_minimum() {
         let ctl = EvController;
         let min10 = EvSettings {
             min_current_a: 10,
@@ -855,8 +997,18 @@ mod tests {
             ..inputs()
         };
         let d = ctl.decide(&min10, &squeezed);
-        assert_eq!(d.action, Action::Stop);
+        assert_eq!(
+            d.action,
+            Action::Pause,
+            "the session stays open; a stop and a restart is what stalled it"
+        );
         assert_eq!(d.reason, Reason::NoRoom);
+        // Already paused: nothing more is sent.
+        let paused = Inputs {
+            sent_a: Some(0),
+            ..squeezed
+        };
+        assert_eq!(ctl.decide(&min10, &paused).action, Action::Hold);
     }
 
     #[test]
@@ -912,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fuse_meter_and_room_rules_still_stop_a_finished_charge() {
+    fn the_fuse_meter_and_room_rules_still_apply_to_a_finished_charge() {
         let ctl = EvController;
         let s = scheduled(ScheduleMode::FollowSchedule, OutsideMode::NotHigh);
         let finished = Inputs {
@@ -936,7 +1088,7 @@ mod tests {
             ..finished.clone()
         };
         let d = ctl.decide(&s, &tight);
-        assert_eq!(d.action, Action::Stop);
+        assert_eq!(d.action, Action::Pause);
         assert_eq!(d.reason, Reason::NoRoom);
     }
 
@@ -1054,7 +1206,7 @@ mod tests {
             charging: true,
             ..tight
         };
-        assert_eq!(ctl.decide(&on(), &running).action, Action::Stop);
+        assert_eq!(ctl.decide(&on(), &running).action, Action::Pause);
     }
 
     #[test]
@@ -1131,6 +1283,373 @@ mod tests {
             ..by_day(Level::High)
         };
         assert!(matches!(ctl.decide(&s, &now).action, Action::Start { .. }));
+        // A passing cloud pauses a running charge instead of ending the session.
+        let cloud = Inputs {
+            charging: true,
+            sent_a: Some(6),
+            ..by_day(Level::High)
+        };
+        assert_eq!(ctl.decide(&s, &cloud).action, Action::Pause);
+        let cloud_paused = Inputs {
+            sent_a: Some(0),
+            ..cloud
+        };
+        assert_eq!(ctl.decide(&s, &cloud_paused).action, Action::Hold);
+    }
+
+    /// A running charge with `sent` amps in force and a phase cap of `cap` amps.
+    fn running(sent: u32, cap: Option<u32>) -> Inputs {
+        Inputs {
+            charging: true,
+            sent_a: Some(sent),
+            offered_a: Some(sent),
+            phase_cap_a: cap,
+            ..inputs()
+        }
+    }
+
+    #[test]
+    fn the_phase_cap_is_the_cars_current_minus_what_the_phase_is_over() {
+        // L1 carried the house (10 A) and the car (7.5 A) = 17.5 A on a 16 A limit.
+        let cap = phase_cap_a(
+            16.0,
+            [17.5, 4.0, 3.0],
+            [4000, 900, 700],
+            [Some(7.5), Some(0.0), Some(0.0)],
+            [true, false, false],
+            true,
+            true,
+        );
+        assert_eq!(
+            cap,
+            Some(6),
+            "7.5 A minus the 1.5 A it is over, rounded down"
+        );
+    }
+
+    #[test]
+    fn a_phase_the_car_does_not_use_caps_nothing() {
+        let grid_a = [10.0, 20.0, 3.0]; // L2 is over the limit, the car is on L1
+        let watts = [2300, 4600, 700];
+        let car = [Some(7.0), Some(0.0), Some(0.0)];
+        assert_eq!(
+            phase_cap_a(16.0, grid_a, watts, car, [true, false, false], true, true),
+            Some(13)
+        );
+        // Before the car's phase is known all three count, and L2 leaves no room.
+        assert_eq!(
+            phase_cap_a(16.0, grid_a, watts, car, [false, false, false], true, true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn an_exporting_phase_has_no_house_load_and_unknown_car_currents_give_no_cap() {
+        let car = [Some(0.0), None, None];
+        assert_eq!(
+            phase_cap_a(
+                16.0,
+                [6.0, 0.0, 0.0],
+                [-1400, 0, 0],
+                car,
+                [true, false, false],
+                false,
+                true
+            ),
+            Some(16)
+        );
+        assert_eq!(
+            phase_cap_a(
+                16.0,
+                [9.0, 1.0, 1.0],
+                [2000, 200, 200],
+                [None; 3],
+                [true, true, true],
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            phase_cap_a(
+                16.0,
+                [9.0, 1.0, 1.0],
+                [2000, 200, 200],
+                [None; 3],
+                [true, true, true],
+                false,
+                true
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_front_of_meter_charger_does_not_subtract_its_current_from_the_meter() {
+        // The grid meter sees only the house (9 A on L1); the car (7 A on L1)
+        // is on a separate feed. House load is 9 A, so 7 A remain up to 16 A.
+        let cap = phase_cap_a(
+            16.0,
+            [9.0, 1.0, 1.0],
+            [2070, 230, 230],
+            [Some(7.0), Some(0.0), Some(0.0)],
+            [true, false, false],
+            true,
+            false,
+        );
+        assert_eq!(cap, Some(7));
+        // Unknown car phase currents still give a cap when the meter excludes the car.
+        assert_eq!(
+            phase_cap_a(
+                16.0,
+                [9.0, 1.0, 1.0],
+                [2070, 230, 230],
+                [None; 3],
+                [false; 3],
+                true,
+                false
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn an_overload_lowers_the_current_instead_of_ending_the_session() {
+        let ctl = EvController;
+        let over = Inputs {
+            fuse_exceeded: true,
+            ..running(13, Some(6))
+        };
+        let d = ctl.decide(&on(), &over);
+        assert_eq!(d.action, Action::SetCurrent { current_a: 6 });
+        // The charger has not followed yet and the grid still reads over: nothing more is sent.
+        let still_over = Inputs {
+            fuse_exceeded: true,
+            since_sent_s: 5,
+            ..running(6, Some(6))
+        };
+        assert_eq!(ctl.decide(&on(), &still_over).action, Action::Hold);
+    }
+
+    #[test]
+    fn an_overload_that_needs_less_than_the_minimum_pauses_and_the_charge_continues_with_room() {
+        let ctl = EvController;
+        let over = Inputs {
+            fuse_exceeded: true,
+            ..running(12, Some(4))
+        };
+        let d = ctl.decide(&on(), &over);
+        assert_eq!(d.action, Action::Pause);
+        assert_eq!(d.reason, Reason::NoRoom);
+        let waiting = Inputs {
+            since_sent_s: 600,
+            ..running(0, Some(4))
+        };
+        assert_eq!(ctl.decide(&on(), &waiting).action, Action::Hold);
+        let soon = Inputs {
+            since_sent_s: 30,
+            ..running(0, Some(10))
+        };
+        assert_eq!(ctl.decide(&on(), &soon).action, Action::Hold);
+        let later = Inputs {
+            since_sent_s: 60,
+            ..running(0, Some(10))
+        };
+        assert_eq!(
+            ctl.decide(&on(), &later).action,
+            Action::SetCurrent { current_a: 10 }
+        );
+    }
+
+    #[test]
+    fn an_overload_night_never_stops_or_restarts_the_session() {
+        let ctl = EvController;
+        let mut sent = 13;
+        let mut since = 30;
+        let cap = phase_cap_a(
+            16.0,
+            [17.5, 4.0, 3.0],
+            [4000, 900, 700],
+            [Some(7.5), Some(0.0), Some(0.0)],
+            [true, false, false],
+            true,
+            true,
+        );
+        let d = ctl.decide(
+            &on(),
+            &Inputs {
+                fuse_exceeded: true,
+                since_sent_s: since,
+                ..running(sent, cap)
+            },
+        );
+        assert_eq!(d.action, Action::SetCurrent { current_a: 6 });
+        sent = 6;
+        since = 0;
+        let cap = phase_cap_a(
+            16.0,
+            [16.0, 4.0, 3.0],
+            [3700, 900, 700],
+            [Some(6.0), Some(0.0), Some(0.0)],
+            [true, false, false],
+            true,
+            true,
+        );
+        assert_eq!(cap, Some(6));
+        assert_eq!(
+            ctl.decide(
+                &on(),
+                &Inputs {
+                    since_sent_s: since,
+                    ..running(sent, cap)
+                }
+            )
+            .action,
+            Action::Hold
+        );
+        let cap = phase_cap_a(
+            16.0,
+            [13.0, 4.0, 3.0],
+            [3000, 900, 700],
+            [Some(6.0), Some(0.0), Some(0.0)],
+            [true, false, false],
+            true,
+            true,
+        );
+        assert_eq!(cap, Some(9));
+        assert_eq!(
+            ctl.decide(
+                &on(),
+                &Inputs {
+                    since_sent_s: 20,
+                    ..running(sent, cap)
+                }
+            )
+            .action,
+            Action::Hold
+        );
+        let d = ctl.decide(
+            &on(),
+            &Inputs {
+                since_sent_s: 60,
+                ..running(sent, cap)
+            },
+        );
+        assert_eq!(d.action, Action::SetCurrent { current_a: 9 });
+    }
+
+    #[test]
+    fn a_small_swing_or_a_lagging_charger_does_not_make_a_new_command() {
+        let ctl = EvController;
+        // 11 A in force and 12 A possible: one amp is not worth an interruption.
+        assert_eq!(
+            ctl.decide(&on(), &running(11, Some(12))).action,
+            Action::Hold
+        );
+        let soon = Inputs {
+            since_sent_s: 59,
+            ..running(11, Some(13))
+        };
+        assert_eq!(ctl.decide(&on(), &soon).action, Action::Hold);
+        let due = Inputs {
+            since_sent_s: 60,
+            ..running(11, Some(13))
+        };
+        assert_eq!(
+            ctl.decide(&on(), &due).action,
+            Action::SetCurrent { current_a: 13 }
+        );
+        // The charger still reports 0 A offered, but 12 A was sent and is the target: do not resend.
+        let lagging = Inputs {
+            offered_a: Some(0),
+            ..running(12, Some(12))
+        };
+        assert_eq!(ctl.decide(&on(), &lagging).action, Action::Hold);
+        // A cut is never held back.
+        let cut = Inputs {
+            since_sent_s: 1,
+            ..running(13, Some(9))
+        };
+        assert_eq!(
+            ctl.decide(&on(), &cut).action,
+            Action::SetCurrent { current_a: 9 }
+        );
+    }
+
+    #[test]
+    fn a_start_waits_after_a_stop_but_a_stop_never_waits() {
+        let ctl = EvController;
+        let settling = Inputs {
+            settling: true,
+            ..inputs()
+        };
+        let d = ctl.decide(&on(), &settling);
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::Settling);
+        assert!(matches!(
+            ctl.decide(&on(), &inputs()).action,
+            Action::Start { .. }
+        ));
+        let blind = Inputs {
+            settling: true,
+            charging: true,
+            meter_ok: false,
+            ..inputs()
+        };
+        assert_eq!(ctl.decide(&on(), &blind).action, Action::Stop);
+    }
+
+    #[test]
+    fn a_charger_that_offers_no_current_is_restarted_then_left_alone() {
+        let ctl = EvController;
+        let stalled = Inputs {
+            stalled_s: STALL_AFTER_S,
+            offered_a: Some(0),
+            ..running(13, None)
+        };
+        let d = ctl.decide(&on(), &stalled);
+        assert_eq!(d.action, Action::Stop);
+        assert_eq!(d.reason, Reason::Stalled);
+        let waiting = Inputs {
+            stall_restart_ok: false,
+            ..stalled.clone()
+        };
+        let d = ctl.decide(&on(), &waiting);
+        assert_eq!(d.action, Action::Hold);
+        assert_eq!(d.reason, Reason::NotDelivering);
+        // A slow start (the longest seen took 9 min 14 s) is not a stall.
+        let slow = Inputs {
+            stalled_s: 9 * 60 + 14,
+            ..stalled
+        };
+        assert_eq!(ctl.decide(&on(), &slow).reason, Reason::Charging);
+    }
+
+    #[test]
+    fn a_deliberate_pause_or_a_finished_charge_is_not_a_stall() {
+        let ctl = EvController;
+        let paused = Inputs {
+            stalled_s: STALL_AFTER_S,
+            ..running(0, Some(3))
+        };
+        assert_eq!(ctl.decide(&on(), &paused).reason, Reason::NoRoom);
+        let s = scheduled(ScheduleMode::FollowSchedule, OutsideMode::NotHigh);
+        let finished = Inputs {
+            stalled_s: STALL_AFTER_S,
+            finished: true,
+            ..running(6, None)
+        };
+        assert_eq!(
+            ctl.decide(
+                &s,
+                &Inputs {
+                    minute: 2 * 60,
+                    ..finished
+                }
+            )
+            .reason,
+            Reason::Finished
+        );
     }
 
     #[test]

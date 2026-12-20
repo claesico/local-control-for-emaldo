@@ -514,11 +514,12 @@ impl Renderer {
     /// installed (its raw register carries ~1 W standby noise that would
     /// otherwise refresh the panel constantly).
     fn state_fingerprint(st: &crate::telemetry::State, ups: bool) -> String {
+        let grid = st.grid.net_w + crate::telemetry::display_car_w(st);
         format!(
             "{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{}",
             st.battery.soc_percent,
             st.battery.power_w,
-            st.grid.net_w,
+            grid,
             st.pv.power_w,
             if ups { st.keepon_w } else { 0.0 },
             st.vehicle_w,
@@ -549,7 +550,10 @@ impl Renderer {
         // down = energy enters the house (battery discharging, grid import);
         // below the deadband the row carries no arrow.
         let batt_dir = arrow_dir(st.battery.power_w);
-        let grid_dir = arrow_dir(-st.grid.net_w);
+        // Shown grid includes a front-of-meter wallbox's draw, as on the
+        // Overview (see live_api), so the panel reads the same either way.
+        let grid = st.grid.net_w + crate::telemetry::display_car_w(st);
+        let grid_dir = arrow_dir(-grid);
 
         // Centre: state of charge, large, with the pack glyph under it.
         let pct = format!("{:.0}", st.battery.soc_percent);
@@ -577,16 +581,21 @@ impl Renderer {
         // Left column: production side.
         let rows = [
             ("Solar", st.pv.power_w, 0i8),
-            ("Grid", st.grid.net_w, grid_dir),
+            ("Grid", grid, grid_dir),
             ("Battery", st.battery.power_w, batt_dir),
         ];
         let mut y = h / 4;
         for (label, watts, dir) in rows {
+            let txt = if label == "Grid" {
+                flow.fmt_phase(watts, crate::telemetry::grid_phase_amps(st, grid))
+            } else {
+                flow.fmt(watts)
+            };
             if dir != 0 {
                 cv.arrow(m, y, dir > 0);
-                cv.text(m + 22, y, &flow.fmt(watts), true, true);
+                cv.text(m + 22, y, &txt, true, true);
             } else {
-                cv.text(m, y, &flow.fmt(watts), true, true);
+                cv.text(m, y, &txt, true, true);
             }
             cv.text(m, y + 20, label, true, false);
             y += 64;
@@ -603,7 +612,7 @@ impl Renderer {
         // Vehicle row only when an EV charger is configured; with no charger
         // the `vehicle_w` sink is always 0 and the row would be noise.
         let veh = if ev { st.vehicle_w } else { 0.0 };
-        let addition = st.pv.power_w + st.grid.net_w - st.battery.power_w - veh - k;
+        let addition = st.pv.power_w + grid - st.battery.power_w - veh - k;
         let mut right = Vec::new();
         if ev {
             right.push(("Vehicle", veh));
@@ -614,7 +623,11 @@ impl Renderer {
         right.push(("Addition", addition));
         let mut y = h / 4;
         for (label, watts) in right {
-            let txt = flow.fmt(watts);
+            let txt = match label {
+                "Vehicle" => flow.fmt_vehicle(st),
+                "Addition" => flow.fmt_phase(watts, crate::telemetry::house_phase_amps(st)),
+                _ => flow.fmt(watts),
+            };
             let tw = txt.chars().count() as i32 * 16; // 8 px cell at scale 2; € is one char, three bytes
             cv.text(w - m - tw, y, &txt, true, true);
             let lw = label.len() as i32 * 8; // one 8 px cell per scale-1 char
@@ -680,9 +693,11 @@ fn fmt_power(w: f64) -> String {
 /// shown currency — one setting for panel and browser. Magnitudes only;
 /// the direction arrows are untouched. A cost unit without a known price
 /// reads as watts, as does anything unrecognised.
+#[derive(Clone)]
 struct FlowUnit {
     kind: String,
     price: Option<(f64, String)>, // per kWh in the shown currency, and that currency
+    ev_phases: u32,
 }
 
 impl FlowUnit {
@@ -699,19 +714,44 @@ impl FlowUnit {
         } else {
             None
         };
-        FlowUnit { kind, price }
+        FlowUnit {
+            kind,
+            price,
+            ev_phases: cfg.hardware.ev_phases.max(1),
+        }
     }
 
+    /// 3-phase AC flows (solar, battery, keep-on) without a per-phase meter
+    /// reading: per-phase current is W / (230 V x 3 phases), never W / 230 V
+    /// (which reads as 3x the real current on a 3-phase system).
     fn fmt(&self, w: f64) -> String {
+        self.fmt_phase(w, None)
+    }
+
+    fn fmt_phase(&self, w: f64, amps: Option<f64>) -> String {
         let a = w.abs();
         match self.kind.as_str() {
-            "ampere" => format!("{} A", trim_num(a / 230.0, 10.0)),
+            "ampere" => {
+                let a = amps.unwrap_or(a / (230.0 * 3.0));
+                format!("{} A", trim_num(a, 10.0))
+            }
             "cost" => match &self.price {
                 Some((p, cur)) => format!("{}{}", trim_num(a / 1000.0 * p, 100.0), cost_unit(cur)),
                 None => fmt_power(w),
             },
             _ => fmt_power(w),
         }
+    }
+
+    /// Vehicle current is per phase (like the EV settings card and the car's
+    /// own display), not 3-phase watts divided by 230 V.
+    fn fmt_vehicle(&self, st: &crate::telemetry::State) -> String {
+        if self.kind == "ampere" {
+            if let Some(a) = crate::telemetry::vehicle_amps(st, self.ev_phases) {
+                return format!("{} A", trim_num(a, 10.0));
+            }
+        }
+        self.fmt(st.vehicle_w)
     }
 }
 
@@ -971,35 +1011,132 @@ mod tests {
         let watt = FlowUnit {
             kind: "watt".into(),
             price: None,
+            ev_phases: 3,
         };
         assert_eq!(watt.fmt(264.0), "264 W");
         let amp = FlowUnit {
             kind: "ampere".into(),
             price: None,
+            ev_phases: 3,
         };
-        assert_eq!(amp.fmt(600.0), "2.61 A");
-        assert_eq!(amp.fmt(-2300.0), "10 A"); // magnitudes; the arrow says which way
+        assert_eq!(amp.fmt(600.0), "0.87 A"); // 3-phase AC fallback: 600 W / 690 V
+        assert_eq!(amp.fmt(-2300.0), "3.33 A"); // magnitudes; the arrow says which way
         let cost = FlowUnit {
             kind: "cost".into(),
             price: Some((1.45, "SEK".into())),
+            ev_phases: 3,
         };
         assert_eq!(cost.fmt(1000.0), "1.45kr/h");
         let eur = FlowUnit {
             kind: "cost".into(),
             price: Some((0.2, "EUR".into())),
+            ev_phases: 3,
         };
         assert_eq!(eur.fmt(1000.0), "0.2€/h");
         // Cost without prices falls back to watts; anything unknown too.
         let blind = FlowUnit {
             kind: "cost".into(),
             price: None,
+            ev_phases: 3,
         };
         assert_eq!(blind.fmt(264.0), "264 W");
         let odd = FlowUnit {
             kind: "furlongs".into(),
             price: None,
+            ev_phases: 3,
         };
         assert_eq!(odd.fmt(264.0), "264 W");
+    }
+
+    #[test]
+    fn vehicle_ampere_readout_is_per_phase() {
+        let amp = FlowUnit {
+            kind: "ampere".into(),
+            price: None,
+            ev_phases: 3,
+        };
+        let mut st = crate::telemetry::State {
+            vehicle_w: 4070.0,
+            ..Default::default()
+        };
+        // Built-in gun (3-phase default) without per-phase readings: 4070 W
+        // is 5.9 A per phase, not 4070 / 230 = 17.7 A.
+        assert_eq!(amp.fmt_vehicle(&st), "5.9 A");
+        // A single-phase built-in gun keeps its full per-phase current.
+        let one_phase_gun = FlowUnit {
+            ev_phases: 1,
+            ..amp.clone()
+        };
+        assert_eq!(one_phase_gun.fmt_vehicle(&st), "18 A");
+        // OCPP wallbox with measured per-phase currents wins over watts.
+        st.ocpp_ev.charging = true;
+        st.ocpp_ev.power_w = 4070.0;
+        st.ocpp_ev.phases = 3;
+        st.ocpp_ev.phase_a = [Some(9.5), Some(9.4), Some(9.2)];
+        assert_eq!(amp.fmt_vehicle(&st), "9.5 A");
+        // OCPP single-phase car before phase currents arrive: 1380 W = 6 A.
+        st.ocpp_ev.phase_a = [None, None, None];
+        st.ocpp_ev.phases = 1;
+        st.ocpp_ev.power_w = 1380.0;
+        st.vehicle_w = 1380.0;
+        assert_eq!(amp.fmt_vehicle(&st), "6 A");
+        // Watts unit is untouched.
+        let watt = FlowUnit {
+            kind: "watt".into(),
+            price: None,
+            ev_phases: 3,
+        };
+        assert_eq!(watt.fmt_vehicle(&st), "1.4 kW");
+    }
+
+    #[test]
+    fn grid_and_house_ampere_readouts_use_busiest_phase() {
+        let amp = FlowUnit {
+            kind: "ampere".into(),
+            price: None,
+            ev_phases: 3,
+        };
+        // Front-of-meter wallbox: meter sees 2.08/1.21/1.48 A of house load,
+        // wallbox adds 9.4/9.6/9.5 A on L1/L2/L3. The 16 A fuse feels 11.48 A
+        // on L1 (not 7203 W / 230 V = 31 A), and the house itself is 2.08 A.
+        let mut st = crate::telemetry::State {
+            vehicle_w: 6560.0,
+            ..Default::default()
+        };
+        st.meter.available = true;
+        st.meter.current_a = [2.08, 1.21, 1.48];
+        st.meter.power_w = [329, 141, 173];
+        st.grid.net_w = 643.0;
+        st.ocpp_ev.enabled = true;
+        st.ocpp_ev.unmetered = true;
+        st.ocpp_ev.charging = true;
+        st.ocpp_ev.phases = 3;
+        st.ocpp_ev.power_w = 6560.0;
+        st.ocpp_ev.phase_a = [Some(9.4), Some(9.6), Some(9.5)];
+        let grid = st.grid.net_w + crate::telemetry::display_car_w(&st);
+        assert_eq!(
+            amp.fmt_phase(grid, crate::telemetry::grid_phase_amps(&st, grid)),
+            "11 A"
+        );
+        let house = grid - st.vehicle_w;
+        assert_eq!(
+            amp.fmt_phase(house, crate::telemetry::house_phase_amps(&st)),
+            "2.08 A"
+        );
+
+        // Behind the meter: the meter sees the sum, and the house is the
+        // sum minus the car's per-phase draw.
+        st.ocpp_ev.unmetered = false;
+        st.meter.current_a = [11.48, 10.81, 10.98];
+        let grid = st.grid.net_w + crate::telemetry::display_car_w(&st);
+        assert_eq!(
+            amp.fmt_phase(grid, crate::telemetry::grid_phase_amps(&st, grid)),
+            "11 A"
+        );
+        assert_eq!(
+            amp.fmt_phase(643.0, crate::telemetry::house_phase_amps(&st)),
+            "2.08 A"
+        );
     }
 
     #[test]

@@ -24,8 +24,18 @@ use tungstenite::{Error as WsError, Message};
 use crate::ev_transaction;
 use crate::ocpp::{self, CallError, ChargePoint, Frame, TransactionState, SUBPROTOCOL};
 
+/// Writes a log line with the UTC time in front (ported from @klaparp).
+macro_rules! logt {
+    ($($arg:tt)*) => {
+        eprintln!("{} {}", $crate::ocpp_server::now_rfc3339(), format_args!($($arg)*))
+    };
+}
+pub(crate) use logt;
+
 /// How often a session checks its command queue while waiting for the charge point.
 const POLL: Duration = Duration::from_millis(200);
+/// Cap on remembered unanswered call ids (diagnostics + pause tracking).
+const PENDING_CALLS: usize = 64;
 
 /// Sample interval asked of the charge point at boot, s. The Zaptec Go
 /// defaults `MeterValueSampleInterval` to 0 (disabled), leaving the fuse
@@ -55,6 +65,11 @@ pub struct Link {
     /// The charge point's last answer to RemoteStartTransaction was not
     /// "Accepted" (or was an error). Cleared by the next accepted start.
     start_refused: bool,
+    /// Ids of the calls sent that set a limit of 0 A (a pause) and are not answered yet.
+    pause_calls: Vec<String>,
+    /// The charge point answered a 0 A limit with anything but "Accepted" (or an error).
+    /// Cleared by the next accepted one, and on a new connection.
+    pause_refused: bool,
     /// Where the transaction state is saved; None keeps it in memory only (tests).
     state_dir: Option<PathBuf>,
 }
@@ -94,6 +109,41 @@ impl Link {
 
     pub fn start_refused(&self) -> bool {
         self.start_refused
+    }
+
+    /// The charge point refused to pause with a 0 A limit, so a pause has to be a stop.
+    pub fn pause_refused(&self) -> bool {
+        self.pause_refused
+    }
+
+    /// For tests: a charge point is connected (its commands go nowhere).
+    #[cfg(test)]
+    pub fn connect_for_test(&mut self) {
+        let (outbox, _inbox) = mpsc::channel();
+        self.attach(outbox);
+    }
+
+    /// For tests: a charge point is connected, and its commands can be read.
+    #[cfg(test)]
+    pub fn connect_for_test_rx(&mut self) -> mpsc::Receiver<String> {
+        let (outbox, inbox) = mpsc::channel();
+        self.attach(outbox);
+        inbox
+    }
+
+    /// For tests: the charge point has refused a 0 A limit.
+    #[cfg(test)]
+    pub fn refuse_pause(&mut self) {
+        self.pause_refused = true;
+    }
+
+    /// Takes `id` out of the unanswered pauses; true when it was one.
+    fn take_pause_call(&mut self, id: &str) -> bool {
+        let Some(at) = self.pause_calls.iter().position(|call| call == id) else {
+            return false;
+        };
+        self.pause_calls.remove(at);
+        true
     }
 
     /// A link that starts from the transaction state saved in `dir`, and saves
@@ -153,27 +203,40 @@ impl Link {
 
     /// Records the charge point's answer to a call we sent.
     fn answered(&mut self, id: &str, payload: &Value) -> Option<(String, Option<String>)> {
+        let was_pause = self.take_pause_call(id);
         let action = self.take_pending(id)?;
         let status = payload
             .get("status")
             .and_then(Value::as_str)
             .map(str::to_string);
-        eprintln!(
-            "{} ocpp: < {id} {action} result {}",
-            now_rfc3339(),
+        logt!(
+            "ocpp: < {id} {action} result {}",
             clip(&payload.to_string())
         );
         if action == "RemoteStartTransaction" {
             self.start_refused = status.as_deref() != Some("Accepted");
+        }
+        if was_pause {
+            self.pause_refused = status.as_deref() != Some("Accepted");
+            if self.pause_refused {
+                logt!("ocpp: the charge point refused a 0 A limit: a pause will end the session instead");
+            }
         }
         Some((action, status))
     }
 
     /// Records a call the charge point could not carry out.
     fn failed(&mut self, id: &str, code: &str, description: &str) -> String {
+        let was_pause = self.take_pause_call(id);
         let action = self.take_pending(id).unwrap_or_else(|| "call".into());
         if action == "RemoteStartTransaction" {
             self.start_refused = true;
+        }
+        if was_pause {
+            self.pause_refused = true;
+            logt!(
+                "ocpp: the charge point refused a 0 A limit: a pause will end the session instead"
+            );
         }
         format!("charge point rejected {action} (call {id}): {code} {description}")
     }
@@ -199,8 +262,14 @@ impl Link {
         };
         self.next_call += 1;
         let id = self.next_call.to_string();
-        if self.pending.len() > 64 {
+        if self.pending.len() >= PENDING_CALLS {
             self.pending.clear(); // answers lost across a flaky link; diagnostics only
+        }
+        if ocpp::profile_limit(&action, &payload) == Some(0) {
+            if self.pause_calls.len() >= PENDING_CALLS {
+                self.pause_calls.remove(0);
+            }
+            self.pause_calls.push(id.clone());
         }
         self.pending.insert(id.clone(), action.clone());
         let text = ocpp::encode_call(&id, &action, &payload);
@@ -219,8 +288,10 @@ impl Link {
         self.outbox = Some(outbox);
         self.point.new_connection();
         self.pending.clear();
+        self.pause_calls.clear();
         self.configured = false;
         self.start_refused = false;
+        self.pause_refused = false;
         self.session
     }
 
@@ -351,14 +422,16 @@ fn handle_text(
             payload,
         }) => {
             // The payload is what the charge point actually said: the status
-            // and error fields of a StatusNotification, for instance. Long
-            // payloads (MeterValues) are cut so the log stays readable.
-            let detail = payload.to_string();
-            let detail: String = detail.chars().take(300).collect();
-            eprintln!(
-                "{} ocpp: received {action} from charge point: {detail}",
-                now_rfc3339()
-            );
+            // and error fields of a StatusNotification, for instance. A
+            // MeterValues frame is long and was cut before its energy reading,
+            // so log a one-line summary of its newest values instead.
+            let detail = if action == "MeterValues" {
+                ocpp::meter_summary(&payload)
+            } else {
+                let raw = payload.to_string();
+                raw.chars().take(300).collect()
+            };
+            logt!("ocpp: received {action} from charge point: {detail}");
             let (reply, startup) = {
                 let mut link = lock(link);
                 let now = now_rfc3339();
@@ -867,6 +940,57 @@ mod tests {
         assert!(link.command(crate::ocpp::remote_start(1, "tag")));
         link.failed("1", "FormationViolation", "bad field");
         assert!(link.start_refused());
+    }
+
+    #[test]
+    fn a_refused_zero_limit_means_a_pause_has_to_be_a_stop() {
+        let mut link = Link::default();
+        let (tx, _rx) = mpsc::channel();
+        link.attach(tx);
+        assert!(!link.pause_refused());
+        // A normal limit that is refused says nothing about pausing.
+        assert!(link.command(crate::ocpp::set_charging_profile(
+            1,
+            10,
+            3,
+            1,
+            "2026-12-20T00:00:00Z"
+        )));
+        link.answered("1", &serde_json::json!({"status": "Rejected"}));
+        assert!(!link.pause_refused());
+        // A 0 A limit that is refused does.
+        assert!(link.command(crate::ocpp::set_charging_profile(
+            1,
+            0,
+            3,
+            1,
+            "2026-12-20T00:00:00Z"
+        )));
+        link.answered("2", &serde_json::json!({"status": "Rejected"}));
+        assert!(link.pause_refused());
+        // One that is accepted later clears it.
+        assert!(link.command(crate::ocpp::set_charging_profile(
+            1,
+            0,
+            3,
+            1,
+            "2026-12-20T00:00:00Z"
+        )));
+        link.answered("3", &serde_json::json!({"status": "Accepted"}));
+        assert!(!link.pause_refused());
+        // A CallError on a 0 A limit sets it, and a new connection clears it.
+        assert!(link.command(crate::ocpp::set_charging_profile(
+            1,
+            0,
+            3,
+            1,
+            "2026-12-20T00:00:00Z"
+        )));
+        link.failed("4", "FormationViolation", "bad field");
+        assert!(link.pause_refused());
+        let (tx, _rx2) = mpsc::channel();
+        link.attach(tx);
+        assert!(!link.pause_refused());
     }
 
     #[test]

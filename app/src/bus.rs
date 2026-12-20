@@ -243,6 +243,10 @@ impl Bus {
                 match a {
                     Err(e) => Err(e),
                     Ok(sb) => {
+                        if fast.1 == 0 {
+                            // Fast-frequency sweep: slow block only.
+                            return Ok((sb, Ok(Vec::new())));
+                        }
                         let f = modbus::read_registers(
                             port,
                             modbus::FC_READ_HOLDING,
@@ -488,6 +492,51 @@ impl Bus {
         }
         out
     }
+
+    /// Fast setpoint write for real-time controllers (e.g. frequency
+    /// regulation): writes the 6-register block directly from a previously
+    /// verified `template` (the pre-write snapshot / last full read) instead
+    /// of doing an FC03 read before every FC16. Registers 1..4 (MPPT limit,
+    /// charge voltage, …) come from `template` so they are never clobbered,
+    /// and index 5 (`0x0FDD` signed cap) mirrors the setpoint just like
+    /// `write_setpoint_all`. Callers periodically run `write_setpoint_all`
+    /// to re-verify the whole block against hardware.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_setpoint_fast(
+        &self,
+        slave: u8,
+        blk_start: u16,
+        blk_len: u16,
+        reg: u16,
+        value: u16,
+        template: &[u16],
+        timeout: Duration,
+    ) -> Vec<(usize, Result<(), String>)> {
+        let mut guard = self.ports.lock().unwrap();
+        let mut out = Vec::new();
+        let idx = (reg - blk_start) as usize;
+        for (i, slot) in guard.iter_mut().enumerate() {
+            let Some(port) = slot.as_mut() else {
+                continue;
+            };
+            let res = (|| -> Result<(), String> {
+                if template.len() < blk_len as usize || idx >= blk_len as usize {
+                    return Err("fast template too short".into());
+                }
+                let mut vals = template[..blk_len as usize].to_vec();
+                vals[idx] = value;
+                if reg == 0x0FD8 && blk_start == 0x0FD8 && vals.len() > 5 {
+                    vals[5] = value;
+                }
+                retry_stale_port(port, |p| {
+                    modbus::write_multiple_registers(p, slave, blk_start, &vals, timeout)
+                })
+                .map_err(|e| format!("fast write: {e}"))
+            })();
+            out.push((i, res));
+        }
+        out
+    }
 }
 
 /// Re-ask a request once when the answer had to be re-synchronised
@@ -597,5 +646,50 @@ mod tests {
         assert!(b.port_paths().is_empty());
         drop(master_a);
         drop(master_b);
+    }
+
+    #[test]
+    fn fast_setpoint_write_preserves_template_and_skips_preread() {
+        use std::io::{Read, Write};
+        let (mut master, path) = crate::ptytest::open_pty();
+        let b = Bus::new();
+        b.attach(SerialPort::open(&path, 9600).unwrap());
+        let srv = std::thread::spawn(move || {
+            let mut hdr = [0u8; 6];
+            master.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[1], 16, "no FC03 pre-read in fast mode");
+            let mut bc = [0u8; 1];
+            master.read_exact(&mut bc).unwrap();
+            assert_eq!(bc[0], 12);
+            let mut tail = [0u8; 14];
+            master.read_exact(&mut tail).unwrap();
+            let mut echo = hdr.to_vec();
+            echo.extend(crate::modbus::crc16(&echo));
+            master.write_all(&echo).unwrap();
+            // Keep the master open in the JoinHandle until the main thread
+            // has joined: closing a PTY master discards unread slave input,
+            // which raced the slave's read on 4-vCPU runners (POLLHUP / EOF).
+            (tail[..12].to_vec(), master)
+        });
+        let tpl = [300u16, 5000, 560, 0, 0, 300];
+        let res = b.write_setpoint_fast(
+            1,
+            0x0FD8,
+            6,
+            0x0FD8,
+            (-450i16) as u16,
+            &tpl,
+            Duration::from_secs(1),
+        );
+        assert_eq!(res.len(), 1);
+        assert!(res[0].1.is_ok(), "{:?}", res[0].1);
+        let (data, _master_kept_open) = srv.join().unwrap();
+        let words: Vec<i16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(words, [-450, 5000, 560, 0, 0, -450]);
     }
 }

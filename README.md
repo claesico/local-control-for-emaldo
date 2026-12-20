@@ -94,7 +94,7 @@ changing anything on a live box.
 | Depends on the vendor app | yes | no (it parks the vendor app when it controls the hardware) |
 | Vendor app version | up to the **v2.35.x line** (v2.35.5 verified) — v2.35.7 changed how the app reaches its gateway and breaks the bridge (v2.36.8 inherits that) | none — runs on every version seen (v2.31.1 … v2.36.8) |
 | E-ink display | vendor app drives it | we own the panel (`display_backend=spidev`, busy-gated UC8276 driver, live on the unit) |
-| Grid rewards / FCR | vendor app's own path preserved | not implemented (planner is price/cost oriented) |
+| Grid rewards / FCR | vendor app's own path preserved (needs vendor cloud for schedules) | **Implemented** (off by default, live-validated on hardware): mFRR Up/Down, fast-FCR lane + prequalification harness (gated behind `allow_fast_fcr`), SOC prep/LER, DP price+capacity co-optimisation, settlement CSV + webhook uplink — [`docs/GRID_REWARDS.md`](docs/GRID_REWARDS.md) |
 
 They are not designed to drive the same bus at the same time (Modbus and the MCU
 link are single-master): the driver's read-only mode coexists with the vendor
@@ -112,6 +112,7 @@ described in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
 | Per-pack SOC, current, 16 cell voltages, 6 temperatures, health, cycles | **yes** — read from the BMS broadcast on `can0` | summary only, on its own display |
 | Grid and PV power | **yes** — B-Sensor over `/dev/ttyCH9344USB1`, needs `meter_enabled` (off by default on the live unit) | yes |
 | Built-in EV charger | **yes** — start/stop/current over the gun's serial link (`/dev/ttyCH9344USB4`), main-fuse limiting, PV-excess / cheapest-hours / manual modes, web tab + MQTT; the gun is powered by the inverter AC output (`0x0FD3=1`), enabled automatically on wake ([`docs/EV_PROTOCOL.md`](docs/EV_PROTOCOL.md)) | the vendor app has its own (cloud-commanded) charger path |
+| External OCPP car charger | **yes — live-tested (2026-12-20)** — OCPP 1.6J central system on `:8887` for a LAN wallbox (Zaptec Go/Go 2/Pro): remote start/stop, per-phase current profiles, per-phase main-fuse cap with 0 A pause-instead-of-stop, stalled-session recovery, front- or behind-the-meter wiring, manual / PV-excess / cheapest-hours / scheduled / direct modes, dual-charger exclusion, web tab + MQTT ([`docs/EV_CHARGER.md`](docs/EV_CHARGER.md)) | not used by the vendor app |
 | Load power | derived (`pv + grid − battery`) | yes |
 | E-ink display | **yes** — userspace UC8276 backend (`display_backend=spidev`), busy-gated diffs + periodic full refreshes, live on the unit ([`docs/PANEL_UC8276.md`](docs/PANEL_UC8276.md)) | correct, vendor-rendered |
 | MQTT + HA discovery | **yes** — retained QoS 1 discovery, retained availability with a last will, re-published on every CONNECT; sensors **and** controls (`number`/`select` writing to `cmd/#`) | bridge publishes; no controls |
@@ -134,8 +135,10 @@ So an automation in HA that steers the battery through that integration needs
 the bridge; the driver's own planner does not — its register writes land,
 verify, and move real power (charge/discharge cycles observed at the packs;
 `docs/REGISTERS.md`). What remains open is listed in
-[`docs/ISSUES.md`](docs/ISSUES.md): a few unvalidated gauge registers and a
-first full overnight run of the EV auto modes.
+[`docs/ISSUES.md`](docs/ISSUES.md): a few unvalidated gauge registers, a
+first full overnight run of the EV auto modes, a stuck-pack recovery capture,
+and an aggregator contract / TSO-witnessed prequalification for paid grid
+rewards.
 
 The architecture decisions (why one binary with two roles, etc.) are
 recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).

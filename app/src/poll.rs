@@ -726,6 +726,7 @@ impl Poller {
     ) -> Result<(), String> {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
         let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
+        let mut last_full_sweep = std::time::Instant::now() - Duration::from_secs(60);
         loop {
             if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
                 next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
@@ -749,14 +750,31 @@ impl Poller {
                 }
             }
             self.poll_mcu();
+            // [gridrewards] seam: while a fast-FCR window is active, keep the
+            // RS485 bus mostly free for setpoint writes — read only the mHz
+            // frequency register each fast tick and run a full sweep at most
+            // every 30 s so temperatures/fan/raw blocks stay fresh.
+            let gr = self.telem.current().gridrewards;
+            let fast_only = gr.fast_active && last_full_sweep.elapsed() < Duration::from_secs(30);
             // A transient read failure must NOT tear down the bus (that would
             // drop the controller's access for 30 s and stall writes). Log it
             // and keep the ports attached; retry next tick.
-            if let Err(e) = self.read_once() {
-                self.telem
-                    .add_event("warn", "hermes", format!("read cycle: {e}"));
+            match self.read_once(fast_only) {
+                Ok(()) => {
+                    if !fast_only {
+                        last_full_sweep = std::time::Instant::now();
+                    }
+                }
+                Err(e) => {
+                    self.telem
+                        .add_event("warn", "hermes", format!("read cycle: {e}"));
+                }
             }
-            std::thread::sleep(interval);
+            if gr.fast_active {
+                std::thread::sleep(Duration::from_millis(gr.fast_tick_ms.clamp(250, 5000)));
+            } else {
+                std::thread::sleep(interval);
+            }
         }
     }
 
@@ -765,13 +783,16 @@ impl Poller {
     /// Field mapping is unvalidated, so named telemetry fields are only
     /// filled when hardware.map_unvalidated is set (bench); otherwise the
     /// raw windows are exposed as-is.
-    fn read_once(&self) -> Result<(), String> {
+    fn read_once(&self, fast_only: bool) -> Result<(), String> {
         let cfg = self.cfg.get();
         let cfg_fam = cfg.hardware.inverter_family.as_str();
         if cfg_fam == "bst" {
             return self.read_once_bst();
         }
         if cfg_fam != "auto" {
+            if fast_only {
+                return self.read_freq_only_hisolar();
+            }
             return self.read_once_hisolar();
         }
         // Auto: one probe at startup (reads only), then sticky for the
@@ -799,9 +820,40 @@ impl Poller {
         };
         if fam == "bst" {
             self.read_once_bst()
+        } else if fast_only {
+            self.read_freq_only_hisolar()
         } else {
             self.read_once_hisolar()
         }
+    }
+
+    /// Lightweight balancing-frequency read (`0x0FB2` ×1 per inverter) used
+    /// during fast-FCR windows to leave the RS485 bus free for FC16 writes.
+    fn read_freq_only_hisolar(&self) -> Result<(), String> {
+        let cfg = self.cfg.get();
+        let slave = cfg.hardware.inverter_slave_id;
+        let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.clamp(200, 1500));
+        let (reads, errs) =
+            self.bus
+                .read_all_inverters(slave, (regs::HS_BALANCING_FREQ_REG, 1), (0, 0), timeout);
+        if reads.is_empty() {
+            let e = errs
+                .first()
+                .map(|(i, e)| format!("inverter {i}: {e}"))
+                .unwrap_or_else(|| "no inverter ports".into());
+            return Err(format!("hisolar freq: {e}"));
+        }
+        self.telem.update(|s| {
+            for (i, (hex, _)) in reads.iter().enumerate() {
+                let b = hex_to_bytes(hex);
+                if b.len() < 2 || i >= s.inverters.len() {
+                    continue;
+                }
+                let hz = u16::from_be_bytes([b[0], b[1]]) as f64 / 1000.0;
+                s.inverters[i].balancing_freq_hz = hz;
+            }
+        });
+        Ok(())
     }
 
     /// One probe per dialect, reads only: HiSolar answers FC03 0x0FA0 on
@@ -892,6 +944,7 @@ impl Poller {
                         running: true,
                         power_w: m.battery_w,
                         frequency_hz: m.grid_freq,
+                        balancing_freq_hz: m.balancing_freq_hz,
                         dc_temp_c: if map { m.dc_temp } else { 0.0 },
                         fan_raw: m.fan_raw,
                         ..Default::default()
@@ -947,6 +1000,8 @@ impl Poller {
                     index: i as u32,
                     running: true,
                     frequency_hz: v.frequency_hz,
+                    // BST's 0xFE13 is also what the vendor's balancing path reads.
+                    balancing_freq_hz: v.frequency_hz,
                     voltage_v: v.voltage_v,
                     ..Default::default()
                 });
@@ -995,6 +1050,9 @@ pub(crate) struct ParsedBlock {
     pub setpoint_w: f64,
     pub battery_w: f64,
     pub grid_freq: f64,
+    /// Grid frequency in mHz from `0x0FB2` (byte 0x24, ×0.001 Hz), the
+    /// register the vendor's balancing path uses (`regs::hs_field`).
+    pub balancing_freq_hz: f64,
     pub dc_temp: f64,
     /// Fan status, register 0x0FC9 low byte (block byte 0x53): 0 = stopped,
     /// 1 = running. The vendor `parseSlowFromCache` copies exactly this byte
@@ -1031,6 +1089,7 @@ pub(crate) fn parse_inverter_block(b: &[u8]) -> ParsedBlock {
         setpoint_w: u16be(0x22),
         battery_w: s16be(0x2C),
         grid_freq: u16be(0x3A) / 100.0,
+        balancing_freq_hz: u16be(regs::hs_field::BALANCING_FREQ) / 1000.0,
         dc_temp: s16be(0x3C), // TODO(validate scale)
         fan_raw: b.get(0x53).copied(),
     }
@@ -1045,6 +1104,7 @@ fn apply_block(s: &mut crate::telemetry::State, m: &ParsedBlock) {
         });
     }
     s.inverters[0].frequency_hz = m.grid_freq;
+    s.inverters[0].balancing_freq_hz = m.balancing_freq_hz;
     s.inverters[0].dc_temp_c = m.dc_temp;
     s.inverters[0].fan_raw = m.fan_raw;
     s.inverters[0].running = m.setpoint_w > 1.0 || m.battery_w.abs() > 1.0;
@@ -1121,6 +1181,17 @@ mod tests {
         let m = parse_inverter_block(&b);
         assert_eq!(m.battery_w, -1772.0);
         assert!((m.grid_freq - 49.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inverter_block_decodes_balancing_frequency_mhz() {
+        // 0x0FB2 (byte 0x24) = 50040 -> 50.040 Hz (the vendor balancing input).
+        let mut b = vec![0u8; 0x56];
+        b[0x24..0x26].copy_from_slice(&50040u16.to_be_bytes());
+        let m = parse_inverter_block(&b);
+        assert!((m.balancing_freq_hz - 50.04).abs() < 1e-9);
+        // A short block without 0x0FB2 leaves it at 0 (unknown).
+        assert_eq!(parse_inverter_block(&b[..0x20]).balancing_freq_hz, 0.0);
     }
 
     #[test]

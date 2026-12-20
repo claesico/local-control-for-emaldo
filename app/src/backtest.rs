@@ -171,6 +171,7 @@ fn simulate(
                 self_consumption_w: o.self_consumption_w,
                 forced_idle: &[],
                 forced: &[],
+                balancing: &[],
                 ev_slots: if o.ev_no_discharge && s.veh > 500.0 {
                     &[s.t]
                 } else {
@@ -206,6 +207,7 @@ fn simulate(
                 self_consumption_w: o.self_consumption_w,
                 forced_idle: &[],
                 forced: &[],
+                balancing: &[],
                 estimated_from: None,
                 sleep_min_slots: 0,
                 sell_from_battery: o.sell_from_battery,

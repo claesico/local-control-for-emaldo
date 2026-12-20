@@ -156,6 +156,7 @@ impl api::Planner for GreedyPlanner {
             self_consumption_w: input.self_consumption_w,
             forced_idle: &input.forced_idle,
             forced: &input.forced,
+            balancing: &input.balancing,
             estimated_from: input.estimated_from,
             sleep_min_slots: input.sleep_min_slots,
             sell_from_battery: input.sell_from_battery,
@@ -196,6 +197,7 @@ impl api::Planner for DpPlanner {
             forced_idle: &input.forced_idle,
             forced: &input.forced,
             ev_slots: &input.ev_slots,
+            balancing: &input.balancing,
             sell_from_battery: input.sell_from_battery,
             estimated_from: input.estimated_from,
             now: input.now,
@@ -350,12 +352,16 @@ fn to_api_plan(p: crate::optimizer::Plan) -> api::Plan {
                 intent: to_api_intent(s.intent),
                 power_w: s.power_w,
                 estimated: s.estimated,
+                reserved_up_w: s.reserved_up_w,
+                reserved_down_w: s.reserved_down_w,
+                balancing_revenue_eur: s.balancing_revenue_eur,
             })
             .collect(),
         now_power_w: p.now_power_w,
         now_intent: to_api_intent(p.now_intent),
         reason: p.reason,
         est_saving_eur: p.est_saving_eur,
+        balancing_revenue_eur: p.balancing_revenue_eur,
     }
 }
 
@@ -373,12 +379,16 @@ fn from_api_plan(p: api::Plan) -> crate::optimizer::Plan {
                 estimated: s.estimated,
                 sell_w: None,
                 soc_end: None,
+                reserved_up_w: s.reserved_up_w,
+                reserved_down_w: s.reserved_down_w,
+                balancing_revenue_eur: s.balancing_revenue_eur,
             })
             .collect(),
         now_power_w: p.now_power_w,
         now_intent: from_api_intent(p.now_intent),
         reason: p.reason,
         est_saving_eur: p.est_saving_eur,
+        balancing_revenue_eur: p.balancing_revenue_eur,
         sell_eur_kwh: 0.0,
         keep_eur_kwh: 0.0,
     }
@@ -473,6 +483,7 @@ mod tests {
             forced_idle: vec![],
             forced: vec![],
             ev_slots: vec![],
+            balancing: vec![],
             now: 1_000_000,
             slot_secs: 900,
             sleep_min_slots: 0,

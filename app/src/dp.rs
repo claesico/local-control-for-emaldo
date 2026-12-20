@@ -64,6 +64,11 @@ pub struct Inputs<'a> {
     /// Slots where the car is charging and the battery must not discharge
     /// (the grid may still charge the battery from surplus PV).
     pub ev_slots: &'a [i64],
+    /// Reserved balancing windows (FCR / mFRR): the DP keeps enough SOC
+    /// headroom for the contracted endurance, never sleeps the inverters in
+    /// or just before a window, pins scheduled mFRR blocks, and credits
+    /// capacity + energy revenue against battery wear.
+    pub balancing: &'a [lce_planner_api::BalancingWindow],
     /// Allow the battery to export energy to the grid for profit. Off by
     /// default: discharge serves the house only, and any surplus is not sold.
     pub sell_from_battery: bool,
@@ -171,6 +176,96 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         .map(|s| inp.forced.iter().find(|(t, _)| t == s).map(|(_, c)| *c))
         .collect();
     let ev: Vec<bool> = starts.iter().map(|s| inp.ev_slots.contains(s)).collect();
+    let slot_windows: Vec<Vec<&lce_planner_api::BalancingWindow>> = starts
+        .iter()
+        .map(|&t| {
+            inp.balancing
+                .iter()
+                .filter(|w| t < w.end && w.start < t + inp.slot_secs)
+                .collect()
+        })
+        .collect();
+    // Pack-energy state bands: index j in [0, S] is floor_wh_const + j*band Wh.
+    let floor_wh_const = cap_wh * floor / 100.0;
+    let cap_wh_full = cap_wh * cap / 100.0;
+    let span = (cap_wh_full - floor_wh_const).max(0.0);
+    if span <= 0.0 {
+        return None;
+    }
+
+    // Per-slot balancing economics + SOC band required for endurance.
+    struct SlotBal {
+        floor_wh: f64,
+        cap_wh: f64,
+        fixed_w: Option<i32>,
+        rev_eur: f64,
+        fcr_wear_wh: f64,
+        energy_rate: f64,
+    }
+    let slot_bal: Vec<SlotBal> = starts
+        .iter()
+        .enumerate()
+        .map(|(k, &t)| {
+            let mut band_floor_wh = f64::NEG_INFINITY;
+            let mut band_cap_wh = f64::INFINITY;
+            let mut fixed_w = None;
+            let mut rev_eur = 0.0;
+            let mut fcr_wear_wh = 0.0;
+            let mut energy_rate: f64 = 0.0;
+            for w in &slot_windows[k] {
+                let overlap = (w.end.min(t + inp.slot_secs) - w.start.max(t)).max(0) as f64;
+                let hrs = overlap / 3600.0;
+                let end_h = (w.endurance_minutes.max(1) as f64 / 60.0).max(0.25);
+                let w_floor =
+                    (cap_wh * w.min_soc_percent / 100.0).clamp(floor_wh_const, cap_wh_full);
+                let w_cap = (cap_wh * w.max_soc_percent / 100.0).clamp(floor_wh_const, cap_wh_full);
+                let up_need = (w.up_power_w.max(0.0) * end_h).min(span);
+                let down_need = (w.down_power_w.max(0.0) * end_h).min(span);
+                let up_floor = (floor_wh_const + up_need).max(w_floor);
+                let down_cap = (cap_wh_full - down_need).min(w_cap);
+                // Never let two large reservations invert the feasible band:
+                // share the usable span proportionally if they exceed it.
+                let need = (up_floor - floor_wh_const) + (cap_wh_full - down_cap);
+                if need > span && need > 0.0 {
+                    let scale = span / need;
+                    band_floor_wh =
+                        band_floor_wh.max(floor_wh_const + (up_floor - floor_wh_const) * scale);
+                    band_cap_wh = band_cap_wh.min(cap_wh_full - (cap_wh_full - down_cap) * scale);
+                } else {
+                    band_floor_wh = band_floor_wh.max(up_floor);
+                    band_cap_wh = band_cap_wh.min(down_cap);
+                }
+                if let Some(fw) = w.fixed_power_w {
+                    if fixed_w.map(|cur: i32| fw.abs() > cur.abs()).unwrap_or(true) {
+                        fixed_w = Some(fw);
+                    }
+                }
+                let res_kw = w.up_power_w.max(w.down_power_w).max(0.0) / 1000.0;
+                rev_eur += res_kw * hrs * w.capacity_eur_per_kw_h.max(0.0);
+                fcr_wear_wh += w.expected_throughput_w.max(0.0) * hrs;
+                energy_rate = energy_rate.max(w.energy_eur_per_kwh.max(0.0));
+            }
+            if !band_floor_wh.is_finite() {
+                band_floor_wh = floor_wh_const;
+            }
+            if !band_cap_wh.is_finite() {
+                band_cap_wh = cap_wh_full;
+            }
+            if band_cap_wh < band_floor_wh + 1.0 {
+                let mid = 0.5 * (band_cap_wh + band_floor_wh);
+                band_floor_wh = (mid - 1.0).max(floor_wh_const);
+                band_cap_wh = (mid + 1.0).min(cap_wh_full);
+            }
+            SlotBal {
+                floor_wh: band_floor_wh,
+                cap_wh: band_cap_wh,
+                fixed_w,
+                rev_eur,
+                fcr_wear_wh,
+                energy_rate,
+            }
+        })
+        .collect();
     // Slots that end up with the inverters off: the sleep pass below
     // re-labels every run of at least `sleep_min_slots` idle-eligible
     // (PV-free, unforced) slots as Sleep, so an idle slot inside such a run
@@ -179,7 +274,14 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     let can_sleep: Vec<bool> = {
         let mut v = vec![false; n];
         if inp.sleep_min_slots > 0 {
-            let eligible = |k: usize| !forced[k] && forced_code[k].is_none() && pv[k] < 50.0;
+            let eligible = |k: usize| {
+                !forced[k]
+                    && forced_code[k].is_none()
+                    && pv[k] < 50.0
+                    && slot_bal[k].fixed_w.is_none()
+                    && slot_windows[k].is_empty()
+                    && !crate::optimizer::balancing_soon(inp.balancing, starts[k], inp.slot_secs)
+            };
             let mut k = 0;
             while k < n {
                 if !eligible(k) {
@@ -206,21 +308,16 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // wattage.
     let awake_eur = |k: usize| -> f64 { inp.idle_cost_w.max(0.0) / 1000.0 * slot_h * import[k] };
 
-    // Pack-energy state bands: index j in [0, S] is floor_wh + j*band Wh.
-    let floor_wh = cap_wh * floor / 100.0;
-    let cap_wh_full = cap_wh * cap / 100.0;
-    let span = (cap_wh_full - floor_wh).max(0.0);
-    if span <= 0.0 {
-        return None;
-    }
     let steps = (span / GRID_WH).ceil().max(1.0) as usize;
     let band = span / steps as f64;
-    let energy_of = |j: usize| -> f64 { floor_wh + j as f64 * band };
+    let energy_of = |j: usize| -> f64 { floor_wh_const + j as f64 * band };
     let index_of = |e: f64| -> usize {
         if band <= 0.0 {
             return 0;
         }
-        (((e - floor_wh) / band).round().clamp(0.0, steps as f64)) as usize
+        (((e - floor_wh_const) / band)
+            .round()
+            .clamp(0.0, steps as f64)) as usize
     };
 
     let start_idx = index_of(cap_wh * inp.soc / 100.0);
@@ -241,7 +338,8 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // import price after the discharge loss, so the plan neither dumps the
     // pack in the last slots nor ignores a refill that the next day needs.
     let mean_import = import.iter().sum::<f64>() / n as f64;
-    let terminal = |j: usize| -> f64 { -(energy_of(j) - floor_wh) / 1000.0 * eta * mean_import };
+    let terminal =
+        |j: usize| -> f64 { -(energy_of(j) - floor_wh_const) / 1000.0 * eta * mean_import };
     let mut value_next: Vec<f64> = (0..=steps).map(terminal).collect();
     let mut arg: Vec<Vec<(u16, i32)>> = vec![vec![(0, 0); steps + 1]; n];
 
@@ -263,6 +361,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         // Cost of moving the pack from `e_base` to state `target_j` in this
         // slot (grid import/export, wear, spread hurdle), or None when it
         // would export battery energy without selling allowed.
+        let bal = &slot_bal[k];
         let step_cost = |e_base: f64, target_j: usize, allow_export: bool| -> Option<f64> {
             let delta = energy_of(target_j) - e_base;
             let grid_e = if delta >= 0.0 {
@@ -281,22 +380,34 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             let cost = from_pv_wh / 1000.0 * exp + (in_wh - from_pv_wh) / 1000.0 * imp
                 - to_house_wh / 1000.0 * imp
                 - to_grid_wh / 1000.0 * exp;
-            Some(cost + grid_e.abs() / 1000.0 * wear + in_wh / 1000.0 * min_spread)
+            // Standby FCR earns capacity revenue for keeping headroom and
+            // inverters available; scheduled (fixed) blocks earn theirs on
+            // delivered power in the fixed_w branch below.
+            let standby_rev = if bal.fixed_w.is_some() {
+                0.0
+            } else {
+                bal.rev_eur
+            };
+            Some(
+                cost + grid_e.abs() / 1000.0 * wear + in_wh / 1000.0 * min_spread - standby_rev
+                    + bal.fcr_wear_wh / 1000.0 * wear,
+            )
         };
         let mut value_cur = vec![inf; steps + 1];
         for j in 0..=steps {
             let e_now = energy_of(j);
             if forced[k] {
-                let j2 = index_of((e_now - bleed_wh).max(floor_wh));
+                let j2 = index_of((e_now - bleed_wh).max(floor_wh_const));
                 value_cur[j] = value_next[j2] + awake_eur(k);
                 arg[k][j] = (j2 as u16, 0);
                 continue;
             }
             if let Some(code) = forced_code[k] {
                 // The host's override: full power towards the target, then 0 W.
-                let e_base = (e_now - bleed_wh).max(floor_wh);
+                let e_base = (e_now - bleed_wh).max(floor_wh_const);
                 let (target_j, w) = if (1..=100).contains(&code) {
-                    let goal = (cap_wh * f64::from(code) / 100.0).clamp(floor_wh, cap_wh_full);
+                    let goal =
+                        (cap_wh * f64::from(code) / 100.0).clamp(floor_wh_const, cap_wh_full);
                     let to = (e_base + inp.charge_limit_w * slot_h * eta).min(goal);
                     if to > e_base + 0.5 {
                         let jt = index_of(to);
@@ -305,7 +416,8 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                         (index_of(e_base), 0.0)
                     }
                 } else {
-                    let goal = (cap_wh * f64::from(256 - u32::from(code)) / 100.0).max(floor_wh);
+                    let goal =
+                        (cap_wh * f64::from(256 - u32::from(code)) / 100.0).max(floor_wh_const);
                     let to = (e_base - inp.discharge_limit_w * slot_h / eta).max(goal);
                     if to < e_base - 0.5 {
                         let jt = index_of(to);
@@ -319,19 +431,82 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 arg[k][j] = (target_j as u16, w as i32);
                 continue;
             }
+            // Scheduled balancing block (e.g. mFRR): deliver the contracted
+            // power inside the balancing SOC band, earning energy + capacity
+            // revenue while the DP optimises every other slot around it.
+            if let Some(fw) = bal.fixed_w {
+                // Never clamp e_base up to the balancing floor: energy above
+                // the floor must have been charged in earlier slots.
+                let e_base = (e_now - bleed_wh).max(floor_wh_const);
+                let (target_j, w) = if fw > 0 {
+                    let to = (e_base + f64::from(fw) * slot_h * eta).min(bal.cap_wh);
+                    if to > e_base + 0.5 {
+                        let jt = index_of(to);
+                        let pw = (energy_of(jt) - e_base) / eta / slot_h;
+                        (jt, pw as i32)
+                    } else {
+                        (index_of(e_base), 0)
+                    }
+                } else if fw < 0 {
+                    let to = (e_base - f64::from(-fw) * slot_h / eta).max(bal.floor_wh);
+                    if to < e_base - 0.5 {
+                        let jt = index_of(to);
+                        let pw = -(e_base - energy_of(jt)) * eta / slot_h;
+                        (jt, pw as i32)
+                    } else {
+                        (index_of(e_base), 0)
+                    }
+                } else {
+                    (index_of(e_base), 0)
+                };
+                let base_cost = step_cost(e_base, target_j, true).unwrap_or(0.0);
+                // Credit activated energy and pro-rata capacity revenue only
+                // for power actually delivered — 0 W delivery earns nothing,
+                // so the DP charges ahead to meet the contracted block.
+                let delivered_frac = if fw != 0 {
+                    (f64::from(w.abs()) / f64::from(fw.abs())).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let cap_rev = bal.rev_eur * delivered_frac;
+                let energy_rev = f64::from(w.abs()) * slot_h / 1000.0 * bal.energy_rate;
+                value_cur[j] =
+                    base_cost - cap_rev - energy_rev + awake_eur(k) + value_next[target_j];
+                arg[k][j] = (target_j as u16, w);
+                continue;
+            }
             // The bleed drains the pack in every slot, whatever the setpoint;
-            // each action starts from what is left after it. Rest is setpoint
-            // 0 W: the bleed is no grid flow, so it neither serves the house
-            // nor counts as an export, and the slot is not a discharge.
-            let e_base = (e_now - bleed_wh).max(floor_wh);
+            // each action starts from what is left after it. During an FCR
+            // reservation, rest returns the pack into the required endurance
+            // band [bal.floor_wh, bal.cap_wh].
+            let e_base = (e_now - bleed_wh).max(floor_wh_const);
+            let rest_e = if slot_windows[k].is_empty() {
+                e_base
+            } else {
+                e_base.clamp(bal.floor_wh, bal.cap_wh)
+            };
             // Resting inside a sleep run has the inverters off, and a
             // powered-down inverter loses nothing: billing the (awake) bleed
             // there made holding a night charge until the evening look like
             // a loss, and a 160 W bleed once erased the whole night charge.
-            let j_rest = if can_sleep[k] { j } else { index_of(e_base) };
-            let mut best = value_next[j_rest] + if can_sleep[k] { 0.0 } else { awake_eur(k) };
+            let j_rest = if can_sleep[k] { j } else { index_of(rest_e) };
+            let rest_cost = if slot_windows[k].is_empty() || j_rest == index_of(e_base) {
+                if can_sleep[k] {
+                    0.0
+                } else {
+                    awake_eur(k)
+                }
+            } else {
+                // Steering back into the balancing reserve band is a real move.
+                step_cost(e_base, j_rest, true).unwrap_or(0.0) + awake_eur(k)
+            };
+            let mut best = value_next[j_rest] + rest_cost;
             let mut best_to = j_rest as u16;
-            let mut best_w = 0i32;
+            let mut best_w = if j_rest == index_of(e_base) {
+                0
+            } else {
+                ((energy_of(j_rest) - e_base) / slot_h) as i32
+            };
             // In the running slot the action already under way wins unless
             // another is clearly better (see `running_w`). Only the choice is
             // biased; the values stay the true costs.
@@ -342,7 +517,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     0.0
                 }
             };
-            let mut best_cmp = best - keep(0);
+            let mut best_cmp = best - keep(best_w);
             let mut consider = |target_j: usize, net_w: f64| {
                 // Discharge serves the house first; export beyond it only
                 // when selling is enabled (step_cost returns None otherwise).
@@ -358,11 +533,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     best_w = net_w as i32;
                 }
             };
-            // Charge at full power (capped by room and the power limit).
-            let room_in = (cap_wh_full - e_base).max(0.0) / eta;
+            // Charge at full power (capped by room, power limit and balancing band).
+            let room_in = (bal.cap_wh - e_base).max(0.0) / eta;
             let step_in = (inp.charge_limit_w * slot_h).min(room_in + band);
             consider(
-                index_of((e_base + step_in * eta).min(cap_wh_full)),
+                index_of((e_base + step_in * eta).min(bal.cap_wh)),
                 step_in / slot_h,
             );
             // Store only the PV surplus (self-use), with no grid import. The
@@ -370,19 +545,21 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             // than the surplus delivers.
             if surplus_w > 0.0 {
                 let step_pv = (surplus_w.min(inp.charge_limit_w) * slot_h).min(room_in);
-                let tgt = (e_base + step_pv * eta).min(cap_wh_full);
-                let jt = (((tgt - floor_wh) / band).floor().clamp(0.0, steps as f64)) as usize;
-                if energy_of(jt) > e_base + 0.5 {
+                let tgt = (e_base + step_pv * eta).min(bal.cap_wh);
+                let jt = (((tgt - floor_wh_const) / band)
+                    .floor()
+                    .clamp(0.0, steps as f64)) as usize;
+                if energy_of(jt) > e_base + 0.5 && energy_of(jt) <= bal.cap_wh + 0.5 {
                     let in_wh = (energy_of(jt) - e_base) / eta;
                     consider(jt, in_wh / slot_h);
                 }
             }
-            // Discharge at full power (capped by available energy and limit).
+            // Discharge at full power (capped by available energy, limit and band).
             // In an EV-charging slot the battery must not discharge: the car's
             // pack dwarfs the house pack and dumping house energy into it is
             // not worth it. Charging from surplus PV is still allowed above.
             if !ev[k] {
-                let avail_out = (e_base - floor_wh).max(0.0) * eta;
+                let avail_out = (e_base - bal.floor_wh).max(0.0) * eta;
                 let full_out = (inp.discharge_limit_w * slot_h).min(avail_out);
                 // A discharge sized to the house is always an option. With
                 // selling on, full power (the rest exported) is a second one;
@@ -399,9 +576,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     // energy delivered then never exceeds `step_out`, so a
                     // house-only discharge is never mistaken for an export.
                     // The setpoint is what the state change delivers.
-                    let tgt = (e_base - step_out / eta).max(floor_wh);
-                    let jt = (((tgt - floor_wh) / band).ceil().clamp(0.0, steps as f64)) as usize;
-                    if energy_of(jt) < e_base - 0.5 {
+                    let tgt = (e_base - step_out / eta).max(bal.floor_wh);
+                    let jt = (((tgt - floor_wh_const) / band)
+                        .ceil()
+                        .clamp(0.0, steps as f64)) as usize;
+                    if energy_of(jt) < e_base - 0.5 && energy_of(jt) >= bal.floor_wh - 0.5 {
                         let out_wh = (e_base - energy_of(jt)) * eta;
                         consider(jt, -out_wh / slot_h);
                     }
@@ -456,9 +635,13 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             estimated: inp.estimated_from.is_some_and(|f| starts[k] >= f),
             sell_w: Some(if w < 0 && beyond > 50.0 { beyond } else { 0.0 }),
             soc_end: Some(energy_of(to) / cap_wh * 100.0),
+            reserved_up_w: None,
+            reserved_down_w: None,
+            balancing_revenue_eur: 0.0,
         });
         j = to;
     }
+    crate::optimizer::annotate_balancing(&mut slots, inp.balancing, inp.slot_secs);
     // Sell or keep, for the current slot: what a stored kWh is worth to the
     // rest of the plan (the slope of the cost-to-go over 1 kWh either side
     // of where slot 0 leaves the pack), turned into the export price a sale
@@ -485,7 +668,12 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // is unchanged (sleep slots carry 0 W).
     if inp.sleep_min_slots > 0 {
         let eligible = |s: &PlanSlot| {
-            matches!(s.intent, Intent::Idle) && s.pv_w < 50.0 && !inp.forced_idle.contains(&s.start)
+            matches!(s.intent, Intent::Idle)
+                && s.pv_w < 50.0
+                && !inp.forced_idle.contains(&s.start)
+                && s.reserved_up_w.is_none()
+                && s.reserved_down_w.is_none()
+                && !crate::optimizer::balancing_soon(inp.balancing, s.start, inp.slot_secs)
         };
         let mut i = 0;
         while i < slots.len() {
@@ -536,12 +724,14 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         discharged / 1000.0,
         plan_cost
     );
+    let balancing_revenue_eur = slots.iter().map(|s| s.balancing_revenue_eur).sum();
     Some(Plan {
         slots,
         now_power_w: now_power,
         now_intent,
         reason,
         est_saving_eur: -plan_cost.max(0.0),
+        balancing_revenue_eur,
         sell_eur_kwh,
         keep_eur_kwh,
     })
@@ -586,6 +776,7 @@ mod tests {
             forced_idle: &[],
             forced: &[],
             ev_slots: &[],
+            balancing: &[],
             sell_from_battery: false,
             estimated_from: None,
             now,
@@ -1816,5 +2007,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dpp_pins_mfrr_up_block_and_earns_revenue() {
+        let now = 1_000_000;
+        let prices = base(now);
+        let windows = [lce_planner_api::BalancingWindow {
+            id: "mfrr-1".into(),
+            start: now + 8 * 900,
+            end: now + 12 * 900,
+            kind: "mfrr-up".into(),
+            up_power_w: 2000.0,
+            down_power_w: 0.0,
+            fixed_power_w: Some(-2000),
+            capacity_eur_per_kw_h: 1.0,
+            energy_eur_per_kwh: 0.40,
+            min_soc_percent: 15.0,
+            max_soc_percent: 95.0,
+            endurance_minutes: 60,
+            expected_throughput_w: 0.0,
+        }];
+        let mut i = inp(now, &prices, &[]);
+        i.soc = 20.0;
+        i.sell_from_battery = true;
+        i.balancing = &windows;
+        let p = plan(&i).expect("plan");
+        for s in p
+            .slots
+            .iter()
+            .filter(|s| s.start >= now + 8 * 900 && s.start < now + 12 * 900)
+        {
+            assert!(
+                s.power_w < -100.0,
+                "mFRR Up not delivered at {}: {}",
+                s.start,
+                p.reason
+            );
+            assert_eq!(s.intent, Intent::Discharge);
+            assert!(s.reserved_up_w.unwrap_or(0.0) >= 2000.0);
+        }
+        // 1 h * 2 kW * 1.0 EUR/kW/h + ~2 kWh * 0.40 EUR/kWh ≈ 2.8 EUR.
+        assert!(
+            p.balancing_revenue_eur > 2.0,
+            "revenue {}",
+            p.balancing_revenue_eur
+        );
+        // It charged ahead of the window to fund the delivery.
+        let pre_kwh: f64 = p.slots[..8]
+            .iter()
+            .filter(|s| s.power_w > 0.0)
+            .map(|s| s.power_w * 0.25 / 1000.0)
+            .sum();
+        assert!(pre_kwh > 1.0, "did not charge ahead of mFRR Up: {pre_kwh}");
+    }
+
+    #[test]
+    fn dpp_keeps_fcr_d_up_endurance_headroom() {
+        let now = 1_000_000;
+        // Tempting 0.80 EUR peak right at the start of the FCR-D Up window.
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|k| {
+                let p = if k == 0 {
+                    0.05
+                } else if (4..8).contains(&k) {
+                    0.80
+                } else {
+                    0.20
+                };
+                (now + k as i64 * 900, p, p)
+            })
+            .collect();
+        let windows = [lce_planner_api::BalancingWindow {
+            id: "fcrd".into(),
+            start: now + 4 * 900,
+            end: now + 8 * 900,
+            kind: "fcr-d up".into(),
+            up_power_w: 3000.0,
+            down_power_w: 0.0,
+            fixed_power_w: None,
+            capacity_eur_per_kw_h: 0.5,
+            energy_eur_per_kwh: 0.0,
+            min_soc_percent: 12.0,
+            max_soc_percent: 95.0,
+            endurance_minutes: 60,
+            expected_throughput_w: 200.0,
+        }];
+        let mut i = inp(now, &prices, &[]);
+        i.soc = 60.0;
+        i.sell_from_battery = true;
+        i.balancing = &windows;
+        let p = plan(&i).expect("plan");
+        // 3000 W * 1 h = 3000 Wh = 20 % of 15 kWh above the 12 % floor -> ≥ 32 %.
+        for s in p
+            .slots
+            .iter()
+            .filter(|s| s.start >= now + 4 * 900 && s.start < now + 8 * 900)
+        {
+            let end_soc = s.soc_end.unwrap_or(0.0);
+            assert!(
+                end_soc >= 31.5,
+                "FCR-D headroom violated at {}: {end_soc:.1}%",
+                s.start
+            );
+        }
+    }
+
+    #[test]
+    fn dpp_never_sleeps_in_or_before_balancing_window() {
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..48)
+            .map(|k| (now + k as i64 * 900, 0.15, 0.15))
+            .collect();
+        let windows = [lce_planner_api::BalancingWindow {
+            id: "night".into(),
+            start: now + 10 * 900,
+            end: now + 14 * 900,
+            kind: "fcr-n".into(),
+            up_power_w: 1500.0,
+            down_power_w: 1500.0,
+            fixed_power_w: None,
+            capacity_eur_per_kw_h: 0.2,
+            energy_eur_per_kwh: 0.0,
+            min_soc_percent: 15.0,
+            max_soc_percent: 90.0,
+            endurance_minutes: 60,
+            expected_throughput_w: 200.0,
+        }];
+        let mut i = inp(now, &prices, &[]);
+        i.soc = 50.0;
+        i.sleep_min_slots = 2;
+        i.idle_cost_w = 180.0;
+        i.balancing = &windows;
+        let p = plan(&i).expect("plan");
+        for s in p
+            .slots
+            .iter()
+            .filter(|s| s.start >= now + 9 * 900 && s.start < now + 14 * 900)
+        {
+            assert_ne!(
+                s.intent,
+                Intent::Sleep,
+                "slept in/pre-wake balancing slot {}",
+                s.start
+            );
+        }
+        // Outside the window the DP still sleeps the long idle night.
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Sleep));
     }
 }

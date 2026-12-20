@@ -353,6 +353,9 @@ mod tests {
                     estimated: false,
                     sell_w: None,
                     soc_end: None,
+                    reserved_up_w: None,
+                    reserved_down_w: None,
+                    balancing_revenue_eur: 0.0,
                 })
                 .collect(),
             ..Default::default()

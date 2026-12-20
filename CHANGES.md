@@ -1,3 +1,32 @@
+## v0.33.1 — 2026-12-20
+
+Critical OCPP fuse-safety patch found by the 23:00 scheduled-charge check on
+the live Zaptec + Volvo EX40:
+
+- **0 A pause accepted but ignored by the wallbox (`ev_control.rs`,
+  `ev_driver.rs`, `ocpp_server.rs`).** Zaptec answers `Accepted` to a
+  `SetChargingProfile` with a 0 A `TxDefaultProfile` during an active
+  transaction, briefly reports `SuspendedEVSE`, then restores the previous
+  `Current.Offered` (10 A) within ~0.4 s and keeps charging. Because
+  `in_force = sent_a.or(offered_a)` trusted the remembered `Some(0)` over the
+  wallbox's reported `Some(10)`, the controller decided `Hold` ("already
+  paused") on every subsequent tick while the car kept drawing 9.5 A/phase on
+  top of an 8.7 A house load (18.2 A on a 16 A fuse). The controller now:
+  - never treats `sent_a = 0` as paused while the charge point still offers
+    > 0 A or draws >= 100 W;
+  - verifies after a 10 s grace period (`PAUSE_VERIFY_S`) whether a 0 A pause
+    actually took effect; if the wallbox still offers/delivers current, it
+    marks the pause refused (`Link::mark_pause_refused`), logs a warning, and
+    immediately ends the session with `RemoteStopTransaction`.
+- **Stop decided while disconnected (`ev_driver.rs`).** `stop_commands` armed
+  the 60 s `STOP_RETRY` timer even when the charge point was offline and
+  nothing was sent, suppressing the actual stop for a full minute after a
+  reconnect. Stops, pauses and current changes now return without touching
+  `Memory` while disconnected, so a reconnect sends the stop on the next tick.
+- **Tests.** 846 app tests, including an end-to-end reproduction of the
+  ignored 0 A Zaptec pause under a single-phase overload and the
+  offline-stop/reconnect race.
+
 ## v0.33.0 — 2026-12-20
 
 Minor release merging PRs #63 and #64 from `@claesico` (plus the v0.32.3 OCPP

@@ -315,6 +315,13 @@ wallbox (`GPN032403`, OCPP firmware)** wired **in front of the grid meter**
 - **Display & statistics:** front-of-meter draw is added to the Overview and
   history grid/load figures; Vehicle, Grid and House/Addition in `ampere` mode
   show true per-phase amps on both the web Overview and the e-ink panel.
+- **0 A pause quirk (fixed in v0.33.1):** during an active transaction, Zaptec
+  answers `Accepted` to a 0 A `TxDefaultProfile`, briefly reports
+  `SuspendedEVSE`, then restores the previous `Current.Offered` within ~0.4 s
+  and keeps charging. The driver verifies 10 s after sending a 0 A pause that
+  offered current and draw actually dropped; if not, it marks the pause
+  refused and stops the transaction with `RemoteStopTransaction` instead of
+  holding while the car overloads a phase.
 - **Known limits on Zaptec:** OCPP 1.6 does not report the car's SoC (charge
   completion is detected via `SuspendedEV` with < 100 W for 60 s, keeping the
   transaction open for preheating), and `BootNotification` vendor/model fields

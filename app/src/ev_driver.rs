@@ -58,6 +58,9 @@ const STALL_RETRY_EVERY: Duration = Duration::from_secs(3600);
 const OVERLOAD_LOG_EVERY_S: u64 = 10;
 /// A phase carries the car when the charge point reports at least this much current on it, A.
 const CAR_PHASE_MIN_A: f64 = 1.0;
+/// Grace period for a 0 A pause to take effect before checking whether the
+/// charge point kept offering or delivering current anyway.
+const PAUSE_VERIFY_S: u64 = 10;
 
 /// Latest decision and charge-point readings, for the web UI.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -207,11 +210,31 @@ impl EvHub {
             && !hw.ev_allow_both
             && (matches!(st.ev.session.as_str(), "waking" | "starting" | "charging")
                 || st.ev.charging_w > 50.0);
-        let (decision, readings, overload) = {
+        let (decision, readings, overload, ignored_pause) = {
             let mut link = self.link();
             track_finished(memory, now, &mut link);
             track_stalled(memory, now, &link);
             track_stop(memory, now, link.point().transaction_id);
+            // A charge point may answer "Accepted" to a 0 A TxDefaultProfile
+            // and still keep offering/delivering the old limit (Zaptec). Once
+            // the pause has had time to act, treat it as a refusal so the
+            // controller ends the session instead of holding at 0 A on paper
+            // while the car keeps loading an overloaded phase.
+            let ignored_pause = memory.sent_current_a == Some(0)
+                && !link.pause_refused()
+                && memory
+                    .last_sent_at
+                    .is_some_and(|at| now.saturating_sub(at) >= PAUSE_VERIFY_S)
+                && link.point().transaction_id.is_some()
+                && (link
+                    .point()
+                    .meter
+                    .current_offered_a
+                    .is_some_and(|a| a >= 0.5)
+                    || link.point().meter.power_w.is_some_and(|w| w >= CAR_IDLE_W));
+            if ignored_pause {
+                link.mark_pause_refused();
+            }
             let ctx = TickContext {
                 clock: &clock,
                 charge_now: charge_now_left_s > 0,
@@ -229,8 +252,16 @@ impl EvHub {
                 &decision,
                 config.policy.fuse_guard.limit_a(),
             );
-            (decision, Readings::of(&link), overload)
+            (decision, Readings::of(&link), overload, ignored_pause)
         };
+        if ignored_pause {
+            telem.add_event(
+                "warn",
+                "ocpp",
+                "charge point accepted a 0 A limit but kept delivering current: stopping the session instead",
+            );
+            logt!("ocpp: the 0 A pause did not take effect; stopping the session instead");
+        }
         if let Some(note) = overload {
             if now.saturating_sub(memory.overload_logged_at) >= OVERLOAD_LOG_EVERY_S {
                 memory.overload_logged_at = now;
@@ -698,6 +729,9 @@ fn commands_for(
     match decision.action {
         Action::Hold => Vec::new(),
         Action::SetCurrent { current_a } => {
+            if !link.connected() {
+                return Vec::new();
+            }
             memory.sent_current_a = Some(current_a);
             memory.last_sent_at = Some(now);
             vec![ocpp::set_charging_profile(
@@ -715,6 +749,9 @@ fn commands_for(
             // session; it is started again (after the dwell) when there is room.
             if link.pause_refused() {
                 return stop_commands(decision.reason, link, memory, now);
+            }
+            if !link.connected() {
+                return Vec::new();
             }
             memory.sent_current_a = Some(0);
             memory.last_sent_at = Some(now);
@@ -770,6 +807,11 @@ fn stop_commands(
     let Some(id) = link.point().transaction_id else {
         return Vec::new();
     };
+    if !link.connected() {
+        // Nothing was sent while disconnected: do not arm STOP_RETRY, or the
+        // actual stop would be suppressed for a full minute after a reconnect.
+        return Vec::new();
+    }
     let repeat_due = memory.last_stop_tx != Some(id)
         || memory
             .last_stop
@@ -953,11 +995,13 @@ mod tests {
     }
 
     fn open_link() -> Link {
-        Link::restored(TransactionState {
+        let mut link = Link::restored(TransactionState {
             last_issued: 7,
             open: Some(7),
             finished: false,
-        })
+        });
+        link.connect_for_test();
+        link
     }
 
     fn names(commands: &[(String, serde_json::Value)]) -> Vec<&str> {
@@ -1112,7 +1156,7 @@ mod tests {
     #[test]
     fn a_charger_that_refused_a_zero_limit_gets_the_old_stop() {
         let mut link = open_link();
-        link.refuse_pause();
+        link.mark_pause_refused();
         let mut memory = Memory {
             sent_current_a: Some(12),
             ..Memory::default()
@@ -1316,6 +1360,88 @@ mod tests {
         assert!(inputs_from(&policy, &st, now, &link, &ctx_for(&clock, &memory)).settling);
         memory.last_stop = Some(now - 120);
         assert!(!inputs_from(&policy, &st, now, &link, &ctx_for(&clock, &memory)).settling);
+    }
+
+    #[test]
+    fn a_stop_while_disconnected_is_sent_immediately_on_reconnect() {
+        let mut link = Link::restored(TransactionState {
+            last_issued: 4,
+            open: Some(4),
+            finished: false,
+        });
+        let mut memory = Memory::default();
+        let stop = decision(Action::Stop, Reason::Paused);
+        assert!(commands_for(stop, &link, &mut memory, 1000, 3).is_empty());
+        assert_eq!(memory.last_stop, None, "nothing was sent while offline");
+        link.connect_for_test();
+        assert_eq!(
+            names(&commands_for(stop, &link, &mut memory, 1005, 3)),
+            ["RemoteStopTransaction"]
+        );
+    }
+
+    /// Reproduces the 2026-12-20 live Zaptec behaviour: the wallbox answers
+    /// "Accepted" to a 0 A TxDefaultProfile yet keeps Current.Offered at 10 A
+    /// and keeps drawing ~6.5 kW. Once the grace period expires, the tick must
+    /// mark the pause refused and send RemoteStopTransaction instead of holding.
+    #[test]
+    fn a_zero_pause_ignored_by_the_wallbox_stops_the_session() {
+        let dir = std::env::temp_dir().join(format!("lce-ev-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let mut conf = cfg.get();
+        conf.control.writes_enabled = true;
+        conf.policy.ocpp_charger.enabled = true;
+        conf.policy.ocpp_charger.charge_mode = OcppChargeMode::Schedule;
+        conf.policy.ocpp_charger.in_grid_meter = false;
+        conf.policy.fuse_guard.enabled = true;
+        conf.policy.fuse_guard.main_fuse_a = 16;
+        conf.policy.fuse_guard.limit_percent = 80;
+        cfg.save(&conf).unwrap();
+
+        let now = now_unix();
+        let telem = TelemStore::new();
+        telem.update(|s| *s = state_with_grid([2.0, 1.0, 8.7], now));
+        let link: SharedLink = Arc::new(Mutex::new(Link::restored(TransactionState {
+            last_issued: 4,
+            open: Some(4),
+            finished: false,
+        })));
+        let rx = link.lock().unwrap().connect_for_test_rx();
+        {
+            let mut g = link.lock().unwrap();
+            g.point_mut().connector_status = "Charging".into();
+            g.point_mut().meter.current_offered_a = Some(10.0);
+            g.point_mut().meter.power_w = Some(6500.0);
+            g.point_mut().meter.current_a = [Some(9.5), Some(9.3), Some(9.5)];
+        }
+        let hub = Arc::new(EvHub {
+            link: Arc::clone(&link),
+            listen_port: 8887,
+            status: Mutex::new(EvStatus::default()),
+            manual_start: Mutex::new(None),
+        });
+        let mut memory = Memory {
+            sent_current_a: Some(0),
+            last_sent_at: Some(now - PAUSE_VERIFY_S - 1),
+            ..Memory::default()
+        };
+        hub.tick(&cfg, &telem, &mut memory);
+
+        assert!(link.lock().unwrap().pause_refused());
+        let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|f| f.contains("\"RemoteStopTransaction\"")
+                    && f.contains("\"transactionId\":4")),
+            "expected RemoteStopTransaction for ignored pause, got {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|f| f.contains("\"SetChargingProfile\"")),
+            "must not re-send a 0 A pause the wallbox ignores: {sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

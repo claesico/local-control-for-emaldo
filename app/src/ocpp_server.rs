@@ -131,9 +131,9 @@ impl Link {
         inbox
     }
 
-    /// For tests: the charge point has refused a 0 A limit.
-    #[cfg(test)]
-    pub fn refuse_pause(&mut self) {
+    /// The charge point refused a 0 A limit — either explicitly, or by
+    /// answering "Accepted" and keeping the previous current offered.
+    pub fn mark_pause_refused(&mut self) {
         self.pause_refused = true;
     }
 

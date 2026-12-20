@@ -487,7 +487,14 @@ impl EvController {
         }
 
         // The limit in force: what was sent, else what the charge point reports.
-        let in_force = inputs.sent_a.or(inputs.offered_a);
+        // A remembered 0 A pause only counts while the charge point actually
+        // offers 0 A and draws no power: Zaptec answers "Accepted" to a 0 A
+        // TxDefaultProfile yet restores the previous limit within a second.
+        let in_force = match (inputs.sent_a, inputs.offered_a) {
+            (Some(0), Some(offered)) if offered > 0 => Some(offered),
+            (Some(0), None) if inputs.ev_w >= CAR_IDLE_W => None,
+            (sent, offered) => sent.or(offered),
+        };
         if target_a < floor_a {
             let reason = if settings.mode == OcppChargeMode::PvExcess && !inputs.charge_now {
                 Reason::PvSurplusWait
@@ -686,6 +693,25 @@ mod tests {
             enabled: true,
             ..EvSettings::default()
         }
+    }
+
+    #[test]
+    fn a_zero_pause_ignored_by_the_charger_is_not_held() {
+        let mut i = inputs();
+        i.charging = true;
+        i.sent_a = Some(0);
+        i.offered_a = Some(10);
+        i.phase_cap_a = Some(4);
+        i.ev_w = 6500.0;
+        assert_eq!(
+            EvController.decide(&on(), &i).action,
+            Action::Pause,
+            "wallbox still offers 10 A and draws 6.5 kW: must not hold as if paused"
+        );
+        // Once the wallbox actually offers 0 A and draws nothing, hold.
+        i.offered_a = Some(0);
+        i.ev_w = 0.0;
+        assert_eq!(EvController.decide(&on(), &i).action, Action::Hold);
     }
 
     /// Settings with a night window 23:00-06:00 and the given rules.
@@ -1003,9 +1029,10 @@ mod tests {
             "the session stays open; a stop and a restart is what stalled it"
         );
         assert_eq!(d.reason, Reason::NoRoom);
-        // Already paused: nothing more is sent.
+        // Already paused (wallbox also reports 0 A offered): nothing more is sent.
         let paused = Inputs {
             sent_a: Some(0),
+            offered_a: Some(0),
             ..squeezed
         };
         assert_eq!(ctl.decide(&min10, &paused).action, Action::Hold);

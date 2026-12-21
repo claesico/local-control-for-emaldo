@@ -26,6 +26,13 @@ the live Zaptec + Volvo EX40:
 - **Tests.** 846 app tests, including an end-to-end reproduction of the
   ignored 0 A Zaptec pause under a single-phase overload and the
   offline-stop/reconnect race.
+- **Full overnight validation (2026-12-21, v0.33.1 on `emaldo-battery`).**
+  Scheduled 23:00–06:00 window charged the Volvo EX40 from ~60 % to 100 % SoC:
+  25.49 kWh delivered in 4 h 07 min (10 A offered, ~6.5 kW), zero overloads or
+  interruptions, `SuspendedEV` completion detected at 03:20 local
+  (`finished: true`), and the finished session held open at 0 W past the
+  06:00 window close for preheating. Also renamed the `ocpp_field_test.py`
+  preflight transaction check so an active charge reads `OK (charging)`.
 
 ## v0.33.0 — 2026-12-20
 

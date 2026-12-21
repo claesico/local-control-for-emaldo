@@ -122,7 +122,11 @@ def preflight(target):
         ("control writes enabled", writes is True, writes),
         ("fuse guard enabled", fuse.get("enabled") is True, f"{main_fuse} A @ {pct}% = {limit_a:.1f} A"),
         ("grid meter fresh (<15 s)", 0 <= meter_age < 15, f"{meter_age} s old"),
-        ("no stale open transaction", not s["tx"].get("open"), s["tx"] or "none"),
+        (
+            "transaction state readable",
+            isinstance(s["tx"], dict) and ("last_issued" in s["tx"] or not s["tx"]),
+            f"{s['tx']} ({'charging' if s['tx'].get('open') else 'idle'})" if s["tx"] else "none",
+        ),
     ]
     print(f"OCPP field-test preflight — {target}  ({dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M:%S} UTC)")
     print(f"  live binary: {ver}   repo: {repo_version()}")

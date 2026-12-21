@@ -277,12 +277,23 @@ OCPP commits of 2026-12-10) and adapted: config section renamed to
 question (`in_grid_meter`) added to the control math, the fuse watch and
 the UI.
 
-## Hardware validation (2026-12-20)
+## Hardware validation (2026-12-20 – 2026-12-21)
 
-**Tested on real hardware** (`emaldo-battery`, SE4, v0.32.3) with a **Zaptec
-wallbox (`GPN032403`, OCPP firmware)** wired **in front of the grid meter**
+**Tested end-to-end on real hardware, including a full overnight charge from
+~60 % to 100 % SoC** (`emaldo-battery`, SE4, v0.33.1) with a **Zaptec wallbox
+(`GPN032403`, OCPP firmware)** wired **in front of the grid meter**
 (`in_grid_meter = false`), a **16 A main fuse** (80 % guard = 12.8 A), and a
 **Volvo EX40** (3-phase 11 kW onboard charger):
+
+- **Overnight full-charge run (2026-12-20 → 2026-12-21):** `schedule` mode,
+  window 23:00–06:00 local (`follow_schedule` inside, `off` outside). The
+  driver started the session automatically at window open and delivered
+  **25.49 kWh in 4 h 07 min** (10 A offered, ~6.5 kW at 9.4–9.6 A/phase) with
+  zero overloads or interruptions, reaching 100 % at **03:20 local**. After
+  60 s of `SuspendedEV` below 100 W, the transaction was marked `finished`
+  (`ev_transactions.json`: `"finished": true`) and kept open at 0 W — even
+  after the 06:00 window closed (`Charge complete: waiting for the car to
+  draw power`) — so the car can draw power later for preheating.
 
 - **Link & metering:** WebSocket connect to `ws://<driver>:8887/ocpp/<serial>`
   re-arms `MeterValueSampleInterval=10` and `MeterValuesSampledData`

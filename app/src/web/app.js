@@ -108,7 +108,7 @@ function renderHero(pv, grid, bat, load, soc, meta, keepon) {
   $("v_pv").textContent = f(pv);
   $("v_grid").textContent = FLOW_UNIT === "ampere" ? fiGridVal(grid) : f(grid);
   $("v_bat").textContent = f(bat);
-  $("v_load").textContent = FLOW_UNIT === "ampere" ? fiHouseVal(houseW) : f(load);
+  $("v_load").textContent = FLOW_UNIT === "ampere" ? fiHouseVal(houseW, pv, bat) : f(load);
   if ($("v_keepon")) $("v_keepon").textContent = f(keepon || 0);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " % charged";
   $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
@@ -376,13 +376,19 @@ function fiGridVal(grid) {
   return fiFormatAmp(Math.max(0, a));
 }
 
-// Busiest phase of the household load (connection minus the car).
-function fiHouseVal(house) {
+// Busiest phase of the household load: connection − car + solar − battery
+// charging. Grid power going into the battery still passes the meter, while
+// solar and battery discharge feed the house without passing it; looking only
+// at connection − car would copy the Grid figure whenever the car is idle.
+function fiHouseVal(house, pv, bat) {
   if (FLOW_UNIT !== "ampere" || house === null || house === undefined) return fiVal(house, false);
   const p = heroConnectionPhaseA();
   if (!p) return fiAmp(house);
   const carA = HERO_EV.w > 20 ? carPhaseArray(HERO_EV.phaseA, HERO_EV.w, HERO_EV.phases) : [0, 0, 0];
-  const a = Math.max.apply(null, [0, 1, 2].map((i) => Math.max(0, p[i] - carA[i])));
+  const pvA = Math.max(0, pv || 0) / (FLOW_VOLTAGE * FLOW_PHASES);
+  // bat > 0 = charging (a sink on the house bus); bat < 0 = discharging (a source).
+  const batA = (bat || 0) / (FLOW_VOLTAGE * FLOW_PHASES);
+  const a = Math.max.apply(null, [0, 1, 2].map((i) => Math.max(0, p[i] - carA[i] + pvA - batA)));
   return fiFormatAmp(a);
 }
 
@@ -449,7 +455,7 @@ function renderIllustrated(pv, grid, bat, load, soc, keepon) {
   setVal("fi_v_ev", known ? ev : null, ev > 20 ? "#38BDF8" : dim);
   if (known) FI.fi_v_ev.textContent = fiVehicleVal(ev, HERO_EV.phaseA, HERO_EV.phases);
   setVal("fi_v_load", house, house > 20 ? "#38BDF8" : dim);
-  if (known) FI.fi_v_load.textContent = fiHouseVal(house);
+  if (known) FI.fi_v_load.textContent = fiHouseVal(house, pv, b);
   if (FI.fi_v_keepon) setVal("fi_v_keepon", known ? (keepon || 0) : null, (keepon || 0) > 20 ? "#F472B6" : dim);
 
   const pct = Math.max(0, Math.min(100, soc || 0));
@@ -1580,8 +1586,9 @@ function renderBridge(s) {
   HERO_PRICE = null;
   const ev = pf ? (pf.ev_w || 0) : 0;
   // The cloud has no "charger fitted" flag: show the car while it draws.
-  // Its load figures leave the car out.
-  HERO_EV = { on: ev > 20, w: ev, inLoad: false };
+  // Its load figures leave the car out, and it has no per-phase meter feed.
+  HERO_EV = { on: ev > 20, w: ev, inLoad: false, phaseA: null, phases: 3, inMeter: true };
+  HERO_GRID = { phaseA: null, phaseW: null };
   applyDevices(s.devices);
   renderHero(
     pf ? pf.solar_w : null,

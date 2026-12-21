@@ -1,4 +1,4 @@
-## Unreleased
+## v0.33.2 — 2026-12-21
 
 - **House/Load ampere readout no longer copies Grid (`telemetry.rs`,
   `display.rs`, `web/app.js`).** In `flow_unit = "ampere"`, House/Addition was

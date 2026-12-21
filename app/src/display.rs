@@ -625,7 +625,10 @@ impl Renderer {
         for (label, watts) in right {
             let txt = match label {
                 "Vehicle" => flow.fmt_vehicle(st),
-                "Addition" => flow.fmt_phase(watts, crate::telemetry::house_phase_amps(st)),
+                "Addition" => flow.fmt_phase(
+                    watts,
+                    crate::telemetry::house_phase_amps(st, flow.ev_phases),
+                ),
                 _ => flow.fmt(watts),
             };
             let tw = txt.chars().count() as i32 * 16; // 8 px cell at scale 2; € is one char, three bytes
@@ -1120,7 +1123,10 @@ mod tests {
         );
         let house = grid - st.vehicle_w;
         assert_eq!(
-            amp.fmt_phase(house, crate::telemetry::house_phase_amps(&st)),
+            amp.fmt_phase(
+                house,
+                crate::telemetry::house_phase_amps(&st, amp.ev_phases)
+            ),
             "2.08 A"
         );
 
@@ -1134,7 +1140,10 @@ mod tests {
             "11 A"
         );
         assert_eq!(
-            amp.fmt_phase(643.0, crate::telemetry::house_phase_amps(&st)),
+            amp.fmt_phase(
+                643.0,
+                crate::telemetry::house_phase_amps(&st, amp.ev_phases)
+            ),
             "2.08 A"
         );
     }

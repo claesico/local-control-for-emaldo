@@ -542,6 +542,9 @@ pub fn display_car_w(st: &State) -> f64 {
     }
 }
 
+/// Per-phase AC amps equivalent of a 3-phase flow at 230 V.
+const AC_PHASE_VA: f64 = 230.0 * 3.0;
+
 /// The car's current per phase, A, for the "ampere" flow unit. Prefer the
 /// wallbox's measured per-phase currents; otherwise spread `vehicle_w` over
 /// the active charger's phases. Dividing 3-phase watts by 230 V alone reads
@@ -550,10 +553,22 @@ pub fn vehicle_amps(st: &State, gun_phases: u32) -> Option<f64> {
     if st.vehicle_w.abs() <= 50.0 {
         return None;
     }
+    Some(
+        vehicle_phase_a(st, gun_phases)
+            .into_iter()
+            .fold(0.0_f64, f64::max),
+    )
+}
+
+/// The car's draw per phase (L1–L3), A; `[0.0; 3]` while idle.
+fn vehicle_phase_a(st: &State, gun_phases: u32) -> [f64; 3] {
+    if st.vehicle_w <= 50.0 {
+        return [0.0; 3];
+    }
     let ocpp_only = st.ocpp_ev.charging && st.ev.charging_w <= 50.0;
     if ocpp_only {
         if let Some(car) = ocpp_car_phase_a(st) {
-            return Some(car.iter().copied().fold(0.0_f64, f64::max));
+            return car;
         }
     }
     let phases = if ocpp_only && st.ocpp_ev.phases > 0 {
@@ -561,7 +576,12 @@ pub fn vehicle_amps(st: &State, gun_phases: u32) -> Option<f64> {
     } else {
         gun_phases.max(1)
     };
-    Some(st.vehicle_w.abs() / (230.0 * f64::from(phases)))
+    let a = st.vehicle_w / (230.0 * f64::from(phases));
+    if phases == 1 {
+        [a, 0.0, 0.0]
+    } else {
+        [a, a, a]
+    }
 }
 
 /// Measured car current per phase (L1–L3), A, while an OCPP wallbox is
@@ -611,18 +631,24 @@ pub fn grid_phase_amps(st: &State, grid_display_w: f64) -> Option<f64> {
     Some(a.max(0.0))
 }
 
-/// Current on the busiest phase of the household load (connection minus the
-/// car), A. This is what the panel's "Addition" row shows in ampere mode.
-pub fn house_phase_amps(st: &State) -> Option<f64> {
-    let p = connection_phase_a(st)?;
-    let car = ocpp_car_phase_a(st);
+/// Current on the busiest phase of the household load, A. This is what the
+/// panel's "Addition" row shows in ampere mode.
+///
+/// At the house AC bus, `connection − car` only equals the household load
+/// while solar and battery are idle: grid power charging the battery still
+/// passes the meter, while solar and battery discharge feed the house
+/// without passing it. Add both so a charging battery is not reported as
+/// house load (and a solar/battery-powered house does not read 0 A).
+pub fn house_phase_amps(st: &State, gun_phases: u32) -> Option<f64> {
+    let conn = connection_phase_a(st)?;
+    // `connection_phase_a` adds the car when front-of-meter and the meter
+    // already includes it when behind, so subtract it either way.
+    let car = vehicle_phase_a(st, gun_phases);
+    let pv_a = st.pv.power_w.max(0.0) / AC_PHASE_VA;
+    // +battery_w = charging (a sink on the house bus); − = discharging (a source).
+    let bat_a = st.battery.power_w / AC_PHASE_VA;
     let max_a = (0..3)
-        .map(|i| {
-            // `connection_phase_a` adds the car when front-of-meter and the
-            // meter already includes it when behind, so subtract it either way.
-            let c = car.map_or(0.0, |c| c[i]);
-            (p[i] - c).max(0.0)
-        })
+        .map(|i| (conn[i] - car[i] + pv_a - bat_a).max(0.0))
         .fold(0.0_f64, f64::max);
     Some(max_a)
 }
@@ -1077,5 +1103,125 @@ mod derive_load_tests {
         f.push(5000.0);
         let out = f.push(5000.0);
         assert!(out > 4000.0, "sustained step should be followed: {out}");
+    }
+}
+
+#[cfg(test)]
+mod flow_ampere_tests {
+    use super::*;
+
+    fn metered(current_a: [f64; 3], power_w: [i32; 3]) -> State {
+        State {
+            meter: MeterState {
+                available: true,
+                current_a,
+                power_w,
+                net_w: power_w.iter().map(|&w| f64::from(w)).sum(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn battery_charging_from_grid_is_not_counted_as_house_load() {
+        // Live 2026-12-21: 1066 W import, 168 W into the battery, no PV/EV.
+        // Before the fix, house_phase_amps returned the meter's 2.74 A — the
+        // exact same figure as grid_phase_amps, so the flow never balanced.
+        let mut st = metered([2.74, 2.23, 2.27], [403, 349, 312]);
+        st.grid.net_w = 1066.0;
+        st.battery.power_w = 168.16;
+        st.load.net_w = 1066.0 - 168.16;
+        st.load.derived = true;
+
+        let grid_a = grid_phase_amps(&st, st.grid.net_w).unwrap();
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        let bat_a = st.battery.power_w / AC_PHASE_VA;
+        assert!((grid_a - 2.74).abs() < 1e-9, "grid {grid_a}");
+        assert!((house_a - (2.74 - bat_a)).abs() < 1e-9, "house {house_a}");
+        assert!((house_a + bat_a - grid_a).abs() < 1e-9);
+    }
+
+    #[test]
+    fn solar_and_battery_discharge_feed_the_house_without_grid_import() {
+        // 2070 W of solar on a quiet 3-phase house, grid at 0 W: the house
+        // draws 3 A per phase even though the grid connection carries nothing.
+        let mut st = metered([0.0, 0.0, 0.0], [0, 0, 0]);
+        st.pv.power_w = 2070.0;
+        st.load.net_w = 2070.0;
+        st.load.derived = true;
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        assert!((house_a - 3.0).abs() < 1e-9, "solar house {house_a}");
+
+        // 1380 W from the battery (discharging), no PV, no grid import: 2 A/phase.
+        st.pv.power_w = 0.0;
+        st.battery.power_w = -1380.0;
+        st.load.net_w = 1380.0;
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        assert!((house_a - 2.0).abs() < 1e-9, "battery house {house_a}");
+    }
+
+    #[test]
+    fn exporting_solar_still_leaves_the_house_consumption_on_the_bus() {
+        // 3000 W PV, 2000 W house load, 1000 W exported: meter power is
+        // negative on every phase (current registers stay magnitudes), so
+        // connection − car alone clamped to 0 A.
+        let mut st = metered([1.45, 1.45, 1.45], [-333, -333, -333]);
+        st.pv.power_w = 3000.0;
+        st.load.net_w = 2000.0;
+        st.load.derived = true;
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        let expected = 3000.0 / AC_PHASE_VA - 1.45;
+        assert!((house_a - expected).abs() < 1e-9, "export house {house_a}");
+    }
+
+    #[test]
+    fn built_in_gun_behind_the_meter_is_subtracted_from_house_load() {
+        // Built-in 3-phase gun at 6 A/phase (4140 W) plus 500 W of house load:
+        // the meter sees ~8.17 A/phase, of which 6 A/phase is the car.
+        let mut st = metered([8.17, 8.17, 8.17], [1876, 1876, 1876]);
+        st.ev.enabled = true;
+        st.ev.charging_w = 4140.0;
+        st.vehicle_w = 4140.0;
+        st.load.net_w = 500.0 + 4140.0;
+        st.load.derived = true;
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        assert!((house_a - (8.17 - 6.0)).abs() < 1e-9, "house {house_a}");
+    }
+
+    #[test]
+    fn front_of_meter_charger_solar_and_battery_charge_balance_together() {
+        // Front-of-meter wallbox at 6 A/phase, 1000 W PV, 690 W into the
+        // battery, 500 W house load: meter imports the 190 W net shortfall.
+        let mut st = metered([0.28, 0.28, 0.28], [63, 63, 63]);
+        st.pv.power_w = 1000.0;
+        st.battery.power_w = 690.0;
+        st.ocpp_ev.enabled = true;
+        st.ocpp_ev.unmetered = true;
+        st.ocpp_ev.charging = true;
+        st.ocpp_ev.phases = 3;
+        st.ocpp_ev.power_w = 4140.0;
+        st.ocpp_ev.phase_a = [Some(6.0), Some(6.0), Some(6.0)];
+        st.vehicle_w = 4140.0;
+        st.load.net_w = 500.0;
+        st.load.derived = true;
+
+        let grid_a = grid_phase_amps(&st, 4330.0).unwrap();
+        let house_a = house_phase_amps(&st, 3).unwrap();
+        let car_a = vehicle_amps(&st, 3).unwrap();
+        let pv_a = st.pv.power_w / AC_PHASE_VA;
+        let bat_a = st.battery.power_w / AC_PHASE_VA;
+        // grid_phase_amps sums front-of-meter car + meter draw on the busiest
+        // phase (0.28 + 6.0); check the total against PV + behind-meter import.
+        assert!((grid_a - (6.0 + 0.28)).abs() < 1e-9, "grid {grid_a}");
+        assert!(
+            (house_a - 500.0 / AC_PHASE_VA).abs() < 0.01,
+            "house {house_a}"
+        );
+        // Within the meter's 0.01 A current-register resolution.
+        assert!(
+            (house_a + car_a + bat_a - (pv_a + grid_a)).abs() < 0.01,
+            "balance: {house_a} + {car_a} + {bat_a} != {pv_a} + {grid_a}"
+        );
     }
 }

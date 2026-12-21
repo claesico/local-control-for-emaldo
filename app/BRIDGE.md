@@ -29,12 +29,22 @@ exactly what this role's pinning relies on; see
 current vendor release, **v2.36.8**, inherits that behaviour.
 
 The driver role has no version constraint (see
-[`../docs/DRIVER_OPERATION.md`](../docs/DRIVER_OPERATION.md)). User reports —
-not an officially stated Emaldo policy — put Danish units on v2.31.1 (bridge
-usable) and Finnish/Swedish units on v2.36.8 (driver only): for now, the
-bridge is only usable by battery owners in Denmark, and a box still online
-with the vendor cloud can be OTA-moved off a bridge-compatible version at
-any time.
+[`../docs/DRIVER_OPERATION.md`](../docs/DRIVER_OPERATION.md)). Earlier user
+reports — not an officially stated Emaldo policy — put Danish units on
+v2.31.1 (bridge usable) and Finnish/Swedish units on v2.36.8 (driver only).
+**That reading is now known to be unreliable**: the phone app's product
+version and the gateway are separate namespaces, and the gateway is kept at a
+forced minimum (iot 2.36.8 is "served as the minimum version, so any app that
+logs in is forced onto it"). A live Danish unit examined 2026-12-21 reported
+**2.31.1** in the app while running a byte-identical **2.36.8** gateway — see
+[`../docs/FINDINGS.md`](../docs/FINDINGS.md) ("A live Danish production
+rootfs"). Assume a hardened gateway on any box that has been online,
+regardless of the app number, and check `/root/bin/app` itself before
+planning a bridge install. **The bridge is therefore currently only usable
+on units that still carry a ≤ v2.35.x gateway** — owners who backed the
+vendor app up before the forced-minimum update and restore that copy (the
+swap is unsigned MD5-only, so an older `/root/bin/app` from a backup can be
+put back).
 
 ## What it preserves vs. the driver role
 
@@ -142,6 +152,17 @@ log - the running copy is what gets written back, so restart to pick them up.
   re-resolves. `mode vendor` undoes all of it.
 - The bridge CA goes into the system trust store so the vendor app validates the
   bridge leaf for `api.emaldo.com` and friends.
+- **Vendor-side behaviours to account for** (verified in the DK rootfs,
+  2026-12-21 — see [`../docs/FINDINGS.md`](../docs/FINDINGS.md)): `networks`
+  (`netctl.service`) can make `/etc/resolv.conf` immutable (`chattr +i`) and
+  rewrite it, so a resolver override must clear/set that flag; and it
+  reachability-probes `http://api.dinsafer.com/` — if that probe fails it can
+  cycle connectivity, so the bridge should answer/allow it rather than
+  blackhole everything. A dormant ZeroTier hook (`get_zt_state`,
+  `cloudr.RebootZerotierCmd`) exists in `networks` on both units examined;
+  it is not installed, but a hardware watchdog (`watchdog.service`, ~20 s)
+  holds the reset line independently of the gateway and must stay fed in any
+  takeover.
 
 Wire details: [`../docs/PROTOCOL.md`](../docs/PROTOCOL.md) (E2E/MSCT) and
 [`../docs/API.md`](../docs/API.md) (REST). Operating it on a battery:

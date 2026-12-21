@@ -68,14 +68,23 @@ of them as the controller:
   switching to the driver (`emaldo-mode driver`).
 
 Which version a box carries is **not** an officially stated Emaldo policy;
-this assessment comes from user feedback: batteries in **Denmark** are
-currently still on **v2.31.1**, while batteries in **Finland and Sweden**
-have been upgraded — without their owners' consent — to **v2.36.8**. The
-consequence: **for now the bridge is only usable by battery owners in
-Denmark; battery owners in Finland and Sweden can only use the driver.** A
-box that is still online with the vendor cloud can be OTA-moved off a
-bridge-compatible version at any time, so check the version before planning
-a bridge install.
+this assessment comes from user feedback: batteries in **Denmark** report
+**v2.31.1** in the phone app, while batteries in **Finland and Sweden** have
+been upgraded — without their owners' consent — to **v2.36.8**. **But the
+app-reported version is not the gateway version**: iot 2.36.8 is served as a
+forced minimum — any app that logs in gets it swapped in place, without the
+product release advancing. A live Danish unit examined 2026-12-21 reported
+2.31.1 while running a byte-identical **2.36.8** gateway
+([`docs/FINDINGS.md`](docs/FINDINGS.md) → "A live Danish production rootfs").
+The consequence: **the bridge is currently only usable on boxes that still
+carry a ≤ v2.35.x gateway** — in practice, owners who took a backup of the
+vendor app before the forced update and restore that copy (the gateway swap
+is unsigned, so a backed-up older `/root/bin/app` can be put back). Every
+box that has been online with the vendor cloud otherwise runs the hardened
+2.36.8 gateway regardless of what the app reports — **plan on the driver for
+those**, and if a bridge install is still attempted, check `/root/bin/app`
+itself, not the app version. A box that is still online with the vendor
+cloud can also be OTA-moved off a bridge-compatible gateway at any time.
 
 ## Access & isolation
 

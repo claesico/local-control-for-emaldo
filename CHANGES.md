@@ -1,3 +1,67 @@
+## Unreleased
+
+- **House/Load ampere readout no longer copies Grid (`telemetry.rs`,
+  `display.rs`, `web/app.js`).** In `flow_unit = "ampere"`, House/Addition was
+  computed as `grid connection − car`, which only holds while solar and the
+  battery are idle. With an idle car and the battery charging, Load showed the
+  exact same amps as Grid (double-counting the battery's share when checking
+  `Load + Battery + EV = Solar + Grid`); with solar or battery discharge
+  supplying the house at 0 W grid import, Load read `0 A`. Household current
+  is now `grid connection − car + solar − battery charging` per phase on both
+  the web Overview (simple and illustrated, plus the sign-in view) and the
+  e-ink panel, and the e-ink calculation also subtracts the built-in EV gun
+  (previously only the OCPP wallbox).
+
+## 2026-12-21 (morning) — Danish production rootfs compared against the Swedish unit; the app-reported version is not the gateway version
+
+- A Danish owner (Martin) shared a full sanitised rootfs dump of an
+  in-service DK Power Core 2.0 (pulled over the i.MX6 serial-download port
+  on 2026-12-20) plus the standalone firmware blobs. Compared against our
+  Swedish unit live over SSH and the OTA captures: **byte-identical
+  everywhere it matters** — all five firmware blobs (gateway 2.36.8,
+  inverter V115, inverter V5012, cabinet 1.1.11, sidecar 1.0.4), rootfs
+  release 1.2.1 / Debian 11.6 / kernel 5.4.70, all 402 dpkg packages,
+  3,400/3,400 common binaries and libraries, 365/368 common `/etc` files,
+  `/opt/emaldo` rootfsd scripts + package manifests (same provisioning
+  batch, upgrade timestamps ~30 min apart). Full notes:
+  `emaldo-capture/danish/COMPARISON_NOTES.md`.
+- **The phone app's product version and the gateway are separate
+  namespaces.** The DK unit reports **2.31.1** in the app while running a
+  byte-identical **2.36.8** gateway — the vendor changelog's "served as the
+  minimum version, so any app that logs in is forced onto it" confirmed
+  against a real unit. The old "Danish = 2.31.1 = bridge-compatible"
+  assumption is dead: the bridge is now only realistic on units that still
+  carry a ≤ v2.35.x gateway restored from a pre-update backup. README and
+  BRIDGE.md version-compatibility sections corrected.
+- **Firmware pinning / recovery surface** verified from the scripts and
+  binaries (FINDINGS.md): `rootfsd-downgrade --package` installs tarball
+  debs with plain `dpkg -i` (no repo, no signature check) and rewrites the
+  version files; the `ota` binary applies lz4 packages **MD5-only,
+  unsigned** via a local SDK on `127.0.0.1:9332`; no A/B slots. The DK image
+  additionally keeps a legacy opkg rootfs-update stack (`/usr/bin/opkg`,
+  `rootfs-manager`, `/etc/opkg` → `files.emaldo.com/opkg-repo/iot`, now
+  404) that the newer factory flash behind our Swedish unit never had.
+- **`networks` (`netctl.service`) behaviours verified in its strings**:
+  `chattr +i/-i` (can lock and rewrite `/etc/resolv.conf`), a
+  reachability probe of `http://api.dinsafer.com/` (flaps connectivity when
+  it fails — a bridge must answer it, not blackhole it), and a dormant
+  ZeroTier hook (`get_zt_state`, `cloudr.RebootZerotierCmd`). On-device
+  balancing task stores confirmed (`/root/filedb/fcr_tasks_v1` on our unit;
+  `mfrr_cm_tasks_v1`/`themisbalancing` on enrolled units); the SIMCom
+  modem's APN is `teal`.
+- **V5012 correction**: the DK share's `FIRMWARE_MANIFEST` labels
+  `INV_V5012` as the inverter's "2nd MCU"; our OTA-manifest probes
+  (`firmware/ota/ver-all-models-20261203.json`) show it is the
+  **PS1-BAK10-HS10 (Power Store 2.0)** image (min 5003/latest 5012), while
+  PC1-BAK15-HS10 is served only V115. Both blobs live on the open
+  dinsafer CDN, which is why the assembled set contains both. The driver's
+  HiSolar/BST family autodetection is version-agnostic — no driver work.
+- Only genuine vendor binary difference found: `factorytest` (DK 103 KB,
+  2024-10 vs SE 139 KB, 2025-06 — SE newer). Everything else DK-only is
+  stock-age leftovers: `/home` factory-test files, a Wi-Fi driver backup
+  dir, `monitor`/`monitor-dog` units enabled (stock), and a
+  `/etc/app_normal_shutdown_marker` from the imaging day.
+
 ## v0.33.1 — 2026-12-20
 
 Critical OCPP fuse-safety patch found by the 23:00 scheduled-charge check on

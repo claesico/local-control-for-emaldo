@@ -160,6 +160,76 @@ and `docs/API.md` for the REST API.
 * No custom sidecar firmware or SWD work is needed. (The vendor firmware image
   is archived at `firmware/ota/sidecar-1.0.4.bin` for reference/any future need.)
 
+### A live Danish production rootfs (2026-12-21)
+
+A Danish owner (Martin) pulled a full eMMC image of an in-service DK Power
+Core 2.0 (`PC1-BAK15-HS10`, device_type v2) over the i.MX6 serial-download
+port on 2026-12-20 and shared a sanitised rootfs tarball plus the standalone
+firmware blobs (`emaldo-capture/danish/`). Compared against our Swedish unit
+(live over SSH + the `firmware/ota/` captures), full notes in
+`emaldo-capture/danish/COMPARISON_NOTES.md`:
+
+* **Danish units run gateway 2.36.8 even when the phone app reports 2.31.1.**
+  The DK unit's `/root/bin/app` is byte-identical (`2e709ef5…`) to our
+  `iot-v2.36.8-reference.bin`, while the product/app version shows 2.31.1.
+  The two numbers are separate namespaces: the vendor changelog says iot
+  2.36.8 is "served as the minimum version, so any app that logs in is forced
+  onto it" — an in-place swap of `/root/bin/app` that does not advance the
+  product release. **The app-reported version tells you nothing about the
+  gateway's hardening**; check `/root/bin/app` itself. So the earlier
+  assumption "Danish = 2.31.1 = bridge-compatible" is wrong — the bridge is
+  only realistic on units that still carry a ≤ v2.35.x gateway, i.e. owners
+  who backed the vendor app up before the forced update and restore that
+  copy (the swap is unsigned, so a backed-up older `/root/bin/app` can be
+  put back).
+* **Everything else is byte-identical between the DK image and the live SE
+  unit**: rootfs release 1.2.1 / Debian 11.6 / kernel 5.4.70 / device_type v2;
+  all 402 dpkg packages; 3,400/3,400 common binaries and libraries; 365/368
+  common `/etc` files (the 7 diffs are identity/runtime/our takeover);
+  `/opt/emaldo` rootfsd scripts, package manifests and `info/*.info` (same
+  versions, upgrade timestamps ~30 min apart — same provisioning batch);
+  `/root/bin` cabinet/invdatatracker/mcu_driver.ko/monitor/monitor-dog/
+  networks/ota; the active aic8800 Wi-Fi modules. Vendor-side differences are
+  stock-age only: the DK image keeps a **legacy opkg rootfs-update stack**
+  (`/usr/bin/opkg`, `/usr/bin/rootfs-manager`, `libopkg`, `libarchive`,
+  `/etc/opkg/opkg.conf` → `https://files.emaldo.com/opkg-repo/iot` — now 404,
+  `/var/lib/opkg`), factory-test leftovers in `/home`, a Wi-Fi driver backup
+  dir, and an older `factorytest` (103 KB, 2024-10 vs the SE unit's 139 KB,
+  2025-06 — the only genuinely different vendor binary).
+* **`rootfsd` toolchain** (`/opt/emaldo/release/rootfsd-{check,common,upgrade,
+  downgrade}`, identical on both units): bash scripts around the apt rootfs
+  repo. `rootfsd-downgrade --package <prefix>-mirrors_<ver>_<ts>.tar.gz`
+  extracts a mirror package and installs its `mirrors/main/*.deb` with plain
+  **`dpkg -i` — no repo, no signature check** (an `apt-get install -f`
+  fallback fixes dependencies), then rewrites `/etc/version_rootfs`,
+  `/opt/emaldo/release/version_rootfs` and `release.info`. There is also a
+  `fast_downgrade` mode that only edits the version files. Together with the
+  unsigned app swap below this is the concrete firmware-pinning/recovery
+  surface. **No A/B slots.**
+* **The `ota` binary applies packages MD5-only, via a local SDK on
+  `127.0.0.1:9332`.** Strings confirm `CheckMd5`/`clientMD5`/`serverMD5`,
+  `crypto/md5`, `lz4.*` and `addonsdk.SDK`; `127.0.0.1:9332` is in the
+  binary. Packages are lz4 archives, verified **unsigned MD5-only**, applied
+  in place.
+* **`networks` (the OS connectivity manager, `netctl.service`) has three
+  behaviours relevant to takeovers**, all verified in its strings:
+  `chattr +i %s` / `chattr -i %s` (it can make `/etc/resolv.conf` immutable
+  and rewrite it), a reachability probe of **`http://api.dinsafer.com/`**
+  (`http test url` — if it fails, `networks` can cycle connectivity, so a
+  bridge must answer/allow it rather than blackhole everything), and a
+  **dormant ZeroTier hook** (`get_zt_state`,
+  `cloudr.RebootZerotierCmd`/`GetZerotierStateCmd`) — not installed on either
+  unit, but a vendor remote-access lever that could arrive via OTA.
+* **Balancing task stores confirmed on disk**: `/root/filedb/fcr_tasks_v1`
+  (exists on our SE unit), `/root/filedb/mfrr_cm_tasks_v1` (mFRR capacity
+  tasks; only on an enrolled unit) and `/root/db/themisbalancing` — the
+  on-device side of the FCR/mFRR task model in [`GRID_REWARDS.md`](GRID_REWARDS.md).
+* Minor: the SIMCom A7670E's APN is `teal`; the DK share's second inverter
+  blob `INV_V5012` is the **PS1-BAK10-HS10 (Power Store 2.0)** image, not a
+  second PC1 inverter MCU (see the 2026-12-03 OTA-manifest note above) — the
+  DK analysis mislabels it "2nd MCU"; the driver's HiSolar/BST family
+  autodetection is version-agnostic, so neither image needs driver work.
+
 ## Practical notes
 
 * BLE: fixed AES key/IV (`bleredir.py`), service `156df971-…`, write char

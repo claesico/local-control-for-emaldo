@@ -33,7 +33,10 @@ its disk to add your key and enable SSH). Then continue to
   current at power-up than an A port delivers, and the board's green power
   light stays off. (Reported by users setting up their units as well — this is
   a known trap, not a faulty board.) The USB-C to USB-C cable into a dock or a
-  laptop port delivered it without complaint.
+  laptop port delivered it without complaint. If even a USB-C port cannot
+  power the session on your setup, there is a
+  [battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)
+  in step 3.
 - A **Linux computer** (laptop, live USB, or VM). The tools used here
   (`imx_usb`, mounting ext3, `chattr`) are Linux-only.
 - The modified **rescue bootloader** that exposes the eMMC as USB mass storage
@@ -59,6 +62,12 @@ its disk to add your key and enable SSH). Then continue to
 2. Disconnect the mains. The battery cells stay as they are — nothing in this
    guide touches them.
 3. Never hot-plug anything while the unit is powered.
+
+> The
+> [battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)
+> in step 3 re-powers the unit from its own supply during the session (its
+> shutdown notes cover the extra care that takes). Prefer the USB-powered
+> flow here if your port can deliver it.
 
 ## Step 1 — Open the cabinet and find the module
 
@@ -114,7 +123,10 @@ dark block further down beside `BOOT0`/`BOOT1`.
 `SW1` lets you power **just the module board from the USB-C cable**, instead of
 powering the whole battery. **You want this:** it is safer and you do not need
 the battery's main supply on to work on the module. Set `SW1` to take power from
-USB before you begin.
+USB before you begin. (If your USB port cannot deliver enough power, leave
+`SW1` at battery power and use the
+[battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)
+below instead.)
 
 ## Step 3 — Put the module into serial-download mode, powered over USB
 
@@ -143,6 +155,43 @@ USB before you begin.
 > If powering from USB does not bring the chip up on your setup, the fallback is
 > to power the battery normally with **SW2** both ON and the USB cable connected;
 > the serial-download behaviour is the same.
+
+### Alternative: power the unit from its own supply (when your USB port is not enough)
+
+The module alone normally runs fine from a laptop USB-C port, but that is not
+guaranteed on every setup: on one Danish unit the laptop port could not supply
+enough power for the session (reported by Martin, 2026-12). The clean fallback
+is to run the whole session with the battery powered **from its own supply**
+(the unit's power cord), using the USB-C cable for data only. `SW1` stays in
+its normal (battery) position — you only touch `SW2`.
+
+1. Power the battery **down** with the unit's own **power button** — hold it in
+   until it beeps.
+2. Connect the USB-C data cable to the module and your computer (while the unit
+   is off — never hot-plug).
+3. Move **both** `SW2` positions to **ON** (serial download). Leave `SW1` alone.
+4. Power the battery back on with the power button. **The e-ink display stays
+   black and the battery modules blink — that is expected, not a fault**: the
+   module sits in serial-download mode, the vendor app never starts, and
+   nothing drives the panel. The chip is up and fully reachable; confirm with
+   `lsusb | grep -i freescale` as in step 3 above, then continue with step 4.
+5. Do the work (steps 4–5).
+6. **Before shutting down**, flush and unmount the eMMC from the computer side
+   (step 5d: `sync`, then `umount`) so the disk closes cleanly — the module is
+   powered by the unit itself here, and a hard power cut would leave the
+   filesystem dirty.
+7. Hold the **power button** in **long** — until the whole unit shuts down.
+8. Unplug the USB-C cable.
+9. Set **both** `SW2` positions back to **OFF**.
+10. Power the unit on normally, and power-cycle twice as in step 6.
+
+> **Safety trade-off:** this route has the inverter side **live** while the
+> cabinet is open — that is the price of not needing a strong USB port.
+> Nothing in the procedure touches the power electronics, the vendor app does
+> not run (the module waits in serial download), and you only handle the
+> module edge — but keep hands and tools away from everything else, and
+> connect/disconnect the USB-C cable only while the unit is off, in exactly
+> the order above.
 
 ## Step 4 — Load the rescue bootloader (eMMC becomes a USB drive)
 
@@ -304,6 +353,11 @@ sudo umount /mnt/emaldo-root
 
 ## Step 6 — Return the unit to normal boot
 
+(If you used the
+[battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)
+in step 3, its shutdown order — unmount, hold the power button long, unplug
+USB-C, `SW2` both OFF — replaces items 1–4 here.)
+
 1. Power the module **off** (unplug the USB-C cable, or switch `SW1` back).
 2. Set **`SW1`** back to take power **from the battery** (its normal setting).
 3. Move **both** positions of the **`SW2`** boot switch back to **OFF** (normal
@@ -330,7 +384,9 @@ continue with **[INSTALL.md](INSTALL.md)** to stop the vendor app and install
 ## If it does not work
 
 - `lsusb` never shows `15a2:0080` → cable is charge-only, switch is not both
-  ON, or the unit is still powered from the inverter side.
+  ON, the unit is still powered from the inverter side — or your USB port
+  cannot supply enough current (use the
+  [battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)).
 - `imx_usb` fails after one success → power-cycle, then load once.
 - The USB drive appears but `sdX2` is not ext3 → you are looking at the FAT boot
   partition (p1). Use the partition that `lsblk` labels ~3.1 GB.

@@ -160,7 +160,7 @@ below instead.)
 
 The module alone normally runs fine from a laptop USB-C port, but that is not
 guaranteed on every setup: on one Danish unit the laptop port could not supply
-enough power for the session (reported by Martin, 2026-12). The clean fallback
+enough power for the session (reported 2026-12). The clean fallback
 is to run the whole session with the battery powered **from its own supply**
 (the unit's power cord), using the USB-C cable for data only. `SW1` stays in
 its normal (battery) position — you only touch `SW2`.

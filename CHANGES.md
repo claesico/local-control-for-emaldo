@@ -1,3 +1,37 @@
+## v0.33.4 — 2026-12-22
+
+- **Single-port and BST setpoint writes verify correctly (`control.rs`,
+  `main.rs`, `modbus.rs`, [#67](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/67)).**
+  `modbus::read_registers` refuses `count <= 1` client-side (`bad response
+  length`, because a 1-register FC03 is a 7-byte frame on an 8-byte-framed
+  line), but several write paths still requested a 1-register read-back:
+  - **Non-fanout HiSolar writes** (only one port attached, so `fanout` is
+    false) read `req.register` with `count = 1` after a successful FC16
+    write and so *always* failed verification even though the write landed.
+    Policy and safety then retried and burned the 8 writes/min global
+    budget (`global budget 8/min exhausted`). `in_block` writes now read
+    back the 6-register `0x0FD8` block and compare the target word;
+    out-of-block FC06 writes are confirmed by the validated FC06
+    address+value echo (same rule as `rollback()`, since `0x0FD3` is
+    write-only to FC03).
+  - **BST (Power Store) setpoints were blocked on three stacked bugs in the
+    same write path:**
+    - `hard_limited` matched only HiSolar `0x0FD8`, so every BST `0xFE1D`
+      write was refused at Gate 2b with `register is locked by the hard
+      limits`. It now uses the family-aware setpoint register.
+    - `ensure_snapshot`, the BST write read-back and the BST startup-zero
+      read-back all read `0xFE1D` with `count = 1`; all three now read the
+      aligned pair `0xFE1C x2` (inside the FC03-readable `0xFE06 x24` block)
+      and take its second word.
+    - The `--zero-setpoint` exit/boot fail-safe (`zero_bst_setpoint`)
+      likewise read `0xFE1D x1` and, when that returned no value, printed
+      `setpoint unreadable, skipping` **without writing 0 at all**. It now
+      reads the `0xFE1C` pair, zeroes and verifies.
+  New PTY regression tests cover the single-port block write (and that a
+  real read-back mismatch still fails), a full BST controller write through
+  snapshot, startup-zero, write verify and rollback, and the
+  `zero_bst_setpoint` exit helper (all fail on the old code).
+
 ## v0.33.3 — 2026-12-22
 
 - **HiSolar family selection and auto-probe stall fixed (`config.rs`,

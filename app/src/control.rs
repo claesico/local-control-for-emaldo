@@ -881,20 +881,21 @@ impl Controller {
             };
             let mut ok = 0;
             let mut fails = Vec::new();
+            // count=1 FC03 is refused client-side; 0xFE1D is the last word
+            // of the FC03-readable 0xFE06 x24 block, so read (0xFE1C, 2).
+            let (rbase, rcount) = crate::modbus::pair_window(spec.addr);
             for idx in self.bus.port_indices() {
                 let v = self
                     .bus
                     .write_single_at(idx, slave, spec.addr, raw, timeout)
                     .and_then(|_| {
                         self.bus
-                            .read_block_at_retry(idx, slave, spec.addr, 1, timeout)
+                            .read_block_at_retry(idx, slave, rbase, rcount, timeout)
                     });
                 match v {
                     Ok(b)
-                        if b.len() >= 2
-                            && crate::regs::bst_decode_setpoint(u16::from_be_bytes([
-                                b[0], b[1],
-                            ])) == per =>
+                        if crate::modbus::block_word(&b, rbase, spec.addr)
+                            .is_some_and(|w| crate::regs::bst_decode_setpoint(w) == per) =>
                     {
                         ok += 1
                     }
@@ -1101,41 +1102,48 @@ impl Controller {
         } else {
             self.bus.write_single(slave, req.register, raw, timeout)
         };
-        match write_res {
+        let verified: Result<(), String> = match write_res {
+            Err(e) => Err(format!("write failed: {e}")),
+            // Out-of-block registers (0x0FD3 AC toggle etc.) are not
+            // FC03-readable as a block; write_single already validated
+            // the 8-byte FC06 echo of address AND value (same rule as
+            // rollback()).
+            Ok(()) if !in_block => Ok(()),
+            // count=1 FC03 is refused client-side, so read the 6-word
+            // setpoint block back and pick req.register out of it.
+            Ok(()) => self
+                .bus
+                .read_holding(slave, BLK_START, BLK_LEN, timeout)
+                .map_err(|e| format!("read-back failed: {e}"))
+                .and_then(|b| {
+                    if crate::modbus::block_word(&b, BLK_START, req.register) == Some(raw) {
+                        Ok(())
+                    } else {
+                        Err(format!("read-back mismatch (block {b:?})"))
+                    }
+                }),
+        };
+        match verified {
             Ok(()) => {
-                match self.bus.read_holding(slave, req.register, 1, timeout) {
-                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == raw => {
-                        rec.result = "written+verified".into();
-                        self.telem.add_event(
-                            "info",
-                            "control",
-                            format!(
-                                "write {}={} ({}, {}) verified",
-                                spec.name, req.value, req.source, req.reason
-                            ),
-                        );
-                    }
-                    Ok(b) => {
-                        rec.result = format!("error: read-back mismatch (got {b:?})");
-                        self.telem.add_event("error", "control", format!(
-                        "READ-BACK MISMATCH on {}: wrote {raw}, read {b:?} — check hardware", spec.name));
-                    }
-                    Err(e) => {
-                        rec.result = format!("error: read-back failed: {e}");
-                        self.telem.add_event(
-                            "error",
-                            "control",
-                            format!("read-back after write to {} failed: {e}", spec.name),
-                        );
-                    }
-                }
+                rec.result = "written+verified".into();
+                self.telem.add_event(
+                    "info",
+                    "control",
+                    format!(
+                        "write {}={} ({}, {}) verified",
+                        spec.name, req.value, req.source, req.reason
+                    ),
+                );
             }
             Err(e) => {
-                rec.result = format!("error: write failed: {e}");
+                rec.result = format!("error: {e}");
                 self.telem.add_event(
                     "error",
                     "control",
-                    format!("write {}={} failed: {e}", spec.name, req.value),
+                    format!(
+                        "write {}={} ({}, {}) failed verification: {e}",
+                        spec.name, req.value, req.source, req.reason
+                    ),
                 );
             }
         }
@@ -1225,23 +1233,20 @@ impl Controller {
         }
         let mut ok = 0;
         if fam == "bst" {
-            // BST: FC06 zero + decoded read-back per port (single-register
-            // frames are the vendor's own shape for this register).
+            // BST: FC06 zero + read-back per port (count=1 FC03 is refused
+            // client-side, so read the (0xFE1C, 0xFE1D) pair).
+            let set_reg = crate::regs::bst_control::MAX_POWER;
+            let (rbase, rcount) = crate::modbus::pair_window(set_reg);
             for idx in self.bus.port_indices() {
                 let v = self
                     .bus
-                    .write_single_at(idx, slave, crate::regs::bst_control::MAX_POWER, 0, timeout)
+                    .write_single_at(idx, slave, set_reg, 0, timeout)
                     .and_then(|_| {
-                        self.bus.read_block_at_retry(
-                            idx,
-                            slave,
-                            crate::regs::bst_control::MAX_POWER,
-                            1,
-                            timeout,
-                        )
+                        self.bus
+                            .read_block_at_retry(idx, slave, rbase, rcount, timeout)
                     });
                 match v {
-                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => ok += 1,
+                    Ok(b) if crate::modbus::block_word(&b, rbase, set_reg) == Some(0) => ok += 1,
                     Ok(b) => self.telem.add_event(
                         "warn",
                         "control",
@@ -1321,9 +1326,16 @@ impl Controller {
         req: &WriteRequest,
         phases: i32,
     ) -> Result<(i32, Option<String>), String> {
-        use crate::regs::hs_control::{BAT_MAX_POWER, MAX_POWER};
+        use crate::regs::hs_control::BAT_MAX_POWER;
         let cfg = self.cfg.get();
         let limits = self.cfg.limits();
+        // Family-aware setpoint register: hardcoding HiSolar 0x0FD8 here
+        // refused every BST 0xFE1D setpoint as "locked by the hard limits".
+        let max_power_reg = setpoint_reg_fam(if self.effective_family() == "bst" {
+            "bst"
+        } else {
+            "hisolar"
+        });
         // Register units -> whole-bank watts.
         let scale = cfg.control.power_scale.max(1);
         let per_unit = if req.system_watts {
@@ -1332,7 +1344,7 @@ impl Controller {
             scale.saturating_mul(phases)
         };
         match req.register {
-            MAX_POWER => {
+            r if r == max_power_reg => {
                 let soc = crate::hardlimits::usable_soc(
                     &self.telem.current(),
                     crate::telemetry::now_unix(),
@@ -1419,13 +1431,15 @@ impl Controller {
         // voltage). Single-register FC03 reads are not attempted anywhere on
         // HiSolar: the inverter frames requests by 8 bytes and a 7-byte
         // request desynchronises the answer (docs/REGISTERS.md, RTU framing
-        // quirks). BST differs: its vendor ReadControlData reads 0xFE1D x1,
-        // so the BST snapshot is exactly that one register (raw, i.e.
-        // sign-inverted; rollback restores register contents as-is).
+        // quirks). BST differs: its vendor ReadControlData reads 0xFE1D,
+        // so the BST snapshot holds just that one register (raw, i.e.
+        // sign-inverted; rollback restores register contents as-is). Our
+        // FC03 client refuses count=1, so read the aligned pair
+        // (0xFE1C, 0xFE1D) — both inside 0xFE06 x24 — and keep 0xFE1D below.
         let timeout = Duration::from_millis(3000);
         let mut snap = serde_json::Map::new();
         let (blk_start, blk_len): (u16, u16) = if fam == "bst" {
-            (crate::regs::bst_control::MAX_POWER, 1)
+            crate::modbus::pair_window(crate::regs::bst_control::MAX_POWER)
         } else {
             (0x0FD8, 6) // FC16 write target
         };
@@ -2243,5 +2257,301 @@ mod tests {
         assert!(p.contains("refused"), "{p}");
         let p = plain_write_result(&rec("ac_on_off", 1, "written+verified"));
         assert!(p.contains("inverter switch"), "{p}");
+    }
+
+    struct RtuServer {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for RtuServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Read one complete RTU request frame (8B for FC03/FC06, 7+byte count
+    /// +2 for FC16), returning None once `stop` is set.
+    fn read_rtu_frame(
+        m: &mut std::fs::File,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut pfd = libc::pollfd {
+                fd: m.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if rc == 0 {
+                continue;
+            }
+            let mut h = [0u8; 6];
+            m.read_exact(&mut h).ok()?;
+            let mut frame = h.to_vec();
+            if h[1] == crate::modbus::FC_WRITE_MULTIPLE {
+                let mut bc = [0u8; 1];
+                m.read_exact(&mut bc).ok()?;
+                frame.push(bc[0]);
+                let mut tail = vec![0u8; bc[0] as usize + 2];
+                m.read_exact(&mut tail).ok()?;
+                frame.extend_from_slice(&tail);
+            } else {
+                let mut crc = [0u8; 2];
+                m.read_exact(&mut crc).ok()?;
+                frame.extend_from_slice(&crc);
+            }
+            assert_eq!(
+                crate::modbus::crc16(&frame[..frame.len() - 2]),
+                [frame[frame.len() - 2], frame[frame.len() - 1]],
+                "request crc"
+            );
+            return Some(frame);
+        }
+    }
+
+    fn reply_rtu(m: &mut std::fs::File, mut body: Vec<u8>) {
+        use std::io::Write;
+        body.extend(crate::modbus::crc16(&body));
+        m.write_all(&body).unwrap();
+    }
+
+    #[test]
+    fn single_port_in_block_write_is_read_back_and_verified() {
+        let dir = std::env::temp_dir().join(format!("emaldo-nonfanout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let cfg = ConfigStore::load(&path).unwrap();
+
+        let bus = Bus::new();
+        let (master, slave_path) = crate::ptytest::open_pty();
+        bus.attach(crate::serial::SerialPort::open(&slave_path, 9600).unwrap());
+        assert_eq!(bus.len(), 1, "single attached port -> non-fanout path");
+
+        // Initial 0x0FD8 block non-zero so startup-zero also exercises FC16.
+        let block = Arc::new(std::sync::Mutex::new([800u16, 900, 560, 10, 20, 800]));
+        let ignore_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (blk_s, ign_s, stop_s) = (block.clone(), ignore_writes.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            let mut m = master;
+            while let Some(req) = read_rtu_frame(&mut m, &stop_s) {
+                match req[1] {
+                    crate::modbus::FC_READ_HOLDING => {
+                        let addr = u16::from_be_bytes([req[2], req[3]]);
+                        let n = u16::from_be_bytes([req[4], req[5]]);
+                        assert!(n >= 2, "never send a 1-register FC03: {req:?}");
+                        let b = blk_s.lock().unwrap();
+                        let mut data = vec![0u8; (n * 2) as usize];
+                        for (off, chunk) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            let r = addr.wrapping_add(off as u16);
+                            if (0x0FD8..0x0FDE).contains(&r) {
+                                chunk.copy_from_slice(&b[(r - 0x0FD8) as usize].to_be_bytes());
+                            }
+                        }
+                        let mut r = vec![req[0], 3, data.len() as u8];
+                        r.extend_from_slice(&data);
+                        reply_rtu(&mut m, r);
+                    }
+                    crate::modbus::FC_WRITE_MULTIPLE => {
+                        let addr = u16::from_be_bytes([req[2], req[3]]);
+                        let n = u16::from_be_bytes([req[4], req[5]]);
+                        assert_eq!(addr, 0x0FD8);
+                        assert_eq!(n, 6);
+                        if !ign_s.load(std::sync::atomic::Ordering::SeqCst) {
+                            let mut b = blk_s.lock().unwrap();
+                            for j in 0..6usize {
+                                b[j] = u16::from_be_bytes([req[7 + 2 * j], req[8 + 2 * j]]);
+                            }
+                        }
+                        reply_rtu(&mut m, req[..6].to_vec());
+                    }
+                    other => panic!("unexpected fc {other}"),
+                }
+            }
+        });
+        let _server = RtuServer {
+            stop,
+            handle: Some(handle),
+        };
+
+        let mut c = cfg.get();
+        c.hardware.inverter_family = "hisolar".into();
+        c.hardware.inverter_ports = bus.port_paths();
+        c.control.writes_enabled = true;
+        c.control.min_write_interval_ms = 0;
+        c.control.max_writes_per_minute = 600;
+        c.control.inverter_timeout_ms = 400;
+        c.control.skip_noop_writes = false;
+        cfg.set_runtime(c);
+        let telem = TelemStore::new();
+        telem.update(|st| {
+            st.inverter_family = "hisolar".into();
+            st.battery.modules = 3;
+            st.battery.soc_percent = 50.0;
+            st.updated_at = crate::telemetry::now_unix();
+        });
+        let ctrl = Controller::new(cfg, telem, bus, dir.clone());
+        let req = |reg: u16, value: i32| WriteRequest {
+            register: reg,
+            value,
+            source: "policy".into(),
+            reason: "issue67".into(),
+            system_watts: false,
+            phase_offsets: None,
+            fast: false,
+            force_bus: true,
+        };
+
+        let r = ctrl.process(&req(0x0FD8, 300));
+        assert_eq!(r.result, "written+verified", "0x0FD8 write");
+        assert_eq!(block.lock().unwrap()[0] as i16, 300);
+
+        // Non-zero word offset at the end of the block (0x0FDD = index 5).
+        let r = ctrl.process(&req(0x0FDD, 1000));
+        assert_eq!(r.result, "written+verified", "0x0FDD write");
+        assert_eq!(block.lock().unwrap()[5], r.value as u16);
+
+        // A real read-back mismatch must still be caught (not rubber-stamped).
+        ignore_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = ctrl.process(&req(0x0FD8, 777));
+        assert!(
+            r.result.starts_with("error: read-back mismatch"),
+            "mismatch reported: {}",
+            r.result
+        );
+        assert_eq!(block.lock().unwrap()[0] as i16, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bst_write_snapshot_zero_and_rollback_use_pair_readback() {
+        let dir = std::env::temp_dir().join(format!("emaldo-bst-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let cfg = ConfigStore::load(&path).unwrap();
+
+        let bus = Bus::new();
+        let initial_raw = crate::regs::bst_encode_setpoint(500).unwrap();
+        let echos = Arc::new([
+            std::sync::Mutex::new(initial_raw),
+            std::sync::Mutex::new(initial_raw),
+        ]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for i in 0..2 {
+            let (master, slave_path) = crate::ptytest::open_pty();
+            bus.attach_more(crate::serial::SerialPort::open(&slave_path, 9600).unwrap());
+            let (stop_s, echos_s) = (stop.clone(), echos.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut m = master;
+                while let Some(req) = read_rtu_frame(&mut m, &stop_s) {
+                    let addr = u16::from_be_bytes([req[2], req[3]]);
+                    match req[1] {
+                        crate::modbus::FC_READ_HOLDING => {
+                            let n = u16::from_be_bytes([req[4], req[5]]);
+                            assert!(n >= 2, "never send a 1-register FC03: {req:?}");
+                            assert_eq!((addr, n), (0xFE1C, 2), "BST setpoint pair read");
+                            let echo = *echos_s[i].lock().unwrap();
+                            let mut data = Vec::new();
+                            data.extend_from_slice(&0x1234u16.to_be_bytes()); // 0xFE1C neighbour
+                            data.extend_from_slice(&echo.to_be_bytes()); // 0xFE1D
+                            let mut r = vec![req[0], 3, data.len() as u8];
+                            r.extend_from_slice(&data);
+                            reply_rtu(&mut m, r);
+                        }
+                        crate::modbus::FC_WRITE_SINGLE => {
+                            assert_eq!(addr, crate::regs::bst_control::MAX_POWER);
+                            let val = u16::from_be_bytes([req[4], req[5]]);
+                            *echos_s[i].lock().unwrap() = val;
+                            reply_rtu(&mut m, req[..6].to_vec());
+                        }
+                        other => panic!("unexpected fc {other}"),
+                    }
+                }
+            }));
+        }
+        let _servers: Vec<RtuServer> = handles
+            .into_iter()
+            .map(|h| RtuServer {
+                stop: stop.clone(),
+                handle: Some(h),
+            })
+            .collect();
+        drop(stop); // one stop Arc per RtuServer guard now
+
+        let mut c = cfg.get();
+        c.hardware.inverter_family = "bst".into();
+        c.hardware.inverter_slave_id = 0xFF;
+        c.hardware.inverter_ports = bus.port_paths();
+        c.control.writes_enabled = true;
+        c.control.min_write_interval_ms = 0;
+        c.control.max_writes_per_minute = 600;
+        c.control.inverter_timeout_ms = 400;
+        c.control.skip_noop_writes = false;
+        cfg.set_runtime(c);
+        let telem = TelemStore::new();
+        telem.update(|st| {
+            st.inverter_family = "bst".into();
+            st.battery.modules = 3;
+            st.battery.soc_percent = 50.0;
+            st.updated_at = crate::telemetry::now_unix();
+        });
+        let ctrl = Controller::new(cfg, telem, bus, dir.clone());
+        let set_reg = crate::regs::bst_control::MAX_POWER;
+        let req = WriteRequest {
+            register: set_reg,
+            value: 600,
+            source: "policy".into(),
+            reason: "issue67 bst".into(),
+            system_watts: false,
+            phase_offsets: None,
+            fast: false,
+            force_bus: true,
+        };
+
+        // Exercises BST startup-zero pair read-back (initial echo != 0),
+        // ensure_snapshot pair read, and BST write pair read-back.
+        let r = ctrl.process(&req);
+        assert_eq!(r.result, "written+verified", "BST setpoint write");
+        let want = crate::regs::bst_encode_setpoint(600).unwrap();
+        for e in echos.iter() {
+            assert_eq!(*e.lock().unwrap(), want);
+        }
+        let snap: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("prerollback.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            snap["0xfe1d"],
+            serde_json::json!(initial_raw),
+            "snapshot captured the raw 0xFE1D word (not neighbour 0x1234): {snap}"
+        );
+
+        ctrl.rollback().expect("BST rollback from pair snapshot");
+        for e in echos.iter() {
+            assert_eq!(*e.lock().unwrap(), initial_raw);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

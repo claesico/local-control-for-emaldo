@@ -391,11 +391,16 @@ fn zero_hisolar_setpoint(p: &mut serial::SerialPort, slave: u8, to: std::time::D
 /// Raw 0 is the no-command value in both sign conventions. Returns a status.
 fn zero_bst_setpoint(p: &mut serial::SerialPort, slave: u8, to: std::time::Duration) -> String {
     let reg = crate::regs::bst_control::MAX_POWER;
+    // count=1 FC03 is refused client-side; 0xFE1D is inside the readable
+    // 0xFE06 x24 block, so read the aligned pair (0xFE1C, 0xFE1D).
+    let (rbase, rcount) = modbus::pair_window(reg);
     let read_echo = |p: &mut serial::SerialPort| -> Option<u16> {
         for _ in 0..3 {
-            if let Ok(d) = modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, reg, 1, to) {
-                if d.len() >= 2 {
-                    return Some(u16::from_be_bytes([d[0], d[1]]));
+            if let Ok(d) =
+                modbus::read_registers(p, modbus::FC_READ_HOLDING, slave, rbase, rcount, to)
+            {
+                if let Some(w) = modbus::block_word(&d, rbase, reg) {
+                    return Some(w);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2798,5 +2803,71 @@ mod mcu_reset_cli_tests {
             role_of(&a("driver --can-reset 1 2")),
             Role::Driver
         ));
+    }
+
+    #[test]
+    fn zero_bst_setpoint_writes_and_verifies_over_pty() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let reg = crate::regs::bst_control::MAX_POWER;
+        let raw = Arc::new(std::sync::Mutex::new(
+            crate::regs::bst_encode_setpoint(800).unwrap(),
+        ));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (raw_s, writes_s, stop_s) = (raw.clone(), writes.clone(), stop.clone());
+        let (mut master, path) = crate::ptytest::open_pty();
+        let handle = std::thread::spawn(move || {
+            while !stop_s.load(Ordering::SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
+                    continue;
+                }
+                let mut q = [0u8; 8];
+                if master.read_exact(&mut q).is_err() {
+                    break;
+                }
+                assert_eq!(crate::modbus::crc16(&q[..6]), [q[6], q[7]]);
+                match q[1] {
+                    3 => {
+                        let addr = u16::from_be_bytes([q[2], q[3]]);
+                        let n = u16::from_be_bytes([q[4], q[5]]);
+                        assert_eq!((addr, n), (reg & !1, 2), "aligned pair read, never count=1");
+                        let mut r = vec![q[0], 3, 4, 0x00, 0x00];
+                        r.extend_from_slice(&raw_s.lock().unwrap().to_be_bytes());
+                        r.extend(crate::modbus::crc16(&r));
+                        master.write_all(&r).unwrap();
+                    }
+                    6 => {
+                        let addr = u16::from_be_bytes([q[2], q[3]]);
+                        assert_eq!(addr, reg);
+                        *raw_s.lock().unwrap() = u16::from_be_bytes([q[4], q[5]]);
+                        writes_s.fetch_add(1, Ordering::SeqCst);
+                        master.write_all(&q).unwrap();
+                    }
+                    other => panic!("unexpected fc {other}"),
+                }
+            }
+        });
+
+        let mut p = serial::SerialPort::open(&path, 9600).unwrap();
+        let to = std::time::Duration::from_millis(500);
+        assert_eq!(zero_bst_setpoint(&mut p, 0xFF, to), "written, verified 0");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(*raw.lock().unwrap(), 0);
+
+        // Idempotent when already zero: no extra FC06 write.
+        assert_eq!(zero_bst_setpoint(&mut p, 0xFF, to), "already 0");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        drop(p);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
     }
 }

@@ -393,6 +393,22 @@ fn reject_single(count: u16) -> Result<(), ModbusError> {
     }
 }
 
+/// Two-register FC03 window `(start, count = 2)` covering `addr` for a
+/// read-back of a single register: `reject_single` refuses count=1
+/// client-side, so read `addr` together with its even-aligned neighbour
+/// and pick the word out with `block_word`.
+pub fn pair_window(addr: u16) -> (u16, u16) {
+    (addr & !1, 2)
+}
+
+/// One u16 word at register `addr` from a big-endian word block `data`
+/// starting at register `base` (None if `addr` is outside `data`).
+pub fn block_word(data: &[u8], base: u16, addr: u16) -> Option<u16> {
+    let off = addr.checked_sub(base)? as usize * 2;
+    let w = data.get(off..off + 2)?;
+    Some(u16::from_be_bytes([w[0], w[1]]))
+}
+
 /// Read `count` registers (`fc`), returning the payload (`count*2` bytes).
 pub fn read_registers(
     port: &mut SerialPort,
@@ -660,5 +676,21 @@ mod framing_window_tests {
         let buf = vec![0x00, 0x01, 0x2c, 0x04, 0x56, 0x00, 0x00];
         assert_eq!(find_answer(&buf, SLAVE, FC_WRITE_MULTIPLE, 8), None);
         assert_eq!(find_answer(&buf, SLAVE, FC_READ_HOLDING, 7), None);
+    }
+
+    #[test]
+    fn pair_window_and_block_word_extract_single_register() {
+        assert_eq!(pair_window(0xFE1D), (0xFE1C, 2));
+        assert_eq!(pair_window(0x0FD8), (0x0FD8, 2));
+        assert_eq!(pair_window(0), (0, 2));
+        let mut bytes = Vec::new();
+        for w in [0x1234u16, 0xABCD] {
+            bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(block_word(&bytes, 0xFE1C, 0xFE1C), Some(0x1234));
+        assert_eq!(block_word(&bytes, 0xFE1C, 0xFE1D), Some(0xABCD));
+        assert_eq!(block_word(&bytes, 0xFE1C, 0xFE1B), None);
+        assert_eq!(block_word(&bytes, 0xFE1C, 0xFE1E), None);
+        assert_eq!(block_word(&bytes[..3], 0xFE1C, 0xFE1D), None);
     }
 }

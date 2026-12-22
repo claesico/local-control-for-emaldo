@@ -535,6 +535,10 @@ at startup/dead-man **and on process exit** (`--zero-setpoint` is family-aware:
 HiSolar FC16 `0x0FD8`, BST FC06 `0xFE1D` — needed because a latched `0xFE1D`
 survives a stopped driver) and verifies by decoded read-back; writes wait until
 the family is detected, and the pre-write snapshot/rollback cover 0xFE1D.
+`0xFE1D` read-backs (snapshot, write verify, startup zero, `--zero-setpoint`)
+read the aligned pair `0xFE1C x2` rather than the vendor's `0xFE1D x1`,
+because our FC03 client refuses 1-register requests (7-byte framing) and
+both `0xFE1C` and `0xFE1D` lie inside the `0xFE06 x24` block.
 The 24-register field decode is now partly mapped against live Store
 captures (2026-12-14, idle + a latched ±1000 W/phase setpoint): `0xFE11`
 phase voltage x0.1, `0xFE13` grid frequency x0.01, `0xFE1D` the setpoint

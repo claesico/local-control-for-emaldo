@@ -268,6 +268,61 @@ fn the_savings_card_is_computed_only_when_switched_on() {
 }
 
 #[test]
+fn changing_the_per_phase_split_asks_for_the_password_again() {
+    let server = server("phasebal");
+    let admin = login(&server, "admin", ADMIN_PW);
+    let before = server.cfg.get().policy.phase_balance.gain;
+    // A dotted patch without the password is refused and changes nothing.
+    let (status, reply) = send(
+        &server,
+        "POST",
+        "/api/v1/config",
+        &admin,
+        json!({"policy.phase_balance.gain": 0.6}),
+    );
+    assert_eq!(status, 403, "{reply}");
+    assert_eq!(server.cfg.get().policy.phase_balance.gain, before);
+    // With the password it goes through.
+    let ok = json!({"policy.phase_balance.gain": 0.6, "password": ADMIN_PW});
+    assert_eq!(send(&server, "POST", "/api/v1/config", &admin, ok).0, 200);
+    assert_eq!(server.cfg.get().policy.phase_balance.gain, 0.6);
+    // A whole document that keeps the split unchanged needs no password.
+    let doc = send(&server, "GET", "/api/v1/config", &admin, Value::Null).1;
+    assert_eq!(
+        send(
+            &server,
+            "POST",
+            "/api/v1/config",
+            &admin,
+            json!({"config": doc})
+        )
+        .0,
+        200
+    );
+    // But one that would change the split does (a stale page cannot revert
+    // it silently).
+    let mut d2 = doc.clone();
+    d2["policy"]["phase_balance"]["gain"] = json!(0.3);
+    assert_eq!(
+        send(
+            &server,
+            "POST",
+            "/api/v1/config",
+            &admin,
+            json!({"config": d2})
+        )
+        .0,
+        403
+    );
+    // Unrelated dotted keys still work without a password.
+    let other = json!({"policy.reserve_percent": 40.0});
+    assert_eq!(
+        send(&server, "POST", "/api/v1/config", &admin, other).0,
+        200
+    );
+}
+
+#[test]
 fn the_theme_survives_a_config_put_and_reaches_the_role_probe() {
     let server = server("theme");
     let admin = login(&server, "admin", ADMIN_PW);

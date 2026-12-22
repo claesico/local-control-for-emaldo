@@ -1454,17 +1454,41 @@ impl WebServer {
             return;
         }
         let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        // The per-phase split changes how power is dispatched over the three
+        // phases (and a wrong phase map or a swinging gain shows up at the
+        // grid meter), so changing it asks for the signed-in user's password
+        // again on top of the session, as with the hard limits and the
+        // software update.
+        if self.request_touches_phase_balance(&req) {
+            match self.current_user(headers) {
+                Some(user) => {
+                    if let Err((status, error)) =
+                        self.require_password(&user.name, req["password"].as_str().unwrap_or(""))
+                    {
+                        let _ =
+                            respond_json(stream, status, &serde_json::json!({ "error": error }));
+                        return;
+                    }
+                }
+                None => {
+                    let _ =
+                        respond_json(stream, 401, &serde_json::json!({ "error": "unauthorized" }));
+                    return;
+                }
+            }
+        }
         if let Some(c) = req.get("config") {
             self.handle_config_put(stream, &serde_json::to_vec(c).unwrap_or_default());
             return;
         }
         // Dotted-key partial update, e.g. {"policy.optimizer.planner": "dp"}.
         // Lets the Plan page change one field without round-tripping the
-        // whole (secret-masked) document.
+        // whole (secret-masked) document. Keys without a dot are not config
+        // paths (the password field travels here too) and are ignored.
         if let Some(obj) = req.as_object() {
             if obj.keys().any(|k| k.contains('.')) {
                 let mut val = serde_json::to_value(self.cfg.get()).unwrap_or_default();
-                for (k, v) in obj {
+                for (k, v) in obj.iter().filter(|(k, _)| k.contains('.')) {
                     set_dotted(&mut val, k, v.clone());
                 }
                 self.handle_config_put(stream, &serde_json::to_vec(&val).unwrap_or_default());
@@ -1473,6 +1497,20 @@ impl WebServer {
         }
         let masked = config::Store::masked(&self.cfg.get());
         let _ = respond_json(stream, 200, &masked);
+    }
+
+    /// True when a config request would change `policy.phase_balance` —
+    /// either a dotted-key patch into that group or a whole document whose
+    /// split differs from the one stored (a stale page trying to revert it).
+    /// See the password gate in `api_config`.
+    fn request_touches_phase_balance(&self, req: &serde_json::Value) -> bool {
+        if let Some(c) = req.get("config") {
+            let current =
+                serde_json::to_value(self.cfg.get().policy.phase_balance).unwrap_or_default();
+            return c["policy"]["phase_balance"] != current;
+        }
+        req.as_object()
+            .is_some_and(|o| o.keys().any(|k| k.starts_with("policy.phase_balance.")))
     }
 
     /// Returns true when the request may proceed; otherwise writes the

@@ -3746,14 +3746,15 @@ function diffLeaves(base, cur, path, out) {
 // POST `c` as a dotted-key patch against `base`. With no change the current
 // document is only read back, so the caller still gets something for CFG;
 // a changed key without a dot (should not happen) falls back to the whole
-// document. (Ported from Joel Agrell's fork.)
-async function putConfig(c, base) {
+// document. `extra` (e.g. a password for a protected group) rides along in
+// both bodies. (Ported from Joel Agrell's fork.)
+async function putConfig(c, base, extra) {
   const patch = {};
   diffLeaves(base || CFG || {}, c, "", patch);
   const keys = Object.keys(patch);
   if (!keys.length) return call("/api/v1/config");
-  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", { config: c });
-  return call("/api/v1/config", patch);
+  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", Object.assign({ config: c }, extra));
+  return call("/api/v1/config", Object.assign(patch, extra));
 }
 
 function fillSettingsFields(CFG) {
@@ -3877,6 +3878,8 @@ function fillSettingsFields(CFG) {
     $("cfg_phasebal_on").checked = !!pb.enabled;
     $("cfg_phasebal_map").value = (pb.inverter_phases || [0, 1, 2]).map((p) => p + 1).join(",");
     if ($("cfg_phasebal_gain")) $("cfg_phasebal_gain").value = pb.gain ?? 0.5;
+    // The password is asked once per change and never kept in the form.
+    if ($("cfg_phasebal_pw")) $("cfg_phasebal_pw").value = "";
   }
   const sb = po.slot_balance || {};
   if ($("cfg_slotbal_on")) {
@@ -4265,8 +4268,7 @@ function brightnessControls() {
 async function saveSettings() {
   if (!CFG) return;
   readPlannerSettings();
-  const c = JSON.parse(JSON.stringify(CFG));
-  // The schedule and the mode may have changed since this page loaded the
+  const c = JSON.parse(JSON.stringify(CFG));  // The schedule and the mode may have changed since this page loaded the
   // settings; keep the engine's current ones instead of the old copy.
   const fresh = await call("/api/v1/config");
   if (fresh.ok && fresh.j && fresh.j.policy) {
@@ -4472,7 +4474,10 @@ async function saveSettings() {
       unit_id: Math.max(1, Math.min(247, Math.round(n("cfg_extpv_unit", 1)))),
     };
   }
-  const r = await putConfig(c);
+  // The per-phase split is password-protected on the server: the field's
+  // value rides along and is only checked when the save touches that group.
+  const phasebalPw = $("cfg_phasebal_pw") ? $("cfg_phasebal_pw").value : "";
+  const r = await putConfig(c, null, phasebalPw ? { password: phasebalPw } : undefined);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   // The OCPP settings are saved by their own endpoint and read back from the

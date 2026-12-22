@@ -243,6 +243,31 @@ impl GunStatus {
             .then_some(self.max_current_raw)
     }
 
+    /// Per-phase voltage and current from the measurement records, in the
+    /// order L1..L3. All zeros until the records have been read; a phase with
+    /// implausible values reports 0 so a bad read never steers the fuse
+    /// guard or the load calc.
+    pub fn phase_vi(&self) -> ([f64; 3], [f64; 3]) {
+        if !self.measurements_valid {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let f = |r: [u8; 4]| f32::from_be_bytes(r) as f64;
+        let m = &self.measurements;
+        let mut vi = ([0.0; 3], [0.0; 3]);
+        for phase in 0..3 {
+            let (v, i) = (f(m[phase * 2]), f(m[phase * 2 + 1]));
+            if v.is_finite()
+                && i.is_finite()
+                && (0.0..=400.0).contains(&v)
+                && (0.0..=80.0).contains(&i)
+            {
+                vi.0[phase] = v;
+                vi.1[phase] = i;
+            }
+        }
+        vi
+    }
+
     /// Charging power from the measurement records. Records alternate phase
     /// voltage/current (`0x00`=V1, `0x01`=I1, `0x02`=V2, `0x03`=I2, `0x04`=V3,
     /// `0x05`=I3), each a big-endian IEEE-754 f32 (confirmed 2026-12-08:
@@ -251,23 +276,8 @@ impl GunStatus {
         if !self.measurements_valid {
             return None;
         }
-        let f = |r: [u8; 4]| f32::from_be_bytes(r) as f64;
-        let m = &self.measurements;
-        let mut p = 0.0;
-        for phase in 0..3 {
-            let v = f(m[phase * 2]);
-            let i = f(m[phase * 2 + 1]);
-            // Reject garbage (e.g. a phase reporting a wild float) so a bad
-            // read never drives the load calc or the planner.
-            if v.is_finite()
-                && i.is_finite()
-                && (0.0..=400.0).contains(&v)
-                && (0.0..=80.0).contains(&i)
-            {
-                p += v * i;
-            }
-        }
-        Some(p)
+        let (volts, amps) = self.phase_vi();
+        Some((0..3).map(|p| volts[p] * amps[p]).sum())
     }
 }
 

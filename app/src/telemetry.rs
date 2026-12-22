@@ -478,6 +478,14 @@ pub struct EvState {
     pub session: String,
     pub target_current_a: u8,
     pub desired_current_a: u8,
+    /// Unix time until which the unmet part of `target_current_a` is reserved
+    /// by the fuse guard. Armed when the gun reports the car active (or the
+    /// target is raised meanwhile); never by a start command alone.
+    #[serde(skip)]
+    pub ramp_until: u64,
+    /// Amperes the gun measures per phase (L1..L3), 0 when unknown.
+    #[serde(default)]
+    pub current_a: [f64; 3],
     pub blocked_reason: String,
     pub auto: bool,
     /// True while a manually started (button/web) session is running.

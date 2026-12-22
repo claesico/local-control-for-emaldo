@@ -1,3 +1,38 @@
+## 2026-12-22 — Per-phase fuse guard, phase split on by default, EV ramp reservation
+
+Feature branch `feature/per-phase-fuse-guard` (ports of Joel Agrell's fork
+work; bench-verify before merging to main):
+
+- **Per-phase fuse guard.** With the phase split on, the fuse guard no
+  longer limits charging by the fullest phase: each meter phase gets its
+  own cap — what its fuse share leaves above the currents it already
+  carries (house, the battery's own draw, and the car's unmet ramp
+  current) — so a heavy L3 limits only itself instead of the whole
+  charge. Without a split the behaviour is unchanged.
+- **Phase split on by default, "cover your own phase" method.** In
+  discharge each inverter covers its own phase: the share follows each
+  phase's demand (its import plus what its inverter already delivers
+  there), re-evaluated once per meter sample after a 2 s wait. In charge
+  the thirds are spread within the per-phase room the guard leaves. The
+  split still stands down for external balancing directives and when an
+  inverter is silent (equal split over the answering ones). Existing
+  configs keep their stored setting; new installs get
+  `policy.phase_balance.enabled = true`, `gain: 1.0`.
+- **The fuse cap drops only on a real overload.** With a split, the
+  allowed figure leans on the battery's own lagging DC reading and reads
+  low while a charge ramps up; the cap is now lowered only when a phase
+  is actually above the limit. Before, it sawed up and down by about
+  1 kW in a live 10.8 kW charge test on Joel Agrell's install.
+- **EV ramp reservation (`hardware.ev_ramp_reserve_secs`, default 45).**
+  After a start or a raised target the guard reserves only the car's
+  unmet current, and only while the gun reports the car active and
+  inside the window; a full or unplugged car reserves nothing, and a
+  session still waking the inverters reserves its target from the start.
+  After the window the meter's own reading holds the car. The gun's
+  per-phase voltages/currents now reach telemetry (`ev.current_a`).
+- **Charge ramp is 1 kW per 3 s** (was per 10 s), so full headroom is
+  reached within one meter sample on a fast day.
+
 ## 2026-12-22 — Web saves send only what changed; save messages clear themselves; EV max-current cap applies everywhere
 
 - **Web: settings saves send only the changed fields.** Settings, the EV

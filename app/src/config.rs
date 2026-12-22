@@ -274,6 +274,13 @@ pub struct HardwareConfig {
     /// lower it. 0 = no margin.
     #[serde(default = "default_ev_fuse_reserve")]
     pub ev_fuse_reserve_a: u32,
+    /// Seconds the fuse guard holds back the unmet part of the car's target
+    /// current after a start or a raised target, so the battery charge does
+    /// not run into a car that is still ramping up. After the window the
+    /// meter's own reading holds the car. Default 45 s; 0 disables the
+    /// window (the fixed `ev_fuse_reserve_a` margin still applies).
+    #[serde(default = "default_ev_ramp_reserve_secs")]
+    pub ev_ramp_reserve_secs: u32,
     #[serde(default)]
     pub ev_window: String,
     #[serde(default = "default_ev_require_inverters")]
@@ -606,27 +613,31 @@ pub struct PolicyConfig {
     pub slot_balance: SlotBalanceConfig,
 }
 
-/// Per-phase split of the setpoint (phasebal.rs). Off by default: the three
-/// inverters then get the same third each, as the vendor writes it. With it
-/// on, power is shifted between the inverters until the grid meter reads the
-/// same on all three phases. Needs the grid meter and all three inverters.
+/// Per-phase split of the setpoint (phasebal.rs). On by default; off, the
+/// three inverters get the same third each, as the vendor writes it. With it
+/// on (the fork method): in discharge each inverter covers its own phase's
+/// load, in charge the thirds are limited by what the fuse guard leaves each
+/// phase. Needs the grid meter and all three inverters; with a silent
+/// inverter the equal split over the answering ones is used.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PhaseBalanceConfig {
+    /// Whether the split is applied at all.
     pub enabled: bool,
     /// The meter phase (0 = L1, 1 = L2, 2 = L3) each inverter port feeds,
     /// in the order of `hardware.inverter_ports`.
     pub inverter_phases: [u8; 3],
-    /// Share of the measured imbalance corrected per meter sample (0.05..1).
+    /// Share of the change toward the measured split taken per meter sample
+    /// (0.05..1; 1 = directly).
     pub gain: f64,
 }
 
 impl Default for PhaseBalanceConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             inverter_phases: [0, 1, 2],
-            gain: 0.7,
+            gain: 1.0,
         }
     }
 }
@@ -1883,6 +1894,9 @@ fn default_ev_phases() -> u32 {
 fn default_ev_fuse_reserve() -> u32 {
     2
 }
+fn default_ev_ramp_reserve_secs() -> u32 {
+    45
+}
 fn default_ev_charge_mode() -> String {
     "manual".to_string()
 }
@@ -2015,6 +2029,7 @@ impl HardwareConfig {
     pub fn resolve(&mut self) {
         self.ev_min_current_a = self.ev_min_current_a.clamp(6, 16);
         self.ev_max_current_a = self.ev_max_current_a.min(16);
+        self.ev_ramp_reserve_secs = self.ev_ramp_reserve_secs.min(600);
         self.ev_charge_now_hours = self
             .ev_charge_now_hours
             .clamp(1, crate::ev_charge_now::MAX_CHARGE_NOW_HOURS);
@@ -2155,6 +2170,7 @@ impl Default for HardwareConfig {
             ev_max_grid_import_w: 0,
             ev_grid_fuse_a: 0,
             ev_fuse_reserve_a: default_ev_fuse_reserve(),
+            ev_ramp_reserve_secs: default_ev_ramp_reserve_secs(),
             ev_window: String::new(),
             ev_require_inverters: default_ev_require_inverters(),
             ev_charge_mode: default_ev_charge_mode(),

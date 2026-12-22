@@ -99,8 +99,11 @@ disappears.
   Open-Meteo azimuth fix from him; his IEC-61851-aware regulator design is
   the reference for the further hardening of ours. From his newer work: the
   web's dotted-patch config saves (a stale open page can no longer revert
-  edits made elsewhere) and the `ev_max_current_a` cap applied on every
-  current path, not just the auto modes' start decision.
+  edits made elsewhere), the `ev_max_current_a` cap applied on every
+  current path, not just the auto modes' start decision, and the per-phase
+  fuse guard — the phase split as "cover your own phase" with per-phase
+  charge caps and a reservation that holds back only the car's unmet
+  current while it ramps.
 
 - **[wertigpar](https://github.com/wertigpar)** — the
   [ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer)

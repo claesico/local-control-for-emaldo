@@ -773,7 +773,19 @@ impl Engine {
         // Last word on the setpoint: the main fuses. Only ever lowers
         // charging; non-charging setpoints pass through unchanged.
         let wanted_w = setpoint_w;
-        let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit(&cfg, &st, wanted_w, now);
+        // With a per-phase split the guard limits each phase by itself.
+        // Not while an external directive needs symmetric delivery, and not
+        // with a silent inverter (the equal split over the answering ones).
+        let split_on =
+            cfg.phase_balance.enabled && ext.is_none() && !(1..3).contains(&st.inverters.len());
+        let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit_phases(
+            &cfg,
+            &st,
+            wanted_w,
+            now,
+            split_on.then(|| state.phases.phase_w()),
+        );
+        state.phases.set_caps(state.fuse_guard.phase_caps());
         fuse.planning_charge_w = state.charge_room.planning_w();
         let reason = if setpoint_w < wanted_w {
             format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
@@ -907,8 +919,10 @@ impl Engine {
         // phases apart until a restart.
         let mut split_cfg = cfg.phase_balance;
         // Balancing services require symmetric 3-phase delivery; house-load
-        // phase balancing must not skew an external balancing setpoint.
-        if ext.is_some() {
+        // phase balancing must not skew an external balancing setpoint. A
+        // silent inverter has no phase of its own to steer: equal split
+        // over the answering ones.
+        if !split_on {
             split_cfg.enabled = false;
         }
         split_cfg.inverter_phases = self

@@ -433,6 +433,19 @@ impl Ctx {
             } else {
                 false
             };
+            let (_, ev_phase_a) = status.phase_vi();
+            let now = telemetry::now_unix();
+            // The fuse guard holds back the car's unmet current for a short
+            // window after a start or a raised target (the meter lags the
+            // ramp). Armed only when the gun reports the car active: a full
+            // or unplugged car reserves nothing.
+            let ramp_until = if !status.is_ready() {
+                0
+            } else if !st.ev.ready || view.target_current_a > st.ev.target_current_a {
+                now + u64::from(hw.ev_ramp_reserve_secs)
+            } else {
+                st.ev.ramp_until
+            };
             st.ev = telemetry::EvState {
                 available: true,
                 updated_at: reading.at,
@@ -448,6 +461,8 @@ impl Ctx {
                 session: view.session.to_string(),
                 target_current_a: view.target_current_a,
                 desired_current_a: view.desired_current_a,
+                ramp_until,
+                current_a: ev_phase_a,
                 blocked_reason: view.blocked_reason.clone(),
                 auto: view.auto,
                 manual: view.manual,

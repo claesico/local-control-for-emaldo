@@ -1,26 +1,26 @@
-// Per-phase split of the battery setpoint.
+// Per-phase split of the battery setpoint (fork method, as in the v0.11 fork).
 //
 // The three inverters are one per phase, and each takes its own setpoint.
 // Writing the same third to all of them (the default, as the vendor does)
 // makes the bank's total right but ignores where the house load sits: with
 // 2 kW on L1 and little on L2/L3, the battery then exports on two phases
-// what the house imports on the third. A meter that sums the phases sees
-// zero; one that counts each phase by itself sees export and import at once.
+// what the house imports on the third.
 //
 // With `policy.phase_balance` on, the policy still decides the total (all
 // limits, derating and the fuse guard work on it as before) and this module
-// decides how the total is shared: it shifts power between the inverters
-// until the grid meter reads the same on all three phases, which is zero on
-// each while the battery covers the house.
+// decides how the total is shared:
 //
-// It is a slow closed loop on the meter's per-phase power, so it needs no
-// per-inverter measurement and no model of the inverter's efficiency:
+//   discharge  every inverter covers its own phase: the share follows the
+//              phase's house load (grid import + what the inverter delivers
+//              now). A phase that exports gets nothing.
+//   charge     equal thirds, but never more on a phase than the fuse guard
+//              leaves room for (`set_caps`): the rest goes to the other
+//              phases, so a heavy L3 does not limit the whole charge.
 //
-//   offset[i] -= gain * (meter[phase of i] - mean(meter))
-//
-// The offsets always sum to zero, and no inverter is ever asked to run
-// against the direction of the total (one charging while another
-// discharges would only circulate energy through the battery).
+// It needs no per-inverter measurement: it reads the grid meter's per-phase
+// power and remembers what it sent. No inverter is ever asked to run against
+// the direction of the total. Re-evaluated once per meter sample, and only
+// after the inverters had time to act on the last split.
 
 use crate::config::PhaseBalanceConfig;
 use crate::telemetry::MeterState;
@@ -31,48 +31,63 @@ const PHASE_MAX_W: f64 = crate::regs::hs_control::POWER_LIMIT_ABS_MAX as f64;
 const METER_FRESH_SECS: u64 = 15;
 /// Time the inverters get to act on a changed split before the meter is
 /// read for the next correction, s.
-const SETTLE_SECS: u64 = 3;
-/// Imbalance below this is left alone, W.
+const SETTLE_SECS: u64 = 2;
+/// A discharge split is left alone while the phases read this close to each
+/// other, W.
 const DEADBAND_W: f64 = 30.0;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PhaseBalancer {
-    /// Offset from the equal split per inverter port, W (sums to zero).
-    offsets: [f64; 3],
-    /// Meter sample the offsets were last corrected on.
+    /// Share of the total per meter phase (sums to 1).
+    shares: [f64; 3],
+    /// The total the shares were last applied to, W.
+    last_total: f64,
+    /// Meter sample the shares were last corrected on.
     corrected_at: u64,
     /// Last time a split went to the inverters.
     wrote_at: u64,
+    /// What each meter phase can take in charge right now, W.
+    caps: Option<[i32; 3]>,
 }
 
-/// Share `total` over three phases as `total/3 + offsets`, every share
-/// inside `[lo, hi]`, the sum kept at `total` (when the box allows it).
-fn project(total: f64, offsets: [f64; 3], lo: f64, hi: f64) -> [f64; 3] {
-    let per = total / 3.0;
-    let mut sp = [per + offsets[0], per + offsets[1], per + offsets[2]];
-    let mut fixed = [false; 3];
-    for _ in 0..3 {
-        for i in 0..3 {
-            if sp[i] <= lo {
-                sp[i] = lo;
-                fixed[i] = true;
-            } else if sp[i] >= hi {
-                sp[i] = hi;
-                fixed[i] = true;
-            }
-        }
-        let free = fixed.iter().filter(|f| !**f).count();
-        let rest = total - sp.iter().sum::<f64>();
-        if free == 0 || rest.abs() < 0.5 {
-            break;
-        }
-        for i in 0..3 {
-            if !fixed[i] {
-                sp[i] += rest / free as f64;
-            }
+impl Default for PhaseBalancer {
+    fn default() -> Self {
+        Self {
+            shares: [1.0 / 3.0; 3],
+            last_total: 0.0,
+            corrected_at: 0,
+            wrote_at: 0,
+            caps: None,
         }
     }
-    sp
+}
+
+/// Share `total` over three phases in proportion to `weights`, no phase above
+/// its cap; what a capped phase cannot take goes to the others.
+fn distribute(total: f64, weights: [f64; 3], caps: [f64; 3]) -> [f64; 3] {
+    let mut out = [0.0; 3];
+    let mut fixed = [false; 3];
+    for _ in 0..3 {
+        let rest = total - (0..3).filter(|&p| fixed[p]).map(|p| out[p]).sum::<f64>();
+        let wsum: f64 = (0..3).filter(|&p| !fixed[p]).map(|p| weights[p]).sum();
+        if rest <= 0.0 || wsum <= 0.0 {
+            break;
+        }
+        let capped: Vec<usize> = (0..3)
+            .filter(|&p| !fixed[p] && rest * weights[p] / wsum >= caps[p])
+            .collect();
+        if capped.is_empty() {
+            for p in (0..3).filter(|&p| !fixed[p]) {
+                out[p] = rest * weights[p] / wsum;
+            }
+            break;
+        }
+        for p in capped {
+            out[p] = caps[p];
+            fixed[p] = true;
+        }
+    }
+    out
 }
 
 /// Re-key the configured inverter→phase assignment from
@@ -97,6 +112,17 @@ pub fn resolve_phase_map(hw_ports: &[String], bus_paths: &[String], phases: &[u8
 }
 
 impl PhaseBalancer {
+    /// What each meter phase can take in charge right now (the fuse guard's
+    /// per-phase room, own draw included); None = no limit but the inverters'.
+    pub fn set_caps(&mut self, caps: Option<[i32; 3]>) {
+        self.caps = caps;
+    }
+
+    /// The setpoint each meter phase was last given, W (+ = charge).
+    pub fn phase_w(&self) -> [i32; 3] {
+        std::array::from_fn(|p| (self.shares[p] * self.last_total).round() as i32)
+    }
+
     /// The split for a whole-bank setpoint of `total_w`: the offset from
     /// `total_w / 3` for each inverter port, in whole watts summing to zero.
     /// None when the equal split should be used (off, no fresh meter, or
@@ -122,47 +148,56 @@ impl PhaseBalancer {
             return None;
         }
         if total_w == 0 {
-            // Nothing flows, so nothing can be shared; the offsets are kept
+            // Nothing flows, so nothing can be shared; the shares are kept
             // for when it does (the load usually sits where it was).
+            self.last_total = 0.0;
             return None;
         }
-        // One correction per meter sample, and only on a sample taken after
-        // the inverters had time to act on the previous write.
-        if meter.updated_at != self.corrected_at && meter.updated_at >= self.wrote_at + SETTLE_SECS
+        let total = f64::from(total_w);
+        let gain = cfg.gain.clamp(0.05, 1.0);
+        let mut per_phase = [0.0; 3];
+        if total > 0.0 {
+            // Charge: equal thirds within each phase's room.
+            let caps = match self.caps {
+                Some(c) => c.map(|w| f64::from(w.max(0)).min(PHASE_MAX_W)),
+                None => [PHASE_MAX_W; 3],
+            };
+            per_phase = distribute(total, [1.0; 3], caps);
+            let sum: f64 = per_phase.iter().sum();
+            if sum > 0.0 {
+                self.shares = per_phase.map(|v| v / sum);
+            }
+        } else if meter.updated_at != self.corrected_at
+            && meter.updated_at >= self.wrote_at + SETTLE_SECS
         {
-            let m = [
-                meter.power_w[map[0] as usize] as f64,
-                meter.power_w[map[1] as usize] as f64,
-                meter.power_w[map[2] as usize] as f64,
-            ];
-            let mean = (m[0] + m[1] + m[2]) / 3.0;
-            if m.iter().any(|v| (v - mean).abs() >= DEADBAND_W) {
-                let gain = cfg.gain.clamp(0.05, 1.0);
-                for (i, v) in m.iter().enumerate() {
-                    // Importing more than the others: this phase needs
-                    // more discharge (or less charge).
-                    self.offsets[i] -= gain * (v - mean);
+            // Discharge: each inverter covers its phase. The phase's load is
+            // what it imports plus what the inverter already delivers there.
+            let g = meter.power_w.map(f64::from);
+            let mean = (g[0] + g[1] + g[2]) / 3.0;
+            if g.iter().any(|v| (v - mean).abs() >= DEADBAND_W) {
+                let sent = if self.last_total < 0.0 {
+                    self.shares.map(|s| -s * self.last_total)
+                } else {
+                    [0.0; 3]
+                };
+                let demand: [f64; 3] = std::array::from_fn(|p| (g[p] + sent[p]).max(0.0));
+                let sum: f64 = demand.iter().sum();
+                if sum > 1.0 {
+                    for (p, d) in demand.iter().enumerate() {
+                        self.shares[p] += gain * (d / sum - self.shares[p]);
+                    }
                 }
             }
             self.corrected_at = meter.updated_at;
         }
-        let total = total_w as f64;
-        let (lo, hi) = if total < 0.0 {
-            (-PHASE_MAX_W, 0.0)
-        } else {
-            (0.0, PHASE_MAX_W)
-        };
-        let sp = project(total, self.offsets, lo, hi);
-        let per = total / 3.0;
-        // What could not be applied is forgotten, so a saturated phase does
-        // not wind the offsets up.
-        self.offsets = [sp[0] - per, sp[1] - per, sp[2] - per];
+        self.last_total = total;
+        if total < 0.0 {
+            per_phase = distribute(-total, self.shares.map(|s| s.max(0.0)), [PHASE_MAX_W; 3]);
+        }
+        let sign = total.signum();
         let per_i = total_w / 3;
-        let mut out = [
-            sp[0].round() as i32 - per_i,
-            sp[1].round() as i32 - per_i,
-            sp[2].round() as i32 - per_i,
-        ];
+        let mut out: [i32; 3] =
+            std::array::from_fn(|i| (sign * per_phase[map[i] as usize]).round() as i32 - per_i);
         // Whole watts: put the rounding remainder on the largest share.
         let rest: i32 = out.iter().sum();
         if rest != 0 {
@@ -236,6 +271,8 @@ mod tests {
     ) -> ([i32; 3], [i32; 3]) {
         let mut b = PhaseBalancer::default();
         let per = total / 3;
+        // The equal split is what is delivered when the loop starts.
+        b.last_total = f64::from(total);
         let mut sp = [per; 3];
         let mut grid = [0; 3];
         let observe = |sp: &[i32; 3], grid: &mut [i32; 3]| {
@@ -283,13 +320,17 @@ mod tests {
     #[test]
     fn never_runs_an_inverter_against_the_total() {
         // Phase 2 exports by itself (PV there); the others import. The
-        // battery covers less than the two loaded phases need.
+        // battery covers less than the two loaded phases need: they share
+        // it in proportion to their load, the exporting phase gets nothing.
         let (grid, sp) = settle(&cfg(), [1500, 900, -600], -1200, 30);
         assert!(sp.iter().all(|w| *w <= 0), "sp {sp:?}");
         assert_eq!(sp.iter().sum::<i32>(), -1200);
         assert_eq!(sp[2], 0);
-        // The two loaded phases end level with each other.
-        assert!((grid[0] - grid[1]).abs() <= 30, "grid {grid:?}");
+        assert!(
+            (sp[0] + 750).abs() <= 5 && (sp[1] + 450).abs() <= 5,
+            "sp {sp:?}"
+        );
+        assert!(grid[0] > grid[1], "grid {grid:?}");
     }
 
     #[test]
@@ -301,22 +342,38 @@ mod tests {
     }
 
     #[test]
-    fn charging_fills_the_lightly_loaded_phases_first() {
-        let (grid, sp) = settle(&cfg(), [1000, 200, 200], 3000, 30);
-        assert!(sp.iter().all(|w| *w >= 0), "sp {sp:?}");
-        assert_eq!(sp.iter().sum::<i32>(), 3000);
-        assert!(sp[0] < sp[1], "sp {sp:?}");
-        let spread = grid.iter().max().unwrap() - grid.iter().min().unwrap();
-        assert!(spread <= 60, "grid {grid:?}");
+    fn charging_is_equal_thirds_within_each_phases_room() {
+        let m = meter(1000, [1000, 200, 200]);
+        let mut b = PhaseBalancer::default();
+        let off = b.step(&cfg(), &m, 6000, 1000).unwrap();
+        assert_eq!(off, [0, 0, 0]);
+        // L3 has room for only 800 W: the other two take the rest.
+        b.set_caps(Some([3600, 3600, 800]));
+        let off = b.step(&cfg(), &m, 6000, 1001).unwrap();
+        let sp: Vec<i32> = off.iter().map(|o| 2000 + o).collect();
+        assert_eq!(sp, [2600, 2600, 800]);
+        assert_eq!(b.phase_w(), [2600, 2600, 800]);
+    }
+
+    #[test]
+    fn discharge_follows_a_load_that_moves_between_phases() {
+        let c = cfg();
+        // The load moves from L1 to L3; the shares follow within a few rounds.
+        let (_, sp) = settle(&c, [1500, 200, 200], -1900, 12);
+        assert!(sp[0] < -1400, "sp {sp:?}");
+        let (_, sp) = settle(&c, [200, 200, 1500], -1900, 12);
+        assert!(sp[2] < -1400, "sp {sp:?}");
     }
 
     #[test]
     fn equal_split_without_a_fresh_meter_or_when_off() {
         let mut b = PhaseBalancer::default();
         let m = meter(1000, [1000, 0, 0]);
-        assert!(b
-            .step(&PhaseBalanceConfig::default(), &m, -900, 1000)
-            .is_none());
+        let off = PhaseBalanceConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(b.step(&off, &m, -900, 1000).is_none());
         assert!(b
             .step(&cfg(), &m, -900, 1000 + METER_FRESH_SECS + 1)
             .is_none());
@@ -346,7 +403,7 @@ mod tests {
             first
         );
         assert_ne!(
-            b.step(&c, &meter(1008, [900, 0, 0]), -900, 1008).unwrap(),
+            b.step(&c, &meter(1008, [0, 450, 0]), -900, 1008).unwrap(),
             first
         );
     }

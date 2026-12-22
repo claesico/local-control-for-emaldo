@@ -557,7 +557,7 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
 | `min_slots` | `4` | Minimum consecutive `Intent::Sleep` planner slots to form a planned sleep run. Does **not** limit dynamic doze cycles. |
 | `reassert_secs` | `3` | While `SleepController` holds sleep, re-writes `0` to `inverter_*` at least this often (MCU auto-revert is ~15–20 s). |
 | `mcu_dir` | `/sys/class/mcu/mcu1` | Sysfs dir containing `inverter_0..N` switch nodes (see the `/dev/mcu1` open-gate note below for writes to take effect). |
-| `prewake_secs` | `60` | Lead time before a non-`Sleep` planner slot to start waking. |
+| `prewake_secs` | `60` | Lead time before a non-`Sleep` planner slot to start waking from planned sleep; for dynamic doze (since v0.33.8) only before a slot with non-zero work after hard limits. |
 | `daylight` | `"probe"` | Daytime behaviour for PV-less sleep: `"probe"` (hourly PV probes), `"meter"` (external AC solar via live grid meter, no hourly probes), `"awake"` (no sleep while `sun_up`), `"sleep"` (follow plan on planned-sleep slots; dynamic doze still applies outside planned sleep). |
 | `wake_pv_w` | `300` | PV power that latches the unit awake on a probe/surplus to store PV. |
 | `probe_secs` | `120` | Length of an hourly PV probe window when asleep in daylight with `daylight = "probe"`. |
@@ -565,7 +565,7 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
 | `doze_delay_secs` | `300` | Continuous idle below `doze_pv_w` required before an awake unit enters dynamic doze. |
 
 <a id="sleep-and-doze"></a>
-### Doze mechanics, cycling, and known quirks (live-checked 2026-12-22)
+### Doze mechanics, cycling, and behaviour (updated for v0.33.8)
 
 `DaylightGate` (`policy.rs`) is a stateful thermostat with hysteresis:
 
@@ -573,8 +573,10 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
   computed from site latitude/longitude; when `daylight = "meter"`, MPPT
   probing is skipped and meter-export logic `export_wake` drives wakes).
 - **Entering doze from awake:** when policy computes `idle_now`
-  (`setpoint_w == 0` and optimize mode with no boost/recharge/reserve/
-  override/external directive) and `pv_w < doze_pv_w` (or night: `pv_w`
+  (effective setpoint `== 0` after previewing hard-limit, fuse-headroom and
+  protection-derate clamps — pure preview via `doze_idle_watts` since
+  v0.33.8 — and optimize mode with no boost/recharge/reserve/override/
+  external directive) and `pv_w < doze_pv_w` (or night: `pv_w`
   pinned to `0` when `!sun_up`), `armed_since` starts. Once `doze_delay_secs`
   elapses continuously, it emits `Gate::Doze("doze: PV ... W under the
   inverters' overhead")` by day or `"doze: night idle, inverters off until
@@ -585,12 +587,18 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
   `pv_w >= wake_pv_w` = 300 W) it holds until PV drops below `doze_pv_w`
   again (the 150–300 W hysteresis band prevents cloud-edge flapping).
 - **While dozed (`self.off = true`):**
-  - **Work / pre-wake yield:** if `!ctx.idle` (any pre-clamp non-zero plan
-    or forced target, or policy not idle) or `ctx.wake_soon` (an upcoming
-    non-`Sleep` planner slot within `prewake_secs`), the gate resets its
-    state to default (`*self = Self::default()`) and returns `Abstain`.
-    For doze (outside planned `Sleep` slots) policy `want_sleep` is then
-    `false` → `SleepController` drives switches to `1` on its next 1 s tick.
+  - **Work / work pre-wake yield:** if `!ctx.idle` (post-clamp effective
+    setpoint non-zero or forced work, so doze isn't allowed) or
+    `ctx.wake_soon` (passed to `DaylightGate` as **work pre-wake** via
+    `plan_work_prewake` since v0.33.8: an upcoming slot within
+    `prewake_secs` whose planned power survives hard limits as non-zero),
+    the gate resets its state to default (`*self = Self::default()`) and
+    returns `Abstain`. For doze (outside planned `Sleep` slots) policy
+    `want_sleep` is then `false` → `SleepController` drives switches to
+    `1` on its next 1 s tick. Merely zero-watt `Idle` planner slot
+    boundaries no longer wake a doze or reset its timer. (Broad
+    non-`Sleep` `plan_prewake` is still used for planned `Intent::Sleep`
+    slots and `export_wake` meter logic — unchanged.)
   - **Daylight hourly probe (`daylight = "probe"`):** while dozed by day,
     at the next **wall-clock hour change** (`now / 3600 != probe_hour`,
     i.e. top of the UTC hour, not 60 min after switching off) the gate
@@ -607,38 +615,48 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
   and leaves planned sleep to policy in `"sleep"`. `daylight = "awake"`
   also keeps an idle daytime unit out of dynamic doze.
 
-**Known doze quirks (tracked in [#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68) — current behaviour, not yet changed in code):**
+**Doze quirks fixed in v0.33.8 ([#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68)).**
+These three behaviours were observed live on 2026-12-22 on v0.33.7, fixed in
+v0.33.8, and are documented here both for how v0.33.8 behaves and to help
+interpret logs from older binaries:
 
-1. **`idle_now` is computed before fuse-guard and hard-limit clamps.**
-   `policy.rs` evaluates `setpoint_w == 0` for `idle_now` *before* applying
-   `fuse_guard.policy_limit` and `limits.gate`. Live 2026-12-22 (12:58–13:20
-   UTC): the DP plan requested ~165–170 W charge, hard limits held it to
-   **0 W** (`hard limit (battery at the 95 % maximum): ... held to 0 W` at
-   SOC ~95.6 % against a 95 % cap), so the actual setpoint was `0 W` for
-   over 20 minutes — yet `ctx.idle` stayed `false` and **doze never armed**
-   while the inverters sat on drawing standby bleed. If you see keepalive
-   `0 W` writes with a `"held to 0 W"` reason every ~5 min and no doze, this
-   is why.
-2. **Doze timer resets on every yield → ~5 min on / ~10 min off cycling.**
-   Because leaving doze resets `DaylightGate` to `Default` (clearing
-   `armed_since`), a brief yield to a non-sleep slot or pre-wake window
-   forces a fresh full `doze_delay_secs` (300 s) wait before dozing again.
-   Live on 2026-12-22 with `PV 0 W < 150 W` and non-`Sleep` (`Idle`) planner
-   slots: off ~12:05 → on ~12:14 → off 12:19 → on ~12:29 → off 12:34 → on
-   ~12:44 → off ~12:49 — roughly **3 off/on cycles per hour** (~5–6 min on,
-   ~9–10 min off) with `min_slots = 4` untouched. `min_slots` cannot
-   prevent this; to stop doze cycling entirely in a window set
-   `policy.sleep.enabled = false` temporarily (or schedule an override),
-   understanding that forfeits the sleep savings in that window.
-3. **`inverters on (slot ended)` is a generic log label.** In
-   `SleepController::tick` (`sleep.rs`), every non-silent wake (with
-   `sc.enabled`) logs `inverters on (slot ended)` — whether it was a
-   planner slot boundary, a doze yield, a pre-wake, an hourly PV probe
-   (`probe: measuring PV`), a PV surplus wake, or a hold release. Do not
-   read `"slot ended"` literally. To find the real reason at that moment,
-   check `driver-stderr.log` around that timestamp for `probe`/`wake`
-   context or policy telemetry (`policy.reason` in `/api/v1/status` or
-   MQTT `<topic_prefix>/policy/reason`, published by the slow snapshot).
+1. **Charge held to 0 W by hard limits now counts as idle for doze.**
+   On v0.33.7 `idle_now` checked `setpoint_w == 0` *before* hard limits, so
+   a planner charge of ~165–170 W held to **0 W** by the SOC ceiling
+   (SOC ~95.6 % against 95 % cap) kept `idle_now` false and blocked doze for
+   22+ minutes while inverters sat idle burning standby bleed. Since
+   v0.33.8 `doze_idle_watts` previews hard-limit, fuse-headroom and derate
+   clamps purely (no mutation of the fuse-guard ramp state, which still
+   runs once on the real setpoint) and `idle_now` uses that effective
+   value — so charge that hard limits hold at 0 W lets doze arm normally.
+2. **Zero-watt `Idle` slot pre-wakes no longer wake doze or reset its
+   timer.** On v0.33.7 `DaylightGate` received broad `plan_prewake` (true
+   for *any* non-`Sleep` slot, including zero-watt `Idle` slots), so on
+   PV-less days with `Idle` slots every 15-minute boundary reset
+   `armed_since` and forced another 300 s awake — live ~5 min on / ~10 min
+   off cycling (~3 cycles/hour). Since v0.33.8 `DaylightGate` receives
+   `plan_work_prewake` (only slots whose planned power survives hard
+   limits as non-zero), so doze holds straight through consecutive
+   zero-power `Idle` slot boundaries — and still pre-wakes `prewake_secs`
+   ahead of an actual non-zero work slot or wakes immediately when
+   `!ctx.idle` (post-clamp work target non-zero). A real work interval
+   still re-arms `doze_delay_secs` from scratch once it ends (deliberate).
+3. **Wake log lines now show the actual wake cause.** On v0.33.7
+   `SleepController` logged `inverters on (slot ended)` for every wake.
+   Since v0.33.8 `inverters on (...)` carries the reason:
+   - `inverters on (probe: measuring PV)` / `inverters on (wake: PV ... W,
+     storing the surplus)` for PV gate probes/wakes;
+   - the current planner/policy reason (e.g. plan slot or `hard limit ...`
+     reason) for policy wakes, falling back to `inverters on (planner idle)`
+     when policy supplies no reason string;
+   - `inverters on (EV charger rail active)` when the built-in EV gun rail
+     hold (`ev_busy`) wakes switches while desired sleep is still set;
+   - `inverters on (kept awake: ...)` on an external `inhibit` hold;
+   - unchanged `inverters on (policy silent (dead-man))` and
+     `inverters on (sleep disabled)`.
+   Only `inverters on (slot ended)` on binaries **≤ v0.33.7** had the
+   generic meaning; `s.sleep.reason` in `/api/v1/status` is still populated
+   while sleeping and cleared on wake as before.
 
 ### Reads, writes and telemetry during sleep and wake (operator guide)
 
@@ -697,10 +715,11 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
   a setpoint on the tick `want_sleep` turns `false` — before the 1 s sleep
   thread has necessarily finished switching `inverter_*` to `1`, and
   while inverters are still in their ~15–25 s Modbus boot window. Live on
-  2026-12-22 this looked like:
-  `inverters on (slot ended)` → within ~10 s `write max_power=0 partial:
-  1 ok, ["inv0: read block: timeout"]` (or 2 of 3) → ~10–15 s later
-  `written+verified` / `verified on 3 inverter(s)` and `read cycle` clean.
+  2026-12-22 (v0.33.7, which still labelled wakes `slot ended`) this looked
+  like: `inverters on (slot ended)` → within ~10 s `write max_power=0
+  partial: 1 ok, ["inv0: read block: timeout"]` (or 2 of 3) → ~10–15 s later
+  `written+verified` / `verified on 3 inverter(s)` and `read cycle` clean
+  (same sequence on v0.33.8+, with the wake line naming its real reason).
   Policy's unverified-write retry (`retry` every few policy ticks while
   `confirmed_w != reg`, rate-limited by `min_write_interval_ms`) clears
   this on its own. **Do not restart Driver for these brief post-wake
@@ -964,13 +983,13 @@ incremental image over whatever the chip already holds.
   CH9344 node wedges the port, the driver's hot re-probe then times out
   and drops the inverter to "silent serial nodes ignored" — the bank
   shows 3→2 inverters; restarting the driver recovers all three.
-- **Sleep/doze logs and counters mislead without context (see the
+- **Sleep/doze logs and counters need context (see the
   [Sleep and doze guide](#sleep-and-doze)).** During Sleep,
   `read cycle: hisolar blocks ... timeout` warnings are expected and
   `inverters` telemetry retains last pre-sleep values — check
   `sleep.sleeping` (MQTT `sleep/sleeping`), not `inverters[].running`.
-  `inverters on (slot ended)` is logged for every kind of wake (probes,
-  doze yields, holds), not just slot ends. One `partial`/timeout setpoint
+  On v0.33.8+ `inverters on (...)` names the real wake cause (on ≤ v0.33.7
+  it always said `(slot ended)`). One `partial`/timeout setpoint
   write in the first ~20 s after wake is normal boot lag and self-heals.
   Restarting Driver mid-Sleep wakes the switches via `poll_mcu` and resets
   `DaylightGate` timers; `inverter_switches` must stay `true` so `mcu_gate`

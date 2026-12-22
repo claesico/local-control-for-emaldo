@@ -165,12 +165,12 @@ operation* under **Setup → Battery / hardware** controls daytime probing:
 in [DRIVER_OPERATION.md](../DRIVER_OPERATION.md#sleep-and-doze)):
 
 - Inverter switch-offs are logged as `inverters off (sleep: doze: ...)` or
-  `planned slot`. Every wake in the log is labelled `inverters on (slot
-  ended)` — even hourly PV probes and doze wake-ups — so read `"slot ended"`
-  as "woke up", not literally the end of a planner slot. While switches are
-  off, the status `sleep.sleeping` flag (and the MQTT `sleep/sleeping`
-  sensor) is authoritative; `inverters` telemetry can still show last-seen
-  pre-sleep values.
+  `planned slot`. On v0.33.8 and newer each wake logs its actual reason
+  (`inverters on (probe: measuring PV)`, `inverters on (wake: PV ...)` etc.);
+  builds up to v0.33.7 labelled every wake `inverters on (slot ended)`.
+  While switches are off, the status `sleep.sleeping` flag (and the MQTT
+  `sleep/sleeping` sensor) is authoritative; `inverters` telemetry can
+  still show last-seen pre-sleep values.
 - Timeout warnings (`read cycle: hisolar blocks ... timeout`) in the driver
   log during sleep are **expected** — the inverters are powered off.
 - One setpoint write failing (`partial` or a read timeout) in the first
@@ -178,12 +178,15 @@ in [DRIVER_OPERATION.md](../DRIVER_OPERATION.md#sleep-and-doze)):
   it retries and verifies on its own. **Restarting the driver while asleep
   or dozing wakes the inverters** and restarts the 5-minute doze delay, so
   avoid restarting just to check on a sleeping unit.
-- `min_slots` limits only planner *sleep slots*, not doze cycles: on dark
-  winter days with idle (non-sleep) slots, doze can currently cycle roughly
-  once per quarter-hour (~5 min on, ~10 min off) — a known quirk tracked in
-  issue #68. If that wear or bleed outweighs savings for a day, switch
-  *Sleep when idle* off temporarily (or set *Daylight operation* to *Stay
-  awake during daylight* for daytime hours).
+- `min_slots` limits planner *sleep slots*, not doze cycles. Since v0.33.8
+  (issue #68 fixed), doze no longer wakes just because a zero-power *Idle*
+  slot is about to start — it holds through those slot boundaries and
+  only pre-wakes early before real non-zero work (or wakes on solar probes,
+  solar above ~300 W, or work appearing now). Charge that hard limits hold
+  at 0 W (such as at the SOC ceiling) also counts as idle for doze in
+  v0.33.8, so a full battery isn't kept awake just for a zeroed charge
+  plan. If you still want the inverters held on for a period (e.g. manual
+  testing), switch *Sleep when idle* off temporarily.
 
 ## 4. The Plan tab — what the optimizer is doing and why
 

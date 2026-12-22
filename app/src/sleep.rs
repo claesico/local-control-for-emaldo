@@ -194,7 +194,7 @@ impl SleepController {
         let mut sleeping = self.sleeping.lock().unwrap();
         let reason = if silent {
             "dead-man: policy silent".to_string()
-        } else if let Some(h) = hold {
+        } else if let Some(h) = &hold {
             format!("kept awake: {h}")
         } else {
             reason
@@ -243,11 +243,20 @@ impl SleepController {
                         s.sleep.reason = String::new();
                     });
                     let why = if silent {
-                        "policy silent (dead-man)"
+                        "policy silent (dead-man)".to_string()
                     } else if !sc.enabled {
-                        "sleep disabled"
+                        "sleep disabled".to_string()
+                    } else if hold.is_some() {
+                        reason.clone()
+                    } else if ev_busy {
+                        "EV charger rail active".to_string()
+                    } else if !reason.is_empty() {
+                        // The policy's current wake reason (probe, PV
+                        // surplus, plan slot) instead of "slot ended" on
+                        // every wake (#68).
+                        reason.clone()
                     } else {
-                        "slot ended"
+                        "planner idle".to_string()
                     };
                     self.telem
                         .add_event("info", "sleep", format!("inverters on ({why})"));
@@ -372,6 +381,45 @@ mod tests {
         assert_eq!(state(&mcu), ["1", "1", "1"]);
         assert!(!c.sleeping());
         assert!(!telem.current().sleep.sleeping);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_log_reports_actual_wake_reason() {
+        let (dir, cfg, telem) = fixture("wake-reason");
+        let c = SleepController::new_detached(cfg, telem.clone());
+
+        c.set_desired(true, "sleep: doze: PV 0 W under the inverters' overhead");
+        c.tick_for_test();
+        assert!(c.sleeping());
+        c.set_desired(false, "probe: measuring PV");
+        c.tick_for_test();
+        assert!(!c.sleeping());
+        let evs = telem.events();
+        assert!(
+            evs.iter()
+                .any(|e| e.message == "inverters on (probe: measuring PV)"),
+            "wake reason in log: {evs:?}"
+        );
+
+        // A built-in EV session waking inverters overrides sleep even when
+        // desired.sleep is still true: label the actual cause.
+        c.set_desired(true, "sleep: planned slot");
+        c.tick_for_test();
+        assert!(c.sleeping());
+        telem.update(|s| {
+            s.ev.available = true;
+            s.ev.session = "charging".into();
+        });
+        c.tick_for_test();
+        assert!(!c.sleeping());
+        let evs = telem.events();
+        assert!(
+            evs.iter()
+                .any(|e| e.message == "inverters on (EV charger rail active)"),
+            "EV wake reason in log: {evs:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

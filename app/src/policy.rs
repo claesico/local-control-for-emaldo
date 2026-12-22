@@ -489,6 +489,9 @@ impl Engine {
         // A non-sleep slot starts within the pre-wake window (the
         // inverters need ~25 s to boot before their slot).
         let mut wake_soon = false;
+        // Same window for slots that actually plan non-zero work (used by
+        // DaylightGate doze exits, issue #68).
+        let mut work_wake_soon = false;
         // A schedule override is a hard constraint and keeps the unit awake.
         let mut override_active = false;
         let mut store_export = false;
@@ -617,6 +620,7 @@ impl Engine {
             // The daylight gate needs the same boot lead time before a
             // non-sleep slot as a planned sleep does.
             wake_soon = plan_prewake(&cfg, &plan, now_i);
+            work_wake_soon = plan_work_prewake(&cfg, &plan, &st, limits, now_i);
             setpoint_w = w;
             reason = r;
             // Sell or keep: taken from the quarter's first plan and
@@ -693,7 +697,13 @@ impl Engine {
         // PV (the measured surplus is stored); Doze switches an idle unit
         // off when PV sits under the inverters' own overhead; Abstain
         // leaves the decision to the plan.
-        let idle_now = setpoint_w == 0
+        // Idleness for doze must reflect what will actually be written,
+        // not a planner charge that hard limits / fuse headroom / derate
+        // reduce to 0 W (a charge held at 0 W at the SOC ceiling used to
+        // block doze for 20+ min while paying standby bleed, issue #68).
+        // Pure previews only: the mutating fuse_guard ramp still runs once
+        // on the real setpoint below.
+        let idle_now = doze_idle_watts(&cfg, &st, limits, setpoint_w, now) == 0
             && !state.recharging
             && !state.boosting
             && !reserving
@@ -720,7 +730,9 @@ impl Engine {
                 // No MPPT probes for AC-only sites. Keep ordinary idle doze.
                 sun_up: sun_up && !meter_mode,
                 planned_sleep: want_sleep,
-                wake_soon,
+                // Doze exits pre-wake for slots with non-zero admitted
+                // work, not merely non-Sleep zero-watt Idle slots (#68).
+                wake_soon: work_wake_soon,
                 idle: idle_now && !(meter_mode && state.export_wake.since.is_some()),
             },
             st.pv.power_w,
@@ -1826,6 +1838,32 @@ fn policy_derate(
     crate::derate::apply_current_caps(&cfg.derate, verdict, st, now)
 }
 
+/// Effective non-sleep order used to judge doze idleness: applies pure
+/// previews of the hard-limit, fuse-headroom and derate clamps so a
+/// requested charge that is held to 0 W counts as idle (#68).
+fn doze_idle_watts(
+    cfg: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    limits: Option<&crate::hardlimits::LimitStore>,
+    wanted_w: i32,
+    now: u64,
+) -> i32 {
+    let mut w = wanted_w;
+    if let Some(l) = limits {
+        let soc = crate::hardlimits::usable_soc(st, now);
+        w = l.gate(w, soc).0;
+    }
+    if w > 0 {
+        if let Some(h) = crate::fuse::headroom_w(&cfg.fuse_guard, st, now) {
+            w = w.min(h.max(0));
+        }
+    }
+    if w != 0 {
+        w = policy_derate(cfg, st, w, now).watts;
+    }
+    w
+}
+
 fn plan_prewake(
     cfg: &crate::config::PolicyConfig,
     plan: &crate::optimizer::Plan,
@@ -1833,6 +1871,32 @@ fn plan_prewake(
 ) -> bool {
     plan.slots.iter().any(|s| {
         s.intent != crate::optimizer::Intent::Sleep
+            && s.start >= now_i
+            && (cfg.sleep.daylight != "meter"
+                || (s.start > now_i && !can_store_export(&cfg.optimizer, plan, s)))
+            && s.start - now_i <= cfg.sleep.prewake_secs as i64
+    })
+}
+
+/// Work pre-wake for DaylightGate doze exits: unlike `plan_prewake` (which
+/// boots a planned Sleep run before *any* non-Sleep slot, including
+/// zero-watt Idle slots), dynamic doze only pre-wakes before a slot whose
+/// planned power survives hard limits as non-zero. Waking for a zero-watt
+/// Idle slot would reset `armed_since` every 15 minutes and cycle the
+/// inverters ~3x/hour on PV-less days (#68).
+fn plan_work_prewake(
+    cfg: &crate::config::PolicyConfig,
+    plan: &crate::optimizer::Plan,
+    st: &crate::telemetry::State,
+    limits: Option<&crate::hardlimits::LimitStore>,
+    now_i: i64,
+) -> bool {
+    let soc = crate::hardlimits::usable_soc(st, now_i as u64);
+    plan.slots.iter().any(|s| {
+        let w = s.power_w.round() as i32;
+        let admitted = limits.map_or(w, |l| l.gate(w, soc).0);
+        s.intent != crate::optimizer::Intent::Sleep
+            && admitted != 0
             && s.start >= now_i
             && (cfg.sleep.daylight != "meter"
                 || (s.start > now_i && !can_store_export(&cfg.optimizer, plan, s)))
@@ -6150,6 +6214,271 @@ mod bank_tests {
         assert_eq!(st.calls[0].0, 0);
         assert!(st.calls[0].2);
         drop(st);
+        f.cleanup();
+    }
+
+    #[test]
+    fn doze_idle_watts_counts_hard_limit_held_charge_as_idle() {
+        let dir = std::env::temp_dir().join(format!("emaldo-idlew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = crate::hardlimits::LimitStore::load(&dir);
+        let mut cfg = PolicyConfig::default();
+        cfg.derate.enabled = false;
+        cfg.fuse_guard.enabled = false;
+
+        let now = crate::telemetry::now_unix();
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 3;
+        st.battery.soc_percent = 96.0; // above default 95% hard-limit cap
+        st.updated_at = now;
+
+        assert_eq!(
+            doze_idle_watts(&cfg, &st, Some(&limits), 170, now),
+            0,
+            "170 W charge held to 0 W by SOC cap is idle for doze"
+        );
+        st.battery.soc_percent = 50.0;
+        assert_eq!(doze_idle_watts(&cfg, &st, Some(&limits), 170, now), 170);
+        st.battery.soc_percent = 96.0;
+        assert_eq!(doze_idle_watts(&cfg, &st, None, 170, now), 170);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_work_prewake_ignores_idle_and_clamped_slots() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let mut cfg = PolicyConfig::default();
+        cfg.sleep.prewake_secs = 60;
+        let dir = std::env::temp_dir().join(format!("emaldo-wpw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = crate::hardlimits::LimitStore::load(&dir);
+
+        let t0 = 1_780_000_000u64 - 1_780_000_000u64 % 3600;
+        let now_i = (t0 + 900) as i64;
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 3;
+        st.battery.soc_percent = 50.0;
+        st.updated_at = now_i as u64;
+
+        let mut plan = Plan {
+            slots: vec![PlanSlot {
+                start: now_i + 30,
+                intent: Intent::Idle,
+                power_w: 0.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            plan_prewake(&cfg, &plan, now_i),
+            "broad prewake sees non-Sleep Idle"
+        );
+        assert!(
+            !plan_work_prewake(&cfg, &plan, &st, Some(&limits), now_i),
+            "zero-watt Idle slot must not pre-wake doze"
+        );
+
+        plan.slots.push(PlanSlot {
+            start: now_i + 45,
+            intent: Intent::Charge,
+            power_w: 500.0,
+            ..Default::default()
+        });
+        assert!(plan_work_prewake(&cfg, &plan, &st, Some(&limits), now_i));
+
+        st.battery.soc_percent = 96.0;
+        assert!(
+            !plan_work_prewake(&cfg, &plan, &st, Some(&limits), now_i),
+            "charge clamped to 0 by hard limits must not pre-wake doze"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doze_holds_through_zero_power_idle_slot_boundaries() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let pol_cfg = PolicyConfig::default();
+        let sc = &pol_cfg.sleep;
+        let t = 1_780_000_000u64 - 1_780_000_000u64 % 3600; // top of an hour
+        let mut g = DaylightGate::default();
+        let idle_ctx = GateCtx {
+            sun_up: true,
+            planned_sleep: false,
+            wake_soon: false,
+            idle: true,
+        };
+        assert!(matches!(g.decide(sc, &idle_ctx, 0.0, t), Gate::Abstain));
+        assert!(matches!(
+            g.decide(sc, &idle_ctx, 0.0, t + 300),
+            Gate::Doze(_)
+        ));
+
+        // Plan consisting only of zero-watt non-Sleep Idle slots across the
+        // next 50 minutes (within this hour -> no hourly PV probe).
+        let mut plan = Plan::default();
+        for k in 0..=14i64 {
+            plan.slots.push(PlanSlot {
+                start: t as i64 + k * 900,
+                intent: Intent::Idle,
+                power_w: 0.0,
+                ..Default::default()
+            });
+        }
+        let mut st = crate::telemetry::State::default();
+        st.battery.modules = 3;
+        st.battery.soc_percent = 50.0;
+
+        let mut broad_prewake_hits = 0;
+        for now in (t + 300..=t + 3300).step_by(15) {
+            st.updated_at = now;
+            let broad = plan_prewake(&pol_cfg, &plan, now as i64);
+            if broad {
+                broad_prewake_hits += 1;
+            }
+            let ws = plan_work_prewake(&pol_cfg, &plan, &st, None, now as i64);
+            assert!(
+                matches!(
+                    g.decide(
+                        sc,
+                        &GateCtx {
+                            wake_soon: ws,
+                            ..idle_ctx
+                        },
+                        0.0,
+                        now
+                    ),
+                    Gate::Doze(_)
+                ),
+                "doze broke at {now}"
+            );
+        }
+        assert!(
+            broad_prewake_hits >= 12,
+            "test window crossed multiple zero-watt Idle prewake boundaries ({broad_prewake_hits} ticks)"
+        );
+
+        // Real upcoming work within prewake window still wakes the doze.
+        plan.slots = vec![PlanSlot {
+            start: (t + 3315) as i64,
+            intent: Intent::Charge,
+            power_w: 600.0,
+            ..Default::default()
+        }];
+        st.updated_at = t + 3300;
+        assert!(plan_work_prewake(
+            &pol_cfg,
+            &plan,
+            &st,
+            None,
+            (t + 3300) as i64
+        ));
+        assert!(matches!(
+            g.decide(
+                sc,
+                &GateCtx {
+                    wake_soon: true,
+                    ..idle_ctx
+                },
+                0.0,
+                t + 3300
+            ),
+            Gate::Abstain
+        ));
+    }
+
+    #[test]
+    fn engine_doze_holds_through_idle_prewake_but_prewakes_real_work() {
+        use crate::optimizer::{Intent, Plan, PlanSlot};
+        let mut f = Fixture::new("doze-engine-prewake", true);
+        let mut pol = f.src.policy.read().unwrap().clone();
+        pol.mode = "optimize".into();
+        pol.optimizer.planner = "dp".into();
+        pol.sleep.enabled = true;
+        pol.sleep.daylight = "probe".into();
+        pol.derate.enabled = false;
+        pol.fuse_guard.enabled = false;
+        *f.src.policy.write().unwrap() = pol.clone();
+        f.telem.update(|s| s.pv.power_w = 0.0);
+
+        // Already dozed: switches held off and gate in its off state.
+        f.sleep.set_desired(true, "doze: test");
+        f.sleep.tick_for_test();
+        assert!(f.sleep.sleeping());
+        f.run.pv_gate.off = true;
+        f.run.pv_gate.probe_hour = crate::telemetry::now_unix() / 3600;
+        f.run.pv_gate.probe_until = 0;
+        f.run.pv_gate.armed_since = Some(crate::telemetry::now_unix().saturating_sub(400));
+
+        // Current slot idle (0 W); an upcoming zero-watt Idle slot starts in
+        // 30 s (inside the 60 s prewake window for non-Sleep slots).
+        let now = crate::telemetry::now_unix();
+        let now_i = now as i64;
+        let mut plan = Plan {
+            slots: vec![
+                PlanSlot {
+                    start: now_i - 60,
+                    intent: Intent::Idle,
+                    power_w: 0.0,
+                    ..Default::default()
+                },
+                PlanSlot {
+                    start: now_i + 30,
+                    intent: Intent::Idle,
+                    power_w: 0.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let key = PlanKey::new(
+            &pol,
+            &f.telem.current(),
+            now,
+            balancing_fingerprint(&f.engine.src.balancing_windows(now as i64)),
+        );
+        f.run.plan_cache = Some((key, plan.clone()));
+
+        f.tick();
+        f.sleep.tick_for_test();
+        assert!(
+            f.sleep.sleeping(),
+            "engine must keep doze through a zero-watt Idle slot prewake"
+        );
+        assert!(f.act.state.lock().unwrap().calls.is_empty());
+
+        // Now make that upcoming slot real work (600 W charge) within the
+        // same 60 s prewake window while current slot is still idle: doze
+        // must pre-wake now so the work slot has live inverters.
+        let now2 = crate::telemetry::now_unix();
+        plan.slots[0].start = now2 as i64 - 60;
+        plan.slots[1].start = now2 as i64 + 30;
+        plan.slots[1].intent = Intent::Charge;
+        plan.slots[1].power_w = 600.0;
+        let key2 = PlanKey::new(
+            &pol,
+            &f.telem.current(),
+            now2,
+            balancing_fingerprint(&f.engine.src.balancing_windows(now2 as i64)),
+        );
+        f.run.plan_cache = Some((key2, plan));
+        f.tick();
+        f.sleep.tick_for_test();
+        assert!(
+            !f.sleep.sleeping(),
+            "doze must pre-wake before an upcoming non-zero work slot"
+        );
+        assert!(
+            f.telem
+                .events()
+                .iter()
+                .all(|e| e.message != "inverters on (slot ended)"),
+            "no generic slot-ended label on doze work wake"
+        );
+
         f.cleanup();
     }
 }

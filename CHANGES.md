@@ -1,3 +1,40 @@
+## v0.33.8 — 2026-12-22
+
+- **Sleep/doze fixes from #68 (`policy.rs`, `sleep.rs`, closes
+  [#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68)):**
+  - **Clamped-to-zero charge now counts as idle for doze.**
+    `idle_now` used the raw planner `setpoint_w` before hard limits, fuse
+    guard and protection derate, so a charge held to `0 W` by the SOC
+    ceiling (live: 165–170 W held to `0 W` at SOC 95.6% vs 95% cap) kept
+    doze from arming for 22+ minutes while inverters burned standby bleed.
+    New pure `doze_idle_watts` preview (hard-limit `gate`, fuse
+    `headroom_w` and `policy_derate` — no extra mutation of `fuse_guard`
+    ramp state) computes doze idleness from what will actually be written.
+  - **Doze holds across zero-power `Idle` slot pre-wakes.** `DaylightGate`
+    now receives `work_wake_soon` from `plan_work_prewake` (upcoming slots
+    within `prewake_secs` with non-zero planned power after hard limits)
+    instead of broad `plan_prewake` (any non-`Sleep` slot). Consecutive
+    zero-watt `Idle` slots therefore no longer wake a doze every 15 minutes
+    and reset `armed_since` (~3 cycles/hour on PV-less days). Doze still
+    pre-wakes `prewake_secs` ahead of an actual non-zero work slot, wakes
+    immediately on non-zero work, and wakes on PV probes/surplus as before.
+    Planned `Intent::Sleep` prewake and `export_wake` meter logic still use
+    broad `plan_prewake` unchanged.
+  - **Wake logs carry the actual reason instead of generic `slot ended`.**
+    `SleepController` wake events now print the policy's wake reason (e.g.
+    `inverters on (probe: measuring PV)` / plan reason, fallback `planner
+    idle`), `inverters on (EV charger rail active)` for the EV rail hold,
+    `inverters on (kept awake: ...)` for external `inhibit`, and keep
+    `policy silent (dead-man)` / `sleep disabled` labels unchanged.
+  - Regression tests: `doze_idle_watts` clamp preview, `plan_work_prewake`
+    zero/clamped-slot filtering, a 50-minute `DaylightGate` hold across
+    zero-watt `Idle` boundaries, and two `Engine`/`SleepController`
+    integration tests (`engine_doze_holds_through_idle_prewake_but_prewakes_real_work`,
+    `wake_log_reports_actual_wake_reason`) — integration tests verified to
+    fail on pre-fix wiring and pass on the fix. Docs and manual updated to
+    match (superseding the "current behaviour" notes from the earlier
+    docs-only entry below, which described v0.33.7).
+
 ## 2026-12-22 — Sleep/doze operator documentation and known quirks
 
 Docs-only (no binary change): `docs/DRIVER_OPERATION.md` and

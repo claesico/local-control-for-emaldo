@@ -1,3 +1,21 @@
+## v0.33.6 — 2026-12-22
+
+- **Non-fanout read-back waits for the inverter's post-write RS485 turnaround
+  (`control.rs`, [#67](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/67)).**
+  Live frame trace of v0.33.5 on the Power Core pinpointed why the post-write
+  block read-back still timed out: `note_frame` timestamps TX drain rather
+  than the last RX byte (and is thread-local), so `idle_for` in
+  `read_registers_quiet` could exceed the 30 ms gap while the FC16 echo had
+  only just finished arriving — the FC03 request went out within ~1 ms of the
+  echo and the inverter was not yet listening. In the frame trace the
+  identical `0x0FD8 x6` read answered before every FC16 write and timed out
+  after every one; setpoint FC16 itself was acknowledged every time. Now the
+  post-write verification sleeps `max(frame_gap, 60 ms)` after the write
+  before reading the 6-register block back. Verified on the live Power Core
+  (single attached port) before tagging: every policy setpoint write journals
+  `written+verified`, with 0 `bad response length`, 0 verification failures
+  and 0 write-budget rate-limit messages.
+
 ## v0.33.5 — 2026-12-22
 
 - **Post-write block read-back settles the RS485 line (`control.rs`,
@@ -10,6 +28,7 @@
   microseconds after the FC16 echo, before the inverter's RS485 turnaround
   finished. It now uses `read_holding_at` (quiet-settled `read_registers_quiet`),
   the same call `ensure_startup_zero` already verifies with on live hardware.
+  (Interim step — superseded by v0.33.6's explicit post-RX turnaround gap.)
 
 ## v0.33.4 — 2026-12-22
 

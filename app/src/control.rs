@@ -1110,22 +1110,25 @@ impl Controller {
             // rollback()).
             Ok(()) if !in_block => Ok(()),
             // count=1 FC03 is refused client-side, so read the 6-word
-            // setpoint block back and pick req.register out of it. Use the
-            // quiet-settled port read (`read_holding_at`): immediately after
-            // an FC16 echo an un-settled `read_holding` can hit the inverter
-            // before its RS485 turnaround and time out (seen live on v0.33.4
-            // while startup-zero's `read_holding_at` verified cleanly).
-            Ok(()) => self
-                .bus
-                .read_holding_at(0, slave, BLK_START, BLK_LEN, timeout)
-                .map_err(|e| format!("read-back failed: {e}"))
-                .and_then(|b| {
-                    if crate::modbus::block_word(&b, BLK_START, req.register) == Some(raw) {
-                        Ok(())
-                    } else {
-                        Err(format!("read-back mismatch (block {b:?})"))
-                    }
-                }),
+            // setpoint block back and pick req.register out of it. Sleep a
+            // real post-RX gap first: `note_frame` timestamps TX drain (not
+            // last RX byte), so `read_registers_quiet`'s `idle_for` check can
+            // see >gap and transmit within ~1 ms of the FC16 echo finishing.
+            // On live hardware the identical 0x0FD8 x6 read answered before
+            // every FC16 and timed out after every one without this gap.
+            Ok(()) => {
+                std::thread::sleep(crate::modbus::frame_gap().max(Duration::from_millis(60)));
+                self.bus
+                    .read_holding_at(0, slave, BLK_START, BLK_LEN, timeout)
+                    .map_err(|e| format!("read-back failed: {e}"))
+                    .and_then(|b| {
+                        if crate::modbus::block_word(&b, BLK_START, req.register) == Some(raw) {
+                            Ok(())
+                        } else {
+                            Err(format!("read-back mismatch (block {b:?})"))
+                        }
+                    })
+            }
         };
         match verified {
             Ok(()) => {

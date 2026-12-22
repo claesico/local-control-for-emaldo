@@ -67,29 +67,28 @@ disappears.
   is running.
 
 - **[Hannes Westman](https://github.com/klaparp/local-control-for-emaldo)** —
-  a long series of ports from his fork: the main fuse guard (`fuse.rs`), the
-  "Simple" planner (`simple.rs`), the external inverter reader (`extpv.rs`,
-  Growatt and SunSpec/SolarEdge over read-only Modbus TCP), the Hardware and
-  Batteries tabs, the Plan tab's recorded-history graph (click-to-read,
-  drag-to-pan, prices in SEK via Nord Pool's own rate), the user accounts
-  with admin/viewer roles, the hard safety limits, the timed emergency
-  charge, the in-app software update with rollback, the live power figures
-  on the sign-in page, the reserve-recharge hysteresis, the on-page
-  branding, the external car charger over OCPP 1.6J (the `ocpp` charge
-  point server, ported from his OCPP commits), and the CPU-load reductions
-  (changed-values-only MQTT publishes, TLS session tickets). His install
-  reports drove the SSH
-  watchdog (`net-helper.service`) and the MQTT credential fields in the web
-  UI. Today's ports from his fork: the full-state MQTT snapshot published
-  once a minute with auto-generated diagnostic entities, the dark/light
-  theme system with its light palette, and the grouped navigation with icons
-  and clickable flow-node detail popups (adapted from his fork's web
-  UI). We also ported his forecaster-based Simple variant — he calls it the
-  **`simple_forecast`** planner, shown as **"History based predict"**;
-  in our UI it is the **Patient** planner (`patient`, built on the same
-  `simple.rs`). It holds a sale back while a higher price comes later, and
-  never sleeps an inverter through a dear slot. Keep this name mapping in
-  mind when pulling his future updates for it.
+  a long series of ports from his fork. Most of the web UI's later shape:
+  user accounts with admin/viewer roles, the Hardware and Batteries tabs,
+  the Plan tab's recorded-history graph (click-to-read, drag-to-pan, prices
+  in SEK via Nord Pool's own rate), the theme system, the grouped
+  navigation with flow-node detail popups, live power figures on the
+  sign-in page, and the on-page branding. The safety and charger work: the
+  main fuse guard (`fuse.rs`), the hard safety limits, the
+  reserve-recharge hysteresis, the timed emergency charge, and the external
+  car charger over OCPP 1.6J (the `ocpp` charge point server, including the
+  car's own per-phase current on the card and the overload pause with stall
+  recovery). The planners: "Simple" (`simple.rs`) and his forecaster-based
+  **`simple_forecast`** — in our UI the **Patient** planner (`patient`,
+  built on the same `simple.rs`); it holds a sale back while a higher price
+  comes later and never sleeps an inverter through a dear slot. Keep that
+  name mapping in mind when pulling his future updates for it. Also the
+  external inverter reader (`extpv.rs`, Growatt and SunSpec/SolarEdge over
+  read-only Modbus TCP), the CPU-load reductions (changed-values-only MQTT
+  publishes, TLS session tickets), the in-app software update with
+  rollback, and the full-state MQTT snapshot once a minute with
+  auto-generated diagnostic entities. His install reports drove the SSH
+  watchdog (`net-helper.service`) and the MQTT credential fields in the
+  web UI.
 
 
 - **[Joel Agrell](https://github.com/joelagrell)** — EV charging. His fork's
@@ -98,7 +97,10 @@ disappears.
   that made the gun answer. We also ported his 2 s meter poll with the
   smoothed net average and the reusable `SignalFilter`, and took the
   Open-Meteo azimuth fix from him; his IEC-61851-aware regulator design is
-  the reference for the further hardening of ours.
+  the reference for the further hardening of ours. From his newer work: the
+  web's dotted-patch config saves (a stale open page can no longer revert
+  edits made elsewhere) and the `ev_max_current_a` cap applied on every
+  current path, not just the auto modes' start decision.
 
 - **[wertigpar](https://github.com/wertigpar)** — the
   [ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer)

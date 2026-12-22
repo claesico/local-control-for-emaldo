@@ -1,3 +1,29 @@
+## 2026-12-22 — Web saves send only what changed; save messages clear themselves; EV max-current cap applies everywhere
+
+- **Web: settings saves send only the changed fields.** Settings, the EV
+  charger tab, "allow both chargers at once", the setup guide and the
+  Plan page's Apply used to POST the whole config document, so a page
+  that had been open for hours silently reverted schedule, EV-mode and
+  marker edits made elsewhere in the meantime — a lost update seen live
+  on Joel Agrell's fork. Each save now diffs its document against the
+  one it was loaded from and sends only the changed leaves as
+  dotted-key patches, which the server already merges; a save with no
+  changes only reads the document back. (Ported from his `275e8af`,
+  adapted.)
+- **"Saved" messages clear themselves.** Success and informational
+  messages next to buttons disappear after five seconds, so saving a
+  second time is visibly acknowledged again. Warnings and failures stay
+  until the next message replaces them.
+- **EV gun: `ev_max_current_a` caps every current path.** The absolute
+  max-current setting was honoured only in the auto modes' start
+  decision; a manual start or set-current, the start after an inverter
+  wake, "Charge now" and the running session's tick were limited by the
+  fuse headroom alone and ignored it. All paths now share one
+  `amps_ceiling` (fuse headroom and user cap, whichever is lower, never
+  below the car's minimum current). The throttle journal line reads
+  "current limit (fuse headroom or max cap)". (Ported from Joel
+  Agrell's fork, with his regression test.)
+
 ## v0.33.8 — 2026-12-22
 
 - **Sleep/doze fixes from #68 (`policy.rs`, `sleep.rs`, closes

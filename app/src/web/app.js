@@ -56,11 +56,20 @@ async function call(path, body) {
   return { status: r.status, ok: r.ok, j };
 }
 
+// Success and informational messages clear themselves after a few seconds,
+// so saving a second time is visibly acknowledged again — a "saved" that
+// stays forever reads as if the new click did nothing. Warnings and
+// failures ("warn") stay until the next message replaces them.
+const MSG_TIMERS = new WeakMap();
 function msg(id, text, cls) {
   const e = $(id);
   if (!e) return;
   e.textContent = text;
   e.className = "small " + (cls || "muted");
+  if (MSG_TIMERS.has(e)) { clearTimeout(MSG_TIMERS.get(e)); MSG_TIMERS.delete(e); }
+  if (text && cls !== "warn") {
+    MSG_TIMERS.set(e, setTimeout(() => { e.textContent = ""; }, 5000));
+  }
 }
 
 function kv(pairs) {
@@ -2015,7 +2024,8 @@ function applyOcppUi(mode) {
 async function evSaveConfig() {
   if (!CFG || !CFG.hardware) await loadEvConfig();
   const r0 = await call("/api/v1/config");
-  const c = (r0.j || {});
+  const base = r0.j || {};
+  const c = JSON.parse(JSON.stringify(base));
   c.hardware = Object.assign(c.hardware || {}, {
     ev_charge_mode: $("ev_mode").value,
     // Auto modes start by themselves; Manual is started with the button.
@@ -2034,7 +2044,7 @@ async function evSaveConfig() {
     ev_iot_button: $("ev_iot_button") ? $("ev_iot_button").value : "off",
     ev_iot_hold_s: $("ev_iot_hold") ? (+$("ev_iot_hold").value || 1.0) : 1.0,
   });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   msg("ev_settings_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   if (r.ok) { CFG = c; applyEvUi($("ev_mode").value); loadStatus(); }
@@ -2044,11 +2054,12 @@ async function evSaveConfig() {
 /// EV charger settings tab under "Charging with both chargers".
 async function evAllowBothSave() {
   const r0 = await call("/api/v1/config");
-  const c = (r0.j || {});
+  const base = r0.j || {};
+  const c = JSON.parse(JSON.stringify(base));
   c.hardware = Object.assign(c.hardware || {}, {
     ev_allow_both: $("cfg_ev_allow_both").checked,
   });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   const el = $("ev_both_msg");
   if (el) {
@@ -3713,6 +3724,38 @@ async function loadConfig() {
 /// Fill the Settings form from a config document (the page's CFG). Called on
 /// load and after an Apply, so a later Settings save starts from what was
 /// actually applied instead of the copy from page open.
+// Save only what the page changed. A whole-document POST from a page that
+// has been open for hours silently reverts everything edited elsewhere in
+// the meantime (schedule, EV mode, markers — a lost update seen live on a
+// fork of this repo). Instead the changed leaves go out as dotted-key
+// patches, which the server merges into its live config; leaves that are
+// unchanged relative to `base` are never sent, so stale copies of fields
+// this page does not manage cannot overwrite newer values.
+// `base` is the document `c` was derived from (defaults to the page's CFG).
+function diffLeaves(base, cur, path, out) {
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (isObj(cur)) {
+    for (const k of Object.keys(cur)) {
+      diffLeaves(isObj(base) ? base[k] : undefined, cur[k], path ? path + "." + k : k, out);
+    }
+  } else if (cur !== undefined && JSON.stringify(base) !== JSON.stringify(cur)) {
+    out[path] = cur;
+  }
+}
+
+// POST `c` as a dotted-key patch against `base`. With no change the current
+// document is only read back, so the caller still gets something for CFG;
+// a changed key without a dot (should not happen) falls back to the whole
+// document. (Ported from Joel Agrell's fork.)
+async function putConfig(c, base) {
+  const patch = {};
+  diffLeaves(base || CFG || {}, c, "", patch);
+  const keys = Object.keys(patch);
+  if (!keys.length) return call("/api/v1/config");
+  if (!keys.every((k) => k.includes("."))) return call("/api/v1/config", { config: c });
+  return call("/api/v1/config", patch);
+}
+
 function fillSettingsFields(CFG) {
   const m = CFG.mqtt || {}, pr = CFG.prices || {}, so = CFG.solar || {},
         hw = CFG.hardware || {}, dv = CFG.device || {};
@@ -4427,7 +4470,7 @@ async function saveSettings() {
       unit_id: Math.max(1, Math.min(247, Math.round(n("cfg_extpv_unit", 1)))),
     };
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
   // The OCPP settings are saved by their own endpoint and read back from the
@@ -4797,7 +4840,7 @@ async function wzApply() {
   if (WZ.broker) {
     c.mqtt = Object.assign(c.mqtt || {}, $("wz_ha").checked ? { broker_url: WZ.broker, ha_discovery: true } : { broker_url: "" });
   }
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, fresh.j);
   if (!r.ok) { msg("wz_msg", "failed: " + ((r.j && r.j.error) || r.status), "warn"); return; }
   let note = "done";
   if (dk && $("wz_owner").value && (!OWNERS || OWNERS.includes($("wz_owner").value.trim()))) {
@@ -5044,7 +5087,7 @@ async function applyPolicy() {
   if (clearTable) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
   if ($("p_sell_from_battery")) c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { sell_from_battery: $("p_sell_from_battery").checked });
-  const r = await call("/api/v1/config", { config: c });
+  const r = await putConfig(c, base);
   const j = r.j || {};
   msg("p-msg", r.ok ? "applied — " + (manualSchedule ? "Manual schedule" : mode === "optimize" ? appLabel : mode) : "failed: " + (j.error || r.status), r.ok ? "" : "warn");
   planAppying = false;

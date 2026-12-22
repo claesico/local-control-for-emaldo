@@ -2077,7 +2077,7 @@ impl HardwareConfig {
         if self.inverter_family == default_inv_family() && fx.family != "auto" {
             self.inverter_family = fx.family.to_string();
         }
-        if self.inverter_family != "bst" && self.inverter_family != "auto" {
+        if !matches!(self.inverter_family.as_str(), "bst" | "hisolar" | "auto") {
             self.inverter_family = "auto".into();
         }
         if self.mcu_sysfs == default_mcu_sysfs() {
@@ -2907,6 +2907,51 @@ mod profile_tests {
         assert_eq!(hw.inverter_family, "auto");
         assert!(!hw.can_poll);
         assert!(!hw.meter_enabled);
+    }
+
+    #[test]
+    fn explicit_hisolar_family_survives_load_and_save() {
+        for (profile, saved, expected) in [
+            ("powercore2", "hisolar", "hisolar"),
+            ("powercore2", "bst", "bst"),
+            ("powercore2", "auto", "auto"),
+            ("powercore2", "mystery", "auto"),
+            ("powerstore", "hisolar", "hisolar"),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "emaldo-inv-family-{profile}-{saved}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("config.json");
+            let doc = serde_json::json!({
+                "driver": {"hardware": {"profile": profile, "inverter_family": saved}}
+            });
+            std::fs::write(&path, doc.to_string()).unwrap();
+
+            let store = Store::load(&path).unwrap();
+            assert_eq!(
+                store.get().hardware.inverter_family,
+                expected,
+                "loaded {profile} / {saved}"
+            );
+            if saved == "hisolar" {
+                // Saving an unrelated setting must not drop the pin, and the
+                // next Driver restart must still load it (issue #66).
+                let mut cfg = store.get();
+                cfg.hardware.poll_interval_secs = 3;
+                store.save(&cfg).unwrap();
+                let again = Store::load(&path).unwrap();
+                assert_eq!(again.get().hardware.inverter_family, "hisolar");
+                let on_disk: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert_eq!(
+                    on_disk["driver"]["hardware"]["inverter_family"],
+                    serde_json::json!("hisolar")
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

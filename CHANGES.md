@@ -1,3 +1,30 @@
+## v0.33.3 — 2026-12-22
+
+- **HiSolar family selection and auto-probe stall fixed (`config.rs`,
+  `poll.rs`, reported with a reproduction harness by @claesico in
+  [#66](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/66)).**
+  Two bugs made HiSolar inverters acknowledge setpoints while the status API
+  kept returning an empty `inverters` array:
+  - `HardwareConfig::resolve` only allowed `bst` and `auto`, so a saved
+    `hardware.inverter_family = "hisolar"` loaded as `auto` on Driver
+    restart (the web/API save itself accepted and wrote it). The allowlist
+    now accepts `hisolar` as well; unknown values still fall back to `auto`.
+  - In `auto` mode `Poller::read_once` matched on `*self.family.lock()`
+    directly, which keeps the `MutexGuard` alive for the whole `match`
+    expression. The cache-miss arm then locked the same non-reentrant mutex
+    again to store the detected family, deadlocking the `poll` thread right
+    right after logging `inverter family detected: hisolar (auto-probe)`,
+    so no periodic inverter reads followed even though setpoint writes on
+    the bus could still be acknowledged. The cached `Option` is now copied
+    out of the mutex before matching so the guard drops first.
+  Explicit HiSolar now bypasses auto-probe; auto mode probes once, caches the
+  family and polls periodically; ports that were silent at startup keep
+  their existing 30 s re-probe retry. Regression tests cover the saved-JSON
+  load/save round trip, the auto-probe read loop (fails by timeout on the old
+  code) and explicit HiSolar skipping the probe; the reporter's 26-instance
+  PTY sleep/wake and late-attach harness passes, and both `auto` and
+  `hisolar` were verified on the live Power Core.
+
 ## v0.33.2 — 2026-12-21
 
 - **House/Load ampere readout no longer copies Grid (`telemetry.rs`,

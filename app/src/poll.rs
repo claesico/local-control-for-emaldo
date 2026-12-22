@@ -799,7 +799,11 @@ impl Poller {
         // process lifetime — the inverter dialect cannot change while the
         // box runs. A silent bus afterwards errors the cycle like any
         // other read failure; a restart probes again.
-        let fam = match *self.family.lock().unwrap() {
+        // Copy out of the mutex before matching: matching directly on the
+        // guard keeps it alive across the arms, and caching a successful
+        // probe below would re-lock the same non-reentrant mutex forever.
+        let cached_family = *self.family.lock().unwrap();
+        let fam = match cached_family {
             Some(f) => f,
             None => match self.probe_family() {
                 Some(f) => {
@@ -1214,16 +1218,10 @@ mod tests {
         assert_eq!(line_out_w(&b[..0x3F]), 0.0); // truncated block
     }
 
-    /// A Poller wired to a temp-dir config, without spawning the poll
-    /// thread (only the probe path is exercised, on a PTY, no hardware).
-    fn probe_poller(tag: &str) -> (Arc<ConfigStore>, Poller) {
-        let dir = std::env::temp_dir().join(format!("emaldo-probe-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+    fn poller_with_cfg(cfg: Arc<ConfigStore>) -> Arc<Poller> {
         let (tx, _rx) = channel();
-        let poller = Poller {
-            cfg: cfg.clone(),
+        Arc::new(Poller {
+            cfg,
             telem: TelemStore::new(),
             bus: Bus::new(),
             cmd_tx: tx,
@@ -1232,7 +1230,17 @@ mod tests {
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
             family: Mutex::new(None),
-        };
+        })
+    }
+
+    /// A Poller wired to a temp-dir config, without spawning the poll
+    /// thread (tests call the methods under test directly, on PTYs).
+    fn probe_poller(tag: &str) -> (Arc<ConfigStore>, Arc<Poller>) {
+        let dir = std::env::temp_dir().join(format!("emaldo-probe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let poller = poller_with_cfg(cfg.clone());
         (cfg, poller)
     }
 
@@ -1287,5 +1295,193 @@ mod tests {
         // Nobody answers on the master side: the port is closed again and
         // stays in the silent list for the next 30 s re-probe round.
         assert!(poller.probe_port(&slave_path, &cfg.get()).is_err());
+    }
+
+    struct FakeBank {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        reqs: Arc<Mutex<Vec<(u8, u16, u16)>>>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for FakeBank {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Two HiSolar Modbus RTU slaves on PTYs (FC03 only, like the real
+    /// firmware). Slave 255 (BST) is left unanswered.
+    fn fake_hisolar_bank(n_ports: usize) -> (FakeBank, Vec<SerialPort>) {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        let mut ports = Vec::new();
+        for i in 0..n_ports {
+            let (master, path) = crate::ptytest::open_pty();
+            ports.push(SerialPort::open(&path, 9600).unwrap());
+            let (stop, reqs) = (stop.clone(), reqs.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut m = master;
+                while !stop.load(Ordering::SeqCst) {
+                    let mut pfd = libc::pollfd {
+                        fd: m.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if rc == 0 {
+                        continue;
+                    }
+                    let mut q = [0u8; 8];
+                    if m.read_exact(&mut q).is_err() {
+                        break;
+                    }
+                    assert_eq!(crate::modbus::crc16(&q[..6]), [q[6], q[7]], "request crc");
+                    let (slave, fc, addr, n) = (
+                        q[0],
+                        q[1],
+                        u16::from_be_bytes([q[2], q[3]]),
+                        u16::from_be_bytes([q[4], q[5]]),
+                    );
+                    reqs.lock().unwrap().push((slave, addr, n));
+                    if fc != crate::modbus::FC_READ_HOLDING || !(2..=64).contains(&n) {
+                        continue;
+                    }
+                    let mut data = vec![0u8; (n * 2) as usize];
+                    if addr == regs::HS_BLOCK_ADDR && n >= 32 {
+                        data[0x24..0x26].copy_from_slice(&50040u16.to_be_bytes());
+                        data[0x2C..0x2E].copy_from_slice(&(1200i16 + i as i16).to_be_bytes());
+                        data[0x3A..0x3C].copy_from_slice(&5001u16.to_be_bytes());
+                        data[0x3E..0x40].copy_from_slice(&230u16.to_be_bytes());
+                    }
+                    let mut r = vec![slave, fc, (n * 2) as u8];
+                    r.extend_from_slice(&data);
+                    r.extend_from_slice(&crate::modbus::crc16(&r));
+                    if m.write_all(&r).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        (
+            FakeBank {
+                stop,
+                reqs,
+                handles,
+            },
+            ports,
+        )
+    }
+
+    #[test]
+    fn auto_probe_does_not_deadlock_and_polls_attached_inverters() {
+        let (cfg, poller) = probe_poller("auto-family");
+        let mut c = cfg.get();
+        c.hardware.inverter_family = "auto".into();
+        cfg.set_runtime(c);
+
+        let (bank, ports) = fake_hisolar_bank(2);
+        poller.bus.attach_all(ports);
+
+        let (tx, rx) = channel();
+        let p = poller.clone();
+        std::thread::spawn(move || {
+            let first = p.read_once(false);
+            let second = p.read_once(false);
+            let _ = tx.send((first, second));
+        });
+        let (r1, r2) = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("auto-probe read cycles must not self-deadlock");
+        r1.expect("first HiSolar cycle");
+        r2.expect("second HiSolar cycle");
+
+        assert_eq!(
+            poller.family.try_lock().unwrap().as_deref(),
+            Some("hisolar")
+        );
+        let st = poller.telem.current();
+        assert_eq!(st.inverter_family, "hisolar");
+        assert_eq!(st.inverters.len(), 2);
+        assert_eq!(st.inverters[0].power_w, 1200.0);
+        assert_eq!(st.inverters[1].power_w, 1201.0);
+        assert_eq!(st.keepon_w, 460.0);
+
+        let reqs = bank.reqs.lock().unwrap();
+        let probes = reqs
+            .iter()
+            .filter(|(slave, addr, n)| *slave == 1 && *addr == regs::HS_BLOCK_ADDR && *n == 2)
+            .count();
+        assert_eq!(probes, 1, "auto-probe runs once, then family is sticky");
+        assert!(
+            reqs.iter().all(|(slave, _, _)| *slave != 0xFF),
+            "HiSolar answering means no BST fallback is needed"
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|(_, addr, n)| *addr == regs::HS_BLOCK_ADDR && *n == regs::HS_BLOCK_COUNT)
+                .count(),
+            4,
+            "both inverters read in both cycles"
+        );
+    }
+
+    #[test]
+    fn explicit_hisolar_from_disk_bypasses_probe_and_polls() {
+        let dir = std::env::temp_dir().join(format!("emaldo-explicit-hs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"driver":{"hardware":{"profile":"powercore2","inverter_family":"hisolar"}}}"#,
+        )
+        .unwrap();
+        let cfg = ConfigStore::load(&path).unwrap();
+        assert_eq!(cfg.get().hardware.inverter_family, "hisolar");
+        let poller = poller_with_cfg(cfg);
+
+        let (bank, ports) = fake_hisolar_bank(2);
+        poller.bus.attach_all(ports);
+
+        let (tx, rx) = channel();
+        let p = poller.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(p.read_once(false));
+        });
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("explicit HiSolar cycle must not deadlock")
+            .expect("HiSolar cycle reads");
+
+        assert_eq!(poller.telem.current().inverters.len(), 2);
+        assert!(poller.family.lock().unwrap().is_none(), "never auto-probed");
+        let reqs = bank.reqs.lock().unwrap();
+        assert!(
+            reqs.iter().all(|(slave, _, _)| *slave != 0xFF),
+            "explicit HiSolar must never probe BST slave 255: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().all(|(_, _, n)| *n != 2),
+            "explicit HiSolar skips the two-register family probe: {reqs:?}"
+        );
+        assert!(reqs
+            .iter()
+            .any(|(_, addr, n)| *addr == regs::HS_BLOCK_ADDR && *n == regs::HS_BLOCK_COUNT));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

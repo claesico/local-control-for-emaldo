@@ -1,3 +1,16 @@
+## v0.33.5 — 2026-12-22
+
+- **Post-write block read-back settles the RS485 line (`control.rs`,
+  [#67](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/67) live follow-up).**
+  Live validation of v0.33.4 on the single-port-attached Power Core confirmed
+  the client-side `bad response length` error and `global budget` rate-limit
+  exhaustion were gone, and the FC16 setpoint writes themselves succeeded —
+  but the new post-write FC03 `0x0FD8 x6` read-back timed out. Unlike the
+  proven startup-zero read-back, it used `read_holding` (no line-quiet settle)
+  microseconds after the FC16 echo, before the inverter's RS485 turnaround
+  finished. It now uses `read_holding_at` (quiet-settled `read_registers_quiet`),
+  the same call `ensure_startup_zero` already verifies with on live hardware.
+
 ## v0.33.4 — 2026-12-22
 
 - **Single-port and BST setpoint writes verify correctly (`control.rs`,

@@ -1110,10 +1110,14 @@ impl Controller {
             // rollback()).
             Ok(()) if !in_block => Ok(()),
             // count=1 FC03 is refused client-side, so read the 6-word
-            // setpoint block back and pick req.register out of it.
+            // setpoint block back and pick req.register out of it. Use the
+            // quiet-settled port read (`read_holding_at`): immediately after
+            // an FC16 echo an un-settled `read_holding` can hit the inverter
+            // before its RS485 turnaround and time out (seen live on v0.33.4
+            // while startup-zero's `read_holding_at` verified cleanly).
             Ok(()) => self
                 .bus
-                .read_holding(slave, BLK_START, BLK_LEN, timeout)
+                .read_holding_at(0, slave, BLK_START, BLK_LEN, timeout)
                 .map_err(|e| format!("read-back failed: {e}"))
                 .and_then(|b| {
                     if crate::modbus::block_word(&b, BLK_START, req.register) == Some(raw) {

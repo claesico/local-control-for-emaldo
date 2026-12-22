@@ -775,9 +775,13 @@ impl Engine {
         let wanted_w = setpoint_w;
         // With a per-phase split the guard limits each phase by itself.
         // Not while an external directive needs symmetric delivery, and not
-        // with a silent inverter (the equal split over the answering ones).
-        let split_on =
-            cfg.phase_balance.enabled && ext.is_none() && !(1..3).contains(&st.inverters.len());
+        // with a silent inverter (the equal split over the answering ones),
+        // and not while the battery exports beyond the house (pure sell:
+        // the demand model would chase its own lagging writes).
+        let split_on = cfg.phase_balance.enabled
+            && ext.is_none()
+            && !(1..3).contains(&st.inverters.len())
+            && !export_stands_down_split(wanted_w, st.grid.net_w);
         let (setpoint_w, mut fuse) = state.fuse_guard.policy_limit_phases(
             &cfg,
             &st,
@@ -1773,6 +1777,22 @@ const FOLLOW_GAIN: f64 = 0.3;
 /// A following slot that has not stepped for this long starts over from the
 /// direct estimate (the slot before was not a following one).
 const FOLLOW_STALE_SECS: i64 = 20;
+
+/// Grid export (W, negative = export) beyond which the per-phase split
+/// stands down while discharging. The split covers the house phase by
+/// phase; when the battery exports well beyond the house (selling at full
+/// power) the meter's phase readings are dominated by the export itself
+/// and the demand model chases its own lagging writes — seen live on
+/// 2026-12-22: at gain 1.0 two phases banged between 0 and ~15 A export.
+/// The equal split is stable at any power, so it is used there.
+const SPLIT_EXPORT_STANDDOWN_W: f64 = 500.0;
+
+/// True when a discharging setpoint plus the grid state say the battery is
+/// exporting beyond the house: the per-phase split stands down (see
+/// `SPLIT_EXPORT_STANDDOWN_W`).
+fn export_stands_down_split(wanted_w: i32, grid_net_w: f64) -> bool {
+    wanted_w < 0 && grid_net_w < -SPLIT_EXPORT_STANDDOWN_W
+}
 
 /// Damped house-following. `follow_house` gives the direct estimate
 /// (house = grid - battery reading), which is exact only when both readings
@@ -3138,6 +3158,22 @@ mod tests {
     use super::*;
     use crate::config::PolicyConfig;
     use crate::telemetry::State;
+
+    #[test]
+    fn the_split_stands_down_only_while_exporting_beyond_the_house() {
+        // Charging and grid-near-zero discharges keep the split.
+        assert!(!export_stands_down_split(3000, 150.0));
+        assert!(!export_stands_down_split(-300, 80.0), "covering the house");
+        assert!(
+            !export_stands_down_split(-300, -120.0),
+            "meter noise at the zero"
+        );
+        // Selling at full power: the battery exports far beyond the house.
+        assert!(export_stands_down_split(-10000, -7800.0));
+        assert!(export_stands_down_split(-500, -600.0));
+        // Importing again brings it back.
+        assert!(!export_stands_down_split(-10000, 400.0));
+    }
 
     fn cfg_with(mode: &str) -> PolicyConfig {
         PolicyConfig {

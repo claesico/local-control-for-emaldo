@@ -3876,6 +3876,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_phasebal_on")) {
     $("cfg_phasebal_on").checked = !!pb.enabled;
     $("cfg_phasebal_map").value = (pb.inverter_phases || [0, 1, 2]).map((p) => p + 1).join(",");
+    if ($("cfg_phasebal_gain")) $("cfg_phasebal_gain").value = pb.gain ?? 0.5;
   }
   const sb = po.slot_balance || {};
   if ($("cfg_slotbal_on")) {
@@ -4444,6 +4445,7 @@ async function saveSettings() {
     pol.phase_balance = Object.assign({}, (CFG.policy || {}).phase_balance || {}, {
       enabled: $("cfg_phasebal_on").checked,
       inverter_phases: map,
+      gain: Math.min(1, Math.max(0.05, n("cfg_phasebal_gain", 0.5))),
     });
   }
   if ($("cfg_slotbal_on")) {

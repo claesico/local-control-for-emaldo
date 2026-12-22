@@ -628,7 +628,10 @@ pub struct PhaseBalanceConfig {
     /// in the order of `hardware.inverter_ports`.
     pub inverter_phases: [u8; 3],
     /// Share of the change toward the measured split taken per meter sample
-    /// (0.05..1; 1 = directly).
+    /// (0.05..1). 1 corrects fully per sample, which is tuned for Joel
+    /// Agrell's follower; with our damped follower — and always when the
+    /// battery exports at full power (see the split's export stand-down in
+    /// `policy.rs`) — large gains swing. 0.5 is a good default.
     pub gain: f64,
 }
 
@@ -637,7 +640,7 @@ impl Default for PhaseBalanceConfig {
         Self {
             enabled: true,
             inverter_phases: [0, 1, 2],
-            gain: 1.0,
+            gain: 0.5,
         }
     }
 }

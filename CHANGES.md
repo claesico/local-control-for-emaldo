@@ -14,10 +14,15 @@ work; bench-verify before merging to main):
   phase's demand (its import plus what its inverter already delivers
   there), re-evaluated once per meter sample after a 2 s wait. In charge
   the thirds are spread within the per-phase room the guard leaves. The
-  split still stands down for external balancing directives and when an
-  inverter is silent (equal split over the answering ones). Existing
-  configs keep their stored setting; new installs get
-  `policy.phase_balance.enabled = true`, `gain: 1.0`.
+  split still stands down for external balancing directives, when an
+  inverter is silent (equal split over the answering ones), and while
+  the battery exports beyond the house (selling at full power): there
+  the meter's phase readings are dominated by the export and the split
+  would chase its own lagging writes — seen live on 2026-12-22, where
+  gain 1.0 banged two phases between 0 and ~15 A export; the equal
+  split is stable at any power. Existing configs keep their stored
+  setting; new installs get `policy.phase_balance.enabled = true`,
+  `gain: 0.5`.
 - **The fuse cap drops only on a real overload.** With a split, the
   allowed figure leans on the battery's own lagging DC reading and reads
   low while a charge ramps up; the cap is now lowered only when a phase

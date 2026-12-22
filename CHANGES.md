@@ -1,3 +1,38 @@
+## 2026-12-22 — Sleep/doze operator documentation and known quirks
+
+Docs-only (no binary change): `docs/DRIVER_OPERATION.md` and
+`docs/manual/README.md` now document `policy.sleep` / dynamic **doze** in
+detail after live tracing on our Power Core on 2026-12-22:
+
+- Planned `Intent::Sleep` runs (`min_slots`-limited, 1–3 cycles/day) vs
+  `DaylightGate` dynamic **doze** (`min_slots` does not apply; `idle` +
+  PV below `doze_pv_w` for `doze_delay_secs`, daylight hysteresis and
+  hourly wall-clock PV probes in `daylight = "probe"`).
+- Complete list of awake overrides (policy planner/boost/recharge/
+  external directives, EV gun rail hold, `inhibit` TTL hold, 30 s policy
+  heartbeat dead-man, stale-telemetry heartbeat starvation) and a full
+  `policy.sleep.*` setting table marking which keys are in the Setup UI
+  vs `config.json` only.
+- How to read the logs and telemetry without being misled: `inverters on
+  (slot ended)` is a generic wake label for every wake type; `read cycle`
+  Modbus timeouts during sleep are normal; `inverters` telemetry keeps
+  the last pre-sleep snapshot so consumers must check `sleep.sleeping` /
+  `sleep.reason` (or MQTT `sleep/sleeping`); early safety/watchdog 0 W
+  write exceptions can still time out while inverters are switched off;
+  first post-wake setpoint often fails once (`partial`) during the 15–25 s
+  inverter boot and self-heals; `STOP_ZERO` gating with all 3 inverter
+  channels configured on wake; restarting Driver during Sleep/doze wakes
+  switches via `poll_mcu` and resets doze timers; `inverter_switches` and
+  the `/dev/mcu1` open-gate pitfall where `sleep` can report `sleeping =
+  true` while MCU switch writes silently drop.
+- Three live-verified doze logic quirks documented as current behaviour
+  and tracked for a code decision in
+  [#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68):
+  `idle_now` evaluated before hard-limit/fuse clamps to 0 (kept unit
+  awake for 22+ min at 0 W order on 2026-12-22), doze `armed_since` timer
+  reset on every yield (~5 min on / ~10 min off cycling with non-`Sleep`
+  `Idle` slots), and hardcoded `"slot ended"` wake reason.
+
 ## v0.33.7 — 2026-12-22
 
 - **`probe_port` retries HiSolar instead of giving up after one un-settled frame (`poll.rs`, #66 follow-up).**

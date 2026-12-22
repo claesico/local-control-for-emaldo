@@ -474,32 +474,268 @@ Live-verified behaviour of the switches:
   inverters gone and recover on their own.
 
 This makes a real driver sleep mode possible, and the driver implements
-it (optimize mode, `policy.sleep`, on by default): the planner marks
-eligible quarter-hours as `sleep` slots — idle or hold slots with no PV
-to harvest (a sleeping inverter cannot run its MPPT), in runs of at
-least `min_slots` (default 4, i.e. one hour) so short naps don't pay an
-inverter boot for a few minutes of savings and the day stays at 1–3
-off/on cycles. The run-based conversion means a sleep night is ONE
-cycle, not one per slot, and re-asserting an already-off switch does
-not cycle the relay (verified: the packs sat at a flat 0.00 A through
-66 s of 3-second re-writes). During a sleep slot the sleep
-controller (`sleep.rs`) writes the `inverter_*` nodes to 0 and
-re-asserts them every `reassert_secs` (3 s), because a single write
-auto-reverts after ~15–20 s. Hard constraints keep the unit awake
-regardless of the plan: an active schedule-override slot, the 60 s
-pre-wake window before the next non-sleep slot, mode ≠ optimize, and
-the stale-telemetry watchdog. The absolute-min floor deliberately does
-NOT block sleep: a sleeping battery loses nothing at all, so below the
-floor sleep IS the defence (the grid-paid hold only runs in awake
-slots — and its size self-corrects, see below). A
-dead-man switch in the controller wakes the inverters if the policy
-loop stops updating it for 30 s, and `control.writes_enabled=false`
-turns every switch into a journaled DRY-RUN. While asleep no setpoint
-writes are attempted (the first awake tick re-sends), the bleed EMA is
-not sampled (0 W samples would poison it), the web UI shows the sleep
-state and the plan's sleep bands, and MQTT publishes
-`sleep/sleeping` plus a "Inverter sleep" binary sensor. Expected
-saving at the measured bleed: ~4–5 kWh/day in PV-less months.
+it (optimize mode, `policy.sleep`, on by default; Setup → **Sleep when
+idle**). There are **two** mechanisms sharing `policy.sleep`, and they
+behave differently — mixing them up is the main source of confusion when
+reading logs (see the doze guide below):
+
+- **Planned sleep slots (`Intent::Sleep` in the optimizer plan).** The
+  planner marks quiet PV-less quarter-hours as `sleep` (dim blue bands in
+  the Plan chart), combined into runs of at least `min_slots` (default 4 =
+  one hour) so short naps don't pay an inverter boot for a few minutes of
+  savings. **Only these planner runs are limited by `min_slots`** (and only
+  they give the "1–3 off/on cycles per day" figure for a normal sleep night).
+  They wake `prewake_secs` (default 60 s) before the next non-`Sleep` slot.
+- **Dynamic doze (`DaylightGate` in `policy.rs`, logged with reason
+  `doze: ...`).** Outside planned sleep runs (and sometimes overriding a
+  planned daytime sleep), an idle optimize-mode unit is switched off after
+  `doze_delay_secs` (default 300 s) of low PV, and woken again by work,
+  pre-wake windows, PV above threshold, or hourly PV probes. **`min_slots`
+  does not apply to doze** — a unit with PV `0 W` during the day and mostly
+  `Idle` (non-`Sleep`) planner slots can doze and re-wake several times per
+  hour without ever entering an `Intent::Sleep` planner run.
+
+During any sleep the sleep controller (`sleep.rs`) writes the `inverter_*`
+nodes to 0 and re-asserts them every `reassert_secs` (default 3 s) while it
+holds the off state, because a single write auto-reverts after ~15–20 s.
+Re-asserting an already-off switch does not cycle the relay (verified: the
+packs sat at a flat 0.00 A through 66 s of 3-second re-writes).
+
+**What keeps or brings the inverters back ON** (any of these can end a
+sleep or block one from starting):
+
+- `policy.sleep.enabled = false` (Setup → *Sleep when idle* off), or
+  `control.writes_enabled = false` (read-only runs log a single
+  `DRY-RUN: would switch inverters off (...)` notice per sleep request and
+  leave switches untouched).
+- Policy gates in `policy.rs`: mode ≠ `optimize`, an active schedule
+  override, no battery modules/capacity known, manual "Charge now" boost,
+  absolute-min emergency recharge or reserve-recharge active, an external
+  balancing/override directive (`external_directive`), a planner work slot
+  (`Intent != Sleep`), or the `prewake_secs` pre-wake window before the next
+  non-`Sleep` planner slot. The absolute-min floor itself deliberately does
+  **not** block sleep — a sleeping battery loses nothing, so sleep *is* the
+  floor defence.
+- `DaylightGate` PV/sun gates: PV at or above `wake_pv_w` (with the
+  daylight hysteresis described below), sun-up when `daylight = "awake"`,
+  or hourly PV probe windows when `daylight = "probe"`.
+- Inside `SleepController::tick` (`sleep.rs`, runs every 1 s):
+  - **Policy heartbeat dead-man:** `policy.set_desired` must arrive within
+    `DEADMAN_SECS` (30 s) — if policy goes silent (including the stale
+    telemetry watchdog path, which stops calling `set_desired`), sleep
+    releases with `inverters on (policy silent (dead-man))`.
+  - **External `inhibit(reason)` hold:** refreshed on a 30 s TTL (used by
+    grid rewards preparation/activation; policy forwards `inhibit_sleep`
+    from an external directive).
+  - **Built-in EV gun rail hold (`ev_busy`):** while a built-in gun session
+    is `charging`/`starting`/`waking`/`stopping`, gun `ready`, or policy
+    `desired_current_a > 0` with gun `available` (because the gun is
+    powered from the inverter AC rail — turning inverters off would power
+    the gun controller down). An external OCPP wallbox on the house side
+    does **not** hold sleep.
+
+The `Controller` setpoint dead-man (`control.deadman_secs`, default 120 s)
+is **poked on every sleep tick** (`self.act.poke()` in the `want_sleep`
+branch of `policy.rs`), so it does not fight SleepController's off state.
+Its own comment about "no setpoint writes while asleep" applies to the
+**normal planner/policy setpoint path** — see the exact exceptions under
+"Reads, writes and telemetry during sleep" below.
+
+Expected saving at the measured ~170–210 W bleed: ~4–5 kWh/day in PV-less
+months — **if** the unit gets long off periods rather than frequent
+doze/wake cycling.
+
+### Sleep settings reference (`driver.policy.sleep`)
+
+Only two settings are exposed in the Setup UI (*Sleep when idle* →
+`enabled`, *Daylight operation* → `daylight`). All other keys below live in
+`config.json` under `driver.policy.sleep` and are preserved by UI saves.
+
+| key | default | meaning |
+|---|---:|---|
+| `enabled` | `true` | Master switch; only takes effect in `optimize` mode. |
+| `min_slots` | `4` | Minimum consecutive `Intent::Sleep` planner slots to form a planned sleep run. Does **not** limit dynamic doze cycles. |
+| `reassert_secs` | `3` | While `SleepController` holds sleep, re-writes `0` to `inverter_*` at least this often (MCU auto-revert is ~15–20 s). |
+| `mcu_dir` | `/sys/class/mcu/mcu1` | Sysfs dir containing `inverter_0..N` switch nodes (see the `/dev/mcu1` open-gate note below for writes to take effect). |
+| `prewake_secs` | `60` | Lead time before a non-`Sleep` planner slot to start waking. |
+| `daylight` | `"probe"` | Daytime behaviour for PV-less sleep: `"probe"` (hourly PV probes), `"meter"` (external AC solar via live grid meter, no hourly probes), `"awake"` (no sleep while `sun_up`), `"sleep"` (follow plan on planned-sleep slots; dynamic doze still applies outside planned sleep). |
+| `wake_pv_w` | `300` | PV power that latches the unit awake on a probe/surplus to store PV. |
+| `probe_secs` | `120` | Length of an hourly PV probe window when asleep in daylight with `daylight = "probe"`. |
+| `doze_pv_w` | `150` | Below this PV power an idle unit can enter doze / releases an awake-PV latch. Hysteresis band `doze_pv_w..wake_pv_w` (150–300 W) keeps state to avoid cloud-edge flapping. |
+| `doze_delay_secs` | `300` | Continuous idle below `doze_pv_w` required before an awake unit enters dynamic doze. |
+
+<a id="sleep-and-doze"></a>
+### Doze mechanics, cycling, and known quirks (live-checked 2026-12-22)
+
+`DaylightGate` (`policy.rs`) is a stateful thermostat with hysteresis:
+
+- `sun_up` means solar zenith `< 85°` (sun more than ~5° above the horizon,
+  computed from site latitude/longitude; when `daylight = "meter"`, MPPT
+  probing is skipped and meter-export logic `export_wake` drives wakes).
+- **Entering doze from awake:** when policy computes `idle_now`
+  (`setpoint_w == 0` and optimize mode with no boost/recharge/reserve/
+  override/external directive) and `pv_w < doze_pv_w` (or night: `pv_w`
+  pinned to `0` when `!sun_up`), `armed_since` starts. Once `doze_delay_secs`
+  elapses continuously, it emits `Gate::Doze("doze: PV ... W under the
+  inverters' overhead")` by day or `"doze: night idle, inverters off until
+  there is work"` at night, setting policy `want_sleep = true` (unless an
+  external directive forbids it). `armed_since` resets to `None` as soon
+  as `pv_w >= doze_pv_w` (150 W), so doze requires an unbroken run of
+  sub-`doze_pv_w` readings; once awake on PV (`on_pv` latch, set at
+  `pv_w >= wake_pv_w` = 300 W) it holds until PV drops below `doze_pv_w`
+  again (the 150–300 W hysteresis band prevents cloud-edge flapping).
+- **While dozed (`self.off = true`):**
+  - **Work / pre-wake yield:** if `!ctx.idle` (any pre-clamp non-zero plan
+    or forced target, or policy not idle) or `ctx.wake_soon` (an upcoming
+    non-`Sleep` planner slot within `prewake_secs`), the gate resets its
+    state to default (`*self = Self::default()`) and returns `Abstain`.
+    For doze (outside planned `Sleep` slots) policy `want_sleep` is then
+    `false` → `SleepController` drives switches to `1` on its next 1 s tick.
+  - **Daylight hourly probe (`daylight = "probe"`):** while dozed by day,
+    at the next **wall-clock hour change** (`now / 3600 != probe_hour`,
+    i.e. top of the UTC hour, not 60 min after switching off) the gate
+    opens a `probe_secs` (120 s) window (`probe: measuring PV`). During
+    that window switches are on and PV is measured; if PV ≥ `wake_pv_w`
+    (300 W) it latches `on_pv` (`wake: PV ... W, storing the surplus`)
+    until PV drops below `doze_pv_w`; otherwise it returns to doze
+    **immediately at probe end** without waiting another `doze_delay_secs`.
+  - **At night (`!sun_up`):** no hourly probes — it stays dozed until
+    work/pre-wake.
+- **Planned-sleep interaction:** when the current planner slot *is*
+  `Intent::Sleep` (`ctx.planned_sleep`), `DaylightGate` still probes hourly
+  in `daylight = "probe"`, wakes the whole daylight period in `"awake"`,
+  and leaves planned sleep to policy in `"sleep"`. `daylight = "awake"`
+  also keeps an idle daytime unit out of dynamic doze.
+
+**Known doze quirks (tracked in [#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68) — current behaviour, not yet changed in code):**
+
+1. **`idle_now` is computed before fuse-guard and hard-limit clamps.**
+   `policy.rs` evaluates `setpoint_w == 0` for `idle_now` *before* applying
+   `fuse_guard.policy_limit` and `limits.gate`. Live 2026-12-22 (12:58–13:20
+   UTC): the DP plan requested ~165–170 W charge, hard limits held it to
+   **0 W** (`hard limit (battery at the 95 % maximum): ... held to 0 W` at
+   SOC ~95.6 % against a 95 % cap), so the actual setpoint was `0 W` for
+   over 20 minutes — yet `ctx.idle` stayed `false` and **doze never armed**
+   while the inverters sat on drawing standby bleed. If you see keepalive
+   `0 W` writes with a `"held to 0 W"` reason every ~5 min and no doze, this
+   is why.
+2. **Doze timer resets on every yield → ~5 min on / ~10 min off cycling.**
+   Because leaving doze resets `DaylightGate` to `Default` (clearing
+   `armed_since`), a brief yield to a non-sleep slot or pre-wake window
+   forces a fresh full `doze_delay_secs` (300 s) wait before dozing again.
+   Live on 2026-12-22 with `PV 0 W < 150 W` and non-`Sleep` (`Idle`) planner
+   slots: off ~12:05 → on ~12:14 → off 12:19 → on ~12:29 → off 12:34 → on
+   ~12:44 → off ~12:49 — roughly **3 off/on cycles per hour** (~5–6 min on,
+   ~9–10 min off) with `min_slots = 4` untouched. `min_slots` cannot
+   prevent this; to stop doze cycling entirely in a window set
+   `policy.sleep.enabled = false` temporarily (or schedule an override),
+   understanding that forfeits the sleep savings in that window.
+3. **`inverters on (slot ended)` is a generic log label.** In
+   `SleepController::tick` (`sleep.rs`), every non-silent wake (with
+   `sc.enabled`) logs `inverters on (slot ended)` — whether it was a
+   planner slot boundary, a doze yield, a pre-wake, an hourly PV probe
+   (`probe: measuring PV`), a PV surplus wake, or a hold release. Do not
+   read `"slot ended"` literally. To find the real reason at that moment,
+   check `driver-stderr.log` around that timestamp for `probe`/`wake`
+   context or policy telemetry (`policy.reason` in `/api/v1/status` or
+   MQTT `<topic_prefix>/policy/reason`, published by the slow snapshot).
+
+### Reads, writes and telemetry during sleep and wake (operator guide)
+
+- **Sleep switch writes need the `/dev/mcu1` open-gate (and
+  `inverter_switches`).** The kernel `mcu_driver` drops `inverter_*` sysfs
+  stores with `no user open driver` unless some process holds `/dev/mcu1`
+  open. With the vendor app stopped, our driver holds that open gate fd
+  (`mcu_gate` in `poll.rs`) only when **`hardware.inverter_switches =
+  true` and `mcu_protocol = false`**. If `inverter_switches` is `false`
+  (and vendor app is off), nothing holds the gate: kernel sysfs stores
+  can still return success to userspace (`std::fs::write` in
+  `SleepController::drive` sees no error) while never reaching the MCU —
+  so `sleep` can log `inverters off` and report `sleep.sleeping = true`
+  while switches physically stay ON (`inverter_*` read `1`, inverters
+  still answer Modbus). Always keep `inverter_switches = true` on a
+  driver-controlled Power Core and check actual `inverter_0..2` reads
+  and pack CAN bleed (`0.00 A` per pack) to confirm sleep physically
+  engaged.
+- **Modbus `read cycle` timeouts during sleep are normal, not a dead
+  driver or dead port.** The poller keeps reading attached UARTs on
+  `poll_interval_secs` while `inverter_*` switches are held at `0`, so
+  `driver-stderr.log` fills with `warn [hermes] read cycle: hisolar blocks:
+  ... timeout` every few seconds for the whole sleep. The poller's
+  `poll_mcu` deliberately skips `assert_inverters_on` while
+  `telem.sleep.sleeping` is true so it does not fight SleepController's
+  3 s off re-asserts. Ports that were silent at attach (e.g. driver started
+  mid-doze) stay on the 30 s `REPROBE_INTERVAL` retry (`answers now` when
+  they come back; since v0.33.7 `probe_port` retries HiSolar properly and
+  still-silent re-probes log a summary at most every 10 min).
+- **Check `sleep.sleeping`, not `inverters[].running` or `power_w`.**
+  While all attached inverter reads fail during sleep, `read_once_hisolar`
+  returns early with an error and leaves `s.inverters` holding the **last
+  pre-sleep snapshot** (`running` and last `power_w` values are stale).
+  Authoritative indicators: `sleep.sleeping` and `sleep.reason` in
+  `/api/v1/status`, the web UI sleep banner, and MQTT
+  `<topic_prefix>/sleep/sleeping` ("Inverter sleep" binary sensor).
+  During sleep `s.sleep.reason` carries the doze/sleep reason
+  (e.g. `sleep: doze: PV 0 W under the inverters' overhead`); on wake
+  `sleep.reason` is cleared to `""` and `sleep.since` stays at the last
+  sleep start timestamp.
+- **Setpoint writes while asleep:** the normal policy path (`if want_sleep`)
+  pokes the setpoint dead-man, clears `last_sent` (forcing a fresh send on
+  the first awake tick) and **writes nothing**. Exceptions that run before
+  or outside that branch can still enqueue a **0 W** write during sleep:
+  the early hard-limit breach check (`apply_safety(0, "hard limit: battery
+  level limit reached")`, runs when SOC exceeds the hard-limit cap before
+  `want_sleep` is evaluated), manual-boost/external-directive end cleanup,
+  and startup/CAN-bank or stale-telemetry watchdog zero paths (some of
+  these check `!sleep.sleeping`, some don't). Against switched-off
+  inverters such a 0 W write gets no FC16 echo and journals a timeout until
+  wake — harmless, expected, and not a reason to restart the service.
+  Non-zero policy requests do not get through while sleeping
+  (`ensure_startup_zero` refuses `"inverters are sleeping"`).
+- **Wake takes ~15–25 s; first write after wake often fails once and
+  recovers.** Policy clears `last_sent` during sleep and immediately sends
+  a setpoint on the tick `want_sleep` turns `false` — before the 1 s sleep
+  thread has necessarily finished switching `inverter_*` to `1`, and
+  while inverters are still in their ~15–25 s Modbus boot window. Live on
+  2026-12-22 this looked like:
+  `inverters on (slot ended)` → within ~10 s `write max_power=0 partial:
+  1 ok, ["inv0: read block: timeout"]` (or 2 of 3) → ~10–15 s later
+  `written+verified` / `verified on 3 inverter(s)` and `read cycle` clean.
+  Policy's unverified-write retry (`retry` every few policy ticks while
+  `confirmed_w != reg`, rate-limited by `min_write_interval_ms`) clears
+  this on its own. **Do not restart Driver for these brief post-wake
+  timeouts.**
+- **`STOP_ZERO` right after wake with all inverter channels configured.**
+  With all three physical channels in `inverter_ports` (`USB3`/`USB0`/
+  `USB2` on a 3-channel unit), non-zero setpoints are held by
+  `ensure_startup_zero` until `sleep.sleeping` is false **and** every
+  configured port is attached and verified at 0 W for the current wake
+  (`sleep.since` + bus mapping). While one channel is still booting or off
+  the bus, non-zero requests log `STOP_ZERO: configured inverter
+  port(s) missing or duplicated: …` (rate-limited to once per minute in
+  logs) or `STOP_ZERO: setpoint zeroing incomplete`; `0 W` requests are
+  not blocked. Once every configured port re-attaches via the 30 s
+  re-probe (or initial probe), the next non-zero request zeroes and
+  verifies all attached ports and admits non-zero power for that wake.
+  `STOP_ZERO` still failing minutes after all inverters are answering
+  Modbus points to an attached-port or `inverter_ports` mismatch — check
+  the port list named in the message against `/dev/ttyCH9344USB*` reality.
+- **Restarting Driver wakes a sleeping/dozing unit and resets doze
+  hysteresis.** `telem` and `DaylightGate`/`SleepController` state are
+  in-memory: a new process starts with `s.sleep.sleeping = false` and
+  `SleepController` `sleeping = false`, `desired.sleep = false`. With
+  `hardware.inverter_switches = true`, the poller's first `poll_mcu` tick
+  immediately calls `assert_inverters_on` and switches inverters back ON
+  (or auto-revert also brings them back within ~15–20 s if no re-assert
+  runs), and `DaylightGate` starts fresh (`off = false`, `armed_since =
+  None`) so dynamic doze waits at least another `doze_delay_secs`
+  (5 min) of continuous idle before re-entering — and forgets hourly probe
+  phase. Live-verified 2026-12-22: doze offs at ~12:50:02 and ~12:54:55
+  were followed by Driver restarts at 12:50:29 and 12:58:11 that put
+  switches straight back to `1 1 1`. If you only want to check status or
+  logs during doze, don't restart the service; if you intentionally want
+  to hold it awake, prefer a temporary schedule override or disabling
+  *Sleep when idle* while working on it (and re-enable afterwards).
 
 The bleed estimate itself is measured in two windows: at setpoint 0
 (whatever the battery loses) and at hold-range setpoints (the setpoint
@@ -728,6 +964,18 @@ incremental image over whatever the chip already holds.
   CH9344 node wedges the port, the driver's hot re-probe then times out
   and drops the inverter to "silent serial nodes ignored" — the bank
   shows 3→2 inverters; restarting the driver recovers all three.
+- **Sleep/doze logs and counters mislead without context (see the
+  [Sleep and doze guide](#sleep-and-doze)).** During Sleep,
+  `read cycle: hisolar blocks ... timeout` warnings are expected and
+  `inverters` telemetry retains last pre-sleep values — check
+  `sleep.sleeping` (MQTT `sleep/sleeping`), not `inverters[].running`.
+  `inverters on (slot ended)` is logged for every kind of wake (probes,
+  doze yields, holds), not just slot ends. One `partial`/timeout setpoint
+  write in the first ~20 s after wake is normal boot lag and self-heals.
+  Restarting Driver mid-Sleep wakes the switches via `poll_mcu` and resets
+  `DaylightGate` timers; `inverter_switches` must stay `true` so `mcu_gate`
+  holds `/dev/mcu1` open (otherwise MCU switch writes drop silently and
+  `sleep.sleeping = true` can be reported while inverters stay on).
 - **`mcu_protocol` stays false on live.** The sidecar's Bmtp app layer
   is silent (0x1000 timeouts on both `/dev/mcu1` and `/dev/ttymxc2`)
   while its Din IO layer answers at 115200; enabling it only logs a

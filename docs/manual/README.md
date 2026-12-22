@@ -133,12 +133,57 @@ You do not have to manage it:
   slots). It never sleeps while a
   [schedule override](#6-schedule-tab) is active or in any mode other
   than cost optimizer.
-- Waking is automatic and takes about 20 seconds; the house is supplied
-  by the grid the whole time (backup/KeepOn circuits, if you have any,
-  are off while sleeping — leave sleep mode off in that case).
+- Waking is automatic and takes about 15–25 seconds for the inverters to
+  boot and answer Modbus again; the house is supplied by the grid the
+  whole time (backup/KeepOn circuits, if you have any, are off while
+  sleeping — leave sleep mode off in that case).
 
 Sleep mode is on by default; the checkbox *Sleep when idle* under
 **Setup → Battery / hardware** turns it off.
+
+**Doze: why inverters can switch off outside the blue sleep bands.** Even
+outside planned *sleep* slots, an idle unit in cost-optimizer mode switches
+its inverters off ("doze") when solar production stays below the inverters'
+own ~150 W standby overhead for **5 minutes** (`doze_pv_w` / `doze_delay_secs`
+under `policy.sleep` in `config.json`). At night an idle unit with no PV
+dozes without waiting for a planned sleep slot. A dozed daytime unit wakes
+briefly for an hourly solar probe (or sooner when solar surplus or plan
+work appears) and goes back off if PV is still below ~150 W. *Daylight
+operation* under **Setup → Battery / hardware** controls daytime probing:
+
+- **Probe for solar production** (default): hourly ~2-minute probes by day;
+  stays awake on solar when PV reaches ~300 W; sleeps/dozes when idle below
+  ~150 W PV after dark as well.
+- **Meter external solar surplus**: for AC-coupled solar with a live grid
+  meter; uses meter export instead of hourly inverter probes.
+- **Stay awake during daylight**: no sleep/doze while the sun is up (idle
+  sleep after dark still applies).
+- **Sleep according to plan**: follows planner sleep slots without hourly
+  PV probes; idle doze outside planned sleep slots still applies.
+
+**Good to know when reading logs or restarting while asleep** (full detail
+in [DRIVER_OPERATION.md](../DRIVER_OPERATION.md#sleep-and-doze)):
+
+- Inverter switch-offs are logged as `inverters off (sleep: doze: ...)` or
+  `planned slot`. Every wake in the log is labelled `inverters on (slot
+  ended)` — even hourly PV probes and doze wake-ups — so read `"slot ended"`
+  as "woke up", not literally the end of a planner slot. While switches are
+  off, the status `sleep.sleeping` flag (and the MQTT `sleep/sleeping`
+  sensor) is authoritative; `inverters` telemetry can still show last-seen
+  pre-sleep values.
+- Timeout warnings (`read cycle: hisolar blocks ... timeout`) in the driver
+  log during sleep are **expected** — the inverters are powered off.
+- One setpoint write failing (`partial` or a read timeout) in the first
+  ~20 seconds after wake is also normal while the inverters finish booting;
+  it retries and verifies on its own. **Restarting the driver while asleep
+  or dozing wakes the inverters** and restarts the 5-minute doze delay, so
+  avoid restarting just to check on a sleeping unit.
+- `min_slots` limits only planner *sleep slots*, not doze cycles: on dark
+  winter days with idle (non-sleep) slots, doze can currently cycle roughly
+  once per quarter-hour (~5 min on, ~10 min off) — a known quirk tracked in
+  issue #68. If that wear or bleed outweighs savings for a day, switch
+  *Sleep when idle* off temporarily (or set *Daylight operation* to *Stay
+  awake during daylight* for daytime hours).
 
 ## 4. The Plan tab — what the optimizer is doing and why
 

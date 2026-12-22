@@ -225,8 +225,11 @@ also no PV hardware on this unit.
 The control loop is closed end to end: the optimizer's setpoint drives
 `0x0FD8 max_power` (signed watts, + = charge) through the FC16 setpoint
 block on the attached inverters (`written+verified` in
-`state/writes.log`; this unit has **two** HiSolar inverters on
-`/dev/ttyCH9344USB2` and `USB3`, with the meter on `USB1` and EV on `USB4`),
+`state/writes.log`; on this `PC1-BAK15-HS10` unit the three HiSolar inverter
+channels A/B/C sit on `/dev/ttyCH9344USB3` / `USB0` / `USB2` with the meter on
+`USB1` and EV on `USB4`, and three BAK packs on `can0`; only **two of the
+three PV MPPT strings** are wired to panels — MPPT #3's PV input has never
+been populated, which is unrelated to the inverter Modbus UARTs),
 and the battery physically follows — `mode=charge`
 charges at the set power, `mode=discharge` reverses it, `mode=optimize`
 returns to idle between slots. `0x0FDD` is a signed hard cap that must
@@ -237,14 +240,26 @@ driver must not leave a live command behind: the unit runs
 `lce --zero-setpoint` as `ExecStopPost=` (between crash
 restarts too) and `ExecStartPre=`.
 
-> **`hardware.inverter_ports` must list only real inverter ports.** Before
-> the first non-zero setpoint, `control.rs` (`ensure_startup_zero`, issue
-> #23) requires every *configured* inverter port to be attached and verified
-> at 0 W. Listing an unpopulated CH9344 header (e.g. `USB0` on a 2-inverter
-> unit) blocks all non-zero writes with `STOP_ZERO: configured inverter
-> port(s) missing or duplicated: …` (logged once a minute in
-> `driver-stderr.log` and in `state/writes.log`). A port that was asleep at boot re-attaches via the
-> 30 s re-probe, which bumps the bus generation and re-runs the zero check.
+> **`hardware.inverter_ports` must list the actual inverter channels of the
+> unit.** Before non-zero setpoint writes, `control.rs` (`ensure_startup_zero`,
+> issue #23) requires every *configured* inverter port to be attached and
+> verified at 0 W. Listing a genuinely unpopulated CH9344 header blocks all
+> non-zero writes with `STOP_ZERO: configured inverter port(s) missing or
+> duplicated: …` (logged once a minute in `driver-stderr.log` and in
+> `state/writes.log`). A port that was switched off in Sleep (or slow to boot)
+> at startup is retried on the 30 s re-probe, which bumps the bus generation
+> and re-runs the zero check. **Do not confuse a failed startup probe with an
+> unpopulated header:** before v0.33.7 `probe_port` gave HiSolar only one
+> un-settled `0x0FD8` shot before trying two BST `0xFE06` requests that a
+> HiSolar never answers, so whichever port sat at `inverter_ports[0]` failed
+> startup probes (48 of 54 passes on this unit: `USB0` when listed first, then
+> `USB2` after config was cut to `[USB2, USB3]`), and a brief `d934b99` doc
+> note calling `USB0` "unpopulated" was a misdiagnosis — live FC03 `0x0FA0`
+> and `0x0FD8` reads on `USB0` (2026-12-22) proved a working third inverter
+> there (it had been left on a latched +200 W setpoint outside Driver fan-out
+> after being removed from `inverter_ports`). Omitted channels are never
+> attached or steered by the poller/fan-out — only configured ports get
+> setpoints.
 
 **Setpoints are system watts, split per phase.** The FC16
 fan-out writes the same value to every phase inverter, so the bank
@@ -702,8 +717,10 @@ incremental image over whatever the chip already holds.
 - **CH9344 node numbering is not stable.** The kernel can expose eight
   `ttyCH9344USB*` nodes for one 4-port chip. `HardwareConfig::resolve`
   maps the profile onto the *present* nodes by relative layout; a port
-  is kept only if it answers Modbus. The liveness probe is FC03
-  `0x0FD8 x6` — a single-register FC03 is refused by the framing quirk
+  is kept only if it answers Modbus. The liveness probe interleaves FC03
+  `0x0FD8 x6` / `0x0FA0 x2` (HiSolar) with `0xFE06 x2` (BST on the configured
+  slave and on `0xFF`) after a 60 ms post-open settle, using quiet-settled
+  reads — single-register FC03 is refused by the framing quirk
   (`REGISTERS.md`), and a probe of `0x1012` is meaningless over RTU (it
   is an MCU Bmtp command, not a register). While the driver owns the
   ports, do NOT run anything else that opens them (`--state-dump`,

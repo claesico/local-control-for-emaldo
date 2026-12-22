@@ -519,8 +519,13 @@ To remove grid rewards entirely, delete `app/src/gridrewards/` and the
 
 ### 7.3 Live hardware validation (2026-12-20, `emaldo-battery`, SE4)
 
-Validated over SSH/MQTT on a 2-inverter HiSolar PowerCore 2 (15.8 kWh BAK
-bank, b-sensor on `USB1`, inverters on `USB2`/`USB3`, 16 A main fuse):
+Validated over SSH/MQTT on a HiSolar PowerCore 2 (`PC1-BAK15-HS10`, 3 BAK
+packs, b-sensor on `USB1`, 16 A main fuse). Note: at the time of this test
+only two inverter ports (`USB2`/`USB3`) were attached because the third
+channel (`USB0`, index 0 in `inverter_ports`) kept failing the old one-shot
+liveness probe (fixed in v0.33.7; live reads confirmed a third working
+inverter on `USB0`). Figures below are therefore from the 2 attached
+inverters on `USB2`/`USB3`:
 
 - **Grid frequency (`0x0FB2`):** live mHz tracking at `49.98–50.01 Hz`.
 - **Bus latency (`gridrewards_benchmark`, forced on-wire):** min **100.0 ms**,

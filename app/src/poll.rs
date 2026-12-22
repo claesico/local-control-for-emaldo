@@ -665,33 +665,39 @@ impl Poller {
     /// The handle that was probed is the one returned (see the note on the
     /// CH9344 in `run`); a port that stays silent is closed again.
     ///
-    /// The probe is family-agnostic: it tries the HiSolar setpoint block
-    /// (`0x0FD8`, the Power Core dialect) on the configured slave, then the
-    /// BST telemetry block (`0xFE06`, the Power Store dialect) on the
-    /// configured slave and again on 0xFF (a Store's slave id, so a user who
-    /// left the Core default `1` configured still attaches). Any Modbus
-    /// answer — including an exception, which a ghost node never produces —
-    /// means a real slave is listening, so the family auto-probe and the
-    /// correct read/write path can take it from there. On a Store the HiSolar
-    /// read gets no answer (the block is not mapped), so without the BST
-    /// fallback the port would look silent and never attach — which is
-    /// exactly why a Store's policy found no inverter ports to actuate (Store
-    /// field report).
+    /// The probe is family-agnostic and retries each family: HiSolar setpoint
+    /// (`0x0FD8` x6) and telemetry (`0x0FA0` x2) windows are interleaved with
+    /// BST `0xFE06` probes (configured slave, then Store slave `0xFF`) rather
+    /// than spending one HiSolar shot and two BST-only fallbacks. A HiSolar
+    /// inverter never answers `0xFE06`, so the old sequence turned any single
+    /// lost/slow first frame after `open()` into a false "silent port" (live:
+    /// whichever port sat at `inverter_ports[0]` failed 48 of 54 startups on
+    /// one 3-channel unit while indices 1/2 never failed, and the `USB0`
+    /// channel was mislabelled unpopulated). Any Modbus answer — including
+    /// an exception, which a ghost node never produces — means a real slave
+    /// is listening. Per-probe timeout is bounded (300..500 ms) and the
+    /// initial post-open settle precedes a quiet-settled read, so a truly
+    /// silent port still fails faster than three 1500 ms timeouts (limiting
+    /// how long 30 s re-probes hold up `poll_loop`).
     fn probe_port(&self, path: &str, cfg: &crate::config::Config) -> Result<SerialPort, String> {
         let mut port =
             SerialPort::open(path, cfg.hardware.serial_baud).map_err(|e| e.to_string())?;
-        let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.max(400));
+        // Let the freshly opened CH9344 channel settle before the first TX.
+        std::thread::sleep(Duration::from_millis(60));
+        let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.clamp(300, 500));
         let slave = cfg.hardware.inverter_slave_id;
-        // (slave, addr, count): HiSolar first on the configured slave, then
-        // the Store block on the configured slave and on the Store's 0xFF.
+        // (slave, addr, count): alternate HiSolar and BST probes with 3
+        // HiSolar attempts (two windows) and BST on configured slave + 0xFF.
         let probes = [
             (slave, 0x0FD8u16, 6u16),
             (slave, regs::BST_BLOCK_ADDR, 2u16),
+            (slave, regs::HS_BLOCK_ADDR, 2u16),
             (0xFF, regs::BST_BLOCK_ADDR, 2u16),
+            (slave, 0x0FD8u16, 6u16),
         ];
         let mut last_err = String::new();
         for (sl, addr, count) in probes {
-            match crate::modbus::read_registers(
+            match crate::modbus::read_registers_quiet(
                 &mut port,
                 crate::modbus::FC_READ_HOLDING,
                 sl,
@@ -727,10 +733,15 @@ impl Poller {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
         let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
         let mut last_full_sweep = std::time::Instant::now() - Duration::from_secs(60);
+        // Initial silent paths were already logged by run(); report ongoing
+        // re-probe failures at most every 10 min so a persistently silent
+        // port is not invisible in the logs.
+        let mut last_silent_report = std::time::Instant::now();
         loop {
             if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
                 next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
                 let cfg = self.cfg.get();
+                let mut still_errs: Vec<String> = Vec::new();
                 silent.retain(|path| match self.probe_port(path, &cfg) {
                     Ok(port) => {
                         let n = self.bus.attach_more(port);
@@ -741,8 +752,30 @@ impl Poller {
                         );
                         false
                     }
-                    Err(_) => true,
+                    Err(e) => {
+                        still_errs.push(format!("{path}: {e}"));
+                        true
+                    }
                 });
+                if !still_errs.is_empty()
+                    && last_silent_report.elapsed() >= Duration::from_secs(600)
+                {
+                    last_silent_report = std::time::Instant::now();
+                    self.telem.add_event(
+                        "warn",
+                        "hermes",
+                        format!(
+                            "{} silent port(s) still unanswered after re-probes: {}",
+                            still_errs.len(),
+                            still_errs
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                    );
+                }
             }
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
@@ -1385,6 +1418,84 @@ mod tests {
             },
             ports,
         )
+    }
+
+    #[test]
+    fn probe_port_retries_hisolar_after_first_frame_is_lost() {
+        let (cfg, poller) = probe_poller("port-retry-hs");
+        let mut c = cfg.get();
+        c.control.inverter_timeout_ms = 300; // clamp lower bound -> 300 ms per probe
+        cfg.set_runtime(c);
+
+        let (master, slave_path) = crate::ptytest::open_pty();
+        let addrs = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addrs_s, stop_s) = (addrs.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            use std::os::unix::io::AsRawFd;
+            use std::sync::atomic::Ordering;
+            let mut m = master;
+            while !stop_s.load(Ordering::SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: m.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
+                    continue;
+                }
+                let mut q = [0u8; 8];
+                if m.read_exact(&mut q).is_err() {
+                    break;
+                }
+                assert_eq!(
+                    q[1],
+                    crate::modbus::FC_READ_HOLDING,
+                    "probe must only read FC03"
+                );
+                assert_eq!(crate::modbus::crc16(&q[..6]), [q[6], q[7]], "probe crc");
+                let addr = u16::from_be_bytes([q[2], q[3]]);
+                let n = u16::from_be_bytes([q[4], q[5]]);
+                assert!(n >= 2, "no single-register probe");
+                let first = {
+                    let mut v = addrs_s.lock().unwrap();
+                    v.push(addr);
+                    v.len() == 1
+                };
+                // Simulate first request after open() being lost; a HiSolar
+                // inverter never answers BST 0xFE06 probes either.
+                if first || addr == regs::BST_BLOCK_ADDR {
+                    continue;
+                }
+                assert_eq!(
+                    addr,
+                    regs::HS_BLOCK_ADDR,
+                    "retries must try HiSolar again, not only BST"
+                );
+                let mut r = vec![q[0], q[1], (n * 2) as u8];
+                r.resize(3 + 2 * n as usize, 0);
+                r.extend(crate::modbus::crc16(&r));
+                m.write_all(&r).unwrap();
+            }
+        });
+
+        let port = poller
+            .probe_port(&slave_path, &cfg.get())
+            .expect("HiSolar port must attach after first probe frame is lost");
+        drop(port);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap();
+
+        let seen = addrs.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            3,
+            "expected 1 lost HS + 1 BST + 1 answering HS: {seen:?}"
+        );
+        assert_eq!(seen[0], 0x0FD8);
+        assert_eq!(seen[1], regs::BST_BLOCK_ADDR);
+        assert_eq!(seen[2], regs::HS_BLOCK_ADDR);
     }
 
     #[test]

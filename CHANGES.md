@@ -1,3 +1,49 @@
+## v0.33.7 — 2026-12-22
+
+- **`probe_port` retries HiSolar instead of giving up after one un-settled frame (`poll.rs`, #66 follow-up).**
+  Port liveness probing opened a tty and sent a single FC03 `0x0FD8 x6` with
+  no post-open delay (`settle = false`); on timeout it then only tried BST
+  `0xFE06 x2` on the configured slave and `0xFF`, which a HiSolar inverter
+  never answers. One dropped or slow first frame after `open()` (or while an
+  inverter was still in its ~15–25 s post-Sleep boot) therefore marked a
+  working HiSolar port "silent", and the 30 s silent-port re-probes repeated
+  the same 1-shot-then-BST pattern while swallowing failures without logging
+  them. On our own `PC1-BAK15-HS10` unit this had a strictly **positional**
+  signature across 54 logged startups: whichever port sat at
+  `inverter_ports[0]` failed (`USB0` 28/29 times under `[USB0, USB2, USB3]`,
+  then `USB2` 20/20 times in the last 20 startups after config was cut to
+  `[USB2, USB3]`), while indices 1 and 2 never failed in any pass. Cutting
+  `USB0` on Dec 20 had merely moved the failure to `USB2`; `d934b99` then
+  mislabelled `USB0` "unpopulated". Direct FC03 reads on `USB0` proved a third
+  grid-synchronized inverter (50.01 Hz grid freq, 50.011 Hz balancing freq)
+  running with a **latched +200 W setpoint** outside Driver fan-out (this unit
+  has 3 packs on CAN, 3 switch nodes, and 3 inverter UARTs; only PV string #3
+  on MPPT #3 is unwired).
+  `probe_port` now:
+  - sleeps 60 ms after `open()` and uses quiet-settled `read_registers_quiet`;
+  - interleaves **3 HiSolar attempts** (`0x0FD8 x6` and `0x0FA0 x2` windows)
+    with **2 BST `0xFE06 x2` attempts** (configured slave and `0xFF`), still
+    accepting a Modbus exception as proof a slave is present;
+  - bounds per-probe timeout to **300–500 ms** (~10× typical RTT) so a truly
+    silent port fails in ~2.5 s rather than three 1.5 s timeouts, reducing
+    how long `poll_loop` re-probes hold up reads on already-attached ports;
+  - reports ongoing still-silent re-probe failures at most once every
+    10 minutes (initial silent list is still logged at startup; attach events
+    log `answers now` as before).
+
+  Verified on the live Power Core before tagging with `inverter_ports`
+  restored to vendor A/B/C order `["/dev/ttyCH9344USB3", "/dev/ttyCH9344USB0",
+  "/dev/ttyCH9344USB2"]`: **`serial connected 3 port(s)` immediately at
+  startup with 0 probe timeouts**, all three inverter ttys held open by
+  Driver, 1 auto-probe detection, **fan-out `verified on 3 inverter(s)`**
+  (bringing the previously uncontrolled `USB0` channel under Driver
+  fan-out), **0 `STOP_ZERO` lines** and **0 `read cycle` warnings** over 75 s,
+  and `update-healthy` = `0.33.7`. Regression test
+  `probe_port_retries_hisolar_after_first_frame_is_lost` fails on the old
+  probe order and passes now. `DRIVER_OPERATION.md` and `GRID_REWARDS.md`
+  corrected so MPPT #3 being unwired is no longer conflated with `USB0` being
+  an unpopulated UART.
+
 ## v0.33.6 — 2026-12-22
 
 - **Non-fanout read-back waits for the inverter's post-write RS485 turnaround

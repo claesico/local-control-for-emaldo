@@ -97,3 +97,31 @@ bench time to prove the bus/timing behaviour — the current serial write
 has not been a bottleneck at our follower settings (1 s tick, 5 s minimum
 write interval). Consider it if the follower ever needs faster steps or the
 RS485 bus gets slower.
+
+## 7. EV plan-chart features and EV diagnostics from the klaparp fork (not yet ported)
+
+Hannes Westman's v0.20.0/v0.21.0 added car-related features on top of his
+EV model; the non-EV parts (96 h event log + viewer, `.local` mDNS name,
+standard 443/80 ports, self-renewing certificate, plan-chart legend
+toggles) are ported on `feature/klaparp-v021-port`. The EV parts are held
+here for a dedicated round because they are built against his fork's EV
+schedule model (`policy.ev`, `ev_control`), which differs from our built-in
+gun (`ev_ctrl`/`ev_schedule`) and the OCPP charger config
+(`policy.ocpp_charger`):
+
+- **Plan chart: recorded car charging + "car may charge" strip**
+  (`d987ca0`): a `GET /api/v1/ev/forecast` answering the schedule's
+  (night window + price rules) per known price slot, drawn in the plan
+  chart with recorded car power bars. Needs the forecast computed over our
+  `policy.ocpp_charger` schedule and the built-in gun's schedule.
+- **Manual car-charge plan** (`601ad7b`): pick quarter-hours up to 7 days
+  ahead in the chart; while any planned quarter remains the car charges
+  only in those (`POST /api/v1/ev {"action":"manual_plan","quarters":[…]}`),
+  overriding night window/prices; Charge now, fuse, battery rule and meter
+  check still apply.
+- **Manual battery plan drawn in the chart → Schedule** (`76357bc`) — the
+  non-EV sibling of the above (Charge/Discharge/Sleep pens filling the
+  Schedule day table), listed here alongside because it shares the chart
+  interaction work.
+- **EV diagnostics and charge-point reset by flag file** (`983f748`):
+  writes/reset an OCPP charge point by setting a flag file on the box.

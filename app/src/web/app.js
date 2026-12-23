@@ -2578,6 +2578,25 @@ const PLANHIST = {
   days: 2, zoom: false, pan: 0, selected: null, drag: null, view: null, plan: null,
   loaded: [0, 0], stamp: "", request: 0, published: [], samples: [], error: "",
 };
+// Parts of the plan chart the user has hidden by clicking their name in the legend.
+const PLAN_LAYERS = ["pv", "price", "charge", "discharge", "sleep", "selfuse", "idle", "override", "soc"];
+PLANHIST.hidden = new Set((() => {
+  try { return JSON.parse(localStorage.getItem("lce_plan_hidden") || "[]").filter((k) => PLAN_LAYERS.includes(k)); } catch (e) { return []; }
+})());
+function planShows(layer) { return !PLANHIST.hidden.has(layer); }
+function markPlanLayers() {
+  document.querySelectorAll("#planner_wrap [data-layer]").forEach((el) => el.classList.toggle("off", PLANHIST.hidden.has(el.dataset.layer)));
+}
+function wirePlanLayers() {
+  document.querySelectorAll("#planner_wrap [data-layer]").forEach((el) => el.addEventListener("click", () => {
+    const k = el.dataset.layer;
+    if (PLANHIST.hidden.has(k)) PLANHIST.hidden.delete(k); else PLANHIST.hidden.add(k);
+    try { localStorage.setItem("lce_plan_hidden", JSON.stringify([...PLANHIST.hidden])); } catch (e) { /* private mode */ }
+    markPlanLayers();
+    redrawPlan();
+  }));
+  markPlanLayers();
+}
 const PLAN_ZOOM_BACK_SECS = 6 * 3600;
 const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
@@ -2820,7 +2839,7 @@ function renderPlanner(st) {
     if (!b.sleep && sleepStart !== null) { sleepSpans.push([sleepStart, b.t]); sleepStart = null; }
   });
   if (sleepStart !== null) sleepSpans.push([sleepStart, Math.min(planStart, to)]);
-  sleepSpans.forEach(([a, b]) => {
+  if (planShows("sleep")) sleepSpans.forEach(([a, b]) => {
     g += '<rect x="' + x(a).toFixed(1) + '" y="' + padT + '" width="' + width(b - a).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
     g += '<text x="' + (x(a) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
   });
@@ -2836,6 +2855,7 @@ function renderPlanner(st) {
           ? { y: padT, h: height, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
           : null;
     if (!band) return;
+    if ((s.intent === "sleep" && !planShows("sleep")) || (s.intent === "self_use" && !planShows("selfuse")) || (s.intent === "idle" && !planShows("idle"))) return;
     g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + band.y.toFixed(1) + '" width="' + width(900).toFixed(1) + '" height="' + band.h.toFixed(1) + '" fill="' + band.fill + '" opacity="' + band.op + '"/>';
     if (i === 0 || planned[i - 1].intent !== s.intent) {
       g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + band.ly.toFixed(1) + '" fill="' + band.lc + '" font-size="9">' + band.label + "</text>";
@@ -2844,7 +2864,7 @@ function renderPlanner(st) {
 
   // Manual override / schedule quarter-hours: a band along the top.
   let prevCode = null;
-  overrideTimes(from, to, now).forEach(({ t, code }) => {
+  if (planShows("override")) overrideTimes(from, to, now).forEach(({ t, code }) => {
     g += '<rect x="' + x(t).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="12" fill="#e0a030" opacity="0.85"/>';
     if (code !== prevCode || !overrideAt(t - 900, now)) {
       g += '<text x="' + (x(t) + 2).toFixed(1) + '" y="' + (padT + 9) + '" fill="#1d1d1d" font-size="8">' + esc(overrideText(code)) + "</text>";
@@ -2853,7 +2873,7 @@ function renderPlanner(st) {
   });
 
   const pv = past.map((b) => ({ t: b.t, w: b.pv })).concat(planned.map((s) => ({ t: s.start, w: s.pv_w || 0 })));
-  if (pv.length) {
+  if (pv.length && planShows("pv")) {
     g += '<polygon points="' + x(pv[0].t).toFixed(1) + "," + bottom + " "
       + pv.map((p) => x(p.t).toFixed(1) + "," + yPv(p.w).toFixed(1)).join(" ")
       + " " + x(pv[pv.length - 1].t).toFixed(1) + "," + bottom + '" fill="var(--solar)" opacity="0.28"/>';
@@ -2865,6 +2885,7 @@ function renderPlanner(st) {
     if (Math.abs(w) < 1) return "";
     const h = Math.min(half, (Math.abs(w) / powmax) * half);
     const charge = w > 0;
+    if (!planShows(charge ? "charge" : "discharge")) return "";
     return '<rect x="' + x(t).toFixed(1) + '" y="' + (charge ? bottom - h : bottom).toFixed(1) + '" width="' + Math.max(1, width(secs) * 0.8).toFixed(1)
       + '" height="' + h.toFixed(1) + '" fill="var(--' + (charge ? "battery" : "load") + ')" opacity="' + opacity + '"/>';
   };
@@ -2874,19 +2895,23 @@ function renderPlanner(st) {
   // Estimated prices (not yet published) are dotted.
   const asPoint = (p) => ({ t: p.t, v: toShownPrice(p.price, p.rate) });
   const priceStyle = 'stroke="var(--grid)" stroke-width="2" opacity="0.9"';
-  g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
-  g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
+  if (planShows("price")) {
+    g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
+    g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
+  }
 
   g += planTimeAxis(x, from, to, padT, bottom);
   const axis = (v) => '<text x="4" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
-  g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
-  g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
-  if (pvmax >= 100) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
+  if (planShows("price")) {
+    g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
+    g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
+  }
+  if (pvmax >= 100 && planShows("pv")) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
 
   // Battery level: recorded (solid) before now, projected from the current
   // level through the plan's slot powers (dashed) after it.
   const socStyle = 'stroke="var(--fg)" stroke-width="1.6" opacity="0.85"';
-  g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
+  if (planShows("soc")) g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
   let projected = [];
   if (to > now && lst && lst.battery && lst.battery.capacity_wh > 0 && !recordedOnly) {
     const cap = lst.battery.capacity_wh;
@@ -2907,7 +2932,7 @@ function renderPlanner(st) {
       }
       projected.push({ t: s.start + 900, v: wh * 100 / cap });
     });
-    g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
+    if (planShows("soc")) g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
   }
   if (projected.length || past.length) {
     [0, 50, 100].forEach((v) => {
@@ -4953,6 +4978,7 @@ function wireDriverSettings() {
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
   if ($("plan_zoom")) $("plan_zoom").addEventListener("click", togglePlanZoom);
   wirePlanChart();
+  wirePlanLayers();
   wireBoost();
   if ($("user_add")) wireUsers();
   wireHardLimits();

@@ -97,7 +97,9 @@
   pre { white-space:pre-wrap; word-break:break-all; background:var(--well); padding:12px; border-radius:10px; max-height:320px; overflow:auto; }
   .planner-wrap { margin-top:14px; }
   .planner-head { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.08em; margin-bottom:4px; }
-  .planner-legend i { display:inline-block; width:9px; height:9px; border-radius:2px; margin:0 4px 0 10px; vertical-align:middle; }
+  #planner_wrap .legend [data-layer] { cursor:pointer; user-select:none; }
+#planner_wrap .legend [data-layer].off { opacity:.4; text-decoration:line-through; }
+.planner-legend i { display:inline-block; width:9px; height:9px; border-radius:2px; margin:0 4px 0 10px; vertical-align:middle; }
   #planner { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
   #histchart { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
   svg.chart:fullscreen { width:100vw; height:100vh; border-radius:0; background:var(--well); cursor:zoom-out; }
@@ -697,15 +699,15 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div id="planner_wrap">
       <div class="legend">
         <span>Cost plan</span>
-        <span><i style="background:var(--solar)"></i>PV</span>
-        <span><i style="background:var(--grid)"></i>Price</span>
-        <span><i style="background:var(--battery)"></i>Charge (up)</span>
-        <span><i style="background:var(--load)"></i>Discharge (down)</span>
-        <span><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
-        <span><i style="background:#3f9d63"></i>Self-use (house on PV)</span>
-        <span><i style="background:#8a8f98"></i>Idle</span>
-        <span><i style="background:#e0a030"></i>Manual override</span>
-        <span><i style="background:#eaf6f1"></i>Battery %</span>
+        <span data-layer="pv" title="Click to hide or show"><i style="background:var(--solar)"></i>PV</span>
+        <span data-layer="price" title="Click to hide or show"><i style="background:var(--grid)"></i>Price</span>
+        <span data-layer="charge" title="Click to hide or show"><i style="background:var(--battery)"></i>Charge (up)</span>
+        <span data-layer="discharge" title="Click to hide or show"><i style="background:var(--load)"></i>Discharge (down)</span>
+        <span data-layer="sleep" title="Click to hide or show"><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
+        <span data-layer="selfuse" title="Click to hide or show"><i style="background:#3f9d63"></i>Self-use (house on PV)</span>
+        <span data-layer="idle" title="Click to hide or show"><i style="background:#8a8f98"></i>Idle</span>
+        <span data-layer="override" title="Click to hide or show"><i style="background:#e0a030"></i>Manual override</span>
+        <span data-layer="soc" title="Click to hide or show"><i style="background:#eaf6f1"></i>Battery %</span>
       </div>
       <p id="plan_span">
         <button class="ghost on" data-days="2">2 days</button>

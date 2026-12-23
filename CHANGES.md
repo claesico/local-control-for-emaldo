@@ -22,6 +22,9 @@ Ported from Hannes Westman's fork (v0.20.0/v0.21.0 commits `dd30b93`,
   on 443 (same UI) and HTTP on 80 redirecting to HTTPS, so
   `https://<name>.local` works without a port; a port already in use is
   logged and skipped; the LAN boundary applies to both.
+- **Plan chart: click a legend entry to hide or show that part** (PV, price,
+  charge, discharge, sleep, self-use, idle, override, battery %), kept per
+  browser. (Hannes Westman's `cd198ac`.)
 - **The generated web certificate follows the device name**: re-issued
   within ~10 s of a name change (no restart; the listener asks a
   swappable slot per handshake), listing the device name, `.local` name

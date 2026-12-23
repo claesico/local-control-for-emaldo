@@ -5,7 +5,7 @@ deleted: their mechanics go into the current-state docs (`EV_PROTOCOL.md`,
 `REGISTERS.md`, `FINDINGS.md`, `DRIVER_OPERATION.md`) and the change history into
 `CHANGES.md`.
 
-_Last reviewed 2026-12-20._
+_Last reviewed 2026-12-23._
 
 ## 1. Unvalidated fields in the 0x0FA0 gauge block
 - `0x0FBE` (temperature-ish, scale unconfirmed), `0x0FA5..0x0FAD` (names
@@ -62,3 +62,38 @@ is external to `lce`:
   tested 2-inverter HiSolar unit measured 100–112 ms verified writes).
 - **Bridge role limitation:** preserves the vendor app's FCR stack only when
   a vendor-cloud path exists (vendor app ≤ v2.35.x only).
+
+## 5. EV ramp reservation: not yet verified against a real car
+
+The fuse guard's reservation of the car's unmet ramp current (shipped in
+v0.34.0) is unit-tested and simulated, but no car has been on the built-in
+gun since: there was no car at the charger during the live tests of
+2026-12-22/23. What is implemented:
+
+- `hardware.ev_ramp_reserve_secs` (default 45 s) arms `EvState.ramp_until`
+  when the gun reports the car active or the target current is raised;
+  `fuse.rs` (`ev_unmet_a`) then holds back the *unmet* part of the target
+  current per phase, and reserves the target from the start while a session
+  is still waking (`ev.session == "waking"`).
+- After the window the meter's reading carries the car;
+  a plugged-in but full/unplugged car reserves nothing.
+- The fixed `ev_fuse_reserve_a` (default 2 A) remains as before.
+
+To confirm on the first real EV session: the battery charge should give up
+room only while the car ramps (not for a full car), and no phase should
+exceed the fuse limit as the car starts. Failing that, set
+`ev_ramp_reserve_secs: 0` to disable the window and fall back to the fixed
+reserve.
+
+## 6. Inverter Modbus writes are serial across the three inverters
+
+The fan-out setpoint block write/read-back runs one inverter after another
+under the bus lock (about 0.6 s for all three on our unit). Joel Agrell's
+fork parallelised reads and writes across the three ports (3 threads, about
+0.2 s) and reported a faster 1 s follower loop as a result. Not adopted
+here: the write path is a single lock-held block with per-inverter
+read-back verification, and parallelising it needs bus-level changes and
+bench time to prove the bus/timing behaviour — the current serial write
+has not been a bottleneck at our follower settings (1 s tick, 5 s minimum
+write interval). Consider it if the follower ever needs faster steps or the
+RS485 bus gets slower.

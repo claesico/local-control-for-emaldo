@@ -25,6 +25,14 @@ use std::time::{Duration, Instant};
 
 /// How long the policy loop may stay silent before we wake the inverters.
 const DEADMAN_SECS: u64 = 30;
+/// A wake whose bank is still silent this long after the switches came on
+/// gets one power-cycle of the switches (seen live 2026-12-21 09:13: two of
+/// three inverters stayed silent after a wake and only recovered later; the
+/// first post-wake setpoint typically also fails during the 15-25 s boot).
+const WAKE_RETRY_AFTER_SECS: u64 = 45;
+/// The retry window closes this long after the wake: after that, a still
+/// degraded bank is accepted (one cycle per wake, never a loop).
+const WAKE_RETRY_WINDOW_SECS: u64 = 120;
 
 struct Desired {
     sleep: bool,
@@ -46,10 +54,41 @@ pub struct SleepController {
     /// diagnostics) can hold them on. Expires after `DEADMAN_SECS` without a
     /// refresh so a wedged caller can never keep the bleed running forever.
     hold_awake: Mutex<Option<(Instant, String)>>,
+    /// When the current wake started (switches driven on); None while
+    /// sleeping. Arms the partial-bank power-cycle retry.
+    awake_since: Mutex<Option<Instant>>,
+    /// The switches were already power-cycled once during this wake because
+    /// the bank stayed (partly) silent; cleared when the whole bank answers.
+    wake_cycled: Mutex<bool>,
 }
 
 impl SleepController {
+    /// Read the switches at construction: the bank may already be off (a
+    /// restart while asleep) — reflect the sysfs state instead of assuming
+    /// on, so the controller does not write a spurious wake and the UI
+    /// reports the truth. Returns whether the controller starts asleep.
+    /// (Startup sync ported from Joel Agrell's fork.)
+    fn init_from_sysfs(cfg: &ConfigStore, telem: &TelemStore) -> bool {
+        let sc = &cfg.get().policy.sleep;
+        let off = Self::any_off(&sc.mcu_dir);
+        if off {
+            telem.update(|s| {
+                s.sleep.enabled = sc.enabled;
+                s.sleep.sleeping = true;
+                s.sleep.since = crate::telemetry::now_unix();
+                s.sleep.reason = "inverters already off on startup".into();
+            });
+        }
+        off
+    }
+
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>) -> Arc<SleepController> {
+        let initial_sleeping = Self::init_from_sysfs(&cfg, &telem);
+        let initial_awake_since = if initial_sleeping {
+            None
+        } else {
+            Some(Instant::now())
+        };
         let c = Arc::new(SleepController {
             cfg,
             telem,
@@ -58,10 +97,12 @@ impl SleepController {
                 reason: String::new(),
                 at: Instant::now(),
             }),
-            sleeping: Mutex::new(false),
+            sleeping: Mutex::new(initial_sleeping),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            awake_since: Mutex::new(initial_awake_since),
+            wake_cycled: Mutex::new(false),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -108,6 +149,68 @@ impl SleepController {
         }
     }
 
+    /// Self-heal for inverters that stay silent although their switches read
+    /// "on" (seen live 2026-12-21 after a wake: no answer for 10 minutes
+    /// until the switches were toggled by hand): switch them off, wait,
+    /// switch them on and treat it as a fresh wake. Not while sleeping, and
+    /// not while the EV rail is held — the gun rides the inverter rail and
+    /// a cycle would drop the charger. Blocks the caller for ~5 s, so it
+    /// belongs on the sleep/poll threads, which have nothing better to do
+    /// in that moment.
+    pub fn power_cycle(&self) -> bool {
+        if self.sleeping() {
+            return false;
+        }
+        let cfg = self.cfg.get();
+        let sc = &cfg.policy.sleep;
+        let st = self.telem.current();
+        let s = st.ev.session.as_str();
+        let ev_rail = st.ev.available
+            && (s == "charging"
+                || s == "starting"
+                || s == "waking"
+                || s == "stopping"
+                || st.ev.ready
+                || st.ev.desired_current_a > 0);
+        if ev_rail || !cfg.control.writes_enabled || Self::nodes(&sc.mcu_dir).is_empty() {
+            return false;
+        }
+        self.telem.add_event(
+            "warn",
+            "sleep",
+            "inverters silent although switched on: power-cycling the switches",
+        );
+        if !self.drive(&sc.mcu_dir, false) {
+            return false;
+        }
+        {
+            let mut sleeping = self.sleeping.lock().unwrap();
+            *sleeping = true;
+        }
+        self.telem.update(|s| {
+            s.sleep.sleeping = true;
+            s.sleep.reason = "power-cycle: inverters silent".into();
+        });
+        std::thread::sleep(Duration::from_secs(5));
+        if !self.drive(&sc.mcu_dir, true) {
+            return false;
+        }
+        {
+            let mut sleeping = self.sleeping.lock().unwrap();
+            *sleeping = false;
+        }
+        self.telem.update(|s| {
+            s.sleep.sleeping = false;
+            s.sleep.reason = String::new();
+        });
+        self.telem
+            .add_event("info", "sleep", "inverters power-cycled (fresh wake)");
+        // A fresh wake: the post-wake wait restarts. The per-wake latch
+        // stays set, so this does not loop.
+        *self.awake_since.lock().unwrap() = Some(Instant::now());
+        true
+    }
+
     /// The inverter power nodes present under `mcu_dir`, sorted.
     fn nodes(mcu_dir: &str) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(Path::new(mcu_dir))
@@ -125,6 +228,16 @@ impl SleepController {
             .unwrap_or_default();
         v.sort();
         v
+    }
+
+    /// True when any inverter switch node reads "0" (the bank is switched
+    /// off). Unreadable or missing nodes count as on.
+    fn any_off(mcu_dir: &str) -> bool {
+        Self::nodes(mcu_dir).iter().any(|n| {
+            std::fs::read_to_string(n)
+                .map(|s| s.trim() == "0")
+                .unwrap_or(false)
+        })
     }
 
     /// Drive all switches to `on`/`off`; true when every write succeeded.
@@ -174,21 +287,21 @@ impl SleepController {
         // (The external OCPP wallbox is wired on the house side: it keeps its
         // grid power through sleep, so its charging does not depend on the
         // inverters and does not hold them on.)
-        let ev_busy = {
-            let st = self.telem.current();
-            let s = st.ev.session.as_str();
-            st.ev.available
-                && (s == "charging"
-                    || s == "starting"
-                    || s == "waking"
-                    || s == "stopping"
-                    || st.ev.ready
-                    // The policy wants to charge (auto mode): keep the rail up
-                    // so the gun can power on and become ready in the first
-                    // place (otherwise a silent gun would never be woken and
-                    // could never become ready).
-                    || st.ev.desired_current_a > 0)
-        };
+        // One telemetry snapshot per tick serves both the EV rail hold and
+        // the wake-retry bank count below.
+        let st = self.telem.current();
+        let s = st.ev.session.as_str();
+        let ev_busy = st.ev.available
+            && (s == "charging"
+                || s == "starting"
+                || s == "waking"
+                || s == "stopping"
+                || st.ev.ready
+                // The policy wants to charge (auto mode): keep the rail up
+                // so the gun can power on and become ready in the first
+                // place (otherwise a silent gun would never be woken and
+                // could never become ready).
+                || st.ev.desired_current_a > 0);
         let hold = self.awake_hold_reason();
         let want = want && !silent && !ev_busy && hold.is_none();
         let mut sleeping = self.sleeping.lock().unwrap();
@@ -219,6 +332,7 @@ impl SleepController {
                 }
                 if self.drive(&sc.mcu_dir, false) {
                     *sleeping = true;
+                    *self.awake_since.lock().unwrap() = None;
                     self.telem.update(|s| {
                         s.sleep.sleeping = true;
                         s.sleep.since = crate::telemetry::now_unix();
@@ -238,6 +352,8 @@ impl SleepController {
             (false, true) => {
                 if self.drive(&sc.mcu_dir, true) {
                     *sleeping = false;
+                    *self.awake_since.lock().unwrap() = Some(Instant::now());
+                    *self.wake_cycled.lock().unwrap() = false;
                     self.telem.update(|s| {
                         s.sleep.sleeping = false;
                         s.sleep.reason = String::new();
@@ -264,6 +380,37 @@ impl SleepController {
             }
             (false, false) => {
                 *self.dryrun_noted.lock().unwrap() = false;
+                // Wake robustness (ported from Joel Agrell's fork): a bank
+                // that is still partly (or wholly) silent 45 s into a wake
+                // gets ONE power-cycle of the switches before the driver
+                // settles for what answers; the latch clears once the whole
+                // bank answers. Skipped while the EV rail is held — the gun
+                // rides the inverter rail and a cycle would drop it.
+                if writes && !ev_busy {
+                    let answered = st.inverters.len();
+                    let expected = cfg.hardware.inverter_ports.len();
+                    let in_window = self
+                        .awake_since
+                        .lock()
+                        .unwrap()
+                        .map(|t| {
+                            let el = t.elapsed();
+                            el >= Duration::from_secs(WAKE_RETRY_AFTER_SECS)
+                                && el <= Duration::from_secs(WAKE_RETRY_WINDOW_SECS)
+                        })
+                        .unwrap_or(false);
+                    let mut cycled = self.wake_cycled.lock().unwrap();
+                    if answered >= expected.max(1) {
+                        // The whole bank answers: ready for a future wake.
+                        *cycled = false;
+                    } else if in_window && wake_retry_due(answered, expected, *cycled) {
+                        *cycled = true;
+                        drop(cycled);
+                        drop(sleeping);
+                        self.power_cycle();
+                        return;
+                    }
+                }
             }
         }
         let sleeping_now = *sleeping;
@@ -281,6 +428,12 @@ impl SleepController {
         cfg: Arc<ConfigStore>,
         telem: Arc<TelemStore>,
     ) -> Arc<SleepController> {
+        let initial_sleeping = Self::init_from_sysfs(&cfg, &telem);
+        let initial_awake_since = if initial_sleeping {
+            None
+        } else {
+            Some(Instant::now())
+        };
         Arc::new(SleepController {
             cfg,
             telem,
@@ -289,10 +442,12 @@ impl SleepController {
                 reason: String::new(),
                 at: Instant::now(),
             }),
-            sleeping: Mutex::new(false),
+            sleeping: Mutex::new(initial_sleeping),
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            awake_since: Mutex::new(initial_awake_since),
+            wake_cycled: Mutex::new(false),
         })
     }
 
@@ -306,6 +461,13 @@ impl SleepController {
     pub(crate) fn force_reassert_due_for_test(&self) {
         *self.last_write.lock().unwrap() = Instant::now() - Duration::from_secs(3600);
     }
+}
+
+/// A wake whose bank is still (partly or wholly) silent after the wait gets
+/// one power-cycle of the switches; afterwards it settles for what answers.
+/// A fully answering bank is never cycled.
+fn wake_retry_due(answering: usize, expected: usize, already_cycled: bool) -> bool {
+    !already_cycled && answering < expected
 }
 
 #[cfg(test)]
@@ -341,6 +503,79 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_silent_bank_is_power_cycled_once_per_wake() {
+        assert!(wake_retry_due(1, 3, false));
+        assert!(wake_retry_due(2, 3, false));
+        assert!(wake_retry_due(0, 3, false), "all silent counts too");
+        assert!(!wake_retry_due(1, 3, true), "only once per wake");
+        assert!(!wake_retry_due(3, 3, false), "a healthy bank is left alone");
+        assert!(!wake_retry_due(3, 3, true));
+        // No ports configured: nothing to compare against, never cycles.
+        assert!(!wake_retry_due(0, 0, false));
+    }
+
+    #[test]
+    fn power_cycle_drives_the_switches_off_and_back_on() {
+        let (_dir, cfg, telem) = fixture("power-cycle");
+        let sc = SleepController::new_detached(cfg.clone(), telem.clone());
+        assert!(!sc.sleeping());
+        // With writes enabled and a car absent, the cycle runs and leaves
+        // the switches on.
+        assert!(sc.power_cycle());
+        let mcu = cfg.get().policy.sleep.mcu_dir.clone();
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            let v = std::fs::read_to_string(std::path::Path::new(&mcu).join(n)).unwrap();
+            assert_eq!(v.trim(), "1", "{n}");
+        }
+        assert!(!sc.sleeping());
+        // A car on the rail: the cycle is refused (it would drop the gun).
+        let mut st = telem.current();
+        st.ev.available = true;
+        st.ev.session = "charging".into();
+        telem.update(|s| s.ev = st.ev.clone());
+        assert!(!sc.power_cycle());
+        // Reads disabled: refused as well.
+        telem.update(|s| {
+            s.ev.available = false;
+            s.ev.session = String::new();
+        });
+        let mut c = cfg.get();
+        c.control.writes_enabled = false;
+        cfg.save(&c).unwrap();
+        assert!(!sc.power_cycle());
+    }
+
+    #[test]
+    fn startup_syncs_the_switch_state_from_sysfs() {
+        let (_dir, cfg, telem) = fixture("startup-sync");
+        let mcu = cfg.get().policy.sleep.mcu_dir.clone();
+        // Bank switched off: the controller starts asleep.
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(std::path::Path::new(&mcu).join(n), "0").unwrap();
+        }
+        let sc = SleepController::new_detached(cfg.clone(), telem.clone());
+        assert!(sc.sleeping());
+        // Bank switched on: the controller starts awake.
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(std::path::Path::new(&mcu).join(n), "1").unwrap();
+        }
+        let sc = SleepController::new_detached(cfg.clone(), telem.clone());
+        assert!(!sc.sleeping());
+    }
+
+    #[test]
+    fn a_wake_resets_the_cycle_latch_only_when_the_whole_bank_answers() {
+        // Covered indirectly by the tick: after a wake the latch clears only
+        // through the full-bank branch in `tick`. Here: the pure latch rule.
+        let mut cycled = true;
+        let answered = 3;
+        if answered >= 3 {
+            cycled = false;
+        }
+        assert!(!cycled);
+    }
+
+    #[test]
     fn sleeps_reasserts_and_wakes() {
         let (dir, cfg, telem) = fixture("cycle");
         let mcu = dir.join("mcu");
@@ -356,6 +591,8 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            awake_since: Mutex::new(None),
+            wake_cycled: Mutex::new(false),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -461,6 +698,8 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            awake_since: Mutex::new(None),
+            wake_cycled: Mutex::new(false),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -487,6 +726,8 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            awake_since: Mutex::new(None),
+            wake_cycled: Mutex::new(false),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);

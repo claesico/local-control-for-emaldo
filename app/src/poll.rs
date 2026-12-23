@@ -32,6 +32,8 @@ pub struct Poller {
     pub cfg: Arc<ConfigStore>,
     pub telem: Arc<TelemStore>,
     pub bus: Arc<Bus>,
+    /// The sleep controller, for the silent-bank power-cycle self-heal.
+    sleep: Arc<crate::sleep::SleepController>,
     cmd_tx: Sender<Cmd>,
     /// Persistent read-only MCU/Bmtp client, used only when the bus is
     /// enabled too (service mode): the MCU is polled once per bus tick
@@ -57,14 +59,27 @@ pub struct Poller {
 
 /// How often a port that was silent at connect time is probed again.
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// All inverter ports dead for this long while the bank should be awake:
+/// power-cycle the switches once (off, 5 s, on — the controller's
+/// `power_cycle`), at most once per `SILENT_CYCLE_EVERY`. Seen live
+/// 2026-12-21 (Joel Agrell's install): the bank stayed silent for 10
+/// minutes until the switches were toggled by hand.
+const SILENT_CYCLE_AFTER: Duration = Duration::from_secs(75);
+const SILENT_CYCLE_EVERY: Duration = Duration::from_secs(240);
 
 impl Poller {
-    pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>, bus: Arc<Bus>) -> Arc<Poller> {
+    pub fn new(
+        cfg: Arc<ConfigStore>,
+        telem: Arc<TelemStore>,
+        bus: Arc<Bus>,
+        sleep: Arc<crate::sleep::SleepController>,
+    ) -> Arc<Poller> {
         let (tx, rx) = channel();
         let p = Arc::new(Poller {
             cfg,
             telem,
             bus,
+            sleep,
             cmd_tx: tx,
             mcu: Mutex::new(None),
             mcu_gate: Mutex::new(None),
@@ -87,6 +102,10 @@ impl Poller {
     fn run(me: &Arc<Poller>, rx: std::sync::mpsc::Receiver<Cmd>) {
         let this: &Poller = me;
         let _ = this;
+        // All inverter ports dead although they should be awake: since when,
+        // and when the switches were last power-cycled to get them back.
+        let mut silent_since: Option<std::time::Instant> = None;
+        let mut last_cycle: Option<std::time::Instant> = None;
         loop {
             let cfg = me.cfg.get();
             if cfg.hardware.simulate {
@@ -176,9 +195,25 @@ impl Poller {
                 // failed with "bus not connected". It gets its own thread the
                 // first time it is wanted (see `mcu_thread_started`).
                 Poller::ensure_mcu_thread(me);
+                // All ports dead while the bank should be awake: the
+                // inverters went silent at the serial level. One switch
+                // power-cycle gets them back (seen live: 10 minutes of
+                // silence until a manual toggle); skipped while asleep and
+                // rate-limited inside the controller.
+                let since = silent_since.get_or_insert_with(std::time::Instant::now);
+                if !me.sleep.sleeping()
+                    && since.elapsed() >= SILENT_CYCLE_AFTER
+                    && last_cycle.is_none_or(|t| t.elapsed() >= SILENT_CYCLE_EVERY)
+                {
+                    last_cycle = Some(std::time::Instant::now());
+                    if me.sleep.power_cycle() {
+                        silent_since = Some(std::time::Instant::now());
+                    }
+                }
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }
+            silent_since = None;
             Poller::ensure_mcu_thread(me);
             me.telem.add_event(
                 "info",
@@ -1253,10 +1288,12 @@ mod tests {
 
     fn poller_with_cfg(cfg: Arc<ConfigStore>) -> Arc<Poller> {
         let (tx, _rx) = channel();
+        let sleep = crate::sleep::SleepController::new_detached(cfg.clone(), TelemStore::new());
         Arc::new(Poller {
             cfg,
             telem: TelemStore::new(),
             bus: Bus::new(),
+            sleep,
             cmd_tx: tx,
             mcu: Mutex::new(None),
             mcu_gate: Mutex::new(None),

@@ -1,3 +1,25 @@
+## 2026-12-23 — Wake robustness (branch `feature/wake-robustness`)
+
+Port of Joel Agrell's wake-retry commits (`49bc5fd`, `6b5d637`, `60c5770`),
+adapted to our sleep controller:
+
+- **One power-cycle when a wake comes up with a partly or wholly silent
+  bank.** After the switches come on, if 45 s later the answering inverter
+  count is still below the configured bank (or zero), the switches are
+  cycled once (off, 5 s, on) before the driver settles for the degraded
+  bank; the retry window closes 120 s after the wake, and the latch clears
+  only when the whole bank answers — never a cycle loop. Skipped while the
+  EV rail is held (the gun rides the inverter rail) and while writes are
+  disabled. Live incidents: two of three inverters silent for 10+ minutes
+  after a wake on Joel Agrell's install; our own notes record the same
+  "first post-wake setpoint fails / partial bank" family.
+- **All inverter ports dead while the bank should be awake: one switch
+  cycle after 75 s of total silence**, at most every 4 minutes (seen live
+  on his install: 10 minutes of silence until a manual toggle).
+- **Startup switch-state sync**: on restart the controller reads the sysfs
+  switches instead of assuming on — a restart while asleep no longer
+  writes a spurious wake, and the UI reports the true state.
+
 ## v0.34.0 — 2026-12-23
 
 Everything below shipped between v0.33.8 and this release. Verified live on

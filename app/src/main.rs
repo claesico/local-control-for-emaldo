@@ -2414,7 +2414,11 @@ fn main() {
 
     // ---- Hardware ----
     let cfg0 = store.get();
-    let poller = poll::Poller::new(store.clone(), telem.clone(), bus.clone());
+    // The sleep controller comes up before the poller: the poller's
+    // silent-bank self-heal power-cycles the switches through it, so a
+    // single owner keeps the switch state coherent.
+    let sleep = sleep::SleepController::new(store.clone(), telem.clone());
+    let poller = poll::Poller::new(store.clone(), telem.clone(), bus.clone(), sleep.clone());
     if cfg0.hardware.can_poll {
         eprintln!(
             "can poll: {} (active BMS polling; discovery + BAK tunnel)",
@@ -2581,7 +2585,6 @@ fn main() {
 
     // ---- Policy engine (Phase 2; computes always, writes only when
     // control.writes_enabled) ----
-    let sleep = sleep::SleepController::new(store.clone(), telem.clone());
     let engine = policy::Engine::new(
         store.clone(),
         telem.clone(),

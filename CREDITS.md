@@ -100,10 +100,13 @@ disappears.
   the reference for the further hardening of ours. From his newer work: the
   web's dotted-patch config saves (a stale open page can no longer revert
   edits made elsewhere), the `ev_max_current_a` cap applied on every
-  current path, not just the auto modes' start decision, and the per-phase
+  current path, not just the auto modes' start decision, the per-phase
   fuse guard — the phase split as "cover your own phase" with per-phase
   charge caps and a reservation that holds back only the car's unmet
-  current while it ramps.
+  current while it ramps — and the rebuilt house-following loop
+  (sample-and-hold with per-inverter-count tuning and a plant model,
+  3–16 W rms grid error after load steps where the previous loop drifted
+  hundreds of watts).
 
 - **[wertigpar](https://github.com/wertigpar)** — the
   [ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer)

@@ -26,11 +26,27 @@ use crate::ocpp::{self, CallError, ChargePoint, Frame, TransactionState, SUBPROT
 
 /// Writes a log line with the UTC time in front (ported from @klaparp).
 macro_rules! logt {
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        eprintln!(
+            "{} {}",
+            $crate::ocpp_server::now_rfc3339(),
+            line
+        );
+        // The same text (without the time) goes to the web log; stderr is unchanged.
+        $crate::eventlog::capture(&line);
+    }};
+}
+/// Like `logt!` but only to stderr: for the lines the `Events` closure reports to
+/// the web log already (connect / disconnect), so they appear there once.
+macro_rules! logt_stderr {
     ($($arg:tt)*) => {
         eprintln!("{} {}", $crate::ocpp_server::now_rfc3339(), format_args!($($arg)*))
     };
 }
 pub(crate) use logt;
+#[allow(unused_imports)]
+pub(crate) use logt_stderr;
 
 /// How often a session checks its command queue while waiting for the charge point.
 const POLL: Duration = Duration::from_millis(200);
@@ -366,15 +382,12 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
         return;
     }
     events("info", &format!("charge point connected from {peer}"));
-    eprintln!("{} ocpp: charge point connected", now_rfc3339());
+    logt_stderr!("ocpp: charge point connected");
     loop {
         // Commands first, so a queued stop is not delayed by a busy charge point.
         let mut outgoing_ok = true;
         while let Ok(text) = rx.try_recv() {
-            eprintln!(
-                "{} ocpp: sending command to charge point: {text}",
-                now_rfc3339()
-            );
+            logt!("ocpp: sending command to charge point: {text}");
             if ws.send(Message::Text(text.into())).is_err() {
                 outgoing_ok = false;
                 break;
@@ -405,7 +418,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>,
     let _ = ws.send(Message::Close(None));
     lock(link).detach(session);
     events("info", "charge point disconnected");
-    eprintln!("{} ocpp: charge point disconnected", now_rfc3339());
+    logt_stderr!("ocpp: charge point disconnected");
 }
 
 /// Answer one frame from the charge point. False when the connection must close.

@@ -188,6 +188,63 @@ impl WebServer {
     /// Plain-HTTP listener for LAN use (`web.http_listen_addr`). Always
     /// enforces the loopback/`lan_cidrs` boundary, whatever `lan_only`
     /// says: a credential-carrying page without TLS stays on the LAN.
+    /// Standard ports for `http://<name>.local` / `https://<name>.local`:
+    /// the UI again on 443 and a redirect-only listener on 80. Each bind
+    /// failure is reported and skipped (the bridge role may own 443).
+    /// Returns the messages to log.
+    pub fn start_standard(self: &Arc<Self>, listen_addr: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        let https_ok = match self.start("0.0.0.0:443") {
+            Ok(()) => {
+                notes.push("web: HTTPS also on standard port 443".to_string());
+                true
+            }
+            Err(e) => {
+                notes.push(format!("web: standard HTTPS port skipped: {e}"));
+                false
+            }
+        };
+        let https_port: u16 = if https_ok {
+            443
+        } else {
+            listen_addr
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(4443)
+        };
+        match TcpListener::bind("0.0.0.0:80") {
+            Err(e) => notes.push(format!(
+                "web: standard HTTP port skipped: bind 0.0.0.0:80: {e}"
+            )),
+            Ok(listener) => {
+                let me = self.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("web-redirect".into())
+                    .spawn(move || loop {
+                        match listener.accept() {
+                            Ok((stream, peer)) => {
+                                let web = me.cfg.get().web.clone();
+                                if !crate::bridge::config::lan_allowed(&web.lan_cidrs, peer.ip()) {
+                                    drop(stream);
+                                    continue;
+                                }
+                                std::thread::spawn(move || redirect_to_https(stream, https_port));
+                            }
+                            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                        }
+                    });
+                match spawned {
+                    Ok(_) => notes.push(format!(
+                        "web: HTTP on port 80 redirects to HTTPS (port {https_port})"
+                    )),
+                    Err(e) => notes.push(format!("web: standard HTTP port skipped: {e}")),
+                }
+            }
+        }
+        notes
+    }
+
     pub fn start_http(self: &Arc<Self>, addr: &str) -> Result<(), String> {
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         let me = self.clone();
@@ -688,6 +745,16 @@ impl WebServer {
                     return;
                 }
                 let _ = respond_json(stream, 200, &self.telem.events());
+            }
+            ("GET", "/api/v1/log") => {
+                // Admin only: not on the viewer whitelist in auth.rs, so the
+                // gate above answers a viewer 403 before this runs. Polling
+                // uses `after=<seq>`; the filter rules live in `eventlog`.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let filter = crate::eventlog::Filter::from_query(&query);
+                let _ = respond_json(stream, 200, &self.telem.log().query(&filter));
             }
             ("GET", p) if p.starts_with("/api/v1/prices/range") => {
                 if !self.check_auth(stream, &headers) {
@@ -1862,6 +1929,75 @@ fn respond(stream: &mut impl Write, code: u16, ctype: &str, body: &[u8]) -> std:
     stream.write_all(body)
 }
 
+/// Where a plain-HTTP request for `host` + `path` should go. `None` when the
+/// Host header is missing or holds anything but a plain host name or address
+/// (it ends up in a Location header, so no header injection).
+fn https_location(host_header: &str, path: &str, https_port: u16) -> Option<String> {
+    let host_header = host_header.trim();
+    let host = if let Some(rest) = host_header.strip_prefix('[') {
+        let end = rest.find(']')?;
+        format!("[{}]", &rest[..end])
+    } else {
+        host_header.split(':').next()?.to_string()
+    };
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    let port = if https_port == 443 {
+        String::new()
+    } else {
+        format!(":{https_port}")
+    };
+    Some(format!("https://{host}{port}{path}"))
+}
+
+fn redirect_to_https(stream: TcpStream, https_port: u16) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.is_empty() {
+        return;
+    }
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut host = String::new();
+    for _ in 0..64 {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                host = v.trim().to_string();
+            }
+        }
+    }
+    let out = reader.get_mut();
+    match https_location(&host, &path, https_port) {
+        Some(loc) => {
+            let head = format!(
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = out.write_all(head.as_bytes());
+        }
+        None => {
+            let _ = respond(out, 400, "text/plain", b"Bad request: use https://");
+        }
+    }
+}
+
 fn respond_json(
     stream: &mut impl Write,
     code: u16,
@@ -1874,6 +2010,30 @@ fn respond_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_redirect_targets() {
+        assert_eq!(
+            https_location("remaldo.local", "/", 443).as_deref(),
+            Some("https://remaldo.local/")
+        );
+        assert_eq!(
+            https_location("remaldo.local:80", "/a?b=1", 443).as_deref(),
+            Some("https://remaldo.local/a?b=1")
+        );
+        assert_eq!(
+            https_location("192.168.74.192", "/", 4443).as_deref(),
+            Some("https://192.168.74.192:4443/")
+        );
+        assert_eq!(
+            https_location("[fe80::1]:80", "/", 443).as_deref(),
+            Some("https://[fe80::1]/")
+        );
+        assert_eq!(https_location("", "/", 443), None);
+        assert_eq!(https_location("evil.com\r\nX: y", "/", 443), None);
+        assert_eq!(https_location("a.local", "//x y", 443), None);
+        assert_eq!(https_location("a.local", "x", 443), None);
+    }
 
     #[test]
     fn dk_price_area_detection() {

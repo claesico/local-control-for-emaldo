@@ -304,6 +304,34 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 .slots > div { min-width:0; }
 .slot-time { font-size:9px; color:var(--mut); text-align:center; white-space:nowrap; margin-bottom:1px; }
 
+/* Driver log viewer (Logs tab). Chips use .no for "hidden"; .chip.off is the red state pill. */
+.lg-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
+.lg-bar button, .lg-bar .ghost { margin:0; padding:6px 12px; }
+.lg-bar select { width:auto; max-width:100%; }
+.lg-bar input[type=search] { flex:1 1 160px; width:auto; min-width:0; }
+.lg-chk { display:inline-flex; align-items:center; gap:6px; margin:0; text-transform:none; letter-spacing:0; font-size:13px; }
+.lg-chk input { width:auto; margin:0; }
+.lg-chip { cursor:pointer; user-select:none; background:var(--ok-bg); color:var(--acc2); }
+.lg-chip.no { opacity:.4; text-decoration:line-through; }
+.lg-chip:focus-visible { outline:2px solid var(--acc); }
+.lg-chip b { font-weight:400; opacity:.75; margin-left:4px; }
+.lg-list { height:60vh; min-height:260px; overflow-y:auto; overflow-x:hidden; background:var(--well); border:1px solid var(--line-soft); border-radius:10px; padding:6px 8px; font:12px/1.45 ui-monospace,monospace; }
+.lg-row { display:flex; gap:8px; align-items:baseline; padding:1px 0; }
+.lg-t { color:var(--mut); flex:none; }
+.lg-l { flex:none; min-width:3.6em; text-align:center; padding:0 5px; border-radius:6px; border:1px solid currentColor; font-size:10px; text-transform:uppercase; letter-spacing:.04em; }
+.lg-l.info { color:var(--acc2); } .lg-l.warn { color:#f0b429; } .lg-l.error { color:var(--danger); } .lg-l.debug { color:var(--mut); }
+.lg-s { color:var(--mut); flex:none; }
+.lg-n { color:var(--mut); flex:none; margin-left:2px; }
+.lg-m { flex:1 1 auto; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.lg-row.error .lg-m { color:var(--danger); }
+.lg-day { text-align:center; color:var(--mut); font-size:11px; margin:6px 0 2px; border-top:1px solid var(--line-soft); padding-top:3px; }
+@media (max-width:640px) {
+  .lg-row { flex-wrap:wrap; row-gap:0; }
+  .lg-m { flex-basis:100%; padding-left:2px; }
+  .lg-list { padding:6px; }
+}
+
+
 </style>
 </head>
 <body>
@@ -1709,10 +1737,37 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 
 <!-- ------------------------------------------------------------ logs -->
 <section id="logs" hidden>
-  <div class="card">
+  <div class="card" data-pane="bridge">
     <h2>Log</h2>
     <p><input id="logq" placeholder="filter (substring)"> <button id="log-refresh">Refresh</button></p>
     <pre id="log" class="mono small"></pre>
+  </div>
+  <!-- Driver log: filled by app.js from /api/v1/log (admin only). Rows are built with
+       textContent, never innerHTML, because messages carry text from the charger. -->
+  <div class="card" data-pane="driver" id="lg_card">
+    <h2>Driver log</h2>
+    <div class="lg-bar" id="lg_chips" aria-label="Categories"></div>
+    <div class="lg-bar">
+      <select id="lg_level" aria-label="Minimum level">
+        <option value="info">Info and up</option>
+        <option value="warn">Warnings and up</option>
+        <option value="error">Errors only</option>
+      </select>
+      <label class="lg-chk"><input type="checkbox" id="lg_ocpp"> Include OCPP frames (debug)</label>
+      <input type="search" id="lg_q" placeholder="search" autocomplete="off" aria-label="Search the log">
+    </div>
+    <div class="lg-bar">
+      <button type="button" class="ghost" id="lg_pause">Pause</button>
+      <button type="button" class="ghost" id="lg_dl">Download .txt</button>
+      <button type="button" class="ghost" id="lg_copy">Copy</button>
+      <button type="button" class="ghost" id="lg_clear">Clear view</button>
+      <span class="muted small" id="lg_status"></span>
+    </div>
+    <div class="lg-bar">
+      <span class="muted small" id="lg_since"></span>
+      <button type="button" class="ghost" id="lg_older">Load older</button>
+    </div>
+    <div id="lg_list" class="lg-list" role="log" aria-live="off"></div>
   </div>
 </section>
 </main>

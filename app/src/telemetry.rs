@@ -740,13 +740,9 @@ pub struct PvState {
     pub mppts: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Event {
-    pub time: u64,
-    pub level: String,
-    pub source: String,
-    pub message: String,
-}
+/// One event of the driver's log: time, level, source, message, plus the
+/// sequence number and category the log viewer filters by (see `eventlog`).
+pub use crate::eventlog::Entry as Event;
 
 /// Fill `state.load` from the energy balance when there is no direct inverter
 /// load reading (0): household consumption = PV + grid(net,+import) − battery
@@ -884,12 +880,14 @@ impl SignalFilter {
 
 struct Inner {
     state: State,
-    events: Vec<Event>,
     subs: Vec<SyncSender<State>>,
 }
 
 pub struct Store {
     inner: Mutex<Inner>,
+    /// The event log has its own lock: OCPP lines are captured into it while
+    /// the charge point link is locked, and the web UI reads it often.
+    log: Arc<crate::eventlog::EventLog>,
 }
 
 impl Store {
@@ -897,9 +895,9 @@ impl Store {
         Arc::new(Store {
             inner: Mutex::new(Inner {
                 state: State::default(),
-                events: Vec::new(),
                 subs: Vec::new(),
             }),
+            log: crate::eventlog::EventLog::new(),
         })
     }
 
@@ -971,21 +969,17 @@ impl Store {
         let msg = msg.into();
         eprintln!("{level} [{}] {msg}", source);
         crate::logship::emit(level, source, &msg);
-        let mut g = self.inner.lock().unwrap();
-        g.events.push(Event {
-            time: now_unix(),
-            level: level.into(),
-            source: source.into(),
-            message: msg,
-        });
-        if g.events.len() > 200 {
-            let drop = g.events.len() - 200;
-            g.events.drain(..drop);
-        }
+        self.log.push(level, source, &msg);
     }
 
+    /// The last 200 events that are not debug lines, oldest first.
     pub fn events(&self) -> Vec<Event> {
-        self.inner.lock().unwrap().events.clone()
+        self.log.recent(crate::eventlog::RECENT)
+    }
+
+    /// The whole log, for `GET /api/v1/log` and for the OCPP capture sink.
+    pub fn log(&self) -> &Arc<crate::eventlog::EventLog> {
+        &self.log
     }
 }
 

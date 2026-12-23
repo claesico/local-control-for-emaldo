@@ -4,7 +4,7 @@
 
 [package]
 name = "local-control-for-emaldo"
-version = "0.33.8"
+version = "0.34.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lean Rust driver for the Emaldo Power Core 2.0 module. Phase 1: read-only telemetry, display, web UI, MQTT/HA."

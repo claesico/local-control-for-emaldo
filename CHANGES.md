@@ -1,3 +1,40 @@
+## v0.34.0 — 2026-12-23
+
+Everything below shipped between v0.33.8 and this release. Verified live on
+a Power Core 2.0 with a house-sitter generating natural load steps.
+
+- **The house-following control loop is rebuilt (follower v2)** — sample-and-hold
+  with per-inverter-count tuning (`policy.follow.inverters_3/_2/_1`: tick,
+  gain, settle, plant model), a plant model that discounts the undelivered
+  part of its own last step, the derate no longer feeding back into the
+  loop, fresh-meter 1 s ticks, and `policy.follow.enabled: false` to return
+  to the previous damped loop. Live A/B against the old loop over the same
+  kind of slots: mean grid error 56 W vs 479 W, rms 85 W vs 532 W, no
+  sample over 500 W (old loop: half of them). Port of Joel Agrell's
+  follower.
+- **Per-phase fuse guard.** With the phase split on, the fuse guard limits
+  each meter phase by its own room instead of letting the fullest phase
+  limit everything; the cap drops only on a real overload (no sawing);
+  ramp 1 kW per 3 s. Live-tested: forced 3 kW charge under a skewed load
+  held every phase under the limit with unequal caps per phase.
+- **Phase split on by default ("cover your own phase")** — discharge covers
+  each phase's own load, charge takes equal thirds within the per-phase
+  room; stands down for external directives, a silent inverter, and while
+  the battery exports beyond the house. `policy.phase_balance.gain` is an
+  Advanced-only Settings row, and changing the split now asks for the
+  signed-in user's password again (like the hard limits).
+- **EV ramp reservation** (`hardware.ev_ramp_reserve_secs`, default 45) —
+  the fuse guard reserves only the car's unmet current while it ramps.
+  Code + simulation verified; not yet observed against a real car.
+- **Web: settings saves send only the changed fields** (dotted-key patches),
+  so a stale open page can no longer revert schedule/EV edits made
+  elsewhere; "saved" messages clear themselves after five seconds.
+- **EV gun: `ev_max_current_a` caps every current path** (manual start,
+  wake start, Charge now, running tick), not just the auto-mode decision.
+- Plus: the follower's plant model, loop profiles and anti-windup details,
+  an opt-in update changelog, and assorted hardening. Full details in the
+  dated entries below.
+
 ## 2026-12-23 — Follower v2: the house-following loop rebuilt (branch `feature/follower-v2`)
 
 Port of Joel Agrell's follower (his commits `56e6384`, `444c693`, `8dff48f`,

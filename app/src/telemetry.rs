@@ -950,6 +950,11 @@ impl Store {
         self.inner.lock().unwrap().state.clone()
     }
 
+    /// Time of the newest grid-meter sample, without copying the state.
+    pub fn meter_updated_at(&self) -> u64 {
+        self.inner.lock().unwrap().state.meter.updated_at
+    }
+
     /// Buffered(1) subscription; the channel disconnects when the receiver
     /// is dropped.
     pub fn subscribe(&self) -> Receiver<State> {

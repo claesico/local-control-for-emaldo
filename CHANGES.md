@@ -1,3 +1,35 @@
+## 2026-12-23 — Follower v2: the house-following loop rebuilt (branch `feature/follower-v2`)
+
+Port of Joel Agrell's follower (his commits `56e6384`, `444c693`, `8dff48f`,
+`b817d62`):
+
+- **The house-following control loop is rebuilt as a sample-and-hold loop.**
+  When the plan says "discharge to N %" or "cover the house", the setpoint
+  now starts at 88 % of the house estimate, waits for the inverters to
+  deliver (3 s with a full bank, 6 s with one), and then corrects the
+  remaining grid error — instead of the previous integrator nudging the
+  setpoint every 5 s tick. On his HIL bench and live install: 3–16 W rms
+  grid error after load steps (previous loop: 471–696 W), and with one
+  inverter silent it follows again (< 100 W after ~20 s) where the previous
+  loop gave up.
+- **Tuned per number of answering inverters** (`policy.follow.inverters_3/
+  _2/_1`: tick, gain, settle, optional plant model). The loop slows at once
+  when an inverter goes silent and returns to the fast setting after the
+  bank has been complete for three ticks. The policy tick now runs right
+  after each fresh meter sample (1 s with a full bank), steers on the
+  meter's own fast average, and write retry/keepalive are counted in
+  seconds instead of 5 s ticks.
+- **Plant model**: with `lag_delay_ms`/`lag_tau_ms` set (default 1200/900
+  for 3 inverters, measured live), the loop discounts the part of its own
+  last step the inverters have not delivered yet, so a short load pulse is
+  not corrected twice.
+- **The derate no longer feeds back into the loop.** A derate *factor* is a
+  gain on the setpoint; feeding the scaled value back shrank the setpoint
+  by the factor again on every tick (seen live: a 2 % low-cell derate
+  sawtoothed the discharge). Blocks and absolute caps still feed back.
+- **`policy.follow.enabled: false`** switches back to the previous damped
+  loop (fixed 5 s tick, gain 0.3) if this one misbehaves on a given install.
+
 ## 2026-12-22 — Per-phase fuse guard, phase split on by default, EV ramp reservation
 
 Feature branch `feature/per-phase-fuse-guard` (ports of Joel Agrell's fork

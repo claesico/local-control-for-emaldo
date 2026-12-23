@@ -607,12 +607,114 @@ pub struct PolicyConfig {
     /// `PhaseBalanceConfig`, phasebal.rs).
     #[serde(default)]
     pub phase_balance: PhaseBalanceConfig,
+    /// The house-following control loop (`FollowConfig`, policy.rs). With
+    /// `enabled: false` the previous damped loop runs instead.
+    #[serde(default)]
+    pub follow: FollowConfig,
     /// End each settlement slot near zero at the grid meter (see
     /// `SlotBalanceConfig`).
     #[serde(default)]
     pub slot_balance: SlotBalanceConfig,
 }
 
+/// Fork feature: the house-following loop, tuned to how many inverters
+/// answer. A full bank gets the fast loop (1 s tick, gain 0.85, 3 s wait);
+/// with a silent inverter the plant is slower and less predictable, so gain
+/// goes down and the wait up instead of ringing. The 3-inverter setting is
+/// only used after the bank has been complete for three ticks in a row;
+/// fewer inverters switch at once. With `enabled: false` the previous
+/// damped loop (fixed 5 s tick, gain 0.3) runs instead.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FollowConfig {
+    /// House-following control loop: false = the previous damped loop.
+    pub enabled: bool,
+    pub inverters_3: FollowProfile,
+    pub inverters_2: FollowProfile,
+    pub inverters_1: FollowProfile,
+}
+
+impl Default for FollowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inverters_3: FollowProfile {
+                tick_ms: 1000,
+                gain: 0.85,
+                settle_ms: 3000,
+                fast_settle_ms: 0,
+                lag_delay_ms: 1200,
+                lag_tau_ms: 900,
+            },
+            inverters_2: FollowProfile::default(),
+            inverters_1: FollowProfile {
+                tick_ms: 1000,
+                gain: 0.35,
+                settle_ms: 6000,
+                fast_settle_ms: 0,
+                lag_delay_ms: 0,
+                lag_tau_ms: 0,
+            },
+        }
+    }
+}
+
+impl FollowConfig {
+    /// The profile for `answering` inverters, limits applied.
+    pub fn profile(&self, answering: usize) -> FollowProfile {
+        let p = match answering {
+            0 | 1 => self.inverters_1,
+            2 => self.inverters_2,
+            _ => self.inverters_3,
+        };
+        FollowProfile {
+            tick_ms: p.tick_ms.clamp(1000, 5000),
+            gain: p.gain.clamp(0.05, 1.0),
+            settle_ms: p.settle_ms.min(15_000),
+            fast_settle_ms: p.fast_settle_ms.min(p.settle_ms),
+            lag_delay_ms: p.lag_delay_ms.min(10_000),
+            lag_tau_ms: p.lag_tau_ms.min(10_000),
+        }
+    }
+}
+
+/// Tuning of the house-following control loop for one inverter count
+/// (ported from Joel Agrell's fork).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FollowProfile {
+    /// Policy tick, ms (1000..=5000).
+    pub tick_ms: u32,
+    /// Share of the grid error corrected per step (0.05..=1.0).
+    pub gain: f64,
+    /// Wait after a step for the inverters to deliver it, ms (0..=15000).
+    pub settle_ms: u32,
+    /// Shorter wait while the grid error is above 300 W, ms (0 = none; off
+    /// by default: it rang on the HIL plant).
+    pub fast_settle_ms: u32,
+    /// Plant model for the follower, ms (0 = off): dead time and time
+    /// constant of the inverters' answer to a step, as measured live
+    /// 2026-12-21 (about 2 s / 1 s through MQTT; 1.2 s / 0.9 s is used, the
+    /// cautious end, because a model that is too slow costs more on a fast
+    /// plant than it gains). With both set, the loop subtracts the part of
+    /// its own last step that the plant has not delivered yet from the grid
+    /// error, so a short load pulse is not corrected twice.
+    pub lag_delay_ms: u32,
+    pub lag_tau_ms: u32,
+}
+
+impl Default for FollowProfile {
+    fn default() -> Self {
+        Self {
+            tick_ms: 1000,
+            gain: 0.6,
+            settle_ms: 4000,
+            fast_settle_ms: 0,
+            lag_delay_ms: 0,
+            lag_tau_ms: 0,
+        }
+    }
+}
 /// Per-phase split of the setpoint (phasebal.rs). On by default; off, the
 /// three inverters get the same third each, as the vendor writes it. With it
 /// on (the fork method): in discharge each inverter covers its own phase's
@@ -1386,6 +1488,7 @@ impl Default for PolicyConfig {
         PolicyConfig {
             emergency_charge_enabled: false,
             reserve_recharge: ReserveRechargeConfig::default(),
+            follow: FollowConfig::default(),
             emergency_charge_margin_percent: 1.0,
             enabled: true,
             mode: default_mode(),

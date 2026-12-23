@@ -233,18 +233,25 @@ impl Engine {
     fn run(&self) {
         let mut state = EngineState::new();
         let mut last_tick = std::time::Instant::now() - Duration::from_secs(10);
+        let mut last_meter_at = 0;
         loop {
             let period = self
                 .src
                 .fast_tick_ms()
                 .map(|ms| Duration::from_millis(ms.clamp(200, 5000)))
-                .unwrap_or(Duration::from_secs(5));
+                .unwrap_or(Duration::from_millis(u64::from(state.period_ms)));
             let elapsed = last_tick.elapsed();
-            if elapsed >= period {
+            // A fast loop runs right after each new meter sample instead of
+            // up to a period later: the reading it steers on is then fresh.
+            let fresh_sample = period <= Duration::from_secs(2)
+                && elapsed >= period / 2
+                && self.telem.meter_updated_at() != last_meter_at;
+            if elapsed >= period || fresh_sample {
                 last_tick = std::time::Instant::now();
+                last_meter_at = self.telem.meter_updated_at();
                 self.tick(&mut state);
             } else {
-                std::thread::sleep((period - elapsed).min(Duration::from_millis(200)));
+                std::thread::sleep((period - elapsed).min(Duration::from_millis(50)));
             }
         }
     }
@@ -288,6 +295,37 @@ impl Engine {
         }
         let st = self.telem.current();
         let now = crate::telemetry::now_unix();
+        if let Some(level) = state.loop_level.step(st.inverters.len()) {
+            // The plant changed (an inverter dropped out or came back): the
+            // setpoint worked out for the old bank no longer fits.
+            state.follower.reset();
+            if cfg.follow.enabled {
+                let profile = cfg.follow.profile(level);
+                self.telem.add_event(
+                    "info",
+                    "policy",
+                    format!(
+                        "control loop tuned for {level} answering inverter(s): {} ms tick, gain {}",
+                        profile.tick_ms, profile.gain
+                    ),
+                );
+            }
+        }
+        let profile = cfg.follow.profile(state.loop_level.level);
+        state.period_ms = if cfg.follow.enabled {
+            profile.tick_ms
+        } else {
+            5000
+        };
+        // With the follow loop disabled the previous damped loop runs
+        // (`HouseFollower::step` without params) at the fixed 5 s tick.
+        state.follower.params = (cfg.follow.enabled).then(|| LoopParams {
+            gain: profile.gain,
+            settle_secs: i64::from(profile.settle_ms.div_ceil(1000)),
+            fast_settle_secs: i64::from(profile.fast_settle_ms.div_ceil(1000)),
+            lag_delay_s: f64::from(profile.lag_delay_ms) / 1000.0,
+            lag_tau_s: f64::from(profile.lag_tau_ms) / 1000.0,
+        });
         state
             .charge_room
             .note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
@@ -632,7 +670,7 @@ impl Engine {
             self.telem.update(|s| s.policy.plan = plan);
         } else {
             state.plan_cache = None;
-            let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
+            let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now, Some(&mut state.follower));
             balance = b;
             setpoint_w = w;
             reason = r;
@@ -868,6 +906,12 @@ impl Engine {
             return;
         }
         let reg = setpoint_w;
+        // What the fuse guard or a hard limit cut below the followed value
+        // must not be integrated against: continue from the cut value.
+        if reg != followed_w {
+            state.follower.clamp_to(reg);
+        }
+        let reg_before_derate = reg;
         // Protection derating: temperature/cell-voltage/SOC limits are
         // applied to every setpoint that would actually be written.
         // Sleep and auto write nothing and skip this block.
@@ -899,6 +943,15 @@ impl Engine {
             );
         }
         let reg = applied;
+        // A derate factor is a gain on the setpoint: the loop's grid error
+        // makes up for it. Feeding the scaled value back shrank the setpoint
+        // by the factor again on every tick (seen live in Joel Agrell's
+        // fork: a 2 % low-cell derate sawtoothed the discharge, +20 W per
+        // tick and a -50 W jump every 3 s). Only blocks and absolute caps
+        // are fed back.
+        if derate_feeds_back(reg_before_derate, &verdict) {
+            state.follower.clamp_to(reg);
+        }
         // The decision itself is the liveness signal: a steady setpoint
         // sends no writes, but the caller is alive and the dead-man
         // must not zero it (keepalive_secs can exceed deadman_secs).
@@ -914,8 +967,10 @@ impl Engine {
         let verified = cs
             .confirmed_w
             .is_some_and(|c| c == reg || (!fast_ext && within_write_deadband(c, reg)));
-        let retry = control.writes_enabled && !verified && state.ticks_since_send >= 2;
-        let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
+        let retry_ticks = (5000 / state.period_ms.max(1)).max(2);
+        let retry = control.writes_enabled && !verified && state.ticks_since_send >= retry_ticks;
+        let keepalive_ticks =
+            (control.keepalive_secs * 1000 / u64::from(state.period_ms.max(1))).max(1) as u32;
         // How the total is shared over the phases; None = equal thirds.
         // The map is configured in hardware.inverter_ports order; re-key
         // it onto the bus's attach order first — a port re-attached by
@@ -995,6 +1050,10 @@ struct EngineState {
     bleed: BleedEstimator,
     /// Damped house-following for the slots that aim the grid at zero.
     follower: HouseFollower,
+    /// Fork: which inverter count the house-following loop is tuned for.
+    loop_level: LoopLevel,
+    /// Current policy tick, ms (set by `loop_level`'s profile).
+    period_ms: u32,
     /// Main fuse guard: last word on any positive setpoint (fuse.rs;
     /// ported from Hannes Westman's fork).
     fuse_guard: crate::fuse::FuseGuard,
@@ -1051,7 +1110,39 @@ impl EngineState {
             reserve_recharge: crate::reserve::ReserveRecharge::default(),
             phases: crate::phasebal::PhaseBalancer::default(),
             last_split: None,
+            loop_level: LoopLevel::default(),
+            period_ms: 5000,
         }
+    }
+}
+
+/// Picks the inverter count the control loop is tuned for. A smaller bank is
+/// taken at once; a larger one only after three ticks in a row, so a read
+/// that drops an inverter for one cycle does not flip the loop speed.
+#[derive(Default)]
+struct LoopLevel {
+    level: usize,
+    streak: u32,
+}
+
+impl LoopLevel {
+    const UP_AFTER_TICKS: u32 = 3;
+
+    /// Returns the new level when it changed.
+    fn step(&mut self, answering: usize) -> Option<usize> {
+        let seen = answering.clamp(1, 3);
+        let before = self.level;
+        if self.level == 0 || seen <= self.level {
+            self.level = seen;
+            self.streak = 0;
+        } else {
+            self.streak += 1;
+            if self.streak >= Self::UP_AFTER_TICKS {
+                self.level = seen;
+                self.streak = 0;
+            }
+        }
+        (self.level != before).then_some(self.level)
     }
 }
 
@@ -1589,7 +1680,7 @@ fn current_action(
     let mut w = follow_house(intent, w, sell_w, policy, st);
     // Where the slot follows the house, approach it in damped steps.
     match range {
-        Some((lo, hi)) => w = follower.step(now, w, st.grid.net_w, lo, hi),
+        Some((lo, hi)) => w = follower.step(now, w, control_grid_w(st), lo, hi),
         None => follower.reset(),
     }
     // Within-slot balancing, only where the slot follows the house.
@@ -1774,6 +1865,22 @@ fn follow_house(
 /// ticks of delay (an integrator with n ticks of delay is stable below
 /// 2*sin(pi / (2*(2n+1))): 0.35 at n = 4).
 const FOLLOW_GAIN: f64 = 0.3;
+
+/// The grid power the follower steers on. While the grid meter is fresh: its
+/// own short average (`net_w_avg`: median-of-3 against single glitches, but a
+/// step over 180 W passes at once). The shared `grid.net_w` goes through a
+/// slower filter that holds a real step back for a sample. Without a fresh
+/// meter: the shared reading.
+fn control_grid_w(st: &crate::telemetry::State) -> f64 {
+    let fresh = st.meter.available
+        && crate::telemetry::now_unix().saturating_sub(st.meter.updated_at) <= 3
+        && st.meter.net_w_avg.is_finite();
+    if fresh {
+        st.meter.net_w_avg
+    } else {
+        st.grid.net_w
+    }
+}
 /// A following slot that has not stepped for this long starts over from the
 /// direct estimate (the slot before was not a following one).
 const FOLLOW_STALE_SECS: i64 = 20;
@@ -1808,17 +1915,122 @@ struct HouseFollower {
     /// Last setpoint this follower asked for, W (+ = charge).
     cmd: Option<f64>,
     at: i64,
+    /// Time of the last step that moved the setpoint (fork loop only).
+    moved_at: i64,
+    /// Size of that step, W (the prediction discounts its undelivered part).
+    last_delta: f64,
+    /// Fork loop parameters; None = the plain damped loop (`FOLLOW_GAIN`).
+    params: Option<LoopParams>,
 }
+
+/// Fork house-following loop: sample and hold. After a step the loop waits
+/// `settle_secs` for the inverters to deliver it (dead time, ramp), then
+/// corrects `gain` of the grid error that is left. With a short dead time a
+/// gain near 1 is stable and the grid is back at zero after a couple of
+/// seconds; a bank with silent inverters answers slower and gets a lower
+/// gain and a longer wait (`FollowProfile`). (Ported from Joel Agrell's
+/// fork.)
+#[derive(Clone, Copy, Debug)]
+struct LoopParams {
+    gain: f64,
+    settle_secs: i64,
+    /// Shorter wait while the grid error is above `LOOP_FAST_W` (0 = none).
+    fast_settle_secs: i64,
+    /// Plant dead time and time constant, s (0 = no prediction).
+    lag_delay_s: f64,
+    lag_tau_s: f64,
+}
+
+impl LoopParams {
+    /// Share of a step made `secs` ago that the plant has delivered.
+    fn delivered(&self, secs: i64) -> f64 {
+        if self.lag_tau_s <= 0.0 {
+            return 1.0;
+        }
+        let x = secs as f64 - self.lag_delay_s;
+        if x <= 0.0 {
+            0.0
+        } else {
+            1.0 - (-x / self.lag_tau_s).exp()
+        }
+    }
+}
+/// Grid error (W) below which the fork loop leaves the setpoint alone.
+const LOOP_DEADBAND_W: f64 = 7.0;
+/// Grid error (W) above which the shorter wait applies.
+const LOOP_FAST_W: f64 = 300.0;
+/// The starting estimate is taken at this share: the battery reading is DC,
+/// so the house estimate is high by the inverter losses and an exact start
+/// exports for a few seconds.
+const LOOP_START_SHARE: f64 = 0.88;
 
 impl HouseFollower {
     fn reset(&mut self) {
         self.cmd = None;
     }
 
+    /// Something downstream (derate, fuse guard, hard limit) cut the setpoint
+    /// to `w`: continue from there, so the loop does not wind up behind it.
+    fn clamp_to(&mut self, w: i32) {
+        if let Some(cmd) = self.cmd {
+            let w = f64::from(w);
+            if (cmd < 0.0 && w > cmd) || (cmd > 0.0 && w < cmd) {
+                self.cmd = Some(w);
+            }
+        }
+    }
+
     /// One tick: `estimate` = the direct `follow_house` setpoint, `grid_w` =
     /// measured net grid power (+ = import), `lo..=hi` = the slot's range.
     fn step(&mut self, now: i64, estimate: i32, grid_w: f64, lo: i32, hi: i32) -> i32 {
-        self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi)
+        match self.params {
+            Some(p) => self.track(p, now, estimate, grid_w, lo, hi),
+            None => self.step_with(FOLLOW_GAIN, now, estimate, grid_w, lo, hi),
+        }
+    }
+
+    fn track(
+        &mut self,
+        p: LoopParams,
+        now: i64,
+        estimate: i32,
+        grid_w: f64,
+        lo: i32,
+        hi: i32,
+    ) -> i32 {
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let next = match self.cmd {
+            Some(cmd) if now - self.at <= FOLLOW_STALE_SECS => {
+                let wait = if p.fast_settle_secs > 0 && grid_w.abs() > LOOP_FAST_W {
+                    p.fast_settle_secs
+                } else {
+                    p.settle_secs
+                };
+                if now - self.moved_at < wait || grid_w.abs() <= LOOP_DEADBAND_W {
+                    cmd
+                } else {
+                    // The grid still shows the part of the last step the
+                    // plant has not delivered; count it as already done.
+                    let err = grid_w + self.last_delta * (1.0 - p.delivered(now - self.moved_at));
+                    self.moved_at = now;
+                    cmd - p.gain * err
+                }
+            }
+            _ => {
+                self.moved_at = now;
+                self.last_delta = 0.0;
+                f64::from(estimate) * LOOP_START_SHARE
+            }
+        }
+        .clamp(lo, hi);
+        if let Some(cmd) = self.cmd {
+            if now == self.moved_at && next != cmd {
+                self.last_delta = next - cmd;
+            }
+        }
+        self.cmd = Some(next);
+        self.at = now;
+        next.round() as i32
     }
 
     fn step_with(
@@ -1850,6 +2062,23 @@ const WRITE_DEADBAND_W: i32 = 10;
 
 fn within_write_deadband(a: i32, b: i32) -> bool {
     a != 0 && b != 0 && a.signum() == b.signum() && (a - b).abs() < WRITE_DEADBAND_W
+}
+
+/// Whether the follower should continue from the derated setpoint: after a
+/// block (0 W) or an absolute cap yes, so it does not wind up behind it; after
+/// a derate factor no, because the factor is a gain on the setpoint that the
+/// loop's grid error makes up for, and feeding the scaled value back shrinks
+/// it by the factor again on every tick.
+fn derate_feeds_back(requested: i32, v: &crate::derate::Verdict) -> bool {
+    if v.watts == requested {
+        return false;
+    }
+    let factor = if requested < 0 {
+        v.discharge_factor
+    } else {
+        v.charge_factor
+    };
+    factor >= 0.999 || v.watts == 0
 }
 
 // Use the very same protection calculation for the estimate and final order.
@@ -2855,16 +3084,23 @@ pub fn compute_setpoint(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
 ) -> (i32, String) {
-    let (w, reason, _) = compute_setpoint_balanced(p, st, 0);
+    let (w, reason, _) = compute_setpoint_balanced(p, st, 0, None);
     (w, reason)
 }
 
 /// `compute_setpoint` with the within-slot balancing applied to the
 /// cover-the-house action. `now = 0` leaves the balancing out.
+/// `compute_setpoint` with the within-slot balancing applied to the
+/// cover-the-house action. `now = 0` leaves the balancing out. With a
+/// `follower`, the house-following actions (discharge while selling is off,
+/// cover the house) approach the house in the follower's steps instead of
+/// setting the direct estimate — so a replan inside a slot does not jump the
+/// setpoint.
 fn compute_setpoint_balanced(
     p: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
     now: u64,
+    mut follower: Option<&mut HouseFollower>,
 ) -> (i32, String, Balance) {
     let soc = st.battery.soc_percent;
     let mut balance = Balance::default();
@@ -2917,6 +3153,12 @@ fn compute_setpoint_balanced(
         action = action_for_slot(p, p.override_default, soc);
     }
 
+    // An action that does not follow the house ends the following run.
+    if !matches!(action.as_str(), "discharge" | "selfuse") {
+        if let Some(f) = follower.as_deref_mut() {
+            f.reset();
+        }
+    }
     let mut w: i32 = match action.as_str() {
         "charge" => {
             if soc >= p.override_high as f64 {
@@ -2927,7 +3169,24 @@ fn compute_setpoint_balanced(
         }
         "discharge" => {
             if soc <= discharge_floor(p) {
+                if let Some(f) = follower.as_deref_mut() {
+                    f.reset();
+                }
                 0
+            } else if let Some(f) = follower.as_deref_mut().filter(|_| covers_house(None, p)) {
+                // A following discharge: approach the house in the
+                // follower's steps instead of firing the full limit (which
+                // exports, since the house is what the DP planned to cover).
+                let est = follow_house(crate::optimizer::Intent::Discharge, 0, None, p, st).min(0);
+                let w = f.step(
+                    crate::telemetry::now_unix() as i64,
+                    est,
+                    control_grid_w(st),
+                    -p.discharge_limit(),
+                    0,
+                );
+                balance.aim = true;
+                w
             } else {
                 -p.discharge_limit()
             }
@@ -2944,7 +3203,16 @@ fn compute_setpoint_balanced(
             let house = st.grid.net_w - st.battery.power_w;
             let want = -house.round() as i32;
             let (lo, hi) = (-p.discharge_limit(), p.charge_limit());
-            let plain = want.clamp(lo, hi);
+            let plain = match follower {
+                Some(f) => f.step(
+                    crate::telemetry::now_unix() as i64,
+                    want.clamp(lo, hi),
+                    control_grid_w(st),
+                    lo,
+                    hi,
+                ),
+                None => want.clamp(lo, hi),
+            };
             let offset = if now > 0 {
                 slot_balance_w(&p.slot_balance, &st.meter, now)
             } else {
@@ -3975,7 +4243,7 @@ mod tests {
         let (m, now) = meter_in_slot(450, 50.0);
         s.meter = m;
         s.grid.net_w = 800.0; // house 800 W, battery idle
-        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now, None);
         assert_eq!(w, -1200);
         assert_eq!(
             b,
@@ -3986,7 +4254,7 @@ mod tests {
         );
         // The discharge limit still holds.
         s.grid.net_w = 2900.0;
-        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now, None);
         assert_eq!(w, -3000);
         assert_eq!(b.offset_w, -100);
         // Without a time the plain setpoint comes back.
@@ -4887,6 +5155,169 @@ mod tests {
         let mut sim = FollowSim::new(20_000.0, 0, 0);
         let grid = run_follow(&mut sim, false, 120);
         assert!(grid[75] < -300.0 && grid[75] > -700.0, "{}", grid[75]);
+    }
+
+    #[test]
+    fn loop_speed_follows_the_number_of_answering_inverters() {
+        let mut l = LoopLevel::default();
+        // The first reading is taken as it is.
+        assert_eq!(l.step(3), Some(3));
+        let mut l = LoopLevel::default();
+        // No inverter answering (asleep): the slow setting, up after 3 ticks.
+        assert_eq!(l.step(0), Some(1));
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), Some(3));
+        // A dropped inverter slows the loop at once; one glitch tick up is ignored.
+        assert_eq!(l.step(2), Some(2));
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(2), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), None);
+        assert_eq!(l.step(3), Some(3));
+        let c = crate::config::FollowConfig::default();
+        assert!(c.enabled);
+        assert!(c.profile(3).gain > c.profile(2).gain);
+        assert!(c.profile(2).gain > c.profile(1).gain);
+        assert!(c.profile(3).settle_ms < c.profile(2).settle_ms);
+        assert!(c.profile(2).settle_ms < c.profile(1).settle_ms);
+    }
+
+    #[test]
+    fn the_fork_loop_holds_while_the_inverters_deliver_and_then_corrects() {
+        let mut f = HouseFollower {
+            params: Some(LoopParams {
+                gain: 0.85,
+                settle_secs: 3,
+                fast_settle_secs: 0,
+                lag_delay_s: 0.0,
+                lag_tau_s: 0.0,
+            }),
+            ..Default::default()
+        };
+        // Starts at 88 % of the estimate, then waits for the inverters.
+        assert_eq!(f.step(100, -1000, 1000.0, -10_000, 0), -880);
+        assert_eq!(f.step(101, -1000, 800.0, -10_000, 0), -880);
+        assert_eq!(f.step(102, -1000, 800.0, -10_000, 0), -880);
+        // Then it takes 85 % of the error that is left.
+        assert_eq!(f.step(103, -1000, 100.0, -10_000, 0), -965);
+        // Inside the dead band nothing moves, however long it lasts.
+        assert_eq!(f.step(107, -1000, 5.0, -10_000, 0), -965);
+        // A cut made downstream (derate, fuse guard) is the new starting point.
+        f.clamp_to(-300);
+        assert_eq!(f.step(110, -1000, 100.0, -10_000, 0), -385);
+        // Without params the previous damped loop runs: the direct
+        // estimate first, then the damped correction from the grid reading.
+        let mut f = HouseFollower::default();
+        assert_eq!(f.step(100, -1000, 1000.0, -10_000, 0), -1000);
+        assert_eq!(f.step(105, -1000, 100.0, -10_000, 0), -1030);
+    }
+
+    #[test]
+    fn the_plant_model_discounts_the_part_of_the_last_step_not_yet_delivered() {
+        let run = |delay: f64, tau: f64| {
+            let mut f = HouseFollower {
+                params: Some(LoopParams {
+                    gain: 0.85,
+                    settle_secs: 3,
+                    fast_settle_secs: 0,
+                    lag_delay_s: delay,
+                    lag_tau_s: tau,
+                }),
+                ..Default::default()
+            };
+            f.step(100, -1000, 1000.0, -10_000, 0);
+            f.step(103, -1000, 100.0, -10_000, 0); // a step of -85 W
+            f.step(106, -1000, 50.0, -10_000, 0)
+        };
+        let plain = run(0.0, 0.0);
+        let modelled = run(1.0, 1.0);
+        assert!(
+            modelled > plain,
+            "less extra discharge when part of the last step is still on its way: {modelled} vs {plain}"
+        );
+        // A slower plant discounts more.
+        assert!(run(2.0, 2.0) > modelled);
+    }
+
+    #[test]
+    fn a_derate_factor_does_not_shrink_the_follower_setpoint_every_tick() {
+        // Live 2026-12-21 (Joel Agrell's install): 3292 mV against
+        // `cell_derate_high_mv` 3300 derated the discharge by 2 %. Feeding
+        // the derated value back into the loop shrank the setpoint by 2 %
+        // on every tick (a sawtooth with a -50 W jump every 3 s). With the
+        // factor left to the loop, the grid settles and the setpoint holds.
+        let cfg = crate::config::DerateConfig {
+            enabled: true,
+            cell_derate_high_mv: 3300,
+            cell_empty_mv: 2900,
+            ..Default::default()
+        };
+        let house = 1000.0;
+        let mut f = HouseFollower {
+            params: Some(LoopParams {
+                gain: 0.85,
+                settle_secs: 3,
+                fast_settle_secs: 0,
+                lag_delay_s: 0.0,
+                lag_tau_s: 0.0,
+            }),
+            ..Default::default()
+        };
+        let (mut applied, mut last) = (0, Vec::new());
+        for t in 0..60 {
+            let grid = house + f64::from(applied);
+            let reg = f.step(
+                1000 + t,
+                -1000,
+                if t == 0 { 1000.0 } else { grid },
+                -10_800,
+                0,
+            );
+            let v = crate::derate::apply(
+                &cfg,
+                reg,
+                70.0,
+                15.0,
+                20.0,
+                3292,
+                false,
+                &crate::derate::DerateSource::Policy,
+            );
+            assert!(v.watts > reg, "the test needs an active derate");
+            if derate_feeds_back(reg, &v) {
+                f.clamp_to(v.watts);
+            }
+            applied = v.watts;
+            last.push((reg, applied, grid));
+        }
+        let (reg, applied, grid) = *last.last().unwrap();
+        assert!(
+            grid.abs() < 30.0,
+            "grid {grid} W, setpoint {reg} -> {applied}"
+        );
+        let tail: Vec<i32> = last[40..].iter().map(|(r, _, _)| *r).collect();
+        assert!(
+            tail.windows(2).all(|w| (w[0] - w[1]).abs() <= 25),
+            "setpoint wanders: {tail:?}"
+        );
+        // A block (0 W) or an absolute cap is still fed back.
+        let blocked = crate::derate::Verdict {
+            watts: 0,
+            charge_factor: 1.0,
+            discharge_factor: 0.0,
+            charge_blocked: false,
+            discharge_blocked: true,
+            reasons: Vec::new(),
+            clamped: true,
+        };
+        assert!(derate_feeds_back(-900, &blocked));
+        let capped = crate::derate::Verdict {
+            watts: -500,
+            discharge_factor: 1.0,
+            ..blocked.clone()
+        };
+        assert!(derate_feeds_back(-900, &capped));
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub trait PolicySource: Send + Sync {
     fn fast_tick_ms(&self) -> Option<u64> {
         None
     }
+    /// Apply settings steered from outside (MQTT overrides) before the tick
+    /// reads its config. Sources without such settings keep the default.
+    fn sync_external(&self, _telem: &crate::telemetry::Store) {}
     /// Reserved balancing windows (FCR / mFRR) for the planner to plan
     /// around. Empty by default.
     fn balancing_windows(&self, _now: i64) -> Vec<lce_planner_api::BalancingWindow> {
@@ -284,6 +287,9 @@ impl Engine {
     /// it synchronously.
     fn tick(&self, state: &mut EngineState) {
         state.ticks_since_send = state.ticks_since_send.saturating_add(1);
+        // Before the config is read, so a changed MQTT value takes part
+        // in this tick's setpoint.
+        self.src.sync_external(&self.telem);
         let mut cfg = self.src.policy();
         let control = self.src.control();
         let limits = self.src.hard_limits();

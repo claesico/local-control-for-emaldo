@@ -88,7 +88,10 @@ disappears.
   rollback, and the full-state MQTT snapshot once a minute with
   auto-generated diagnostic entities. His install reports drove the SSH
   watchdog (`net-helper.service`) and the MQTT credential fields in the
-  web UI.
+  web UI. Also from his fork: `mqtt.overrides` — Home Assistant topics
+  that steer individual config fields, with the web-vs-topic
+  "latest change wins" semantics and the refuse-list for sensitive
+  sections.
 
 
 - **[Joel Agrell](https://github.com/joelagrell)** — EV charging. His fork's

@@ -1754,6 +1754,25 @@ fixes and this project's move to the local-control-for-emaldo organization.
   of the auto modes against a real car remains to be observed.
 # Changelog
 
+## 2026-12-23 — MQTT-steered settings (branch `feature/v0.35-batch`)
+
+- **`mqtt.overrides` — steer config fields from external MQTT topics**
+  (port of Hannes Westman's `cc74d90`). Each entry maps a topic (no
+  wildcards) to a config field as a JSON pointer, e.g.
+  `{"topic": "home/emaldo/emergency", "path": "/policy/emergency_charge_enabled"}`.
+  Before each policy tick the driver applies the topic's latest payload,
+  but only when it differs from the one last applied from that topic, so a
+  change made in the web page stays until the topic changes again. Values
+  are coerced to the field's type (on/off/1/0 for bools, whole numbers for
+  integer fields) and round-tripped through the typed config, so a bad
+  value is refused and logged instead of breaking the next load. Wildcard
+  topics and the `mqtt`, `web`, `admin`, `control`, `paths` and
+  `hardware` sections are refused; every applied or refused value is
+  logged in Events. The list is empty by default and is edited in the
+  config file; nothing changes until it is filled. Whoever can publish to
+  those topics can change those settings — keep the topics private.
+
+
 Dated entries, newest first.
 
 ## v0.14.0 — 2026-12-07

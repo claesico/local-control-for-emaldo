@@ -57,6 +57,7 @@ mod meter;
 mod metno;
 mod modbus;
 mod mqtt;
+mod mqtt_override;
 mod mqtt_snapshot;
 mod ocpp;
 mod ocpp_server;
@@ -539,6 +540,37 @@ fn cmd_cli(args: &[String]) -> i32 {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+/// Subscribe to the external topics of `mqtt.overrides`. The handler only
+/// records the payload; the policy tick applies it (`mqtt_override.rs`).
+/// (Ported from Hannes Westman's fork.)
+fn subscribe_overrides(
+    mc: &mqtt::Client,
+    rules: &[config::MqttOverride],
+    store: &std::sync::Arc<config::Store>,
+    telem: &std::sync::Arc<telemetry::Store>,
+) {
+    let mut topics: Vec<&str> = rules.iter().map(|r| r.topic.as_str()).collect();
+    topics.sort_unstable();
+    topics.dedup();
+    for topic in topics {
+        if !mqtt_override::topic_is_valid(topic) {
+            telem.add_event(
+                "warn",
+                "mqtt-override",
+                format!("topic {topic:?} skipped: wildcards are not allowed"),
+            );
+            continue;
+        }
+        let store = store.clone();
+        mc.subscribe(
+            topic,
+            std::sync::Arc::new(move |m: mqtt::Message| {
+                store.external().note(&m.topic, &m.payload)
+            }),
+        );
     }
 }
 
@@ -2314,6 +2346,9 @@ fn main() {
                     }
                 }));
             }
+            // The `mqtt.overrides` topics ride the same client; the
+            // subscription map re-subscribes on every reconnect.
+            subscribe_overrides(&mc, &cfg.mqtt.overrides, &store, &telem);
             *guard = Some(mc);
         }
     };

@@ -15,6 +15,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+/// One MQTT-steered setting: `topic` (no wildcards) sets the config field at
+/// `path`, a JSON pointer such as `/policy/emergency_charge_enabled`.
+/// (Ported from Hannes Westman's fork.)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MqttOverride {
+    pub topic: String,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MqttConfig {
     /// mqtt://host:1883 or mqtts://host:8883. Empty = MQTT disabled.
@@ -24,6 +33,13 @@ pub struct MqttConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// External topics that steer config fields (`mqtt_override.rs`). Each
+    /// payload is applied before the next policy tick when it differs from
+    /// the one last applied from that topic. Empty = nothing is steered.
+    /// Wildcard topics and the mqtt/web/admin/control/paths/hardware
+    /// sections are refused; applied and refused values are logged.
+    #[serde(default)]
+    pub overrides: Vec<MqttOverride>,
     /// Default: emaldo/powercore
     #[serde(default = "default_topic_prefix")]
     pub topic_prefix: String,
@@ -2031,6 +2047,7 @@ impl Default for MqttConfig {
             broker_url: String::new(),
             username: String::new(),
             password: String::new(),
+            overrides: Vec::new(),
             topic_prefix: default_topic_prefix(),
             ha_discovery: true,
             discovery_prefix: default_discovery_prefix(),
@@ -2317,6 +2334,9 @@ pub struct Store {
     charge_now: crate::ev_charge_now::ChargeNow,
     // [gridrewards] seam: balancing task list in its own file.
     gridrewards: crate::gridrewards::TaskStore,
+    /// Latest payloads of the `mqtt.overrides` topics, applied by the policy
+    /// tick through `PolicySource::sync_external`.
+    external: crate::mqtt_override::Overrides,
     /// Serializes save() end to end (read-modify-write). Web handlers,
     /// MQTT/HA commands and the policy engine all save; without this lock two
     /// concurrent "read current, change one field, write" sequences can
@@ -2776,6 +2796,9 @@ pub mod shared {
 
 /// The driver's config store answers the policy loop's two sections.
 impl crate::policy::PolicySource for Store {
+    fn sync_external(&self, telem: &crate::telemetry::Store) {
+        Store::sync_external(self, telem);
+    }
     fn ev_uses_surplus(&self) -> bool {
         let cfg = self.inner.read().unwrap();
         cfg.hardware.ev_enabled && cfg.hardware.ev_charge_mode == "pv_excess"
@@ -3093,6 +3116,43 @@ mod profile_tests {
 /// document, so the bridge's keys travel through untouched instead of being
 /// dropped by a TOML rewrite.
 impl Store {
+    /// Where the MQTT client drops the payloads of `mqtt.overrides` topics.
+    pub fn external(&self) -> &crate::mqtt_override::Overrides {
+        &self.external
+    }
+
+    /// Apply settings steered from outside (MQTT overrides) before the tick
+    /// reads its config: each pending rule is written like a web save and
+    /// logged; invalid values are logged and skipped.
+    pub fn sync_external(&self, telem: &crate::telemetry::Store) {
+        let rules = self.get().mqtt.overrides;
+        for (rule, payload) in self.external.take_pending(&rules) {
+            match crate::mqtt_override::apply(&self.get(), &rule.path, &payload) {
+                Ok(None) => {}
+                Ok(Some((cfg, value))) => match self.save(&cfg) {
+                    Ok(()) => telem.add_event(
+                        "info",
+                        "mqtt-override",
+                        format!("{} = {value} (from {})", rule.path, rule.topic),
+                    ),
+                    Err(e) => telem.add_event(
+                        "warn",
+                        "mqtt-override",
+                        format!("{} from {}: save failed: {e}", rule.path, rule.topic),
+                    ),
+                },
+                Err(e) => telem.add_event(
+                    "warn",
+                    "mqtt-override",
+                    format!(
+                        "{} from {}: {payload:?} ignored: {e}",
+                        rule.path, rule.topic
+                    ),
+                ),
+            }
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Arc<Store>, String> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
@@ -3124,6 +3184,7 @@ impl Store {
             gridrewards: crate::gridrewards::TaskStore::load(
                 path.parent().unwrap_or_else(|| Path::new(".")),
             ),
+            external: crate::mqtt_override::Overrides::default(),
             save_lock: std::sync::Mutex::new(()),
         }))
     }

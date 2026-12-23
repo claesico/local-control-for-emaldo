@@ -1157,6 +1157,11 @@ pub struct SleepConfig {
     /// Re-assert the off state this often (the MCU re-powers the
     /// inverters ~15-20 s after a single write).
     pub reassert_secs: u64,
+    /// Minimum time between sleep/wake toggles (anti-pendling, ported from
+    /// Joel Agrell's fork): a flapping request must not churn the
+    /// contactors. The dead-man, the EV rail and a battery at the
+    /// absolute-minimum SoC bypass it. 0 = off.
+    pub min_toggle_cooldown_secs: u64,
     /// Housekeeping-MCU sysfs directory holding `inverter_0..N`.
     pub mcu_dir: String,
     /// Wake this many seconds before a non-sleep slot starts, so the
@@ -1192,6 +1197,7 @@ impl Default for SleepConfig {
             enabled: true,
             min_slots: 4,
             reassert_secs: 3,
+            min_toggle_cooldown_secs: 30,
             mcu_dir: "/sys/class/mcu/mcu1".into(),
             prewake_secs: 60,
             daylight: "probe".into(),

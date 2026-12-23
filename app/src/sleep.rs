@@ -60,6 +60,8 @@ pub struct SleepController {
     /// The switches were already power-cycled once during this wake because
     /// the bank stayed (partly) silent; cleared when the whole bank answers.
     wake_cycled: Mutex<bool>,
+    /// Last sleep/wake toggle (anti-pendling cooldown).
+    last_toggle: Mutex<Option<Instant>>,
 }
 
 impl SleepController {
@@ -101,6 +103,7 @@ impl SleepController {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            last_toggle: Mutex::new(None),
             awake_since: Mutex::new(initial_awake_since),
             wake_cycled: Mutex::new(false),
         });
@@ -206,8 +209,9 @@ impl SleepController {
         self.telem
             .add_event("info", "sleep", "inverters power-cycled (fresh wake)");
         // A fresh wake: the post-wake wait restarts. The per-wake latch
-        // stays set, so this does not loop.
+        // stays set, so this does not loop. The cycle counts as a toggle.
         *self.awake_since.lock().unwrap() = Some(Instant::now());
+        *self.last_toggle.lock().unwrap() = Some(Instant::now());
         true
     }
 
@@ -304,6 +308,17 @@ impl SleepController {
                 || st.ev.desired_current_a > 0);
         let hold = self.awake_hold_reason();
         let want = want && !silent && !ev_busy && hold.is_none();
+        // The dead-man, the EV rail and an absolute-minimum battery bypass
+        // the cooldown (Joel Agrell's exceptions, minus the wake-retry).
+        let emergency = st.battery.soc_percent <= cfg.policy.absolute_min_percent;
+        let bypass = silent || ev_busy || emergency;
+        let now_ts = std::time::Instant::now();
+        let toggle_allowed = toggle_allowed(
+            *self.last_toggle.lock().unwrap(),
+            now_ts,
+            bypass,
+            sc.min_toggle_cooldown_secs,
+        );
         let mut sleeping = self.sleeping.lock().unwrap();
         let reason = if silent {
             "dead-man: policy silent".to_string()
@@ -330,9 +345,13 @@ impl SleepController {
                     }
                     return;
                 }
+                if !toggle_allowed {
+                    return;
+                }
                 if self.drive(&sc.mcu_dir, false) {
                     *sleeping = true;
                     *self.awake_since.lock().unwrap() = None;
+                    *self.last_toggle.lock().unwrap() = Some(now_ts);
                     self.telem.update(|s| {
                         s.sleep.sleeping = true;
                         s.sleep.since = crate::telemetry::now_unix();
@@ -350,10 +369,14 @@ impl SleepController {
                 }
             }
             (false, true) => {
+                if !toggle_allowed {
+                    return;
+                }
                 if self.drive(&sc.mcu_dir, true) {
                     *sleeping = false;
                     *self.awake_since.lock().unwrap() = Some(Instant::now());
                     *self.wake_cycled.lock().unwrap() = false;
+                    *self.last_toggle.lock().unwrap() = Some(now_ts);
                     self.telem.update(|s| {
                         s.sleep.sleeping = false;
                         s.sleep.reason = String::new();
@@ -446,6 +469,7 @@ impl SleepController {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            last_toggle: Mutex::new(None),
             awake_since: Mutex::new(initial_awake_since),
             wake_cycled: Mutex::new(false),
         })
@@ -468,6 +492,19 @@ impl SleepController {
 /// A fully answering bank is never cycled.
 fn wake_retry_due(answering: usize, expected: usize, already_cycled: bool) -> bool {
     !already_cycled && answering < expected
+}
+
+/// Anti-pendling: a sleep/wake toggle is allowed this long after the last
+/// one, unless a bypass applies (dead-man, EV rail, absolute-minimum SoC).
+fn toggle_allowed(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    bypass: bool,
+    cooldown_secs: u64,
+) -> bool {
+    bypass
+        || cooldown_secs == 0
+        || last.is_none_or(|t| now.duration_since(t).as_secs() >= cooldown_secs)
 }
 
 #[cfg(test)]
@@ -591,6 +628,7 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
         };
@@ -698,6 +736,7 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
         };
@@ -726,6 +765,7 @@ mod tests {
             last_write: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             dryrun_noted: Mutex::new(false),
             hold_awake: Mutex::new(None),
+            last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
         };

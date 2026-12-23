@@ -5943,6 +5943,15 @@ mod bank_tests {
             )
             .unwrap();
             let cfg = ConfigStore::load(&cfg_path).unwrap();
+            // These tests do sleep/wake transitions in compressed time;
+            // the anti-pendling cooldown (default 30 s) would block the
+            // wakes, so it is off here. The cooldown itself has its own
+            // sleep-side tests.
+            {
+                let mut c = cfg.get();
+                c.policy.sleep.min_toggle_cooldown_secs = 0;
+                cfg.save(&c).unwrap();
+            }
             let telem = TelemStore::new();
             set_bank(&telem, true);
 

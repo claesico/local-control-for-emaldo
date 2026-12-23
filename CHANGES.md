@@ -13,6 +13,13 @@ adapted to our sleep controller:
   disabled. Live incidents: two of three inverters silent for 10+ minutes
   after a wake on Joel Agrell's install; our own notes record the same
   "first post-wake setpoint fails / partial bank" family.
+- **Anti-pendling cooldown** (`policy.sleep.min_toggle_cooldown_secs`,
+  default 30): minimum time between sleep/wake toggles so a flapping
+  request cannot churn the contactors. The dead-man, the EV rail and a
+  battery at the absolute-minimum SoC bypass it; 0 = off. (His Fas 5.4
+  taper-end and auto top-balance items are not ported: charging tops out
+  at the 95 % ceiling here, and our telemetry has no per-pack SoC spread
+  to key a top-balance window on.)
 - **All inverter ports dead while the bank should be awake: one switch
   cycle after 75 s of total silence**, at most every 4 minutes (seen live
   on his install: 10 minutes of silence until a manual toggle).

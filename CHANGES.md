@@ -1761,6 +1761,15 @@ fixes and this project's move to the local-control-for-emaldo organization.
   of the auto modes against a real car remains to be observed.
 # Changelog
 
+## 2026-12-23 — Overview: today's energy breakdown (branch `feature/v0.35-batch`)
+
+- **The Today card shows today's kWh by source**, computed from the raw
+  history for the running day (the daily roll-up only exists for completed
+  days): house consumption, grid in / out, battery in / out and solar.
+  The `/api/v1/history/rollups` reply gained a `today` record (same shape
+  as a daily roll-up). (Port of Joel Agrell's daily-kWh breakdown, done in
+  the web layer on our existing history roll-up model.)
+
 ## 2026-12-23 — MQTT-steered settings (branch `feature/v0.35-batch`)
 
 - **`mqtt.overrides` — steer config fields from external MQTT topics**

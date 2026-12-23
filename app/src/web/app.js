@@ -151,6 +151,7 @@ let FLOW_STYLE = "illustrated";
 let FLOW_UNIT = "watt";                           // "watt" (default), "ampere" or "cost"
 let HERO_PRICE = null;                            // current slot: { eur_kwh, currency }, market currency
 let HERO_EV = { on: false, w: 0, inLoad: false, phaseA: null, phases: 3, inMeter: true }; // set by the role renderers
+let TODAY_TOTALS = null; // today's kWh breakdown from /api/v1/history/rollups (today field)
 let HERO_GRID = { phaseA: null, phaseW: null }; // meter per-phase readings, when present
 let HERO_DEVICES = { solar: true, ev: false, keepon: false }; // set from status/live `devices`
 let HERO_LAST = null;                               // last renderHero figures
@@ -1726,11 +1727,16 @@ function renderDriverState(st) {
   refreshRate();
   refreshSavings();
   renderBoost(pol);
+  if (!TODAY_TOTALS) refreshTodayTotals();
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
       ? fmtPrice(st.prices.next_slots[0].eur_kwh) : "–"],
     ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
+    ["house today", TODAY_TOTALS ? fpKwh(TODAY_TOTALS.load_kwh) : undefined],
+    ["grid in / out today", TODAY_TOTALS ? fpKwh(TODAY_TOTALS.grid_in_kwh) + " / " + fpKwh(TODAY_TOTALS.grid_out_kwh) : undefined],
+    ["battery in / out today", TODAY_TOTALS ? fpKwh(TODAY_TOTALS.bat_in_kwh) + " / " + fpKwh(TODAY_TOTALS.bat_out_kwh) : undefined],
+    ["solar today", TODAY_TOTALS && TODAY_TOTALS.pv_kwh > 0 ? fpKwh(TODAY_TOTALS.pv_kwh) : undefined],
   ]);
   $("conn").innerHTML = kv([
     ["MCU", (st.mcu && st.mcu.present) ? "present" : "absent"],
@@ -2218,6 +2224,11 @@ function setShowSavings(on) {
   const card = $("savings_card");
   if (card) card.hidden = !SHOW_SAVINGS;
   if (!SHOW_SAVINGS) SAV = { day: null, at: 0 };
+}
+
+async function refreshTodayTotals() {
+  const r = await call("/api/v1/history/rollups");
+  if (r.ok && r.j) TODAY_TOTALS = r.j.today || null;
 }
 
 async function refreshSavings(force) {

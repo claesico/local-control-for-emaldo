@@ -359,6 +359,14 @@ pub struct DailyRollup {
     pub price_mean: f64,
 }
 
+/// Today's running totals from the raw samples (the roll-up only covers
+/// completed days): added for the Overview's Today card. (Ported from Joel
+/// Agrell's fork: daily kWh breakdown house/EV/grid/battery/solar.)
+pub fn today_totals(dir: &Path) -> Option<DailyRollup> {
+    let today = day_of(crate::telemetry::now_unix() as i64);
+    rollup_day(dir, today)
+}
+
 fn rollup_day(dir: &Path, day: i64) -> Option<DailyRollup> {
     let mut v = Vec::new();
     read_samples(&seg_path(dir, day), &mut v);

@@ -780,7 +780,12 @@ impl WebServer {
                     return;
                 }
                 let rollups = crate::history::load_rollups(&self.history_dir());
-                let _ = respond_json(stream, 200, &serde_json::json!({ "rollups": rollups }));
+                let today = crate::history::today_totals(&self.history_dir());
+                let _ = respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({ "rollups": rollups, "today": today }),
+                );
             }
             ("GET", "/api/v1/history") => {
                 if !self.check_auth(stream, &headers) {

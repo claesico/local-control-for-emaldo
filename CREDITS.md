@@ -109,7 +109,10 @@ disappears.
   current while it ramps — and the rebuilt house-following loop
   (sample-and-hold with per-inverter-count tuning and a plant model,
   3–16 W rms grid error after load steps where the previous loop drifted
-  hundreds of watts).
+  hundreds of watts). Also the sleep-quality items still applicable here:
+  the anti-pendling cooldown between sleep/wake toggles and the
+  Today-card kWh breakdown (house, grid, battery, solar) on our history
+  roll-up model.
 
 - **[wertigpar](https://github.com/wertigpar)** — the
   [ha-battery-optimizer](https://github.com/wertigpar/ha-battery-optimizer)

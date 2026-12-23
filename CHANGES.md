@@ -1,3 +1,22 @@
+## v0.35.0 — 2026-12-23
+
+- **Wake robustness**: after a wake 45 s in, if the answering bank is
+  still smaller than the configured one (or zero), the switches get one
+  power-cycle (off 5 s, on) before the driver settles for the degraded
+  bank; all ports dead while awake gets a cycle after 75 s (at most every
+  4 min); the controller reads the sysfs switch state on restart instead
+  of assuming on. Skipped while the EV rail is held.
+- **Anti-pendling cooldown** (`policy.sleep.min_toggle_cooldown_secs`,
+  default 30): minimum time between sleep/wake toggles; bypassed by the
+  dead-man, the EV rail and an absolute-minimum battery; 0 = off.
+- **`mqtt.overrides`**: Home Assistant topics steer individual config
+  fields (JSON pointers), latest-change-wins vs the web UI, typed coercion
+  and validation, refuse-list for sensitive sections, everything logged.
+  Empty by default (config file only).
+- **Overview Today card**: today's kWh breakdown — house, grid in/out,
+  battery in/out, solar — from the raw history for the running day
+  (`/api/v1/history/rollups` now includes a `today` record).
+
 ## 2026-12-23 — Wake robustness (branch `feature/wake-robustness`)
 
 Port of Joel Agrell's wake-retry commits (`49bc5fd`, `6b5d637`, `60c5770`),

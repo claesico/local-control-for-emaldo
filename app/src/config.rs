@@ -90,6 +90,13 @@ pub struct WebConfig {
     /// always allowed, which keeps the local probe scripts working.
     #[serde(default = "default_true")]
     pub lan_only: bool,
+    /// Also answer on the standard ports so `http://<name>.local` and
+    /// `https://<name>.local` work without typing a port: HTTPS on 443 (the
+    /// same UI as `listen_addr`) and HTTP on 80, which only redirects to
+    /// HTTPS. A port that is already taken is logged and skipped. The LAN
+    /// boundary applies to both. (Ported from Hannes Westman's fork.)
+    #[serde(default = "default_true")]
+    pub standard_ports: bool,
     #[serde(default = "default_lan_cidrs")]
     pub lan_cidrs: Vec<String>,
     /// Whether `/api/v1/live` answers without a session, which is what puts
@@ -2070,6 +2077,7 @@ impl Default for WebConfig {
             listen_addr: default_listen(),
             http_listen_addr: String::new(),
             lan_only: true,
+            standard_ports: true,
             lan_cidrs: default_lan_cidrs(),
             live_without_login: true,
             brand_name: default_brand_name(),

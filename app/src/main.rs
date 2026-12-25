@@ -44,6 +44,7 @@ mod font;
 mod fuse;
 mod geo;
 // [gridrewards] self-contained grid-rewards / FCR / mFRR module.
+mod eventlog;
 mod gridrewards;
 mod hardlimits;
 mod hardware;
@@ -53,6 +54,7 @@ mod loadforecast;
 mod logship;
 mod mcu;
 mod mcu_proto;
+mod mdns;
 mod meter;
 mod metno;
 mod modbus;
@@ -2150,6 +2152,12 @@ fn main() {
         }
     };
     let _ = std::fs::create_dir_all(&state_dir);
+    // The OCPP lines (`logt!`) reach the web log through this process-wide sink.
+    eventlog::install(telem.log().clone());
+    // The event log (96 h) is kept in memory and appended to flash at most
+    // every 15 min (at once on a critical line); loading the old days runs on
+    // its own thread.
+    eventlog::start_persistence(telem.log().clone(), state_dir.join("eventlog"));
     let dev_id = util::device_id(&state_dir);
     // Remote log shipping (OTLP); idle while logging.otlp_url is empty.
     {
@@ -2637,19 +2645,27 @@ fn main() {
     }
 
     // ---- Web ----
-    let tls_cfg = match tls::server_config(
+    let tls_cfg = match tls::server_tls(
         &cfg0.web.tls_cert,
         &cfg0.web.tls_key,
         &state_dir,
-        vec![cfg0.device.name.clone(), "lce.local".to_string()],
+        &tls::wanted_names(&cfg0.device.name),
     ) {
-        Ok(c) => Some(c),
+        Ok(t) => {
+            // A generated certificate follows the device name from the settings.
+            if let Some(auto) = t.auto {
+                auto.watch(store.clone(), telem.clone());
+            }
+            Some(t.config)
+        }
         Err(e) => {
             telem.add_event("error", "web", format!("tls: {e}"));
             eprintln!("tls: {e}");
             std::process::exit(1);
         }
     };
+    // The device name as a .local name, e.g. remaldo.local.
+    mdns::start(store.clone(), telem.clone());
     // External car charger over OCPP: listener and control loop, read by the
     // web UI. Nothing listens while policy.ocpp_charger.enabled is off.
     let ocpp_hub = ev_driver::EvHub::start(store.clone(), telem.clone());
@@ -2695,6 +2711,11 @@ fn main() {
                 "web: plain HTTP (LAN only) on {}",
                 cfg0.web.http_listen_addr
             );
+        }
+    }
+    if cfg0.web.standard_ports {
+        for note in server.start_standard(&cfg0.web.listen_addr) {
+            eprintln!("{note}");
         }
     }
 

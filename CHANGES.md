@@ -1,3 +1,36 @@
+## 2026-12-24 — Event log viewer, `.local` name, standard web ports, self-renewing certificate (branch `feature/klaparp-v021-port`)
+
+Ported from Hannes Westman's fork (v0.20.0/v0.21.0 commits `dd30b93`,
+`3848386`, `afaea4c`, `7a1a555`, `6d80722`):
+
+- **96-hour event log with a viewer** (Settings → Updates & Logs, admin
+  only): the 200-line in-memory ring is replaced by a persistent log
+  (categories, sequence numbers, levels, OCPP frames captured through the
+  same `logt!` lines with card numbers masked and long payloads cut),
+  byte-capped rings (10 MB each), identical consecutive lines folded with
+  a repeat count, stored to `eventlog/events-YYYYMMDD.jsonl` in the state
+  dir (flushed at most every 15 min, immediately on errors / STOP_ZERO /
+  failed logins; loaded back at start). New admin-only `GET /api/v1/log`
+  with filtering and `after=`/`before=` paging; `GET /api/v1/events`
+  keeps its fields and gains `seq`/`cat`. The Logs tab on the driver
+  shows category chips with counts, level filter, OCPP-frame toggle,
+  search, pause, load older, download, copy and clear.
+- **`<name>.local` via mDNS**: the driver answers A queries for the
+  device name written as a host name (e.g. `remaldo.local`) on every
+  IPv4 address it has.
+- **Standard web ports** (`web.standard_ports`, default on): HTTPS also
+  on 443 (same UI) and HTTP on 80 redirecting to HTTPS, so
+  `https://<name>.local` works without a port; a port already in use is
+  logged and skipped; the LAN boundary applies to both.
+- **Plan chart: click a legend entry to hide or show that part** (PV, price,
+  charge, discharge, sleep, self-use, idle, override, battery %), kept per
+  browser. (Hannes Westman's `cd198ac`.)
+- **The generated web certificate follows the device name**: re-issued
+  within ~10 s of a name change (no restart; the listener asks a
+  swappable slot per handshake), listing the device name, `.local` name
+  and the device's IPv4 addresses; the previous pair is kept as `*.bak`;
+  a configured `web.tls_cert`/`tls_key` is never touched.
+
 ## v0.35.0 — 2026-12-23
 
 - **Wake robustness**: after a wake 45 s in, if the answering bank is

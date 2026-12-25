@@ -6,6 +6,7 @@
 const H = { "content-type": "application/json", "x-emaldo-local": "1" };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function nz(value, fallback) { return value === undefined || value === null ? fallback : value; }
 
 let ROLE = "";
 let ACCESS = "admin";
@@ -788,6 +789,7 @@ function show(which) {
   // The big logo sits on those two cards, so the small header one would repeat it.
   if ($("hdr-logo")) $("hdr-logo").hidden = which === "setup" || which === "login";
   if (which === "setup" || which === "login") $("whoami").hidden = true;
+  if (which !== "logs") lgStop();
   // The footer (and its sign-out link) only belongs on the authenticated app,
   // not on the first-run setup or login cards.
   const appPane = which !== "setup" && which !== "login";
@@ -820,7 +822,7 @@ function applyRolePanes() {
     // Every tab exists in both roles except the raw log view, which reads
     // the bridge's log file, and the driver-only tabs (EV drives the gun,
     // base information is the driver's settings form).
-    b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") ||
+    b.hidden = (b.dataset.tab === "logs" && ROLE === "driver" && ACCESS === "viewer") ||
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
                (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
@@ -1136,13 +1138,14 @@ async function boot() {
   setFlowStyle(j.flow_style);
   setFlowUnit(j.flow_unit);
   setTheme(j.theme);
+  // Access first: the Logs tab is hidden from viewers by applyRolePanes.
+  applyAccess(j);
   applyRolePanes();
   setShowSavings(j.show_savings === true);
   UPDATE_CHECK_AT_LOGIN = j.update_check_at_login === true;
   await loadCreds();
   if (j.setup_required) { show("setup"); return; }
   if (!j.authed) { show("login"); return; }
-  applyAccess(j);
   lockForViewer();
   startApp();
 }
@@ -1181,6 +1184,7 @@ async function doLogin() {
 
 async function doLogout() {
   await get("/api/v1/logout", {});
+  lgStop();
   if (es) { es.close(); es = null; }
   clearInterval(timer);
   timer = null;
@@ -2574,6 +2578,25 @@ const PLANHIST = {
   days: 2, zoom: false, pan: 0, selected: null, drag: null, view: null, plan: null,
   loaded: [0, 0], stamp: "", request: 0, published: [], samples: [], error: "",
 };
+// Parts of the plan chart the user has hidden by clicking their name in the legend.
+const PLAN_LAYERS = ["pv", "price", "charge", "discharge", "sleep", "selfuse", "idle", "override", "soc"];
+PLANHIST.hidden = new Set((() => {
+  try { return JSON.parse(localStorage.getItem("lce_plan_hidden") || "[]").filter((k) => PLAN_LAYERS.includes(k)); } catch (e) { return []; }
+})());
+function planShows(layer) { return !PLANHIST.hidden.has(layer); }
+function markPlanLayers() {
+  document.querySelectorAll("#planner_wrap [data-layer]").forEach((el) => el.classList.toggle("off", PLANHIST.hidden.has(el.dataset.layer)));
+}
+function wirePlanLayers() {
+  document.querySelectorAll("#planner_wrap [data-layer]").forEach((el) => el.addEventListener("click", () => {
+    const k = el.dataset.layer;
+    if (PLANHIST.hidden.has(k)) PLANHIST.hidden.delete(k); else PLANHIST.hidden.add(k);
+    try { localStorage.setItem("lce_plan_hidden", JSON.stringify([...PLANHIST.hidden])); } catch (e) { /* private mode */ }
+    markPlanLayers();
+    redrawPlan();
+  }));
+  markPlanLayers();
+}
 const PLAN_ZOOM_BACK_SECS = 6 * 3600;
 const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
@@ -2816,7 +2839,7 @@ function renderPlanner(st) {
     if (!b.sleep && sleepStart !== null) { sleepSpans.push([sleepStart, b.t]); sleepStart = null; }
   });
   if (sleepStart !== null) sleepSpans.push([sleepStart, Math.min(planStart, to)]);
-  sleepSpans.forEach(([a, b]) => {
+  if (planShows("sleep")) sleepSpans.forEach(([a, b]) => {
     g += '<rect x="' + x(a).toFixed(1) + '" y="' + padT + '" width="' + width(b - a).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
     g += '<text x="' + (x(a) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
   });
@@ -2832,6 +2855,7 @@ function renderPlanner(st) {
           ? { y: padT, h: height, fill: "#8a8f98", op: 0.14, label: "idle", ly: padT + 10, lc: "#6b7078" }
           : null;
     if (!band) return;
+    if ((s.intent === "sleep" && !planShows("sleep")) || (s.intent === "self_use" && !planShows("selfuse")) || (s.intent === "idle" && !planShows("idle"))) return;
     g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + band.y.toFixed(1) + '" width="' + width(900).toFixed(1) + '" height="' + band.h.toFixed(1) + '" fill="' + band.fill + '" opacity="' + band.op + '"/>';
     if (i === 0 || planned[i - 1].intent !== s.intent) {
       g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + band.ly.toFixed(1) + '" fill="' + band.lc + '" font-size="9">' + band.label + "</text>";
@@ -2840,7 +2864,7 @@ function renderPlanner(st) {
 
   // Manual override / schedule quarter-hours: a band along the top.
   let prevCode = null;
-  overrideTimes(from, to, now).forEach(({ t, code }) => {
+  if (planShows("override")) overrideTimes(from, to, now).forEach(({ t, code }) => {
     g += '<rect x="' + x(t).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="12" fill="#e0a030" opacity="0.85"/>';
     if (code !== prevCode || !overrideAt(t - 900, now)) {
       g += '<text x="' + (x(t) + 2).toFixed(1) + '" y="' + (padT + 9) + '" fill="#1d1d1d" font-size="8">' + esc(overrideText(code)) + "</text>";
@@ -2849,7 +2873,7 @@ function renderPlanner(st) {
   });
 
   const pv = past.map((b) => ({ t: b.t, w: b.pv })).concat(planned.map((s) => ({ t: s.start, w: s.pv_w || 0 })));
-  if (pv.length) {
+  if (pv.length && planShows("pv")) {
     g += '<polygon points="' + x(pv[0].t).toFixed(1) + "," + bottom + " "
       + pv.map((p) => x(p.t).toFixed(1) + "," + yPv(p.w).toFixed(1)).join(" ")
       + " " + x(pv[pv.length - 1].t).toFixed(1) + "," + bottom + '" fill="var(--solar)" opacity="0.28"/>';
@@ -2861,6 +2885,7 @@ function renderPlanner(st) {
     if (Math.abs(w) < 1) return "";
     const h = Math.min(half, (Math.abs(w) / powmax) * half);
     const charge = w > 0;
+    if (!planShows(charge ? "charge" : "discharge")) return "";
     return '<rect x="' + x(t).toFixed(1) + '" y="' + (charge ? bottom - h : bottom).toFixed(1) + '" width="' + Math.max(1, width(secs) * 0.8).toFixed(1)
       + '" height="' + h.toFixed(1) + '" fill="var(--' + (charge ? "battery" : "load") + ')" opacity="' + opacity + '"/>';
   };
@@ -2870,19 +2895,23 @@ function renderPlanner(st) {
   // Estimated prices (not yet published) are dotted.
   const asPoint = (p) => ({ t: p.t, v: toShownPrice(p.price, p.rate) });
   const priceStyle = 'stroke="var(--grid)" stroke-width="2" opacity="0.9"';
-  g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
-  g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
+  if (planShows("price")) {
+    g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
+    g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
+  }
 
   g += planTimeAxis(x, from, to, padT, bottom);
   const axis = (v) => '<text x="4" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
-  g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
-  g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
-  if (pvmax >= 100) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
+  if (planShows("price")) {
+    g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
+    g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
+  }
+  if (pvmax >= 100 && planShows("pv")) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
 
   // Battery level: recorded (solid) before now, projected from the current
   // level through the plan's slot powers (dashed) after it.
   const socStyle = 'stroke="var(--fg)" stroke-width="1.6" opacity="0.85"';
-  g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
+  if (planShows("soc")) g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
   let projected = [];
   if (to > now && lst && lst.battery && lst.battery.capacity_wh > 0 && !recordedOnly) {
     const cap = lst.battery.capacity_wh;
@@ -2903,7 +2932,7 @@ function renderPlanner(st) {
       }
       projected.push({ t: s.start + 900, v: wh * 100 / cap });
     });
-    g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
+    if (planShows("soc")) g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
   }
   if (projected.length || past.length) {
     [0, 50, 100].forEach((v) => {
@@ -4949,6 +4978,7 @@ function wireDriverSettings() {
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
   if ($("plan_zoom")) $("plan_zoom").addEventListener("click", togglePlanZoom);
   wirePlanChart();
+  wirePlanLayers();
   wireBoost();
   if ($("user_add")) wireUsers();
   wireHardLimits();
@@ -5159,6 +5189,463 @@ async function loadLogs() {
   $("log").textContent = r.ok ? lines.join("\n") : ((j.error || ("HTTP " + r.status)) + " — the driver role writes events, not a log file");
 }
 
+// ---------------------------------------------------------------- driver log viewer
+// The Logs tab on the driver role reads GET /api/v1/log (admin only): an in-memory
+// ring of events and OCPP lines. Polling runs only while the tab is open, the
+// page is visible and the view is not paused. Rows are built with textContent:
+// the messages carry text that came from the charger.
+
+const LG_KEY = "remaldo_log_filters";
+const LG_DOM_MAX = 2000;
+const LG_POLL_MS = 3000;
+const LG_LOAD = 500;
+const LG_OLDER = 300;
+const LG_RANK = { debug: 0, info: 1, warn: 2, error: 3 };
+const LG = {
+  off: new Set(),       // category ids the user switched off (new ones start on)
+  level: "info",
+  ocpp: false,          // include debug (OCPP frames)
+  q: "",
+  paused: false,
+  cats: [],             // last category list from the server
+  rows: [],             // entries held in the DOM, oldest first
+  last: 0,              // newest seq seen
+  floor: 0,             // "Clear view": only entries newer than this
+  boot: null,
+  gen: 0,               // bumped on every filter change; late answers are dropped
+  timer: null,
+  open: false,
+  dayKey: "",
+  inited: false,
+  qTimer: null,
+  meta: null,            // last good answer, for the status line
+  olderLoaded: false,    // older pages were prepended since the last reload
+  noOlder: false,        // the server had nothing before the oldest row
+  trimmedNewest: false,  // set by lgTrimNewest during one answer
+};
+
+function lgLoadFilters() {
+  try {
+    const f = JSON.parse(localStorage.getItem(LG_KEY) || "null");
+    if (!f || typeof f !== "object") return;
+    if (Array.isArray(f.off)) LG.off = new Set(f.off.filter((x) => typeof x === "string"));
+    if (LG_RANK[f.level] !== undefined && f.level !== "debug") LG.level = f.level;
+    LG.ocpp = f.ocpp === true;
+    if (typeof f.q === "string") LG.q = f.q.slice(0, 200);
+  } catch (e) { /* storage blocked or corrupt: defaults */ }
+}
+
+function lgSaveFilters() {
+  try {
+    localStorage.setItem(LG_KEY, JSON.stringify({ off: Array.from(LG.off), level: LG.level, ocpp: LG.ocpp, q: LG.q }));
+  } catch (e) { /* not saved; the filters still apply */ }
+}
+
+function lgInit() {
+  if (LG.inited) return;
+  LG.inited = true;
+  lgLoadFilters();
+  $("lg_level").value = LG.level;
+  $("lg_ocpp").checked = LG.ocpp;
+  $("lg_q").value = LG.q;
+  $("lg_level").addEventListener("change", () => { LG.level = $("lg_level").value; lgFilterChanged(); });
+  $("lg_ocpp").addEventListener("change", () => { LG.ocpp = $("lg_ocpp").checked; lgFilterChanged(); });
+  $("lg_q").addEventListener("input", () => {
+    clearTimeout(LG.qTimer);
+    LG.qTimer = setTimeout(() => { LG.q = $("lg_q").value.trim(); lgFilterChanged(); }, 300);
+  });
+  $("lg_pause").addEventListener("click", () => {
+    LG.paused = !LG.paused;
+    $("lg_pause").textContent = LG.paused ? "Resume" : "Pause";
+    if (LG.paused) clearTimeout(LG.timer); else lgPoll();
+  });
+  $("lg_clear").addEventListener("click", () => {
+    LG.floor = LG.last;
+    lgClearDom();
+    lgStatus();
+    if (LG.meta) lgSince(LG.meta);
+  });
+  $("lg_older").addEventListener("click", lgLoadOlder);
+  $("lg_copy").addEventListener("click", lgCopy);
+  $("lg_dl").addEventListener("click", lgDownload);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(LG.timer); else if (LG.open) lgPoll();
+  });
+}
+
+function lgOpen() {
+  lgInit();
+  LG.open = true;
+  lgReload();
+}
+
+function lgStop() {
+  LG.open = false;
+  clearTimeout(LG.timer);
+  LG.gen++;
+}
+
+function lgActive() { return LG.open && !document.hidden && !LG.paused; }
+
+function lgFilterChanged() {
+  lgSaveFilters();
+  lgReload();
+}
+
+function lgClearDom() {
+  $("lg_list").textContent = "";
+  LG.rows = [];
+  LG.dayKey = "";
+}
+
+// Category filter for the request: omitted when everything is on. With nothing
+// on, ask for entries past the newest so the chip counts still refresh.
+function lgQuery(after, limit, before) {
+  const p = [];
+  const on = LG.cats.filter((c) => !LG.off.has(c.id)).map((c) => c.id);
+  if (LG.cats.length && on.length === 0) after = Number.MAX_SAFE_INTEGER;
+  else if (on.length < LG.cats.length) p.push("cat=" + encodeURIComponent(on.join(",")));
+  p.push("level=" + (LG.ocpp ? "debug" : LG.level));
+  if (LG.q) p.push("q=" + encodeURIComponent(LG.q));
+  if (after) p.push("after=" + after);
+  if (before) p.push("before=" + before);
+  p.push("limit=" + limit);
+  return "/api/v1/log?" + p.join("&");
+}
+
+// With the debug tick on the server also sends debug frames at any minimum, so
+// the minimum chosen in the list still has to hold for everything else.
+function lgPasses(e) {
+  if (e.lvl === "debug") return LG.ocpp;
+  return (LG_RANK[e.lvl] || 0) >= LG_RANK[LG.level];
+}
+
+function lgReload() {
+  LG.gen++;
+  clearTimeout(LG.timer);
+  lgClearDom();
+  LG.last = LG.floor;
+  LG.olderLoaded = false;
+  LG.noOlder = false;
+  lgFetch(true);
+}
+
+async function lgPoll() {
+  clearTimeout(LG.timer);
+  if (!lgActive()) return;
+  await lgFetch(false);
+}
+
+async function lgFetch(full) {
+  const gen = LG.gen;
+  let r;
+  try {
+    r = await call(lgQuery(LG.last, LG_LOAD));
+  } catch (e) {
+    r = { ok: false, status: 0, j: null };
+  }
+  if (gen !== LG.gen) return;
+  let again = LG_POLL_MS;
+  if (r.ok && r.j && Array.isArray(r.j.entries)) {
+    const j = r.j;
+    // A restart of the driver starts a new numbering: begin again.
+    if ((LG.boot !== null && j.boot !== LG.boot) || j.seq < LG.last) {
+      LG.boot = j.boot;
+      LG.floor = 0;
+      lgReload();
+      return;
+    }
+    LG.boot = j.boot;
+    const firstCats = LG.cats.length === 0 && Array.isArray(j.cats) && j.cats.length > 0;
+    LG.cats = Array.isArray(j.cats) ? j.cats : LG.cats;
+    lgChips();
+    // The saved choice was not in the first request (the category list was not
+    // known yet): ask again with it.
+    if (firstCats && LG.cats.some((c) => LG.off.has(c.id))) { lgReload(); return; }
+    LG.meta = j;
+    const rows = j.entries.filter(lgPasses);
+    LG.trimmedNewest = false;
+    lgAppend(rows, full);
+    lgSince(j);
+    const n = j.entries.length;
+    // When the newest rows were dropped to keep the cap, LG.last was set back to
+    // the last row kept, so they are fetched again once the user is at the bottom.
+    if (!LG.trimmedNewest) {
+      LG.last = n >= LG_LOAD ? j.entries[n - 1].seq : Math.max(LG.last, nz(j.seq, 0));
+      if (n >= LG_LOAD) again = 0;
+    }
+    lgStatus(j);
+  } else {
+    lgStatus(null, r.status);
+    if (r.status === 401 || r.status === 403) return;
+  }
+  if (lgActive()) LG.timer = setTimeout(lgPoll, again);
+}
+
+function lgChips() {
+  const bar = $("lg_chips");
+  // Rebuild only when the list or a count changed, so a focused chip keeps focus.
+  const sig = LG.cats.map((c) => c.id + ":" + c.count + ":" + (LG.off.has(c.id) ? 0 : 1)).join("|");
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.cat : null;
+  bar.textContent = "";
+  LG.cats.forEach((c) => {
+    const chip = document.createElement("span");
+    chip.className = "chip lg-chip" + (LG.off.has(c.id) ? " no" : "");
+    chip.dataset.cat = c.id;
+    chip.setAttribute("role", "button");
+    chip.setAttribute("aria-pressed", LG.off.has(c.id) ? "false" : "true");
+    chip.tabIndex = 0;
+    chip.appendChild(document.createTextNode(c.label || c.id));
+    const n = document.createElement("b");
+    n.textContent = String(nz(c.count, 0));
+    chip.appendChild(n);
+    const flip = () => lgToggleCat(c.id);
+    chip.addEventListener("click", flip);
+    chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } });
+    bar.appendChild(chip);
+  });
+  [["All", () => LG.off.clear()], ["None", () => { LG.cats.forEach((c) => LG.off.add(c.id)); }]].forEach(([label, fn]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ghost";
+    b.textContent = label;
+    b.addEventListener("click", () => { fn(); lgFilterChanged(); lgChips(); });
+    bar.appendChild(b);
+  });
+  if (focused) {
+    const again = bar.querySelector('[data-cat="' + focused.replace(/[^a-z0-9_-]/gi, "") + '"]');
+    if (again) again.focus();
+  }
+}
+
+function lgToggleCat(id) {
+  if (LG.off.has(id)) LG.off.delete(id); else LG.off.add(id);
+  // Looking at the OCPP category alone is about the frames, so show them.
+  const on = LG.cats.filter((c) => !LG.off.has(c.id)).map((c) => c.id);
+  if (on.length === 1 && on[0] === "ocpp" && !LG.ocpp) {
+    LG.ocpp = true;
+    $("lg_ocpp").checked = true;
+  }
+  lgFilterChanged();
+  lgChips();
+}
+
+const lgPad = (n) => (n < 10 ? "0" : "") + n;
+function lgTime(t) {
+  const d = new Date(t * 1000);
+  return lgPad(d.getHours()) + ":" + lgPad(d.getMinutes()) + ":" + lgPad(d.getSeconds());
+}
+function lgDate(t) {
+  const d = new Date(t * 1000);
+  return d.getFullYear() + "-" + lgPad(d.getMonth() + 1) + "-" + lgPad(d.getDate());
+}
+function lgLine(e) {
+  return lgDate(e.t) + " " + lgTime(e.t) + " " + e.lvl + " " + e.cat + " " + e.src + " " + String(e.msg).replace(/\r?\n/g, " ") +
+    (e.n > 1 ? " x" + e.n : "");
+}
+
+function lgRowEl(e) {
+  const row = document.createElement("div");
+  row.className = "lg-row " + e.lvl;
+  e.el = row; // kept so a later repeat of this line can replace the row
+  const t = document.createElement("span"); t.className = "lg-t"; t.textContent = lgTime(e.t);
+  const l = document.createElement("span"); l.className = "lg-l " + e.lvl; l.textContent = e.lvl;
+  const s = document.createElement("span"); s.className = "lg-s"; s.textContent = "[" + e.src + "]";
+  const m = document.createElement("span"); m.className = "lg-m"; m.textContent = e.msg;
+  row.append(t, l, s, m);
+  // A message repeated by the driver is one entry with a count; its time is the last repeat.
+  if (e.n > 1) {
+    const n = document.createElement("span"); n.className = "lg-n"; n.textContent = "x" + e.n;
+    row.title = "repeated " + e.n + " times, last at " + lgTime(e.t);
+    row.append(n);
+  }
+  return row;
+}
+
+function lgDayEl(day) {
+  const d = document.createElement("div");
+  d.className = "lg-day";
+  d.textContent = day;
+  return d;
+}
+
+// Rows are added at the bottom. The DOM is capped: normally the oldest rows go;
+// if older pages were loaded and the user is reading up in the list, the newest
+// go instead (and are fetched again when the user is back at the bottom).
+function lgAppend(entries, replace) {
+  const list = $("lg_list");
+  const atBottom = replace || list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const frag = document.createDocumentFragment();
+  let added = 0;
+  entries.forEach((e) => {
+    if (e.seq <= LG.last && !replace) return; // an overlapping answer
+    if (e.n > 1) lgDropReplaced(e);
+    const day = lgDate(e.t);
+    if (day !== LG.dayKey) { LG.dayKey = day; frag.appendChild(lgDayEl(day)); }
+    frag.appendChild(lgRowEl(e));
+    LG.rows.push(e);
+    added++;
+  });
+  if (added) list.appendChild(frag);
+  if (LG.rows.length > LG_DOM_MAX) {
+    if (LG.olderLoaded && !atBottom) lgTrimNewest(list);
+    else lgTrimOldest(list, atBottom);
+  }
+  if (atBottom && added) list.scrollTop = list.scrollHeight;
+}
+
+// The driver folds a repeated line into one entry with a count and gives it a new
+// seq (it moves to the end), so the row of its earlier state is still on screen.
+// Only the newest non-debug entry can be folded (the debug frames are a separate
+// ring), so that is the only row that may be replaced.
+function lgDropReplaced(e) {
+  for (let i = LG.rows.length - 1; i >= 0; i--) {
+    const r = LG.rows[i];
+    if (r.lvl === "debug") continue;
+    if (r.src === e.src && r.lvl === e.lvl && r.cat === e.cat && r.msg === e.msg && (r.n || 1) < e.n && r.seq < e.seq) {
+      if (r.el) r.el.remove();
+      LG.rows.splice(i, 1);
+    }
+    return;
+  }
+}
+
+function lgTrimOldest(list, atBottom) {
+  const before = list.scrollHeight;
+  while (LG.rows.length > LG_DOM_MAX) {
+    LG.rows.shift();
+    let first = list.firstChild;
+    while (first && first.classList.contains("lg-day")) { list.removeChild(first); first = list.firstChild; }
+    if (first) list.removeChild(first);
+  }
+  // A day marker for the (new) first row.
+  if (list.firstChild && !list.firstChild.classList.contains("lg-day") && LG.rows.length) {
+    list.insertBefore(lgDayEl(lgDate(LG.rows[0].t)), list.firstChild);
+  }
+  LG.noOlder = false;
+  if (!atBottom) list.scrollTop -= before - list.scrollHeight;
+}
+
+function lgTrimNewest(list) {
+  while (LG.rows.length > LG_DOM_MAX) {
+    LG.rows.pop();
+    list.removeChild(list.lastChild);
+    while (list.lastChild && list.lastChild.classList.contains("lg-day")) list.removeChild(list.lastChild);
+  }
+  const lastRow = LG.rows[LG.rows.length - 1];
+  LG.trimmedNewest = true;
+  LG.last = lastRow.seq;
+  LG.dayKey = lgDate(lastRow.t);
+}
+
+function lgSince(j) {
+  const el = $("lg_since");
+  const h = nz(j.retention_h, null);
+  el.textContent = j.oldest
+    ? "Log since " + lgDate(j.oldest) + " " + lgTime(j.oldest) + (h ? ", keeps " + h + " h" : "")
+    : (h ? "Keeps " + h + " h" : "");
+  $("lg_older").disabled = LG.noOlder || LG.rows.length === 0;
+}
+
+// Fetches the page before the oldest row shown and puts it on top; the rows
+// the user is looking at stay where they are on the screen.
+async function lgLoadOlder() {
+  if (!LG.rows.length) return;
+  const gen = LG.gen;
+  const btn = $("lg_older");
+  btn.disabled = true;
+  const r = await call(lgQuery(0, LG_OLDER, LG.rows[0].seq));
+  if (gen !== LG.gen) return;
+  if (!r.ok || !r.j || !Array.isArray(r.j.entries)) {
+    $("lg_status").textContent = "Could not load older entries (HTTP " + r.status + ")";
+    btn.disabled = false;
+    return;
+  }
+  const older = r.j.entries.filter(lgPasses).filter((e) => e.seq < LG.rows[0].seq);
+  if (r.j.entries.length < LG_OLDER) LG.noOlder = true;
+  if (older.length) {
+    const list = $("lg_list");
+    const frag = document.createDocumentFragment();
+    let day = "";
+    older.forEach((e) => {
+      const d = lgDate(e.t);
+      if (d !== day) { day = d; frag.appendChild(lgDayEl(d)); }
+      frag.appendChild(lgRowEl(e));
+    });
+    // The old first marker is redundant when the new block ends on its day.
+    const h0 = list.scrollHeight, t0 = list.scrollTop;
+    const firstEl = list.firstChild;
+    if (firstEl && firstEl.classList.contains("lg-day") && firstEl.textContent === day) list.removeChild(firstEl);
+    list.insertBefore(frag, list.firstChild);
+    list.scrollTop = t0 + (list.scrollHeight - h0);
+    LG.rows.unshift(...older);
+    LG.olderLoaded = true;
+    if (LG.rows.length > LG_DOM_MAX) {
+      // Over the cap: the newest go, they come back when the user returns to the bottom.
+      lgTrimNewest(list);
+    }
+  }
+  lgStatus();
+  if (LG.meta) lgSince(LG.meta); else btn.disabled = LG.noOlder;
+}
+
+function lgStatus(j, httpStatus) {
+  const el = $("lg_status");
+  if (j === undefined && httpStatus === undefined) j = LG.meta || { dropped: 0 };
+  if (!j) {
+    el.textContent = httpStatus === 403 ? "Admin access is needed to read the log."
+      : httpStatus === 401 ? "Signed out."
+      : "Could not load the log" + (httpStatus ? " (HTTP " + httpStatus + ")" : "") + "; retrying.";
+    return;
+  }
+  const bits = [LG.rows.length + " shown"];
+  if (j.dropped) bits.push(j.dropped + " older dropped");
+  if (LG.paused) bits.push("paused");
+  el.textContent = bits.join(" · ");
+}
+
+async function lgCopy() {
+  const text = LG.rows.map(lgLine).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    // Plain-http pages have no clipboard API: select-and-copy fallback.
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (err) { /* nothing more to try */ }
+    document.body.removeChild(ta);
+  }
+  $("lg_status").textContent = "Copied " + LG.rows.length + " lines";
+}
+
+async function lgDownload() {
+  // Everything the current filters match, up to the server's 2000 limit.
+  const r = await call(lgQuery(LG.floor, 2000));
+  if (!r.ok || !r.j || !Array.isArray(r.j.entries)) {
+    $("lg_status").textContent = "Download failed (HTTP " + r.status + ")";
+    return;
+  }
+  const lines = r.j.entries.filter(lgPasses);
+  const head = "# Emaldo driver log: " + lines.length + " entries included (newest last, at most 2000)" +
+    (r.j.entries.length >= 2000 ? "; older entries may exist" : "; nothing older matches the filters") + "\n";
+  const text = head + lines.map(lgLine).join("\n") + "\n";
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  const a = document.createElement("a");
+  const d = new Date();
+  a.href = url;
+  a.download = "emaldo-driver-log-" + lgDate(d.getTime() / 1000).replace(/-/g, "") + "-" + lgTime(d.getTime() / 1000).replace(/:/g, "") + ".txt";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // ---------------------------------------------------------------- hardware
 // (Ported from Hannes Westman's fork.)
 
@@ -5261,7 +5748,7 @@ function openTab(tab, pushUrl) {
   if (tab === "evcfg" && ROLE === "driver") loadEvConfig();
   if (tab === "authentication" && ROLE === "driver" && ACCESS === "admin") loadUsers();
   if (tab === "system") { if (ROLE === "bridge") loadSystem(); else loadUpdate(); }
-  if (tab === "logs") loadLogs();
+  if (tab === "logs") { if (ROLE === "driver") lgOpen(); else loadLogs(); }
   if (tab === "hardware") startHardware();
   else stopHardware();
   if (tab === "plan") loadStatus();

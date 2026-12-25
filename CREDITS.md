@@ -91,7 +91,9 @@ disappears.
   web UI. Also from his fork: `mqtt.overrides` — Home Assistant topics
   that steer individual config fields, with the web-vs-topic
   "latest change wins" semantics and the refuse-list for sensitive
-  sections.
+  sections — and the persistent 96-hour event log with its viewer, the
+  `.local` mDNS name, the standard web ports (443/80) and the web
+  certificate that follows the device name.
 
 
 - **[Joel Agrell](https://github.com/joelagrell)** — EV charging. His fork's

@@ -502,7 +502,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             };
             let mut best = value_next[j_rest] + rest_cost;
             let mut best_to = j_rest as u16;
-            let mut best_w = if j_rest == index_of(e_base) {
+            let mut best_w = if inp.balancing.is_empty() || j_rest == index_of(e_base) {
                 0
             } else {
                 ((energy_of(j_rest) - e_base) / slot_h) as i32
@@ -2154,5 +2154,33 @@ mod tests {
         }
         // Outside the window the DP still sleeps the long idle night.
         assert!(p.slots.iter().any(|s| s.intent == Intent::Sleep));
+    }
+
+    #[test]
+    fn dpp_sleep_rest_does_not_order_standby_compensation() {
+        // d934b99 kept the sleeping energy band but emitted the awake bleed
+        // as a charge command. Exercise long and short horizons, including
+        // runs shorter than the minimum and zero standby consumption.
+        let now = 1_800_000_000;
+        for slots in [1, 2, 3, 4, 8, 48] {
+            let prices: Vec<_> = (0..slots).map(|k| (now + k * 900, 0.20, 0.05)).collect();
+            for bleed in [0.0, 200.0] {
+                let mut i = inp(now, &prices, &[]);
+                i.load_w = 0.0;
+                i.self_consumption_w = bleed;
+                i.idle_cost_w = bleed;
+                i.sleep_min_slots = 4;
+                let p = plan(&i).expect("plan");
+                assert!(
+                    p.slots.iter().all(|s| s.power_w == 0.0),
+                    "slots={slots}, bleed={bleed}: {:?}",
+                    p.slots
+                );
+                assert_eq!(
+                    p.slots.iter().filter(|s| s.intent == Intent::Sleep).count(),
+                    if slots >= 4 { slots as usize } else { 0 }
+                );
+            }
+        }
     }
 }

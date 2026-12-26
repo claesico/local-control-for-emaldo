@@ -443,12 +443,15 @@ The settings you are likely to touch:
 - **Emaldo servers tab** — the Emaldo servers login and the one switch for
   the Emaldo servers connection and Grid rewards are together at the top of
   the **Emaldo servers** tab. Off by default. To turn it on, enter your Emaldo
-  email and password once and press **Connect and enable**; the driver signs
-  in to Emaldo's user authentication, keeps only the revocable OAuth refresh
-  token on the device (never the password), and enables the Emaldo servers
-  connection and Grid rewards together. **Disable** turns both off without
-  deleting the token. The Grid rewards status and settings cards appear on the
-  same tab while enabled.
+  email and password once and press **Connect and enable**; use a **separate
+  Emaldo account** from the one in your phone app (invite it to the same home
+  in the app) — Emaldo allows one active app session per account, so the phone
+  account would be logged out. The driver signs in to Emaldo's user
+  authentication, keeps only the revocable OAuth refresh token on the device
+  (never the password), and enables the Emaldo servers connection and Grid
+  rewards together. **Disable** turns both off without deleting the token.
+  The Grid rewards status and settings cards appear on the same tab while
+  enabled.
 - **Password** — change the admin password.
 
 ## 8. Updates & Logs tab (advanced)

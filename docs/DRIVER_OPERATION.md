@@ -216,7 +216,10 @@ rewards) and requires a one-time Emaldo account sign-in:
   endpoint (`/api/v1/auth/login-protected`), stores only the revocable OAuth
   refresh token in the 0600 state file `<state_dir>/vendor_cloud_uac.json`,
   and sets `vendor_cloud.enabled`, `plan_fetch` and `metrics` on together.
-  The password is never stored or logged.
+  The password is never stored or logged. **Use a separate Emaldo account from
+  the one in the phone app**, invited to the same home: Emaldo allows one
+  active app session per account, so the same account would log the phone app
+  out; the invited-member account has been verified to fetch the plan.
 - Enabling the switch through the config API before any account sign-in is
   refused. **Disable** turns the feature off without deleting the refresh
   token, so enabling again does not ask for the password a second time.

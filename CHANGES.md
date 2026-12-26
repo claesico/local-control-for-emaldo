@@ -1,3 +1,11 @@
+## Unreleased
+
+- **Emaldo servers tab now states that the login must use a second Emaldo
+  account**, invited to the same home as the phone app's account. Emaldo allows
+  one active app session per account, so using the phone account logs the app
+  out with “abnormal account”; an invited-member account was verified live to
+  fetch and refresh the plan.
+
 ## v0.37.1 — 2026-12-26
 
 - **Emaldo servers login and switch now live on the Emaldo servers tab

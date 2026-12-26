@@ -1,4 +1,4 @@
-## Unreleased
+## v0.37.2 — 2026-12-26
 
 - **Emaldo servers tab now states that the login must use a second Emaldo
   account**, invited to the same home as the phone app's account. Emaldo allows

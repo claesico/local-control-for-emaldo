@@ -827,7 +827,7 @@ function applyRolePanes() {
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
                (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
-               (b.dataset.tab === "gridrewards" && (ROLE !== "driver" || !EMALDO_ENABLED)) || // [gridrewards]
+               (b.dataset.tab === "gridrewards" && ROLE !== "driver") || // [gridrewards]
                (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
@@ -3887,10 +3887,11 @@ async function emaldoEnableOrConnect() {
   const j = r.j || {};
   if (r.ok && j.ok !== false) {
     if ($("emaldo_password")) $("emaldo_password").value = "";
-    msg("emaldo_msg", "enabled — Emaldo cloud and Grid rewards are on", "");
+    msg("emaldo_msg", "enabled — Emaldo servers and Grid rewards are on", "");
     renderEmaldoStatus(j.status);
     await loadConfig();
     loadStatus();
+    loadGridRewards();
   } else {
     msg("emaldo_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
     $("emaldo_password") && ($("emaldo_password").value = "");
@@ -5874,7 +5875,6 @@ function openTab(tab, pushUrl) {
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();
   if ((tab === "settings" || tab === "base" || tab === "evcfg") && ROLE === "driver") loadConfig();
-  if (tab === "base" && ROLE === "driver") loadEmaldo();
   if (tab === "settings" && ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); }
   if (tab === "base" && ROLE === "driver") { loadHardLimits(); loadEvConfig(); }
   if (tab === "evcfg" && ROLE === "driver") loadEvConfig();
@@ -5886,7 +5886,7 @@ function openTab(tab, pushUrl) {
   if (tab === "plan") loadStatus();
   if (tab === "history") loadGridSlots();
   if (tab === "ev") { loadStatus(); loadEvConfig(); }
-  if (tab === "gridrewards") { loadStatus(); loadGridRewards(); } // [gridrewards]
+  if (tab === "gridrewards") { loadEmaldo(); loadStatus(); loadGridRewards(); } // [gridrewards]
   if (tab === "batteries") openBatteries();
 }
 
@@ -6128,8 +6128,12 @@ let GR_CFG_LOADED = false;
 function updateGridRewardsTab() {
   const btn = document.querySelector('nav button[data-tab="gridrewards"]');
   if (!btn) return;
-  btn.hidden = ROLE !== "driver" || !EMALDO_ENABLED;
+  // The tab holds the Emaldo servers login/switch, so it must remain reachable
+  // while the feature is off; the Grid rewards cards below only show when on.
+  btn.hidden = ROLE !== "driver";
   if (btn.hidden && btn.classList.contains("on")) show("overview");
+  const cards = $("gr_cards");
+  if (cards) cards.hidden = !EMALDO_ENABLED;
 }
 
 function grFmtTs(ts) {

@@ -50,9 +50,9 @@
 //
 // Nothing here runs unless `driver.vendor_cloud.enabled` is true in
 // config.json. It is the single Emaldo cloud + Grid rewards switch: off by
-// default, and enabled from Base information -> Integrations only after a
-// one-time UAC sign-in with the account email/password (the password is not
-// stored; the refresh token lives in a 0600 state file). Turning it on
+// default, and enabled from the Emaldo servers tab only after a one-time UAC
+// sign-in with the account email/password (the password is not stored; the
+// refresh token lives in a 0600 state file). Turning it on
 // re-opens vendor egress for this unit — see bucket/driver-vendor-cloud.md
 // for the investigation behind the design, the proven cadences (2026-11
 // VendorLeg) and the open questions.
@@ -178,8 +178,8 @@ impl Session {
 
 /// Settings live in the `driver` sub-object of config.json:
 /// `"vendor_cloud": { "enabled": true, ... }`. The single `enabled` switch is
-/// exposed under Base information -> Integrations after the one-time UAC
-/// sign-in; the remaining knobs stay config-file/advanced.
+/// exposed on the Emaldo servers tab after the one-time UAC sign-in; the
+/// remaining knobs stay config-file/advanced.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VendorCloudConfig {

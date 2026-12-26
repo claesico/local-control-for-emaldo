@@ -1,3 +1,14 @@
+## Unreleased
+
+- **Emaldo servers login and switch now live on the Emaldo servers tab
+  together with Grid rewards.** The tab (formerly labelled Grid rewards) is
+  always reachable in the driver role: its top card holds the Emaldo email/
+  password sign-in and the single on/off switch for both the Emaldo servers
+  connection and Grid rewards, with the Grid rewards status/settings cards
+  below it shown while enabled. The tab now sits in the **Settings** navigation
+  category, and the duplicate block under Base information → Integrations was
+  removed.
+
 ## v0.37.0 — 2026-12-26
 
 - **Settings cleanup: one place for each thing.**

@@ -1959,7 +1959,7 @@ impl WebServer {
                 stream,
                 400,
                 &serde_json::json!({
-                    "error": "Connect your Emaldo account with email and password first (Base information → Integrations)."
+                    "error": "Connect your Emaldo account with email and password first on the Emaldo servers tab."
                 }),
             );
             return;

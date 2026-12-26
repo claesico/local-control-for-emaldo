@@ -208,8 +208,8 @@ folder): delete `app/src/vendor_cloud/` plus the
 one setting, `driver.vendor_cloud.enabled` (default **false**). There is no
 separate `gridrewards.enabled`, `gridrewards.ui_enabled`, CLI flag or env
 override; the Grid rewards tab is shown exactly while this switch is on. The
-web UI exposes it once under **Base information → Integrations → Emaldo cloud,
-official app and Grid rewards** and requires a one-time Emaldo account sign-in:
+web UI exposes it once on the **Emaldo servers** tab (which also holds Grid
+rewards) and requires a one-time Emaldo account sign-in:
 
 - Enter the Emaldo **email and password** and press **Connect and enable**
   (`POST /api/v1/emaldo/connect`). The driver signs in through Emaldo's UAC

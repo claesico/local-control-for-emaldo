@@ -372,8 +372,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <button data-tab="history" data-pane="history"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span>History</span></button>
         <button data-tab="schedule" data-pane="schedule"><svg class="ico" aria-hidden="true"><use href="#i-schedule"/></svg><span>Schedule</span></button>
         <button data-tab="ev" data-pane="ev"><svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg><span>EV charging</span></button>
-        <!-- [gridrewards] -->
-        <button data-tab="gridrewards" data-pane="gridrewards"><svg class="ico" aria-hidden="true"><use href="#i-gridrewards"/></svg><span>Grid rewards</span></button>
       </div>
     </div>
     <div class="nav-grp" role="group" aria-label="System">
@@ -392,6 +390,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <button data-tab="base" data-pane="base"><svg class="ico" aria-hidden="true"><use href="#i-base"/></svg><span>Base information</span></button>
         <button data-tab="solar" data-pane="solar"><svg class="ico" aria-hidden="true"><use href="#i-solar"/></svg><span>Solar</span></button>
         <button data-tab="evcfg" data-pane="evcfg"><svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg><span>EV charger</span></button>
+        <!-- [gridrewards] -->
+        <button data-tab="gridrewards" data-pane="gridrewards"><svg class="ico" aria-hidden="true"><use href="#i-gridrewards"/></svg><span>Emaldo servers</span></button>
         <button data-tab="authentication" data-pane="authentication"><svg class="ico" aria-hidden="true"><use href="#i-auth"/></svg><span>Authentication</span></button>
         <button id="adv-toggle" title="Show technical panes and options"><svg class="ico" aria-hidden="true"><use href="#i-advanced"/></svg><span>Advanced</span></button>
       </div>
@@ -829,6 +829,22 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <!-- [gridrewards] ------------------------------------------------ grid rewards -->
 <section id="gridrewards" hidden>
   <div class="card" data-pane="driver">
+    <h2>Emaldo servers and Grid rewards</h2>
+    <p class="muted small">One login and one switch for both features: the connection that keeps the official Emaldo app online on Emaldo's servers, and Grid rewards. Both are off by default. Turning them on requires signing in to your Emaldo account once with email and password (UAC); Grid rewards is enabled together with it.</p>
+    <div class="sgrid">
+      <div class="srow"><label>Status</label><div class="f"><span id="emaldo_status" class="small">…</span></div>
+        <div class="help">Shows whether the Emaldo servers connection and Grid rewards are on, and which Emaldo account is connected.</div></div>
+      <div class="srow"><label for="emaldo_email">Emaldo email</label><div class="f"><input id="emaldo_email" type="email" autocomplete="username"></div></div>
+      <div class="srow"><label for="emaldo_password">Emaldo password</label><div class="f"><input id="emaldo_password" type="password" autocomplete="current-password"></div>
+        <div class="help">Used only for the one-time sign-in. The password is never stored or logged; only the revocable OAuth refresh token is kept in a 0600 state file on this device.</div></div>
+    </div>
+    <p data-admin><button id="emaldo_enable" class="primary">Connect and enable</button>
+      <button id="emaldo_disable" class="ghost" hidden>Disable</button>
+      <span class="muted small" id="emaldo_msg"></span></p>
+  </div>
+
+  <div id="gr_cards">
+  <div class="card" data-pane="driver">
     <h2>Grid rewards status <span id="gr_state_pill" class="pill">off</span></h2>
     <p class="muted small">Frequency regulation (FCR / mFRR), SOC preparation and energy bounds.
       An active balancing window overrides the price planner, boost and inverter sleep, while the
@@ -842,8 +858,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 
   <div class="card" data-pane="driver" data-admin>
     <h2>Programme settings</h2>
-    <p class="muted small">Grid rewards is enabled together with the Emaldo cloud connection under
-      <b>Base information → Integrations</b>.</p>
+    <p class="muted small">Grid rewards is enabled and disabled together with the Emaldo servers switch at the top of this tab.</p>
     <div class="row">
       <label>Reward mode
         <select id="gr_reward_mode">
@@ -996,6 +1011,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <thead><tr><th>Task</th><th>Product</th><th>Completed</th><th>Measured Wh</th><th>Throughput Wh</th><th>Avail.</th><th>Gross €</th><th>Wear €</th><th>Net €</th></tr></thead>
       <tbody id="gr_settle_body"><tr><td colspan="9" class="muted">no settlement records</td></tr></tbody>
     </table></div>
+  </div>
   </div>
 </section>
 <!-- [/gridrewards] -->
@@ -1352,17 +1368,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_mqtt_dprefix">Discovery prefix</label><div class="f"><input id="cfg_mqtt_dprefix"></div>
           <div class="help" id="cfg_mqtt_hint"></div></div>
       </div>
-      <h3>Emaldo cloud, official app and Grid rewards</h3>
-      <div class="sgrid">
-        <div class="srow"><label>Status</label><div class="f"><span id="emaldo_status" class="small">…</span></div>
-          <div class="help">One switch enables the connection that keeps the official Emaldo app online and the Grid rewards feature together. It is off by default. Turning it on requires connecting your Emaldo account once with email and password so the driver can sign in to Emaldo's user authentication (UAC).</div></div>
-        <div class="srow"><label for="emaldo_email">Emaldo email</label><div class="f"><input id="emaldo_email" type="email" autocomplete="username"></div></div>
-        <div class="srow"><label for="emaldo_password">Emaldo password</label><div class="f"><input id="emaldo_password" type="password" autocomplete="current-password"></div>
-          <div class="help">Used only for the one-time sign-in. The password is never stored or logged; only the revocable OAuth refresh token is kept in a 0600 state file on this device.</div></div>
-      </div>
-      <p data-admin><button id="emaldo_enable" class="primary">Connect and enable</button>
-        <button id="emaldo_disable" class="ghost" hidden>Disable</button>
-        <span class="muted small" id="emaldo_msg"></span></p>
     </div>
 
     <!-- Expert -->

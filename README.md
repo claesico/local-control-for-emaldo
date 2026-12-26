@@ -4,7 +4,7 @@
 Emaldo is a registered trademark of Dinsafer Innovation Co., Ltd.**
 
 The Emaldo **Power Core** is a home battery (i.MX6 ULL IoT module, Debian 11,
-vendor app v2.35.x, ~236 MiB RAM) whose IoT module normally depends on
+vendor app v2.36.x, ~236 MiB RAM) whose IoT module normally depends on
 Emaldo's cloud for everything: telemetry, schedules, price optimisation, OTA.
 When the vendor cloud goes away (the company's bankruptcy is the working
 assumption), a stock unit becomes an unmanaged battery.
@@ -13,10 +13,12 @@ This repository ("Local control for Emaldo") is a community effort to keep
 Power Core batteries **fully local**. One Rust binary, `lce`
 (`local-control-for-emaldo`), replaces the vendor app on the buses — telemetry,
 cost-optimal planning, Home Assistant, e-ink display and the **built-in EV
-charger** — plus shared reverse-engineering and test bench tooling. A
-**developer-only bridge role** (compiled in only with `--features bridge`) can
-front the vendor app's cloud path during research; it is not part of the
-release binaries.
+charger** — plus shared reverse-engineering and test bench tooling. The
+**driver** runs on the box itself and works **independently of Emaldo's
+servers**: it takes over the hardware directly and does locally what the
+vendor cloud used to do. An optional, off-by-default connection can
+additionally keep the unit visible to the official Emaldo servers while those
+are still up (see below).
 
 ## Documentation & screenshots
 
@@ -32,139 +34,117 @@ The full documentation
 **[local-control-for-emaldo.github.io/local-control-for-emaldo](https://local-control-for-emaldo.github.io/local-control-for-emaldo/)**
 and lives in the [`docs/`](docs/) folder of this repository.
 
-## One binary, driver first
+## The driver
 
-The released role is the **driver** (`lce driver`, unit `lce-driver.service`):
-it owns the hardware directly.
+`lce driver` (unit `lce-driver.service`) becomes the hardware controller
+itself and needs no cloud, no account and no vendor app:
 
-| role | command | what it does |
-|---|---|---|
-| **driver** (default, released) | `lce driver --config /root/emaldo-local/config.json` | becomes the hardware controller itself: Modbus inverter, CAN BMS, b-sensor grid meter, MCU link, **built-in EV charger**, Nordpool prices + Open-Meteo PV forecast, on-box planner, web UI on `:4443`, MQTT/Home Assistant discovery. Bus writes are **on by default**; `--read-only` makes a run observe only |
-| **bridge** (developer build only) | `cargo build --features bridge`, then `lce run --config /root/emaldo-local/config.json` | research/developer role: keeps the **stock vendor app** as hardware controller and intercepts its cloud (vendor REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`). Not present in the tagged GitHub release binaries; see [`app/BRIDGE.md`](app/BRIDGE.md) and [`app/OPERATIONS.md`](app/OPERATIONS.md) |
+- **Telemetry** — per-pack SOC, current, 16 cell voltages, 6 temperatures,
+  health and cycles read from the BMS broadcast on `can0`; inverter registers
+  over Modbus; grid and PV power from the B-Sensor grid meter; the MCU link.
+- **Planning** — Nordpool day-ahead prices and an Open-Meteo PV forecast feed
+  an on-box cost optimizer (96 × 15-minute slots). The plan is applied by
+  writing the inverter setpoints, which is live-proven: the optimizer's
+  setpoints physically charge and discharge the bank
+  ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md),
+  [`docs/REGISTERS.md`](docs/REGISTERS.md)).
+- **Home Assistant** — built-in MQTT publisher: retained QoS 1 discovery
+  configs, retained availability with a last will, re-published on every
+  reconnect; sensors **and** controls.
+- **EV charging** — the **built-in charger**: start/stop/current over the
+  gun's serial link, main-fuse limiting, PV-excess / cheapest-hours / manual
+  modes, web tab + MQTT ([`docs/EV_PROTOCOL.md`](docs/EV_PROTOCOL.md)); and
+  **external OCPP wallboxes**: OCPP 1.6J central system on `:8887`,
+  live-tested start-to-finish on an overnight scheduled charge
+  ([`docs/EV_CHARGER.md`](docs/EV_CHARGER.md)).
+- **E-ink display** — we own the front panel (`display_backend=spidev`,
+  busy-gated UC8276 driver, live on the unit,
+  [`docs/PANEL_UC8276.md`](docs/PANEL_UC8276.md)).
+- **Grid rewards** (off by default) — mFRR Up/Down, a fast-FCR lane +
+  prequalification harness, SOC prep/LER, DP price+capacity co-optimisation,
+  settlement CSV + webhook uplink
+  ([`docs/GRID_REWARDS.md`](docs/GRID_REWARDS.md)).
+- **History** — raw 5-minute samples and daily roll-ups kept on the box,
+  charted in the web UI and exportable; imports from other systems can feed
+  the learned forecasts ([`docs/HISTORY_FORMAT.md`](docs/HISTORY_FORMAT.md)).
 
-Release binaries are built **without** the bridge feature. The developer build
-still shares one config file (`/root/emaldo-local/config.json`), one web
-document and one telemetry model. The two roles are not designed to drive the
-same bus at once, so a box runs one of them as the controller:
+Bus writes are **on by default** (the driver owns the bus); `--read-only`
+makes a run observe only. The driver and the vendor app cannot control the
+hardware at the same time (Modbus and the MCU link are single-master); a
+read-only driver run can observe beside the vendor app. After a reboot the box
+comes back as the driver: `lce-driver.service` is enabled and the vendor app
+is disabled. Operation, safety systems (fuse guard, derating, hard limits,
+dead-man) and the capability comparison against the vendor app are in
+[`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
 
-- **driver-led** (the normal, released setup): `lce-driver.service` owns the
-  buses with control writes **on** — telemetry, planner, Home Assistant and the
-  built-in EV charger; the vendor app is stopped.
-- **vendor + bridge** (developer/research arrangement, custom build only):
-  `lce.service` runs in front of the vendor app (`Before=monitor.service`, so it
-  listens before the app dials), and `lce-driver.service` may run *read-only*
-  beside it for telemetry. Bridge RSS 3.8 MB, driver RSS 3.1 MB.
+What is still open is listed in [`docs/ISSUES.md`](docs/ISSUES.md): a few
+unvalidated gauge registers, a first full overnight run of the EV auto modes,
+a stuck-pack recovery capture, and an aggregator contract / TSO-witnessed
+prequalification for paid grid rewards.
 
-### Vendor app version compatibility
+## Installing it (USB takeover)
 
-- **bridge (developer-only build)** — works with vendor app versions up to the **v2.35.x line**
-  (v2.35.3 on the emulator, v2.35.5 on the live unit). **v2.35.7 does not
-  work in bridge mode**: that release changed how the app reaches its
-  gateway — a vendor-run DoH resolver bypasses `/etc/hosts` and the local
-  resolver, and the HTTP/data host handling was reworked — which defeats
-  exactly the pins the bridge installs (see
-  [`docs/FINDINGS.md`](docs/FINDINGS.md) for the 2.35.7 diff). The current
-  vendor release, **v2.36.8**, inherits that behaviour.
-- **driver** — runs on all of these versions, and none of them block
-  switching to the driver (`emaldo-mode driver`).
+The supported route is the **USB method** in
+[`docs/takeover/`](docs/takeover/README.md): it gets you SSH access, installs
+the driver and hands the hardware over (`emaldo-mode driver`). How to
+**persist** SSH access and **shut the vendor out** (cloud + its remote-access
+tunnel) — plus the safety and reversal steps — is in
+[`docs/ACCESS.md`](docs/ACCESS.md). Read it before changing anything on a live
+box.
 
-Which version a box carries is **not** an officially stated Emaldo policy;
-this assessment comes from user feedback: batteries in **Denmark** report
-**v2.31.1** in the phone app, while batteries in **Finland and Sweden** have
-been upgraded — without their owners' consent — to **v2.36.8**. **But the
-app-reported version is not the gateway version**: iot 2.36.8 is served as a
-forced minimum — any app that logs in gets it swapped in place, without the
-product release advancing. A live Danish unit examined 2026-12-21 reported
-2.31.1 while running a byte-identical **2.36.8** gateway
-([`docs/FINDINGS.md`](docs/FINDINGS.md) → "A live Danish production rootfs").
-The consequence: **the developer-only bridge is currently only usable on boxes that still
-carry a ≤ v2.35.x gateway** — in practice, owners who took a backup of the
-vendor app before the forced update and restore that copy (the gateway swap
-is unsigned, so a backed-up older `/root/bin/app` can be put back). Every
-box that has been online with the vendor cloud otherwise runs the hardened
-2.36.8 gateway regardless of what the app reports — **plan on the driver for
-those**, and if a bridge install is still attempted, check `/root/bin/app`
-itself, not the app version. A box that is still online with the vendor
-cloud can also be OTA-moved off a bridge-compatible gateway at any time.
+### Vendor app versions
 
-## Access & isolation
+The driver runs on every vendor app version seen in the field
+(v2.31.1 … v2.36.8), and none of them block switching to the driver. Note
+that the version the phone app reports is not necessarily the gateway
+version: a live Danish unit examined 2026-12-21 reported 2.31.1 while running
+a byte-identical **2.36.8** gateway ([`docs/FINDINGS.md`](docs/FINDINGS.md) →
+"A live Danish production rootfs"). For the driver the distinction does not
+matter — it runs on all of them.
 
-The supported takeover route is the **USB method** in
-[`docs/takeover/`](docs/takeover/README.md). How to **persist** SSH access and
-**shut the vendor out** (cloud + its remote-access tunnel) — plus the safety and
-reversal steps — is in [`docs/ACCESS.md`](docs/ACCESS.md). Read it before
-changing anything on a live box.
+## Staying connected to Emaldo's servers (optional)
 
-### Status 
+The driver does not need Emaldo's servers. While those servers are still up —
+and as long as Emaldo does not block it — the driver can **additionally** hold
+the unit's presence there: the cloud keeps seeing an online gateway, the
+official phone app keeps working, and the vendor's grid-rewards bookkeeping
+keeps counting. It is **off by default** and enabled with a one-time Emaldo
+account sign-in in the web UI (**Base information → Integrations → Emaldo
+cloud, official app and Grid rewards**); the driver stores only a revocable
+OAuth refresh token, never the password.
 
-| | bridge role (developer build) | driver role (released) |
-|---|---|---|
-| On the live unit | **yes** — `mode local`: module logs in, E2E session live seconds after a restart, vendor egress closed (8 `prohibit` routes), cellular closed, operator UI with PBKDF2 + cookie session + CSRF header + LAN gate | **yes** — Modbus/CAN/meter telemetry, prices, solar forecast, planner in `optimize` mode, PWA UI, **built-in EV charger**; bus attached, control writes enabled and live-verified |
-| Control writes | through the vendor app's own E2E commands (`0x1a` override write proven end-to-end in the emulator; the HA optimizer uses this path) | FC16 setpoint writes to `0x0FD8` behind the gates — live-verified end to end: the optimizer's setpoint physically charges/discharges the bank ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md)) |
-| Home Assistant | no publisher of its own; the stock HA integration is repointed at the bridge through the bridge CA | built-in publisher: retained QoS 1 discovery configs, retained availability with a last will, re-published on every reconnect |
-| Depends on the vendor app | yes | no (it parks the vendor app when it controls the hardware) |
-| Vendor app version | up to the **v2.35.x line** (v2.35.5 verified) — v2.35.7 changed how the app reaches its gateway and breaks the bridge (v2.36.8 inherits that) | none — runs on every version seen (v2.31.1 … v2.36.8) |
-| E-ink display | vendor app drives it | we own the panel (`display_backend=spidev`, busy-gated UC8276 driver, live on the unit) |
-| Grid rewards / FCR | vendor app's own path preserved (needs vendor cloud for schedules) | **Implemented** (off by default, live-validated on hardware): mFRR Up/Down, fast-FCR lane + prequalification harness (gated behind `allow_fast_fcr`), SOC prep/LER, DP price+capacity co-optimisation, settlement CSV + webhook uplink — [`docs/GRID_REWARDS.md`](docs/GRID_REWARDS.md) |
+Treat it as opportunistic: it can stop working the moment Emaldo changes or
+closes their side, and it is meaningless once their servers disappear.
+Everything the driver does locally keeps working without it. The exact
+behaviour per sub-feature (presence, app reads, telemetry uplink, Emaldo-cloud
+plan import) is in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md) →
+"Emaldo cloud and Grid rewards".
 
-They are not designed to drive the same bus at the same time (Modbus and the MCU
-link are single-master): the driver's read-only mode coexists with the vendor
-app, a full driver takeover and the bridge are mutually exclusive.
+## Status
 
-### Driver versus vendor app + bridge
+Live-verified on a real unit, not only on the emulator:
 
-"Vendor + bridge" is the stock arrangement: the vendor app owns the hardware and
-the bridge stands in front of its cloud path, serving the REST/e2e API that the
-Home Assistant integration speaks. Handing the hardware to the driver is
-described in [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md).
+| area | status |
+|---|---|
+| On the live unit | Modbus/CAN/meter telemetry, prices, solar forecast, planner in `optimize` mode, PWA web UI, **built-in EV charger**; bus attached, control writes enabled and live-verified |
+| Control writes | FC16 setpoint writes to `0x0FD8` behind the safety gates — live-verified end to end: the optimizer's setpoint physically charges/discharges the bank ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md)) |
+| Home Assistant | built-in publisher: retained QoS 1 discovery configs, retained availability with a last will, re-published on every reconnect |
+| E-ink display | we own the panel (`display_backend=spidev`, busy-gated UC8276 driver) |
+| Grid rewards / FCR | implemented (off by default, live-validated on hardware): mFRR Up/Down, fast-FCR lane + prequalification harness (gated behind `allow_fast_fcr`), SOC prep/LER, DP price+capacity co-optimisation, settlement CSV + webhook uplink — [`docs/GRID_REWARDS.md`](docs/GRID_REWARDS.md) |
 
-| Capability | Driver role | Vendor app + bridge |
-|---|---|---|
-| Per-pack SOC, current, 16 cell voltages, 6 temperatures, health, cycles | **yes** — read from the BMS broadcast on `can0` | summary only, on its own display |
-| Grid and PV power | **yes** — B-Sensor over `/dev/ttyCH9344USB1`, needs `meter_enabled` (off by default on the live unit) | yes |
-| Built-in EV charger | **yes** — start/stop/current over the gun's serial link (`/dev/ttyCH9344USB4`), main-fuse limiting, PV-excess / cheapest-hours / manual modes, web tab + MQTT; the gun is powered by the inverter AC output (`0x0FD3=1`), enabled automatically on wake ([`docs/EV_PROTOCOL.md`](docs/EV_PROTOCOL.md)) | the vendor app has its own (cloud-commanded) charger path |
-| External OCPP car charger | **yes — live-tested start-to-finish (2026-12-21)** — OCPP 1.6J central system on `:8887` for a LAN wallbox (Zaptec Go/Go 2/Pro), validated on an overnight scheduled charge of a Volvo EX40 from ~60 % to 100 %: remote start/stop, per-phase current profiles, per-phase main-fuse cap with 0 A pause-instead-of-stop (falling back to stop if a 0 A pause is ignored), stalled-session recovery, front- or behind-the-meter wiring, manual / PV-excess / cheapest-hours / scheduled / direct modes, finished-session hold for preheating, dual-charger exclusion, web tab + MQTT ([`docs/EV_CHARGER.md`](docs/EV_CHARGER.md)) | not used by the vendor app |
-| Load power | derived (`pv + grid − battery`) | yes |
-| E-ink display | **yes** — userspace UC8276 backend (`display_backend=spidev`), busy-gated diffs + periodic full refreshes, live on the unit ([`docs/PANEL_UC8276.md`](docs/PANEL_UC8276.md)) | correct, vendor-rendered |
-| MQTT + HA discovery | **yes** — retained QoS 1 discovery, retained availability with a last will, re-published on every CONNECT; sensors **and** controls (`number`/`select` writing to `cmd/#`) | bridge publishes; no controls |
-| Setpoints (`set_mode`, reserve, charge/discharge, grid limit) | command handlers exist, exposed over MQTT and REST; the service-path FC16 write is **live-proven** (`written+verified` on all three inverters, battery follows physically) | through the vendor app's own E2E commands (`0x1a` override proven; the HA optimizer uses this) |
-| HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — what the Emaldo integration needs |
-| Internal optimizer (`policy::Engine`) | **yes** — runs in both roles; in the driver it writes Modbus registers through `RegisterActuator`, which is what it was written for | runs, but actuates through `E2eActuator` (`set_override`) |
-| HA-side optimizer (automations using the integration) | **no** — it speaks the bridge's REST/e2e surface | **yes** |
-| Vendor cloud egress | closed (8 `prohibit` routes) | closed by the bridge's pins |
-| Cellular fallback | closeable (`lte off`) | closeable |
-| Starts itself after a reboot | **yes** — `lce-driver.service` is `enabled`, so the box comes back as the driver (the vendor app is disabled). This is how our live unit is installed; the opposite (`lce-driver` disabled, vendor+bridge enabled) is the fallback arrangement | yes (the vendor app + bridge units are enabled) |
-
-The driver is the stronger **observer**: it reads the battery from CAN, the
-meter from the B-Sensor, and publishes everything to Home Assistant directly,
-with no vendor process involved. It also runs the internal optimizer, which was
-written for this mode and actuates by writing Modbus registers.
-
-What it lacks is the **bridge's** surface, not an optimizer: the REST/e2e API
-that the stock Home Assistant integration speaks, and therefore `set_override`.
-So an automation in HA that steers the battery through that integration needs
-the bridge; the driver's own planner does not — its register writes land,
-verify, and move real power (charge/discharge cycles observed at the packs;
-`docs/REGISTERS.md`). What remains open is listed in
-[`docs/ISSUES.md`](docs/ISSUES.md): a few unvalidated gauge registers, a
-first full overnight run of the EV auto modes, a stuck-pack recovery capture,
-and an aggregator contract / TSO-witnessed prequalification for paid grid
-rewards.
-
-The architecture decisions (why one binary with two roles, etc.) are
-recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+The architecture decisions are recorded in
+[`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ## Repository layout
 
 ```
 README.md            this file
-app/                 the single Rust package (binary `lce`, two roles)
-  README.md            driver role + the shared runtime (telemetry, web, MQTT)
-  BRIDGE.md            developer-only bridge role design (`--features bridge`)
+app/                 the single Rust package (binary `lce`)
+  README.md            the driver + the shared runtime (telemetry, web, MQTT)
   OPERATIONS.md        operating it on a battery: install, mode switch, rollback
-  deploy/              deploy.sh, install.sh, uninstall.sh, lce.service
-  src/  src/bridge/  src/web/  static/  Cargo.toml  build.rs  .cargo/
-bridge/              now only `crates/lce-proto` (vendor wire codec), consumed
+  deploy/              deploy.sh, install.sh, uninstall.sh, systemd units
+  src/  src/web/  static/  Cargo.toml  build.rs  .cargo/
+bridge/              `crates/lce-proto` — the vendor wire codec, consumed
                      by app/ as a path dependency
 docs/                shared docs — index in docs/README.md
   EV_PROTOCOL.md  REGISTERS.md  DRIVER_OPERATION.md  PANEL_UC8276.md  ISSUES.md  DECISIONS.md
@@ -186,8 +166,8 @@ LICENSE              GPL-3.0-only
 
 - **Emulator bench** — [`emulator/README.md`](emulator/README.md) +
   [`docs/EMULATOR_BENCH.md`](docs/EMULATOR_BENCH.md): a QEMU ARM VM that boots
-  the stock firmware against a fake cloud (DNS/DoH/API/E2E relay/BLE), used by
-  both approaches to test protocol work without hardware.
+  the stock firmware against a fake cloud (DNS/DoH/API/E2E relay/BLE), used to
+  test protocol work without hardware.
 - **Reverse-engineering notes** — `docs/REGISTERS.md` (Modbus/CAN/MCU register
   and frame maps), `docs/PROTOCOL.md` (E2E/MSCT wire format),
   `docs/API.md` (vendor REST), `docs/EV_PROTOCOL.md` (built-in EV charger),
@@ -214,18 +194,17 @@ documentation address ranges only.
 
 > ## ⚠ Safety Notice
 >
-> Neither approach *requires* flashing the vendor firmware, but both change
-> how the module reaches its cloud. While Emaldo's servers still exist, the
-> vendor app keeps your battery registered — including **grid-rewards / FCR
-> programmes that may pay you** — and keeps OTA working. Changing its
-> endpoints can cost you that and can brick remote manageability.
+> Installing the driver does not require flashing the vendor firmware, but it
+> does change how the module relates to its cloud. While Emaldo's servers
+> still exist, the vendor app keeps your battery registered — including
+> **grid-rewards / FCR programmes that may pay you** — and keeps OTA working.
+> Handing the hardware to the driver parks the vendor app; if you depend on
+> paid grid rewards, read
+> [`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md) ("Emaldo cloud and
+> Grid rewards") and the optional cloud connection above first.
 >
-> - The **driver** role can run *alongside* the vendor app in read-only mode
->   (no bus writes, passive CAN). That is safe to run today.
-> - The **bridge** role deliberately redirects the vendor app's cloud. It works
->   and is reversible in one command (`lce mode vendor`), but it
->   rewrites `/etc/hosts`, routes and the resolver — read
->   [`app/OPERATIONS.md`](app/OPERATIONS.md) before doing it on a live box.
+> The driver can run *alongside* the vendor app in read-only mode (no bus
+> writes, passive CAN). That is safe to run today.
 >
 > Treat any change to the vendor app's environment as potentially
 > unrecoverable without hardware access (UART console). The original vendor

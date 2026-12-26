@@ -1,4 +1,4 @@
-## Unreleased
+## v0.37.1 — 2026-12-26
 
 - **Emaldo servers login and switch now live on the Emaldo servers tab
   together with Grid rewards.** The tab (formerly labelled Grid rewards) is

@@ -245,12 +245,13 @@ pub fn hex_str(bytes: &[u8]) -> String {
 
 /// Append one passively-captured E2E directive frame to the diagnostics log
 /// (`vendor_cloud_directives.jsonl`). This is how we learn what the vendor
-/// actually pushes before mapping it: unknown opcodes and undecryptable
-/// frames land here with their bytes, never actuated.
-pub fn log_directive(config_dir: &Path, kind: &str, opcode: &str, hex_frame: &str, now: u64) {
-    let mut hex = hex_frame.to_string();
-    hex.truncate(hex.len().min(64 * 1024));
-    let line = serde_json::json!({"ts": now, "kind": kind, "opcode": opcode, "hex": hex});
+/// actually pushes before mapping it: unknown opcodes, undecryptable frames
+/// and MQTT downlink deliveries land here with their bytes, never actuated.
+/// `data` carries hex for binary frames and the raw text otherwise.
+pub fn log_directive(config_dir: &Path, kind: &str, opcode: &str, data: &str, now: u64) {
+    let mut data = data.to_string();
+    data.truncate(data.len().min(64 * 1024));
+    let line = serde_json::json!({"ts": now, "kind": kind, "opcode": opcode, "data": data});
     let path = config_dir.join(DIRECTIVE_LOG);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > DIRECTIVE_LOG_MAX_BYTES {
@@ -631,7 +632,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"opcode\":\"4aa0\""));
-        assert!(lines[0].contains("\"hex\":\"deadbeef\""));
+        assert!(lines[0].contains("\"data\":\"deadbeef\""));
         assert!(lines[1].contains("\"kind\":\"raw\""));
         let _ = std::fs::remove_dir_all(&cfg);
     }

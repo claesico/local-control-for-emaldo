@@ -92,6 +92,7 @@ type Ctrl = Arc<crate::control::Controller>;
 
 pub mod commands;
 pub mod metrics;
+pub mod mqtt_watch;
 pub mod plan;
 pub mod telemetry;
 pub mod uac;
@@ -105,6 +106,12 @@ const SOURCE: &str = "vendor_cloud";
 const EP_LOGIN: &str = "/bmt/e2e-bmt-login/";
 const EP_BEACON: &str = "/bmt/iot-online/";
 const EP_SYNC24H: &str = "/bmt/submit-sync-24h/";
+/// MQTT access-token request (dp plane): answers the EMQX access token for
+/// `iot/<id>/down/cmd`. See `mqtt_watch.rs` and docs/MQTT_CHANNEL.md.
+pub const EP_ACCESS_AUTH: &str = "/bmt/access/auth/";
+/// MQTT middle layer: answers `{"broker_url": …}`. Not APP_ID-suffixed.
+pub const EP_BROKER_URL: &str = "/auth/broker_url";
+pub const EMS_ORIGIN: &str = "https://ems.emaldo.com";
 /// Metrics uplink on dp.emaldo.com; the vendor path carries the APP_ID
 /// suffix exactly like the api endpoints (`gm2_post` appends it).
 const EP_METRICS: &str = "/bmt/metrics/auth/submit-v2/";
@@ -236,6 +243,14 @@ pub struct VendorCloudConfig {
     pub plan_fetch: bool,
     /// Plan polling cadence (clamped 300..86400 s; default 1 h).
     pub plan_refresh_secs: u64,
+    /// Passive MQTT observer: hold the module's `iot/<id>/down/cmd` session
+    /// (EMQX access token from `/bmt/access/auth`, broker URL from the
+    /// middle layer) and log every cloud push into the directives log,
+    /// recording plan-shaped payloads for the "Emaldo cloud" planner. This
+    /// is where grid-rewards schedule dispatch (FCR/mFRR) arrives. It never
+    /// actuates anything. See docs/MQTT_CHANNEL.md.
+    #[serde(default)]
+    pub mqtt_watch: bool,
     /// Vendor command policy (see vendor_cloud/commands.rs).
     #[serde(default)]
     pub commands: CommandsConfig,
@@ -286,6 +301,7 @@ impl Default for VendorCloudConfig {
             metrics_secs: 300,
             plan_fetch: false,
             plan_refresh_secs: 3600,
+            mqtt_watch: false,
             commands: CommandsConfig::default(),
         }
     }
@@ -576,10 +592,24 @@ pub fn gm2_post(
     payload: &str,
     token: &str,
 ) -> Result<serde_json::Value, String> {
+    gm2_post_on(base_url, endpoint, payload, token, true)
+}
+
+/// `with_app_id = false` for middle-layer endpoints that are not
+/// APP_ID-suffixed (the MQTT middle layer's `/auth/broker_url`).
+pub fn gm2_post_on(
+    base_url: &str,
+    endpoint: &str,
+    payload: &str,
+    token: &str,
+    with_app_id: bool,
+) -> Result<serde_json::Value, String> {
     if endpoint != EP_LOGIN
         && endpoint != EP_BEACON
         && endpoint != EP_SYNC24H
         && endpoint != EP_METRICS
+        && endpoint != EP_ACCESS_AUTH
+        && endpoint != EP_BROKER_URL
     {
         return Err(format!("vendor_cloud endpoint not allowed: {endpoint}"));
     }
@@ -588,7 +618,11 @@ pub fn gm2_post(
     let json_f = encode_field(2, Some(&iv), payload);
     let token_f = encode_field(2, Some(&iv), token);
     let body = format!("gm=2&iv={iv}&json={json_f}&token={token_f}");
-    let url = format!("{base_url}{endpoint}{}", params::APP_ID);
+    let url = if with_app_id {
+        format!("{base_url}{endpoint}{}", params::APP_ID)
+    } else {
+        format!("{base_url}{endpoint}")
+    };
     let raw = crate::https::https_post_headers(
         &url,
         body.as_bytes(),
@@ -1971,12 +2005,14 @@ pub fn start(store: Arc<crate::config::Store>, telem: Telem, ctrl: Ctrl) {
             "vendor-e2e",
             Body::E2e(store.clone(), telem.clone(), ctrl, last_rx, state_dir),
         ),
+        ("vendor-mqtt", Body::Mqtt(store.clone(), telem.clone())),
     ] {
         let _ = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || match body {
                 Body::Rest(s, t, rx) => run_rest(s, t, rx),
                 Body::E2e(s, t, c, rx, dir) => run_e2e(s, t, c, rx, dir),
+                Body::Mqtt(s, t) => mqtt_watch::run(s, t),
             });
     }
 }
@@ -1990,6 +2026,7 @@ enum Body {
         Arc<AtomicU64>,
         PathBuf,
     ),
+    Mqtt(Arc<crate::config::Store>, Telem),
 }
 
 // ---------------------------------------------------------------------------

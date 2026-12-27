@@ -4451,7 +4451,6 @@ function brightnessControls() {
 
 async function saveSettings() {
   if (!CFG) return;
-  readPlannerSettings();
   const c = JSON.parse(JSON.stringify(CFG));  // The schedule and the mode may have changed since this page loaded the
   // settings; keep the engine's current ones instead of the old copy.
   const fresh = await call("/api/v1/config");

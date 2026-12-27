@@ -112,6 +112,8 @@ pub const EP_ACCESS_AUTH: &str = "/bmt/access/auth/";
 /// MQTT middle layer: answers `{"broker_url": …}`. Not APP_ID-suffixed.
 pub const EP_BROKER_URL: &str = "/auth/broker_url";
 pub const EMS_ORIGIN: &str = "https://ems.emaldo.com";
+/// The device-plane price template the `get_prices_setting` reply mirrors.
+pub const EP_DEFAULT_PRICE_PERCENT: &str = "/bmt/get-default-price-percent/";
 /// Metrics uplink on dp.emaldo.com; the vendor path carries the APP_ID
 /// suffix exactly like the api endpoints (`gm2_post` appends it).
 const EP_METRICS: &str = "/bmt/metrics/auth/submit-v2/";
@@ -610,6 +612,7 @@ pub fn gm2_post_on(
         && endpoint != EP_METRICS
         && endpoint != EP_ACCESS_AUTH
         && endpoint != EP_BROKER_URL
+        && endpoint != EP_DEFAULT_PRICE_PERCENT
     {
         return Err(format!("vendor_cloud endpoint not allowed: {endpoint}"));
     }
@@ -1205,6 +1208,13 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
             "info",
             SOURCE,
             format!("recorded Emaldo cloud plan from server command {name:?}"),
+        );
+    }
+    if plan::record_reserve_settings(&env.store.dir(), &v, env.now) {
+        env.telem.add_event(
+            "info",
+            SOURCE,
+            format!("recorded Emaldo cloud AI plan from {name:?} push (SchedulesData)"),
         );
     }
     match commands::server_decision(&name, &env.policy) {
@@ -2003,16 +2013,25 @@ pub fn start(store: Arc<crate::config::Store>, telem: Telem, ctrl: Ctrl) {
         ),
         (
             "vendor-e2e",
-            Body::E2e(store.clone(), telem.clone(), ctrl, last_rx, state_dir),
+            Body::E2e(
+                store.clone(),
+                telem.clone(),
+                ctrl.clone(),
+                last_rx,
+                state_dir,
+            ),
         ),
-        ("vendor-mqtt", Body::Mqtt(store.clone(), telem.clone())),
+        (
+            "vendor-mqtt",
+            Body::Mqtt(store.clone(), telem.clone(), ctrl.clone()),
+        ),
     ] {
         let _ = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || match body {
                 Body::Rest(s, t, rx) => run_rest(s, t, rx),
                 Body::E2e(s, t, c, rx, dir) => run_e2e(s, t, c, rx, dir),
-                Body::Mqtt(s, t) => mqtt_watch::run(s, t),
+                Body::Mqtt(s, t, c) => mqtt_watch::run(s, t, c),
             });
     }
 }
@@ -2026,7 +2045,7 @@ enum Body {
         Arc<AtomicU64>,
         PathBuf,
     ),
-    Mqtt(Arc<crate::config::Store>, Telem),
+    Mqtt(Arc<crate::config::Store>, Telem, Ctrl),
 }
 
 // ---------------------------------------------------------------------------

@@ -325,6 +325,85 @@ pub fn record_override_plan(config_dir: &Path, payload: &[u8], now: u64) -> bool
     store_plan(config_dir, plan, now)
 }
 
+/// Record a `set_reserve_setting`-style AI schedule push: the JSON carries
+/// the plan table under `sd` (top level, or nested inside `a` —
+/// `ReserveAiScheduledSetting{ass, sdl, sd}`), as `24 × SlicePerHour` int8
+/// slots anchored at **local midnight** (module `GetByTime` selects
+/// `hour < 24`, then the sub-slot). Slot values follow the same semantics as
+/// the `0x1A` table: charge-to-% (0..100), discharge-to-% (-100..-1 or
+/// 129..255), follow-smart sentinel (`0x80` / `-128`), idle (101..127).
+/// A table without a single actionable slot is not recorded. Returns true
+/// when a changed plan was stored.
+pub fn record_reserve_settings(config_dir: &Path, value: &Value, now: u64) -> bool {
+    let Some(slots_raw) = schedules_data(value) else {
+        return false;
+    };
+    let n = slots_raw.len() / 24;
+    if n == 0 || slots_raw.len() % 24 != 0 || n > 4 {
+        return false;
+    }
+    if slots_raw
+        .iter()
+        .all(|v| v.as_i64().map(is_sentinel).unwrap_or(false))
+    {
+        return false;
+    }
+    let slots: Vec<i32> = slots_raw
+        .iter()
+        .map(|v| normalize_slot_i64(v.as_i64().unwrap_or(0)))
+        .collect();
+    let smart = value
+        .pointer("/a/srt")
+        .or_else(|| value.get("srt"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 100) as i32;
+    let emergency = value
+        .pointer("/a/ert")
+        .or_else(|| value.get("ert"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 100) as i32;
+    let plan = VendorPlan {
+        recorded_at: now,
+        source: "e2e:reserve_settings".to_string(),
+        start_time: local_midnight(i64::try_from(now).unwrap_or(0)),
+        gap_secs: 3600 / n as i64,
+        timezone: String::new(),
+        smart: smart as u8,
+        emergency: emergency as u8,
+        slots,
+        prices: Vec::new(),
+    };
+    store_plan(config_dir, plan, now)
+}
+
+/// SchedulesData array: `sd` at the top level, or nested in `a`
+/// (`ReserveAiScheduledSetting` inside `ReserveSettings`).
+fn schedules_data(value: &Value) -> Option<&Vec<Value>> {
+    if let Some(direct) = value.get("sd").and_then(|v| v.as_array()) {
+        if !direct.is_empty() {
+            return Some(direct);
+        }
+    }
+    value
+        .pointer("/a/sd")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+}
+
+fn is_sentinel(v: i64) -> bool {
+    v == -128 || v == 128
+}
+
+/// int8-or-u8 slot value → the plan.rs slot convention.
+fn normalize_slot_i64(v: i64) -> i32 {
+    if is_sentinel(v) {
+        return 0; // follow-smart sentinel
+    }
+    normalize_slot(v)
+}
+
 /// Append a (non-destructive) CloudConn server command to the diagnostic log.
 /// This is how we learn what the vendor actually pushes before mapping it;
 /// remote-support, reboot/reset and OTA commands are omitted so their payloads

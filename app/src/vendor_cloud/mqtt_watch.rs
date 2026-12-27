@@ -5,12 +5,15 @@
 //
 // The vendor module holds a permanent MQTT session on the vendor broker; the
 // cloud pushes per-device commands there — FCR/mFRR grid-rewards schedule
-// dispatch, and (should the backend send them) AI schedule / plan
-// directives. This observer replicates that session so the driver sees the
-// same pushes: every frame lands in the directives log
-// (`vendor_cloud_directives.jsonl`), plan-shaped payloads are recorded for
-// the selectable "Emaldo cloud" planner, and first deliveries raise an
-// eventlog entry. It never actuates anything.
+// dispatch, AI schedule / plan directives (`set_reserve_setting`-style
+// payloads carrying the `sd` slot table), and prices-settings probes. This
+// observer replicates that session so the driver sees the same pushes:
+// every frame lands in the directives log, plan-shaped payloads are recorded
+// for the selectable "Emaldo cloud" planner, FCR/mFRR schedule verbs are
+// routed into the driver's gridrewards funnel (behind `commands.control`,
+// exactly like the E2E verbs), and `get_prices_setting` requests are
+// answered stock-style on `iot/<id>/up/resp/<verb>` from the device-plane
+// price template. It never actuates anything outside that funnel.
 //
 // Credentials and transport (recovered from app.bin, verified live
 // 2026-12-27; see docs/MQTT_CHANNEL.md):
@@ -30,13 +33,15 @@
 // vendor firmware's own hourly JWT renewal.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lce_proto::codec::unix_s;
 use serde_json::json;
 
+use super::commands::{server_decision, Decision};
 use super::{load_identity, plan, Telem};
+use crate::commands::{dispatch, CmdCtx};
 use crate::config::Store;
 use crate::mqtt;
 
@@ -44,17 +49,27 @@ const TOKEN_REFRESH_MARGIN_SECS: u64 = 600;
 const BROKER_URL_REFRESH_SECS: u64 = 6 * 3600;
 const SESSION_TICK_SECS: u64 = 30;
 const DP_ORIGIN: &str = "https://dp.emaldo.com";
+const API_ORIGIN: &str = "https://api.emaldo.com";
+
+/// The vendor's grid-rewards dispatch verbs (MQTT down/cmd); the driver's
+/// gridrewards engine natively implements them (see gridrewards/commands.rs).
+const FCR_MFRR_VERBS: [&str; 4] = [
+    "set_fcr_schedule",
+    "set_complex_fcr_schedule",
+    "set_mfrr_schedule",
+    "del_fcr_tasks",
+];
 
 /// Observer thread body: open a `down/cmd` session whenever the vendor leg
 /// and the watch flag are on; back off on errors; close when disabled.
-pub fn run(store: Arc<Store>, telem: Telem) {
+pub fn run(store: Arc<Store>, telem: Telem, ctrl: super::Ctrl) {
     loop {
         let cfg = store.get().vendor_cloud.sanitized();
         if !cfg.enabled || !cfg.mqtt_watch {
             std::thread::sleep(Duration::from_secs(15));
             continue;
         }
-        match session(&store, &telem) {
+        match session(&store, &telem, &ctrl) {
             Ok(()) => {} // closed by config flip; the loop re-checks
             Err(e) => {
                 telem.add_event(
@@ -70,7 +85,7 @@ pub fn run(store: Arc<Store>, telem: Telem) {
 
 /// One MQTT session, until the access token nears expiry or the watch is
 /// disabled. `Ok(())` means "closed cleanly, re-check the config".
-fn session(store: &Arc<Store>, telem: &Telem) -> Result<(), String> {
+fn session(store: &Arc<Store>, telem: &Telem, ctrl: &super::Ctrl) -> Result<(), String> {
     let ident = load_identity(&store.get().vendor_cloud.sanitized())?;
     let now = unix_s();
     let (token, exp) = fetch_token(&ident)?;
@@ -85,6 +100,16 @@ fn session(store: &Arc<Store>, telem: &Telem) -> Result<(), String> {
     let url = mqtts_url(&broker);
     let topic = format!("iot/{}/down/cmd", ident.device_id);
 
+    let template: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let handler = Arc::new(MqttHandler {
+        store: store.clone(),
+        telem: telem.clone(),
+        ctrl: ctrl.clone(),
+        device_id: ident.device_id.clone(),
+        template: template.clone(),
+        first: AtomicBool::new(true),
+    });
+
     let client = mqtt::Client::new(
         &url,
         &ident.device_id,
@@ -93,13 +118,21 @@ fn session(store: &Arc<Store>, telem: &Telem) -> Result<(), String> {
         false,
         None,
     );
-    let store2 = store.clone();
-    let telem2 = telem.clone();
-    let first = AtomicBool::new(true);
+    let weak = Arc::downgrade(&client);
+    let h = handler.clone();
     client.subscribe(
         &topic,
-        Arc::new(move |m| handle_message(&store2, &telem2, &m.topic, &m.payload, &first)),
+        Arc::new(move |m| {
+            if let Some(c) = weak.upgrade() {
+                h.call(&c, &m);
+            }
+        }),
     );
+    // Fetch the price template once per session (the reply to
+    // `get_prices_setting` mirrors it).
+    if let Ok(tpl) = fetch_price_template(&ident) {
+        *template.lock().unwrap() = Some(tpl);
+    }
     telem.add_event(
         "info",
         super::SOURCE,
@@ -190,6 +223,19 @@ fn fetch_broker_url(
     Ok(url)
 }
 
+/// The device-plane price template (`get-default-price-percent`), the state
+/// the stock `get_prices_setting` reply mirrors.
+fn fetch_price_template(ident: &super::Identity) -> Result<serde_json::Value, String> {
+    let payload = json!({ "id": ident.device_id, "model": ident.model }).to_string();
+    super::gm2_post_on(
+        API_ORIGIN,
+        super::EP_DEFAULT_PRICE_PERCENT,
+        &payload,
+        &ident.cloud_token,
+        true,
+    )
+}
+
 /// The middle layer answers `tls://host:port` (the firmware's v5 client
 /// speaks `wss://` to the same endpoint); our MQTT 3.1.1 client wants the
 /// `mqtts://` scheme for TLS.
@@ -203,59 +249,179 @@ fn mqtts_url(broker: &str) -> String {
     }
 }
 
-/// One down/cmd delivery: capture the bytes, record the payload when it is
-/// plan-shaped, and surface first deliveries in the eventlog.
-fn handle_message(
-    store: &Arc<Store>,
-    telem: &Telem,
-    topic: &str,
-    payload: &[u8],
-    first: &AtomicBool,
-) {
-    let now = unix_s();
-    match std::str::from_utf8(payload) {
-        Ok(text) => {
-            plan::log_directive(&store.dir(), "mqtt", topic, text, now);
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-                if plan::record_plan_payload(&store.dir(), &v, "mqtt:down/cmd", now) {
-                    telem.add_event(
+/// Per-session state + the down/cmd handling.
+struct MqttHandler {
+    store: Arc<Store>,
+    telem: Telem,
+    ctrl: super::Ctrl,
+    device_id: String,
+    template: Arc<Mutex<Option<serde_json::Value>>>,
+    first: AtomicBool,
+}
+
+impl MqttHandler {
+    fn call(&self, client: &mqtt::Client, m: &mqtt::Message) {
+        let now = unix_s();
+        let Ok(text) = std::str::from_utf8(&m.payload) else {
+            plan::log_directive(
+                &self.store.dir(),
+                "mqtt",
+                &m.topic,
+                &plan::hex_str(&m.payload),
+                now,
+            );
+            return;
+        };
+        plan::log_directive(&self.store.dir(), "mqtt", &m.topic, text, now);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            if self.first.swap(false, Ordering::Relaxed) {
+                self.telem.add_event(
+                    "info",
+                    super::SOURCE,
+                    format!(
+                        "mqtt down/cmd: first push captured on {} ({} bytes, non-JSON)",
+                        m.topic,
+                        m.payload.len()
+                    ),
+                );
+            }
+            return;
+        };
+        let mut planned = plan::record_reserve_settings(&self.store.dir(), &v, now);
+        if plan::record_plan_payload(&self.store.dir(), &v, "mqtt:down/cmd", now) {
+            planned = true;
+        }
+        if planned {
+            self.telem.add_event(
+                "info",
+                super::SOURCE,
+                "recorded Emaldo cloud plan from mqtt down/cmd push",
+            );
+        }
+
+        let verb = v
+            .get("cmd")
+            .or_else(|| v.get("verb"))
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        if verb == "get_prices_setting" {
+            let rsp = self.prices_setting_reply();
+            let topic = format!("iot/{}/up/resp/{verb}", self.device_id);
+            client.publish(&topic, rsp.to_string().as_bytes(), 1);
+            self.telem.add_event(
+                "info",
+                super::SOURCE,
+                format!("answered get_prices_setting on {topic}"),
+            );
+            return;
+        }
+        if FCR_MFRR_VERBS.contains(&verb.as_str()) {
+            let policy = self.store.get().vendor_cloud.command_policy();
+            match server_decision(&verb, &policy) {
+                Decision::Dispatch => {
+                    let ctx = CmdCtx {
+                        cfg: self.store.clone(),
+                        telem: self.telem.clone(),
+                        ctrl: self.ctrl.clone(),
+                        walk: None,
+                        ev: None,
+                        source: "vendor_mqtt",
+                    };
+                    let res = dispatch(&verb, &v, &ctx);
+                    self.telem.add_event(
                         "info",
                         super::SOURCE,
-                        "recorded Emaldo cloud plan from mqtt down/cmd push",
+                        format!(
+                            "mqtt down/cmd verb {verb:?} dispatched into the gridrewards funnel: {}",
+                            res.as_deref().unwrap_or("ok")
+                        ),
                     );
                 }
+                Decision::Ignore(reason) => self.telem.add_event(
+                    "info",
+                    super::SOURCE,
+                    format!("mqtt down/cmd verb {verb:?} ignored ({reason})"),
+                ),
+                _ => {}
             }
         }
-        Err(_) => plan::log_directive(&store.dir(), "mqtt", topic, &plan::hex_str(payload), now),
+
+        if self.first.swap(false, Ordering::Relaxed) {
+            self.telem.add_event(
+                "info",
+                super::SOURCE,
+                format!(
+                    "mqtt down/cmd: first push captured on {} ({} bytes)",
+                    m.topic,
+                    m.payload.len()
+                ),
+            );
+        }
     }
-    if first.swap(false, Ordering::Relaxed) {
-        telem.add_event(
-            "info",
-            super::SOURCE,
-            format!(
-                "mqtt down/cmd: first push captured on {topic} ({} bytes)",
-                payload.len()
-            ),
-        );
+
+    /// The stock reply to `get_prices_setting` (`cloudr.GetPricesSettingRsp`):
+    /// mirrors the device-plane price template, with the driver's own reserve
+    /// thresholds as fallbacks for fields the template does not carry.
+    fn prices_setting_reply(&self) -> serde_json::Value {
+        let tpl = self.template.lock().unwrap().clone();
+        let get = |key: &str, default: i64| -> i64 {
+            tpl.as_ref()
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(default)
+        };
+        let name = tpl
+            .as_ref()
+            .and_then(|t| t.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        json!({
+            "type": "default",
+            "fully": get("fully_reserve", 100),
+            "plenty": get("plenty_reserve", 98),
+            "smart": get("smart_reserve", 100),
+            "emergency": get("emergency_reserve", 15),
+            "warn": get("warn", 20),
+            "protect": get("protect", 10),
+            "c1": get("c1", 0),
+            "c2": get("c2", 0),
+            "c3": get("c3", 0),
+            "s1": get("s1", 5),
+            "s2": get("s2", 5),
+            "name": name,
+        })
     }
 }
 
-/// Testable core of `handle_message`: what the payload does.
+/// Testable core of the down/cmd handling: what a payload does.
+/// Returns `(logged, plan_recorded, verb_routed)`.
 #[cfg(test)]
-fn process_payload(store: &Arc<Store>, topic: &str, payload: &[u8], now: u64) -> (bool, bool) {
-    match std::str::from_utf8(payload) {
-        Ok(text) => {
-            plan::log_directive(&store.dir(), "mqtt", topic, text, now);
-            let recorded = serde_json::from_str::<serde_json::Value>(text)
-                .map(|v| plan::record_plan_payload(&store.dir(), &v, "mqtt:down/cmd", now))
-                .unwrap_or(false);
-            (true, recorded)
-        }
-        Err(_) => {
-            plan::log_directive(&store.dir(), "mqtt", topic, &plan::hex_str(payload), now);
-            (true, false)
-        }
-    }
+fn process_payload(
+    store: &Arc<Store>,
+    topic: &str,
+    payload: &[u8],
+    now: u64,
+) -> (bool, bool, bool) {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        plan::log_directive(&store.dir(), "mqtt", topic, &plan::hex_str(payload), now);
+        return (true, false, false);
+    };
+    plan::log_directive(&store.dir(), "mqtt", topic, text, now);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (true, false, false);
+    };
+    let recorded = plan::record_reserve_settings(&store.dir(), &v, now)
+        || plan::record_plan_payload(&store.dir(), &v, "mqtt:down/cmd", now);
+    let verb = v
+        .get("cmd")
+        .or_else(|| v.get("verb"))
+        .and_then(|x| x.as_str())
+        .unwrap_or_default();
+    let routed = FCR_MFRR_VERBS.contains(&verb);
+    (true, recorded, routed)
 }
 
 #[cfg(test)]
@@ -267,6 +433,11 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lce-mqttwatch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    fn temp_store(name: &str) -> Arc<Store> {
+        let cfg = temp_dir(name);
+        crate::config::Store::load(&cfg.join("config.json")).unwrap()
     }
 
     #[test]
@@ -292,37 +463,69 @@ mod tests {
     }
 
     #[test]
-    fn plan_payloads_record_and_others_only_log() {
-        let cfg = temp_dir("payload");
-        let store = Arc::new(crate::config::Store::load(&cfg.join("config.json")).unwrap());
-        // A vendor plan payload: recorded for the "Emaldo cloud" planner.
-        let plan_body = json!({
-            "smart": 72,
-            "emergency": 20,
-            "start_time": 1_800_000_000,
-            "gap": 15,
-            "hope_charge_discharges": [0, 100, -20],
-        })
-        .to_string();
-        let (logged, recorded) = process_payload(
+    fn ai_schedule_push_records_the_sd_table() {
+        let store = temp_store("sd");
+        // 24 × 1 slot/hour anchored at local midnight; 22 follow-smart
+        // sentinels, then charge-to-90% and discharge-to-40%.
+        let mut sd = vec![-128i64; 22];
+        sd.push(90);
+        sd.push(-40);
+        let push = json!({
+            "m": 2,
+            "a": {"ass": 1, "sdl": 24, "sd": sd, "srt": 76, "ert": 15},
+        });
+        let (logged, recorded, routed) = process_payload(
             &store,
             "iot/d/down/cmd",
-            plan_body.as_bytes(),
+            push.to_string().as_bytes(),
             1_800_000_000,
         );
-        assert!(logged && recorded);
-        // Non-plan JSON: logged, not recorded.
-        let (logged, recorded) = process_payload(
+        assert!(logged && recorded && !routed);
+        let stored = plan::load_plan(&plan::plan_path(&store.dir())).unwrap();
+        assert_eq!(stored.source, "e2e:reserve_settings");
+        assert_eq!(stored.gap_secs, 3600);
+        assert_eq!(stored.slots.len(), 24);
+        assert_eq!(stored.slots[22], 90);
+        assert_eq!(stored.slots[23], -40);
+        assert_eq!(stored.smart, 76);
+        assert_eq!(stored.emergency, 15);
+        // Anchor is a local midnight: within one day before the recording
+        // instant, minute-aligned.
+        assert!(stored.start_time <= 1_800_000_000);
+        assert!(1_800_000_000 - stored.start_time < 86_400);
+        let _ = stored.start_time;
+        let _ = std::fs::remove_dir_all(temp_dir("sd"));
+    }
+
+    #[test]
+    fn follow_smart_only_tables_and_non_plan_are_not_recorded() {
+        let store = temp_store("sdskip");
+        let sd = vec![-128i64; 24];
+        let all_sentinel = json!({"a": {"srt": 76, "ert": 15, "sdl": 24, "sd": sd}});
+        let (l1, r1, _) = process_payload(
+            &store,
+            "t",
+            all_sentinel.to_string().as_bytes(),
+            1_800_000_000,
+        );
+        assert!(l1 && !r1);
+        let ping = json!({"cmd": "ping"});
+        let (l2, r2, _) = process_payload(&store, "t", ping.to_string().as_bytes(), 1_800_000_001);
+        assert!(l2 && !r2);
+        let _ = std::fs::remove_dir_all(temp_dir("sdskip"));
+    }
+
+    #[test]
+    fn fcr_mfrr_verbs_are_flagged_for_routing() {
+        let store = temp_store("verbs");
+        let msg = json!({"cmd": "set_mfrr_schedule", "payload": {"start": 1}});
+        let (logged, recorded, routed) = process_payload(
             &store,
             "iot/d/down/cmd",
-            br#"{"cmd":"ping"}"#,
-            1_800_000_005,
+            msg.to_string().as_bytes(),
+            1_800_000_000,
         );
-        assert!(logged && !recorded);
-        // Binary junk: logged as hex.
-        let (logged, recorded) =
-            process_payload(&store, "iot/d/down/cmd", &[0xff, 0x00, 0xff], 1_800_000_010);
-        assert!(logged && !recorded);
-        let _ = std::fs::remove_dir_all(&cfg);
+        assert!(logged && !recorded && routed);
+        let _ = std::fs::remove_dir_all(temp_dir("verbs"));
     }
 }

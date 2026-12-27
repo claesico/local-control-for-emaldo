@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Contract for pluggable battery planning models in local-control-for-emaldo"
+readme = "README.md"
+keywords = ["battery", "energy", "planner", "optimizer"]
+categories = ["algorithms"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

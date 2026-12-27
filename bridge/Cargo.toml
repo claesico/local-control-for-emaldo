@@ -6,7 +6,7 @@ members = ["crates/lce-proto", "crates/planner-api"]
 version = "0.14.0"
 edition = "2021"
 license = "GPL-3.0-only"
-repository = "https://github.com/johanneswilm/local-control-for-emaldo"
+repository = "https://github.com/local-control-for-emaldo/local-control-for-emaldo"
 
 [profile.release]
 opt-level = "z"

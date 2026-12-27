@@ -278,6 +278,61 @@ firmware blobs (`emaldo-capture/danish/`). Compared against our Swedish unit
    (`sudo` NOPASSWD is written for `lu`). Verified on emulator v2.35.3 and
    live v2.35.5 **without firmware patch or OTA**. Full recipe:
    `docs/EMULATOR_BENCH.md` ("Diagchan reachable ...").
-4. MQTT transport: `internal/mqtt` + `eventcloud` + `mqtt-enabled` config
+4. ~~MQTT transport: `internal/mqtt` + `eventcloud` + `mqtt-enabled` config
    flags exist; if the cloud can push over MQTT (`broker_url` config key),
-   a local MQTT broker might replace part of the relay entirely.
+   a local MQTT broker might replace part of the relay entirely.~~
+   **Largely answered (2026-12-27)** — see `docs/MQTT_CHANNEL.md` and finding
+   6 below: the module fetches broker URL + EMQX access token
+   (`ems.emaldo.com/auth/broker_url` + `/bmt/access/auth`, both
+   device-JWT-authenticated, gm=2) and subscribes `iot/<id>/down/cmd`
+   (QoS 1, wildcards denied) for grid-rewards dispatch. The arbitrage plan
+   does **not** ride MQTT — it is pushed over E2E (finding 6).
+
+## AI plan delivery to the module (2026-12-27)
+
+Exhaustive static enumeration (pclntab symbol map + gotypes struct recovery
+over 166 `bhsdk.*` types, 92 slash-named "magic directives", ~205 tower
+commands; artifacts `cloudr_cmds.json`, `cloudr_routes.json`, `bhsdk_types.txt`
+in the 2026-12-27 analysis session): the module has **no REST endpoint that
+fetches plan content** — zero plan structures across all 166 `bhsdk` types.
+The AI charge/discharge plan arrives **by push**, on two channels:
+
+1. **Cloud backend → module (E2E tower, CloudConn)**: command
+   `set_reserve_setting` (clustering variant `set_clustering_reserve_setting`)
+   carrying `transmitter.ReserveSettings{m, t, a}` where `a` =
+   `ReserveAiScheduledSetting{srt, ert, ass, sdl, sd}` — `sd` (SchedulesData)
+   is the **plan table: `24 × SlicePerHour` int8 slots**; positive =
+   charge-to-%, negative = discharge-to-%, `0x80` = follow-smart sentinel.
+   Handler `cloudr.NewRouter.func127` (VA 0xd1719c) applies it behind the
+   `is ai mode supported` gate.
+2. **App → module (E2E user channel, cloud-proxied)**: tower command `0xA01A`
+   (`usersr.NewRouter.func31`, VA 0xd60b28, log "reserve setting req: %+v") —
+   the APK fetches the plan from app-plane REST with the user session and
+   **pushes it to the module here**. Guarded against mode changes during
+   active FCR contracts.
+
+The module is a **plan executor, not a price planner**, in AI-scheduled mode:
+`linscheduled.(*handler).calc` (VA 0xc1fbd0) reads the current slot and
+dispatches it straight to the inverter over LIN (slot > 0 = charge-to-%,
+slot < 0 = discharge-to-%, `0x80` = follow-smart → fallback). REST on the
+module plane carries prices/thresholds only (`get-elec-prices`,
+`get-electricity-price-percents-v2`, `get-default-price-percent`,
+`get-prices-timeunit`, `is-support-price-tracking` — all device-JWT
+authenticated; `get-default-price-percent` verified live to return this
+unit's "Sweden SE4" template).
+
+Driver implications:
+
+* Slot semantics match `app/src/vendor_cloud/plan.rs` normalization exactly;
+  slot indexing is `24 × SlicePerHour` (`PricesTimeUnit`) from an anchor hour
+  that is not yet pinned — **verify alignment against a live push before
+  executing captured `sd` tables**.
+* The passive capture already logs these pushes (server-command log +
+  directives log); recording them as executable plans is pending that
+  alignment check.
+* Answering the backend's `get_prices_setting` probe stock-style requires the
+  13-field reply `{type, fully, plenty, smart, emergency, warn, protect,
+  c1..c3, s1..s2, name}` (`cloudr.GetPricesSettingRsp`); the exact tower
+  reply envelope is live-observable only.
+* Grid-rewards dispatch (FCR/mFRR) rides MQTT instead — see
+  `docs/MQTT_CHANNEL.md`.

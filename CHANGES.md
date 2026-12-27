@@ -1,3 +1,15 @@
+## v0.37.3 — 2026-12-27
+
+- **Web: settings saves work again.** Saving Base information threw
+  `ReferenceError: readPlannerSettings is not defined`, so nothing could be
+  saved from the web UI; Solar and EV charger saves hit the same error. The
+  stale call to the helper removed in v0.37.0 is gone. Planner drafts keep
+  living on the Plan page (`planSettings()` collects them, **Apply policy**
+  persists them), and a general Settings save leaves the selected planner and
+  its settings unchanged. Fixed by @claesico in PR #71, which also adds
+  dependency-free Node regression tests
+  (`node --test tests/settings-save.test.cjs`).
+
 ## v0.37.2 — 2026-12-26
 
 - **Emaldo servers tab now states that the login must use a second Emaldo

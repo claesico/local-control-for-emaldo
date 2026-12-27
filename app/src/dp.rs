@@ -104,7 +104,7 @@ pub const KEEP_MARGIN_EUR: f64 = 0.05;
 /// Value of the sample covering `t`: the latest one starting at or before `t`
 /// within the hour, so hourly and 15-min series both line up; failing that,
 /// the closest sample within an hour.
-pub(crate) fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
+fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
     series
         .iter()
         .filter(|(s, _)| *s <= t && t - *s < 3600)

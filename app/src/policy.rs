@@ -2903,7 +2903,6 @@ fn compute_plan(
             ),
         };
         let (mut plan, used) = crate::planners::run(planner, &pin);
-        crate::planners::mark_sales(&mut plan, &pin);
         overlay_forced(
             &mut plan,
             &forced_actions,
@@ -5821,8 +5820,8 @@ Connection: close
             c.optimizer.pv_routing = on;
             let p = preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx);
             let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
+            assert!(p.is_some());
             assert_eq!(rec.pv_routing, on);
-            assert!(p.expect("plan").slots.iter().all(|s| s.sell_w.is_some()));
         }
     }
 }

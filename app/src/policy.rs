@@ -2872,9 +2872,7 @@ fn compute_plan(
             wear_eur_per_kwh: o.wear_eur_per_kwh,
             self_consumption_w,
             sell_from_battery: o.sell_from_battery,
-            // Filled from policy.optimizer.pv_routing once the host has the
-            // switch (follow-house change); until then PV surplus is stored.
-            pv_routing: false,
+            pv_routing: o.pv_routing,
             forced_idle: forced_idle.clone(),
             forced: forced_actions.clone(),
             ev_slots,
@@ -2905,6 +2903,7 @@ fn compute_plan(
             ),
         };
         let (mut plan, used) = crate::planners::run(planner, &pin);
+        crate::planners::mark_sales(&mut plan, &pin);
         overlay_forced(
             &mut plan,
             &forced_actions,
@@ -5794,7 +5793,7 @@ Connection: close
     }
 
     #[test]
-    fn plugin_planner_gets_the_load_margin_on_the_current_load_too() {
+    fn plugin_planner_gets_the_load_margin_and_pv_routing() {
         // Like the built-ins, a registered plugin must see the current load
         // scaled by `load_margin_percent` in `load_now_w` (it used to get the
         // raw load while greedy/dp planned for the margined one).
@@ -5817,6 +5816,14 @@ Connection: close
             rec.load_now_w, 2400.0,
             "20 % load margin on the plugin's load_now_w"
         );
+        // Same test: the recorder is shared, so a second one would race it.
+        for on in [false, true] {
+            c.optimizer.pv_routing = on;
+            let p = preview_plan_with_inputs(&c, &s, "test-recorder", None, None, &ctx);
+            let rec = crate::planners::take_recorded_plugin_input().expect("plugin was called");
+            assert_eq!(rec.pv_routing, on);
+            assert!(p.expect("plan").slots.iter().all(|s| s.sell_w.is_some()));
+        }
     }
 }
 

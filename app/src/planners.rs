@@ -233,6 +233,7 @@ impl api::Planner for DpPlanner {
 pub(crate) struct RecordedPluginInput {
     pub(crate) load_now_w: f64,
     pub(crate) load: Vec<(i64, f64)>,
+    pub(crate) pv_routing: bool,
 }
 
 #[cfg(test)]
@@ -254,6 +255,7 @@ impl api::Planner for InputRecorderPlanner {
         *PLUGIN_INPUT.lock().unwrap() = Some(RecordedPluginInput {
             load_now_w: input.load_now_w,
             load: input.load.clone(),
+            pv_routing: input.pv_routing,
         });
         GreedyPlanner.plan(input)
     }
@@ -453,9 +455,42 @@ pub fn run(planner_id: &str, input: &api::PlannerInput) -> (crate::optimizer::Pl
     }
 }
 
+/// Mark which discharges are sales (`PlanSlot::sell_w`), as the DP does for its
+/// own plans: the contract has no such field, and with selling on an unmarked
+/// discharge keeps its planned power instead of following the house
+/// (`policy::covers_house`), so it exports or imports the forecast error.
+pub fn mark_sales(plan: &mut crate::optimizer::Plan, input: &api::PlannerInput) {
+    for s in &mut plan.slots {
+        let load = crate::dp::nearest(&input.load, s.start, input.load_now_w).max(0.0);
+        let pv = crate::dp::nearest(&input.pv, s.start, 0.0).max(0.0);
+        let beyond = -s.power_w - (load - pv).max(0.0);
+        let sale = s.power_w < 0.0 && beyond > 50.0;
+        s.sell_w = Some(if sale { beyond } else { 0.0 });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_discharge_sized_to_the_house_is_not_a_sale() {
+        let mut i = input();
+        i.load = i.prices.iter().map(|p| (p.0, 1500.0)).collect();
+        i.pv = i.prices.iter().map(|p| (p.0, 500.0)).collect();
+        let slot = |k: usize, power_w: f64| crate::optimizer::PlanSlot {
+            start: i.prices[k].0,
+            power_w,
+            ..Default::default()
+        };
+        let mut plan = crate::optimizer::Plan {
+            slots: vec![slot(0, -1000.0), slot(1, -5000.0), slot(2, 3000.0)],
+            ..Default::default()
+        };
+        mark_sales(&mut plan, &i);
+        let sold: Vec<_> = plan.slots.iter().map(|s| s.sell_w).collect();
+        assert_eq!(sold, [Some(0.0), Some(4000.0), Some(0.0)]);
+    }
 
     fn input() -> api::PlannerInput {
         api::PlannerInput {

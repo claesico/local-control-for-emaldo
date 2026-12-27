@@ -92,3 +92,79 @@ for (const [button, message] of [['save-solar', 'solar_msg'], ['save-evcfg', 'ev
     assert.ok(body.includes(message));
   });
 }
+
+function fillTariff(f, tariff) {
+  const start = source.indexOf('  const tf = op.tariff || {};');
+  const end = source.indexOf('  resetPlanPlannerValues();', start);
+  f.ctx.op = { tariff };
+  vm.runInContext(source.slice(start, end).replace('const tf =', 'var tf ='), f.ctx);
+}
+
+test('spot percentages roundtrip as fractions without currency conversion or changing other tariff fields', async () => {
+  const f = fixture();
+  await f.ctx.saveSettings();
+  const tariff = { ...f.stored().policy.optimizer.tariff,
+    preset: 'custom', import_markup_spot_share: 0.0511, export_markup_spot_share: 0.072,
+    hourly_grid_share: 0.09, hourly_grid_eur: Array(24).fill(0.03),
+    vat_on_export: true, custom: 'preserved' };
+  f.ctx.CFG.policy.optimizer.tariff = structuredClone(tariff);
+  fillTariff(f, tariff);
+  assert.equal(f.fields.get('cfg_tariff_import_share').value, 5.11);
+  assert.ok(Math.abs(f.fields.get('cfg_tariff_export_share').value - 7.2) < 1e-12);
+  await f.ctx.saveSettings();
+  const saved = f.stored().policy.optimizer.tariff;
+  assert.ok(Math.abs(saved.import_markup_spot_share - tariff.import_markup_spot_share) < 1e-15);
+  assert.ok(Math.abs(saved.export_markup_spot_share - tariff.export_markup_spot_share) < 1e-15);
+  assert.deepEqual({ ...saved, import_markup_spot_share: 0, export_markup_spot_share: 0 },
+    { ...tariff, import_markup_spot_share: 0, export_markup_spot_share: 0 });
+  f.fields.get('cfg_tariff_import_share').value = '-5';
+  f.fields.get('cfg_tariff_export_share').value = '0';
+  await f.ctx.saveSettings();
+  assert.equal(f.stored().policy.optimizer.tariff.import_markup_spot_share, -0.05);
+  assert.equal(f.stored().policy.optimizer.tariff.export_markup_spot_share, 0);
+});
+
+test('old tariff defaults percentages to zero', () => {
+  const f = fixture();
+  fillTariff(f, {});
+  assert.equal(f.fields.get('cfg_tariff_import_share').value, 0);
+  assert.equal(f.fields.get('cfg_tariff_export_share').value, 0);
+});
+
+for (const value of ['Infinity', 'NaN', 'not a number']) {
+  test(`invalid spot percentage ${value} does not save`, async () => {
+    const f = fixture();
+    f.fields.get('cfg_tariff_export_share').value = value;
+    await f.ctx.saveSettings();
+    assert.equal(f.calls.filter(c => c.url === 'putConfig').length, 0);
+    assert.ok(f.messages.some(([, text]) => text.includes('finite percentage')));
+  });
+}
+
+test('country presets populate both percentage fields and preserve existing default shares', () => {
+  const f = fixture();
+  f.ctx.updateKrHints = f.ctx.updateDkRow = () => {};
+  for (const field of f.fields.values()) field.dataset = {};
+  const start = source.indexOf('const TARIFF_PRESETS =');
+  const end = source.indexOf('// Keep what was typed for the planner', start);
+  vm.runInContext(source.slice(start, end), f.ctx);
+  for (const [preset, share] of [['se', 5], ['dk', 0], ['fi', 0]]) {
+    const field = f.fields.get('cfg_tariff_preset');
+    field.value = preset;
+    field.selectedOptions = [{ text: preset }];
+    f.ctx.CFG.policy.optimizer.tariff = { import_markup_spot_share: 0.12, export_markup_spot_share: 0.34 };
+    f.fields.get('cfg_tariff_export_share').value = 34;
+    f.ctx.applyTariffPreset();
+    assert.equal(f.fields.get('cfg_tariff_import_share').value, share);
+    assert.equal(f.fields.get('cfg_tariff_export_share').value, 0);
+    assert.equal(f.ctx.CFG.policy.optimizer.tariff.import_markup_spot_share, share / 100);
+    assert.equal(f.ctx.CFG.policy.optimizer.tariff.export_markup_spot_share, 0);
+  }
+});
+
+test('browser-reported invalid numeric input does not save', async () => {
+  const f = fixture();
+  f.fields.get('cfg_tariff_import_share').validity = { badInput: true };
+  await f.ctx.saveSettings();
+  assert.equal(f.calls.filter(c => c.url === 'putConfig').length, 0);
+});

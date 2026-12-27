@@ -5,7 +5,7 @@
 // house actually pays for importing a kWh and receives for exporting one.
 //
 //   import = (spot + import_markup + spot_share * spot) * (1 + vat)
-//   export = (spot - export_fee).max(export_floor) * (1 or vs. vat, per flags)
+//   export = (spot + export_spot_share * spot - export_fee).max(export_floor) * (1 or vs. vat, per flags)
 //
 // `markup` bundles the fixed per-kWh layers a retailer/grid adds on top of the
 // spot price: netselskab tariff, systemtarif, elafgift (energy tax), and the
@@ -55,6 +55,8 @@ pub struct TariffConfig {
     /// Fixed fee per kWh subtracted from the spot price on export (grid
     /// operator handling). 0 = none.
     pub export_fee_eur_kwh: f64,
+    /// Fraction of the spot (ex VAT) added to export revenue, before fee and floor.
+    pub export_markup_spot_share: f64,
     /// Floor the export price may not fall below after the fee (e.g. a
     /// guaranteed minimum feed-in). May be negative to model a cost to export.
     pub export_floor_eur_kwh: f64,
@@ -89,6 +91,7 @@ impl Default for TariffConfig {
             vat_rate: 0.0,
             vat_on_import: true,
             export_fee_eur_kwh: 0.0,
+            export_markup_spot_share: 0.0,
             export_floor_eur_kwh: 0.0,
             vat_on_export: false,
             hourly_grid_eur: Vec::new(),
@@ -141,7 +144,8 @@ impl TariffConfig {
         if !self.enabled {
             return spot;
         }
-        let base = (spot - self.export_fee_eur_kwh).max(self.export_floor_eur_kwh);
+        let base = (spot + self.export_markup_spot_share * spot - self.export_fee_eur_kwh)
+            .max(self.export_floor_eur_kwh);
         if self.vat_on_export {
             base * (1.0 + self.vat_rate.max(0.0))
         } else {
@@ -167,6 +171,7 @@ impl TariffConfig {
                 vat_rate: 0.25,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
+                export_markup_spot_share: 0.0,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
@@ -186,6 +191,7 @@ impl TariffConfig {
                 vat_rate: 0.25,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
+                export_markup_spot_share: 0.0,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
@@ -206,6 +212,7 @@ impl TariffConfig {
                 vat_rate: 0.255,
                 vat_on_import: true,
                 export_fee_eur_kwh: 0.01,
+                export_markup_spot_share: 0.0,
                 export_floor_eur_kwh: 0.0,
                 vat_on_export: false,
                 hourly_grid_eur: Vec::new(),
@@ -377,5 +384,67 @@ mod tests {
         assert!(t.enabled);
         assert_eq!(t.preset, "dk");
         assert_eq!(t.grid_company, "");
+    }
+    #[test]
+    fn spot_shares_vat_fee_floor_and_hourly_precedence() {
+        for spot in [-0.20, 0.0, 0.30] {
+            for import_vat in [false, true] {
+                for export_vat in [false, true] {
+                    let t = TariffConfig {
+                        enabled: true,
+                        import_markup_eur_kwh: 0.04,
+                        import_markup_spot_share: 0.12,
+                        export_markup_spot_share: 0.08,
+                        export_fee_eur_kwh: 0.01,
+                        export_floor_eur_kwh: -0.15,
+                        vat_rate: 0.25,
+                        vat_on_import: import_vat,
+                        vat_on_export: export_vat,
+                        hourly_grid_eur: vec![0.06; 24],
+                        hourly_extra_eur_kwh: 0.02,
+                        hourly_grid_share: 0.03,
+                        ..Default::default()
+                    };
+                    let iv = if import_vat { 1.25 } else { 1.0 };
+                    let ev = if export_vat { 1.25 } else { 1.0 };
+                    assert!((t.import_price(spot) - (spot * 1.12 + 0.04) * iv).abs() < 1e-12);
+                    assert!(
+                        (t.import_price_at(spot, Some(12)) - (spot * 1.03 + 0.08) * iv).abs()
+                            < 1e-12
+                    );
+                    assert!(
+                        (t.export_price(spot) - (spot * 1.08 - 0.01).max(-0.15) * ev).abs() < 1e-12
+                    );
+                    let mut disabled = t.clone();
+                    disabled.enabled = false;
+                    assert_eq!(disabled.export_price(spot), spot);
+                    assert_eq!(disabled.import_price(spot), spot);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_share_defaults_and_json_roundtrip() {
+        let old: TariffConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.export_markup_spot_share, 0.0);
+        for preset in ["dk", "se", "fi", "custom"] {
+            assert_eq!(
+                TariffConfig::preset_values(preset).export_markup_spot_share,
+                0.0
+            );
+        }
+        let t = TariffConfig {
+            export_markup_spot_share: 0.072,
+            import_markup_spot_share: 0.0735,
+            ..old
+        };
+        let restored: TariffConfig =
+            serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(restored.export_markup_spot_share, 0.072);
+        assert_eq!(restored.import_markup_spot_share, 0.0735);
+        for spot in [-0.2, 0.0, 0.3] {
+            assert_eq!(restored.export_price(spot), t.export_price(spot));
+        }
     }
 }

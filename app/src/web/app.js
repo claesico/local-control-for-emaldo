@@ -4034,6 +4034,8 @@ function fillSettingsFields(CFG) {
   $("cfg_tariff_enabled").value = String(!!tf.enabled);
   $("cfg_tariff_preset").value = tf.preset || "custom";
   $("cfg_tariff_markup").value = tf.import_markup_eur_kwh ?? 0;
+  $("cfg_tariff_import_share").value = (tf.import_markup_spot_share ?? 0) * 100;
+  $("cfg_tariff_export_share").value = (tf.export_markup_spot_share ?? 0) * 100;
   $("cfg_tariff_hourly_extra").value = tf.hourly_extra_eur_kwh ?? 0;
   $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
@@ -4460,6 +4462,12 @@ async function saveSettings() {
       if (k in fresh.j.policy) c.policy[k] = fresh.j.policy[k];
     }
   }
+  for (const id of ["cfg_tariff_import_share", "cfg_tariff_export_share"]) {
+    if ($(id).validity?.badInput || !Number.isFinite(Number($(id).value))) {
+      msg("cfg_msg", "Spot markup must be a finite percentage", "bad");
+      return;
+    }
+  }
   const b = (id) => $(id).value === "true";
   const n = (id, d) => { const v = parseFloat($(id).value); return isNaN(v) ? d : v; };
   c.mqtt = Object.assign(c.mqtt || {}, {
@@ -4546,6 +4554,8 @@ async function saveSettings() {
       enabled: b("cfg_tariff_enabled"),
       preset: $("cfg_tariff_preset").value,
       import_markup_eur_kwh: moneyEur("cfg_tariff_markup", 0),
+      import_markup_spot_share: Number($("cfg_tariff_import_share").value) / 100,
+      export_markup_spot_share: Number($("cfg_tariff_export_share").value) / 100,
       hourly_extra_eur_kwh: moneyEur("cfg_tariff_hourly_extra", 0),
       vat_rate: n("cfg_tariff_vat", 0),
       vat_on_import: $("cfg_tariff_vat_import").checked,
@@ -4705,9 +4715,9 @@ async function saveSettings() {
 // Selecting one fills the fields a new install should not have to work out
 // (VAT, typical grid tariff, export fee); the user still edits them freely.
 const TARIFF_PRESETS = {
-  dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
+  se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
 };
 
 function applyTariffPreset() {
@@ -4715,8 +4725,11 @@ function applyTariffPreset() {
   if (!p) return;
   $("cfg_tariff_enabled").value = "true";
   $("cfg_tariff_markup").value = p.import_markup_eur_kwh;
+  $("cfg_tariff_import_share").value = p.import_markup_spot_share * 100;
+  $("cfg_tariff_export_share").value = p.export_markup_spot_share * 100;
   if (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.tariff) {
     CFG.policy.optimizer.tariff.import_markup_spot_share = p.import_markup_spot_share;
+    CFG.policy.optimizer.tariff.export_markup_spot_share = p.export_markup_spot_share;
     CFG.policy.optimizer.tariff.hourly_grid_share = p.hourly_grid_share;
   }
   $("cfg_tariff_hourly_extra").value = p.hourly_extra_eur_kwh;

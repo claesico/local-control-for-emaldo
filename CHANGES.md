@@ -1,3 +1,29 @@
+## v0.37.4 — 2026-12-27
+
+- **Vendor MQTT push observer (opt-in `driver.vendor_cloud.mqtt_watch`)**:
+  the driver now holds the module's native MQTT session — EMQX access token
+  from `/bmt/access/auth` (dp plane) fetched with the module's own
+  `cloud_token`, no user login; broker discovered via the `ems.emaldo.com`
+  middle layer — and captures every cloud push on `iot/<id>/down/cmd` into
+  `vendor_cloud_directives.jsonl`. Grid-rewards FCR/mFRR schedule verbs
+  arriving there are routed into the gridrewards funnel (behind
+  `commands.control`, like the E2E verbs); AI-schedule pushes
+  (`set_reserve_setting` carrying the `sd` slot table, 24 × SlicePerHour
+  int8 anchored at local midnight) and app-plane plan payloads are recorded
+  as the "Emaldo cloud" planner's plan; `get_prices_setting` requests are
+  answered stock-style (13-field price-template reply, template fetched
+  device-authenticated from `get-default-price-percent`). The ~1 h access
+  token refreshes ahead of expiry. Channel protocol:
+  `docs/MQTT_CHANNEL.md`.
+- **Passive directive capture**: unknown E2E commands, undecryptable frames
+  and MQTT deliveries land in `vendor_cloud_directives.jsonl`; `0x1A`
+  override tables and AI-schedule pushes are recorded as plan candidates.
+  Unknown opcodes announce once in the eventlog.
+- **Docs**: `docs/MQTT_CHANNEL.md` (push channel + credentials),
+  `docs/FINDINGS.md` §AI plan delivery (the plan is pushed over E2E —
+  `set_reserve_setting` / app `0xA01A` — never fetched via module REST; the
+  module executes slots directly).
+
 ## v0.37.3 — 2026-12-27
 
 - **Web: settings saves work again.** Saving Base information threw

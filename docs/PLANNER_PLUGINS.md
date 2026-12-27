@@ -279,14 +279,15 @@ unit does, e.g. a build that includes a plugin:
 
 An empty value, or an id that is not registered, marks none.
 
-### Pendulum
+### Example: Pendulum
 
-[Pendulum](https://github.com/martinlykkeolesen/pendulum-planner) is such a
-crate: a DP over 15-min slots that plans the inverter sleep itself. Build it in
-with
+[Pendulum](https://github.com/martinlykkeolesen/pendulum-planner) (GPL-3.0-only)
+is such a crate: a DP over 15-min slots that plans the inverter sleep itself.
+Build it in for the battery with
 
 ```sh
-cargo build --release --locked --features pendulum
+cd app
+cargo build --release --locked --target armv7-unknown-linux-gnueabihf --features pendulum
 ```
 
 and pick it on the Plan tab (`planner = "pendulum"`). The default build does

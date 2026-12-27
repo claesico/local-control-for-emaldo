@@ -726,8 +726,8 @@ dependencies = [
 
 [[package]]
 name = "pendulum-planner"
-version = "0.1.0"
-source = "git+https://github.com/martinlykkeolesen/pendulum-planner?rev=9d18d258477eb81687a67a8508e8942969808317#9d18d258477eb81687a67a8508e8942969808317"
+version = "0.1.1"
+source = "git+https://github.com/martinlykkeolesen/pendulum-planner?rev=524d4fdb78859432a4b5095146c58e063b1d1251#524d4fdb78859432a4b5095146c58e063b1d1251"
 dependencies = [
  "lce-planner-api",
  "serde",

@@ -31,6 +31,9 @@ const PLAN_FILE: &str = "vendor_cloud_plan.json";
 pub const INPUT_FILE: &str = "vendor_cloud_plan_input.json";
 const SERVER_LOG: &str = "vendor_cloud_server.jsonl";
 const SERVER_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Passive capture of E2E directives (unknown opcodes, undecryptable frames).
+const DIRECTIVE_LOG: &str = "vendor_cloud_directives.jsonl";
+const DIRECTIVE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// A recorded plan older than this is treated as stale and falls back.
 const MAX_PLAN_AGE_SECS: u64 = 48 * 3600;
 const SLOT_SECS: i64 = 900;
@@ -217,9 +220,58 @@ pub fn load_plan(path: &Path) -> Option<VendorPlan> {
 /// the recorded plan changed (so the caller can log once instead of on every
 /// retransmit).
 pub fn record_plan_payload(config_dir: &Path, value: &Value, source: &str, now: u64) -> bool {
-    let Some(mut plan) = parse_vendor_plan(value, source, now) else {
+    let Some(plan) = parse_vendor_plan(value, source, now) else {
         return false;
     };
+    store_plan(config_dir, plan, now)
+}
+
+fn local_midnight(t: i64) -> i64 {
+    unsafe {
+        let tt = t as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&tt, &mut tm);
+        t - i64::from(tm.tm_hour) * 3600 - i64::from(tm.tm_min) * 60 - i64::from(tm.tm_sec)
+    }
+}
+
+pub fn hex_str(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Append one passively-captured E2E directive frame to the diagnostics log
+/// (`vendor_cloud_directives.jsonl`). This is how we learn what the vendor
+/// actually pushes before mapping it: unknown opcodes and undecryptable
+/// frames land here with their bytes, never actuated.
+pub fn log_directive(config_dir: &Path, kind: &str, opcode: &str, hex_frame: &str, now: u64) {
+    let mut hex = hex_frame.to_string();
+    hex.truncate(hex.len().min(64 * 1024));
+    let line = serde_json::json!({"ts": now, "kind": kind, "opcode": opcode, "hex": hex});
+    let path = config_dir.join(DIRECTIVE_LOG);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > DIRECTIVE_LOG_MAX_BYTES {
+            let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+/// Store a parsed plan with the shared dedup: identical start/gap/slots only
+/// refresh the timestamp (returns false, no event); a real change saves and
+/// returns true.
+fn store_plan(config_dir: &Path, plan: VendorPlan, now: u64) -> bool {
+    let mut plan = plan;
+    plan.recorded_at = now;
     let path = plan_path(config_dir);
     if let Some(old) = load_plan(&path) {
         if old.start_time == plan.start_time
@@ -228,12 +280,48 @@ pub fn record_plan_payload(config_dir: &Path, value: &Value, source: &str, now: 
         {
             // Same plan re-sent: refresh the timestamp silently so freshness
             // follows the latest receipt.
-            plan.recorded_at = now;
             let _ = save_plan(&path, &plan);
             return false;
         }
     }
     save_plan(&path, &plan).is_ok()
+}
+
+/// Record a decrypted `0x1A`/`0x91` override-table write as a vendor plan.
+/// The table covers the local day in quarter-hour slots: `0x80` = follow
+/// smart (no plan content), 0..=100 charge-to %, 129..=255 discharge-to %
+/// (`normalize_slot`). Payload layout: `[high, low, range_override,
+/// slot_count, slots...]`. A clear write (`range_override == 0`, hands off
+/// to AI) and a table without a single actionable slot carry no plan and are
+/// not recorded. Returns true when a changed plan was stored.
+pub fn record_override_plan(config_dir: &Path, payload: &[u8], now: u64) -> bool {
+    let high = payload.first().copied().unwrap_or(0);
+    let low = payload.get(1).copied().unwrap_or(0);
+    let range_override = payload.get(2).copied().unwrap_or(0);
+    let slot_count = *payload.get(3).unwrap_or(&0) as usize;
+    let slots_raw = payload.get(4..).unwrap_or(&[]);
+    if slot_count == 0 || slots_raw.len() < slot_count {
+        return false;
+    }
+    if range_override == 0 || slots_raw[..slot_count].iter().all(|&s| s == 0x80) {
+        return false;
+    }
+    let slots: Vec<i32> = slots_raw[..slot_count]
+        .iter()
+        .map(|&s| normalize_slot(i64::from(s)))
+        .collect();
+    let plan = VendorPlan {
+        recorded_at: now,
+        source: "e2e:0x1a".to_string(),
+        start_time: local_midnight(i64::try_from(now).unwrap_or(0)),
+        gap_secs: SLOT_SECS,
+        timezone: String::new(),
+        smart: high.min(100),
+        emergency: low.min(100),
+        slots,
+        prices: Vec::new(),
+    };
+    store_plan(config_dir, plan, now)
 }
 
 /// Append a (non-destructive) CloudConn server command to the diagnostic log.
@@ -483,6 +571,69 @@ mod tests {
             ],
             "market_prices": [0.1, 0.2, 0.2, 0.2, 0.5, 0.5, 0.3]
         })
+    }
+
+    fn override_payload(slots: &[u8]) -> Vec<u8> {
+        let mut p = vec![15u8, 15, 1, slots.len() as u8];
+        p.extend_from_slice(slots);
+        p
+    }
+
+    #[test]
+    fn record_override_plan_stores_actionable_table() {
+        let cfg = temp_dir("ovr");
+        let now = 1_800_000_000u64;
+        // follow-smart, charge-to-60%, follow-smart, discharge-to-56%:
+        let payload = override_payload(&[0x80, 60, 0x80, 200]);
+        assert!(record_override_plan(&cfg, &payload, now));
+        let stored = load_plan(&plan_path(&cfg)).unwrap();
+        assert_eq!(stored.source, "e2e:0x1a");
+        assert_eq!(stored.gap_secs, SLOT_SECS);
+        assert_eq!(stored.slots, vec![0, 60, 0, -56]);
+        assert_eq!(stored.smart, 15);
+        assert_eq!(stored.emergency, 15);
+        // start_time is a local midnight of the recording instant
+        let mid = local_midnight(now as i64);
+        assert!(mid <= now as i64 && now as i64 - mid < 86_400);
+        assert_eq!(stored.start_time, mid);
+        // identical re-send: refresh only
+        assert!(!record_override_plan(&cfg, &payload, now + 5));
+        assert_eq!(load_plan(&plan_path(&cfg)).unwrap().recorded_at, now + 5);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn record_override_plan_skips_non_plan_tables() {
+        let cfg = temp_dir("ovrskip");
+        let now = 1_800_000_000u64;
+        // all follow-smart: no plan content
+        assert!(!record_override_plan(
+            &cfg,
+            &override_payload(&[0x80; 96]),
+            now
+        ));
+        // clear write (range_override = 0): hands off to AI
+        let mut clear = override_payload(&[60, 60]);
+        clear[2] = 0;
+        assert!(!record_override_plan(&cfg, &clear, now));
+        // truncated table
+        assert!(!record_override_plan(&cfg, &[15, 15, 1, 4, 60], now));
+        assert!(load_plan(&plan_path(&cfg)).is_none());
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn log_directive_appends_lines() {
+        let cfg = temp_dir("dirlog");
+        log_directive(&cfg, "unknown", "4aa0", "deadbeef", 1_800_000_000);
+        log_directive(&cfg, "raw", "", "cafebabe", 1_800_000_005);
+        let text = std::fs::read_to_string(cfg.join(DIRECTIVE_LOG)).expect("directive log exists");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"opcode\":\"4aa0\""));
+        assert!(lines[0].contains("\"hex\":\"deadbeef\""));
+        assert!(lines[1].contains("\"kind\":\"raw\""));
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     fn input(now: i64, dir: &Path, sleep: bool) -> api::PlannerInput {

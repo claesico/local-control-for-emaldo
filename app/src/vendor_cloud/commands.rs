@@ -174,9 +174,14 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         }
         // EV / peak writes: not mapped, ignored even with control on — they
         // have no safe driver equivalent yet.
-        _ => Decision::Ignore("not in the answer catalogue"),
+        _ => Decision::Ignore(UNKNOWN_DIRECTIVE),
     }
 }
+
+/// The catch-all ignore reason for opcodes outside the answer catalogue —
+/// these are captured verbatim (`plan::log_directive`) so new vendor
+/// directives surface instead of vanishing.
+pub const UNKNOWN_DIRECTIVE: &str = "not in the answer catalogue";
 
 /// Cloud (CloudConn) command decision by the JSON `cmd` name.
 pub fn server_decision(name: &str, p: &Policy) -> Decision {
@@ -1214,7 +1219,7 @@ mod tests {
         // EV writes stay unmapped even with control on.
         assert!(matches!(
             user_decision([0x29, 0xA0], &c),
-            Decision::Ignore("not in the answer catalogue")
+            Decision::Ignore(UNKNOWN_DIRECTIVE)
         ));
         let d = Policy {
             diagnostics: false,

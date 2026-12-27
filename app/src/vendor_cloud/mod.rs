@@ -861,6 +861,9 @@ struct CmdEnv<'a> {
     vpp_on: &'a mut bool,
     selling: &'a mut (bool, u32),
     reserve_mode: &'a mut u8,
+    /// Opcodes already announced once in the eventlog (dedupe for the
+    /// unknown-directive capture).
+    seen_unknown: &'a mut std::collections::HashSet<u16>,
     now: u64,
 }
 
@@ -881,11 +884,31 @@ impl CmdEnv<'_> {
 }
 
 /// Handle one incoming command frame: classify, build the answer from the
-/// driver's own state/funnel, send it. Ignored commands are only counted.
+/// driver's own state/funnel, send it. Ignored commands are only counted —
+/// except unknown opcodes, which are additionally captured verbatim.
 fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
     let mut chats = vec![env.session.chat_secret.clone()];
     if !env.session.prev_chat_secret.is_empty() {
         chats.push(env.session.prev_chat_secret.clone());
+    }
+
+    // Passive plan capture (never actuates): the 0x1A/0x91 override table is
+    // the vendor's device-native plan vehicle, so record its writes even
+    // while the control gate is off.
+    if matches!(cmd, [0x1A, 0xA0] | [0x91, 0xA0]) {
+        if let Some(payload) = decrypt_body(f, &chats) {
+            let opcode = format!("{:02x}{:02x}", cmd[0], cmd[1]);
+            if plan::record_override_plan(&env.store.dir(), &payload, env.now) {
+                env.telem.add_event(
+                    "info",
+                    SOURCE,
+                    format!(
+                        "recorded Emaldo cloud plan from {opcode} override-table write ({} slots)",
+                        payload.len().saturating_sub(4)
+                    ),
+                );
+            }
+        }
     }
 
     if is_server_frame(f) {
@@ -1087,7 +1110,24 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
         commands::Decision::Ignore(reason) => {
             env.answered.ignored += 1;
             *env.answered.ignored_counts.entry(cmd).or_insert(0) += 1;
-            let _ = reason;
+            if reason == commands::UNKNOWN_DIRECTIVE {
+                // Capture the frame bytes so new vendor directives surface
+                // instead of vanishing; announce each opcode once.
+                let opcode = format!("{:02x}{:02x}", cmd[0], cmd[1]);
+                let hex = plan::hex_str(&f.body);
+                plan::log_directive(&env.store.dir(), "unknown", &opcode, &hex, env.now);
+                let key = u16::from(cmd[0]) << 8 | u16::from(cmd[1]);
+                if env.seen_unknown.insert(key) {
+                    env.telem.add_event(
+                        "info",
+                        SOURCE,
+                        format!(
+                            "new vendor directive {opcode} captured ({} bytes)",
+                            f.body.len()
+                        ),
+                    );
+                }
+            }
         }
         _ => {
             env.answered.ignored += 1;
@@ -1256,6 +1296,7 @@ fn run_e2e(
     // App members announced online by the cloud (notice:member-online) and
     // removed by member-offline: their e2e end ids are the push receivers.
     let mut members: Vec<String> = Vec::new();
+    let mut seen_unknown: std::collections::HashSet<u16> = std::collections::HashSet::new();
     loop {
         let cfg = store.get().vendor_cloud.sanitized();
         if !cfg.enabled {
@@ -1514,11 +1555,23 @@ fn run_e2e(
                                 vpp_on: &mut vpp_on,
                                 selling: &mut selling,
                                 reserve_mode: &mut reserve_mode,
+                                seen_unknown: &mut seen_unknown,
                                 now: unix_s(),
                             };
                             handle_command(&mut env, &f, c);
                         }
-                        Rx::Other => counters.other += 1,
+                        Rx::Other => {
+                            counters.other += 1;
+                            // Undecryptable or relay-internal frame: capture
+                            // the bytes so nothing the vendor sends is lost.
+                            plan::log_directive(
+                                &store.dir(),
+                                "raw",
+                                "",
+                                &plan::hex_str(&buf[..n]),
+                                unix_s(),
+                            );
+                        }
                     }
                 }
                 Err(e)

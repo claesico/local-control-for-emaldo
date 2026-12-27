@@ -88,14 +88,13 @@ pub fn registry() -> Vec<Entry> {
         },
     ];
     // --- third-party models (feature-gated) -------------------------------
-    // Example:
-    // #[cfg(feature = "planner-martin")]
-    // v.push(Entry {
-    //     id: "martin",
-    //     label: "Martin DP",
-    //     order: 10,
-    //     make: || Arc::new(emaldo_plan_martin::Martin::default()),
-    // });
+    #[cfg(feature = "pendulum")]
+    v.push(Entry {
+        id: pendulum_planner::lce::ID,
+        label: "Pendulum (DP + sleep)",
+        order: 10,
+        make: || Arc::new(pendulum_planner::lce::PendulumPlanner),
+    });
     // ----------------------------------------------------------------------
     #[cfg(test)]
     v.push(Entry {
@@ -590,5 +589,36 @@ mod tests {
         let inp = input();
         let (_plan, used) = run("dp", &inp);
         assert_eq!(used, "dp");
+    }
+
+    #[cfg(feature = "pendulum")]
+    #[test]
+    fn pendulum_through_the_host() {
+        let mut i = input();
+        i.sleep_min_slots = 4;
+        let (p, used) = run("pendulum", &i);
+        assert_eq!((used, p.slots.len()), ("pendulum", 96));
+        // A 2 kW mFRR up block for slots 80-83.
+        i.balancing = vec![api::BalancingWindow {
+            start: 1_000_000 + 80 * 900,
+            end: 1_000_000 + 84 * 900,
+            kind: "mfrr-up".into(),
+            up_power_w: 2000.0,
+            fixed_power_w: Some(-2000),
+            min_soc_percent: 10.0,
+            max_soc_percent: 95.0,
+            endurance_minutes: 15,
+            capacity_eur_per_kw_h: 0.1,
+            ..Default::default()
+        }];
+        let (p, used) = run("pendulum", &i);
+        assert_eq!(used, "pendulum");
+        assert!(p.slots[80..84]
+            .iter()
+            .all(|s| (s.power_w + 2000.0).abs() < 1.0));
+        assert!(p.slots[78..84]
+            .iter()
+            .all(|s| s.intent != crate::optimizer::Intent::Sleep));
+        assert!((p.balancing_revenue_eur - 0.2).abs() < 1e-9);
     }
 }

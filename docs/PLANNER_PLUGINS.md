@@ -279,6 +279,19 @@ unit does, e.g. a build that includes a plugin:
 
 An empty value, or an id that is not registered, marks none.
 
+### Pendulum
+
+[Pendulum](https://github.com/martinlykkeolesen/pendulum-planner) is such a
+crate: a DP over 15-min slots that plans the inverter sleep itself. Build it in
+with
+
+```sh
+cargo build --release --locked --features pendulum
+```
+
+and pick it on the Plan tab (`planner = "pendulum"`). The default build does
+not contain it.
+
 ---
 
 ## 7. Questions for discussion with Martin

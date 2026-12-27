@@ -17,6 +17,7 @@ statement rather than kept as "correction" chains.
 | [`GRID_REWARDS.md`](GRID_REWARDS.md) | Grid-rewards / FCR / mFRR operation modes: vendor wire & MCU surface, driver implementation & module layout, usage, safety invariants and live hardware validation |
 | [`PROTOCOL.md`](PROTOCOL.md) | E2E / MSCT wire protocol over UDP :1050 (MSCT frames, AES keys, packet + payload formats, command codes, override/schedule encodings) |
 | [`API.md`](API.md) | Vendor cloud REST API (RC4/APP_SECRET envelope, auth, stats) and the BMT E2E command catalogue |
+| [`MQTT_CHANNEL.md`](MQTT_CHANNEL.md) | The vendor MQTT push channel: EMQX access tokens from `/bmt/access/auth`, broker discovery via the middle layer, `iot/<id>/down/cmd` semantics (FCR/mFRR dispatch), device-plane config |
 | [`BMTPSDK_WIRE_FORMAT.md`](BMTPSDK_WIRE_FORMAT.md) | Vendor SDK wire format details |
 | [`BLE-GATT.md`](BLE-GATT.md) | Vendor BLE GATT profile: service/characteristics, per-model UUIDs, command verbs |
 | [`FINDINGS.md`](FINDINGS.md) | RE findings: module gm2 REST, OTA, the E2E roster gate, takeover path, diagchan |

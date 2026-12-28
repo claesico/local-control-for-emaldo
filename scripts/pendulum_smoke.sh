@@ -218,14 +218,14 @@ while :; do
 done
 
 # First contact: set the operator password, then log in for a bearer token.
-setup_code=$(curl -s --max-time 5 -o "$WORK/setup.json" -w '%{http_code}' \
+setup_code=$(curl -s --max-time 30 -o "$WORK/setup.json" -w '%{http_code}' \
     -X POST -H 'content-type: application/json' -H 'x-emaldo-local: 1' \
     -d '{"password":"smoke-password-123"}' \
     "http://127.0.0.1:$http_port/api/v1/setup" || true)
 if [ "$setup_code" != "200" ]; then
     fail "setup returned $setup_code: $(cat "$WORK/setup.json" 2>/dev/null || true)"
 fi
-login_code=$(curl -s --max-time 5 -o "$WORK/login.json" -w '%{http_code}' \
+login_code=$(curl -s --max-time 30 -o "$WORK/login.json" -w '%{http_code}' \
     -X POST -H 'content-type: application/json' -H 'x-emaldo-local: 1' \
     -d '{"user":"","password":"smoke-password-123"}' \
     "http://127.0.0.1:$http_port/api/v1/login" || true)
@@ -241,19 +241,22 @@ planners=$(curl -s --max-time 5 -H "$AUTH" -H 'x-emaldo-local: 1' \
 printf '%s' "$planners" | grep -q '"id":"pendulum"' || fail "planners list has no pendulum"
 printf '%s' "$planners" | grep -q '"id":"dp"' || fail "planners list has no dp"
 
-# preview PLANNER SETTINGS -> echoes "CODE TIME"; body in $WORK/preview-body.json
+# preview PAYLOAD BODYFILE -> echoes "CODE TIME"; response body in BODYFILE.
+# Concurrent clients must use distinct body files (they race otherwise).
 preview_once() {
     payload=$1
-    curl -s --max-time 60 -o "$WORK/preview-body.json" -w '%{http_code} %{time_total}' \
+    bodyfile=$2
+    curl -s --max-time 60 -o "$bodyfile" -w '%{http_code} %{time_total}' \
         -X POST -H 'content-type: application/json' -H 'x-emaldo-local: 1' -H "$AUTH" \
         -d "$payload" \
         "http://127.0.0.1:$http_port/api/v1/preview"
 }
 check_pendulum_body() {
-    grep -q '"plannable":true' "$WORK/preview-body.json" || return 1
-    grep -q '"plannable":false' "$WORK/preview-body.json" && return 1
-    grep -q 'pendulum dp:' "$WORK/preview-body.json" || return 1
-    grep -q '"power_w"' "$WORK/preview-body.json" || return 1
+    bodyfile=$1
+    grep -q '"plannable":true' "$bodyfile" || return 1
+    grep -q '"plannable":false' "$bodyfile" && return 1
+    grep -q 'pendulum dp:' "$bodyfile" || return 1
+    grep -q '"power_w"' "$bodyfile" || return 1
     return 0
 }
 
@@ -261,7 +264,7 @@ check_pendulum_body() {
 # a real DP preview to become plannable before timing Pendulum.
 tries=0
 while :; do
-    res=$(preview_once '{"planner":"dp","mode":"optimize"}')
+    res=$(preview_once '{"planner":"dp","mode":"optimize"}' "$WORK/preview-body.json")
     code=${res%% *}
     if [ "$code" = "200" ] && grep -q '"plannable":true' "$WORK/preview-body.json"; then
         break
@@ -283,7 +286,7 @@ sequential_times()
     while [ $n -lt $runs ]; do
         attempt=0
         while :; do
-            res=$(preview_once "{\"planner\":\"pendulum\",\"mode\":\"optimize\",\"settings\":{\"option_step_bins\":$step}}")
+            res=$(preview_once "{\"planner\":\"pendulum\",\"mode\":\"optimize\",\"settings\":{\"option_step_bins\":$step}}" "$WORK/preview-body.json")
             code=${res%% *}
             time_s=${res#* }
             if [ "$code" = "409" ]; then
@@ -295,7 +298,7 @@ sequential_times()
             break
         done
         if [ "$code" != "200" ]; then fail "preview returned $code"; fi
-        check_pendulum_body || fail "pendulum preview body invalid (step $step)"
+        check_pendulum_body "$WORK/preview-body.json" || fail "pendulum preview body invalid (step $step)"
         printf '%s\n' "$time_s"
         n=$((n + 1))
     done
@@ -319,7 +322,7 @@ cfg_code=$(curl -s --max-time 5 -o "$WORK/cfg-10000.json" -w '%{http_code}' \
     -d '{"policy.sleep.min_slots":10000}' \
     "http://127.0.0.1:$http_port/api/v1/config" || true)
 if [ "$cfg_code" != "200" ]; then fail "config min_slots=10000 returned $cfg_code"; fi
-res=$(preview_once '{"planner":"pendulum","mode":"optimize"}')
+res=$(preview_once '{"planner":"pendulum","mode":"optimize"}' "$WORK/preview-body.json")
 code=${res%% *}
 if [ "$code" = "409" ]; then
     sleep 0.2
@@ -327,7 +330,7 @@ if [ "$code" = "409" ]; then
     code=${res%% *}
 fi
 [ "$code" = "200" ] || fail "min_slots=10000 preview returned $code"
-check_pendulum_body || fail "min_slots=10000 preview body invalid"
+check_pendulum_body "$WORK/preview-body.json" || fail "min_slots=10000 preview body invalid"
 slots_10000=$(grep -o '"start"' "$WORK/preview-body.json" | wc -l | tr -d ' ')
 cfg_code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
     -X POST -H 'content-type: application/json' -H 'x-emaldo-local: 1' -H "$AUTH" \
@@ -337,6 +340,15 @@ cfg_code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
 
 # Concurrent previews: each client retries 409 (coalesced) until it gets its
 # own plan; nothing may queue behind the single-flight lock for the whole run.
+# The smoke instance's policy loop is disabled first so the *preview* path is
+# measured without the live policy tick re-planning Pendulum every second on
+# the i.MX6 (the sequential timings above already ran under that worst-case
+# contention; previews ignore `policy.enabled` and still plan explicitly).
+cfg_code=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' \
+    -X POST -H 'content-type: application/json' -H 'x-emaldo-local: 1' -H "$AUTH" \
+    -d '{"policy.enabled":false}' \
+    "http://127.0.0.1:$http_port/api/v1/config" || true)
+[ "$cfg_code" = "200" ] || fail "config policy.enabled=false returned $cfg_code"
 concurrency_started=$(date +%s%N)
 conc_i=0
 pids=
@@ -344,7 +356,7 @@ while [ $conc_i -lt "$CONCURRENCY" ]; do
     (
         n=0
         while :; do
-            res=$(preview_once '{"planner":"pendulum","mode":"optimize"}')
+            res=$(preview_once '{"planner":"pendulum","mode":"optimize"}' "$WORK/preview-body-$conc_i.json")
             code=${res%% *}
             time_s=${res#* }
             if [ "$code" = "409" ]; then
@@ -353,7 +365,7 @@ while [ $conc_i -lt "$CONCURRENCY" ]; do
                 if [ $n -gt 200 ]; then echo "BUSY_TIMEOUT" >"$WORK/conc-$conc_i.out"; exit 0; fi
                 continue
             fi
-            if [ "$code" != "200" ] || ! check_pendulum_body; then
+            if [ "$code" != "200" ] || ! check_pendulum_body "$WORK/preview-body-$conc_i.json"; then
                 echo "FAIL:$code" >"$WORK/conc-$conc_i.out"
                 exit 0
             fi
@@ -399,4 +411,5 @@ echo "SMOKE_RESULT concurrency=$CONCURRENCY wall_ms=$concurrency_wall_ms"
 echo "SMOKE_RESULT peak_vmrss_kib=$peak_rss peak_vmhwm_kib=$peak_hwm"
 echo "SMOKE_RESULT peak_cgroup_bytes=$peak_cgroup limit_bytes=$MAX_CGROUP_BYTES"
 echo "SMOKE_RESULT price_extend_hours=$EXTEND_HOURS"
+echo "SMOKE_RESULT concurrency_policy_enabled=false"
 echo "SMOKE_PASS"

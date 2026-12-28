@@ -411,19 +411,19 @@ All payloads are little-endian unless noted.
 
 | Offset | Type | Field | Notes |
 |--------|------|-------|-------|
-| 0–1 | `s16` | `battery_w` | ×100 W; positive=charging, negative=discharging |
+| 0–1 | `s16` | `battery_w` | ×100 W; positive=discharging, negative=charging |
 | 2–3 | `s16` | `solar_w` | ×100 W |
 | 4–5 | `s16` | `grid_w` | ×100 W; positive=import, negative=export |
-| 6–7 | `s16` | `addition_load_w` | ×100 W |
-| 8–9 | `s16` | `other_load_w` | ×100 W |
-| 10–11 | `s16` | `ev_w` | ×100 W |
+| 6–7 | `s16` | `addition_load_w` | ×100 W; negative=consuming |
+| 8–9 | `s16` | `other_load_w` | ×100 W; negative=consuming |
+| 10–11 | `s16` | `ev_w` | ×100 W; negative=charging the car |
 | 12–13 | `u16` | `ip2_w` | raw W (unsigned, not ×100) |
 | 14–15 | `u16` | `op2_w` | raw W (unsigned, not ×100) |
 | 16 | `u8` | `grid_valid` | 1 = CT sensor present |
 | 17 | `u8` | `bsensor_valid` | 1 = battery sensor present |
 | 18 | `u8` | `solar_efficiency` | enum |
 | 19 | `u8` | `thirdparty_pv_on` | 1 = third-party PV enabled |
-| 20–21 | `s16` | `dual_power_w` | ×100 W |
+| 20–21 | `s16` | `dual_power_w` | ×100 W; repeats `addition_load_w` in every frame seen |
 
 ### 7.2 Override State (`0x1B`, ≥105 bytes)
 

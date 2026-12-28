@@ -1897,7 +1897,10 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
         // Metrics uplink (the cloud's `/bmt/stats/*` plane): the device's
         // own fresh data and the app's online/grid-rewards verdict come from
         // here. Own knob + cadence; first sample shortly after leg start.
-        if cfg.metrics && last_metrics.elapsed() >= Duration::from_secs(cfg.metrics_secs) {
+        if cfg.metrics
+            && last_metrics.elapsed() >= Duration::from_secs(cfg.metrics_secs)
+            && metrics::ready(&telem.current())
+        {
             last_metrics = Instant::now();
             let st = telem.current();
             let mut dev = ident.clone();

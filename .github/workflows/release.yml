@@ -59,15 +59,29 @@ jobs:
 
       - name: Test
         working-directory: app
-        run: cargo test --locked
+        run: |
+          cargo test --locked --features pendulum
+          cargo test --locked --no-default-features
+
+      - name: Web UI tests
+        run: |
+          node --check app/src/web/app.js
+          node --test tests/*.test.cjs
 
       - name: Build
         working-directory: app
         # The program is handed to others: keep the builder's home folder out
         # of the source paths inside it.
         run: >
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --features pendulum --target ${{ matrix.target }}
           --config "target.${{ matrix.target }}.rustflags=['--remap-path-prefix=${{ github.workspace }}=/build']"
+
+      - name: Verify Pendulum is in the binary
+        run: grep -a -q "Pendulum (DP + sleep)" "app/target/${{ matrix.target }}/release/local-control-for-emaldo"
+
+      - name: Pendulum preview smoke test (x86_64)
+        if: matrix.name == 'x86_64'
+        run: sh scripts/pendulum_smoke.sh "app/target/${{ matrix.target }}/release/local-control-for-emaldo"
 
       - name: Package
         run: |

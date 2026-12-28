@@ -1,3 +1,32 @@
+## v0.38.0 — 2026-12-28
+
+- **Pendulum planner ships in every release binary** (default Cargo feature,
+  `planner = "pendulum"`, label **Pendulum (DP + sleep)**). Pinned to the
+  audited crates.io archive `pendulum-planner = "=0.1.1"` (checksum in
+  `Cargo.lock`, `--locked` in CI/`deploy.sh`); custom builds can omit it with
+  `--no-default-features`. Including it does not select it: `greedy` stays the
+  default and an existing planner choice (e.g. **Optimal**) is kept. Added by
+  @martinlykkeolesen in PR #75; its host-contract fixes (forced-idle/schedule
+  slots, fixed balancing blocks, sleep runs/PV guard, bounded memory) are
+  covered by its own tests plus a CI preview smoke test
+  (`scripts/pendulum_smoke.sh`).
+- **External planners are contained** (this release): one planner run at a
+  time inside the driver (policy waits, concurrent web previews get HTTP 409
+  `busy` and the Plan page retries while still selected — no stacked solver CPU
+  on the i.MX6), and a panicking planner falls back to greedy instead of
+  killing the policy thread. Unit tests cover panic fallback, single-flight
+  execution, the 409 path and preview retry behaviour
+  (`tests/plan-preview.test.cjs`).
+- **Plugins and sidecars now receive the configured `pv_routing`**
+  (`policy.optimizer.pv_routing`) instead of a hard-coded `false`, so a
+  planner's `SelfUse` model matches what `follow_house` executes. Sale/house
+  marking was deliberately **not** guessed from power magnitude: unmarked
+  plugin discharges keep `power_w` with selling on, as documented. By
+  @martinlykkeolesen in PR #72 (sale marking moves to explicit planner-side
+  marks in a later `lce-planner-api` change).
+- Not included (still open, held after review): #73 (DP standby accounting
+  rework) and #74 (tariff spot-share UI) pending fixes.
+
 ## v0.37.4 — 2026-12-27
 
 - **Vendor MQTT push observer (opt-in `driver.vendor_cloud.mqtt_watch`)**:

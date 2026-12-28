@@ -25,7 +25,7 @@ done
 TARGET=${TARGET:-emaldo-battery}
 
 cd "$(dirname "$0")/.."
-cargo build --release --target armv7-unknown-linux-gnueabihf
+cargo build --release --locked --features pendulum --target armv7-unknown-linux-gnueabihf
 BIN=target/armv7-unknown-linux-gnueabihf/release/local-control-for-emaldo
 
 ssh "$TARGET" 'mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/backups'

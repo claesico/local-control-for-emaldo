@@ -79,13 +79,14 @@ actually choose between:
   quarter hour of the day (and the solar forecast), then **charges the
   battery when energy is cheap and powers your home from it when energy is
   expensive**. You can see its plan and its reasoning on the Plan tab.
-  The cost optimizer comes in two flavours, chosen in the same selector on
+  The cost optimizer comes with several planners, chosen in the same selector on
   the Plan tab:
 
   | Choice | What it does |
   |---|---|
   | **Quick** | Charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings. This is the default. |
   | **Optimal** | Plans the whole ~48-hour horizon at once for the lowest total bill, taking buy/sell prices, solar and your usage into account. Uses a little more CPU, usually saves a bit more. |
+  | **Pendulum (DP + sleep)** | An added dynamic-programming planner that also decides when to switch the inverters off itself. Included in release binaries; choose it explicitly on the Plan tab and press **Apply policy**. |
 
   Switching the selector only *previews* a model on the Plan tab — you see
   what that model would do over the next 48 hours before committing.

@@ -248,7 +248,7 @@ example:
       "optimizer": {
         "self_consumption_w": 0,         // 0 = measure the housekeeping bleed
                                          // live; >0 = fixed override (hold slots)
-        "planner": "greedy",             // "greedy" (default) or "dp" (cost-optimal)
+        "planner": "greedy",             // "greedy" (default), "dp", "pendulum" (shipped; greedy stays default)
         "wear_eur_per_kwh": 0,           // throughput cost so DP does not cycle for pennies
         "ev_no_discharge": true,         // don't discharge the battery into the car
         "sell_from_battery": false,      // simplest battery→grid sale on/off

@@ -4,7 +4,7 @@
 
 [package]
 name = "local-control-for-emaldo"
-version = "0.37.4"
+version = "0.38.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lean Rust driver for the Emaldo Power Core 2.0 module. Phase 1: read-only telemetry, display, web UI, MQTT/HA."
@@ -12,15 +12,17 @@ description = "Lean Rust driver for the Emaldo Power Core 2.0 module. Phase 1: r
 [features]
 # The bridge role (vendor-app front, E2E relay, DNS pins, bridge UI) is a
 # developer/research build option. Release binaries are driver-only.
-default = []
+# Pendulum ships in default/release builds (docs/PLANNER_PLUGINS.md);
+# `--no-default-features` omits it. Pinned exactly, and `Cargo.lock` +
+# `--locked` keep CI/deploy on the audited crates.io archive.
+default = ["pendulum"]
 bridge = []
-# Pendulum as an extra planner (docs/PLANNER_PLUGINS.md).
 pendulum = ["dep:pendulum-planner"]
 
 [dependencies]
 lce-proto = { path = "../bridge/crates/lce-proto" }
 lce-planner-api = { path = "../bridge/crates/planner-api" }
-pendulum-planner = { version = "0.1.1", features = ["lce"], optional = true }
+pendulum-planner = { version = "=0.1.1", features = ["lce"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"

@@ -279,28 +279,47 @@ unit does, e.g. a build that includes a plugin:
 
 An empty value, or an id that is not registered, marks none.
 
-### Example: Pendulum
+### Pendulum (compiled in by default)
 
 [Pendulum](https://github.com/martinlykkeolesen/pendulum-planner) (GPL-3.0-only)
 is such a crate: a DP over 15-min slots that plans the inverter sleep itself.
-Build it in for the battery with
+Distributed release binaries include it as a **default Cargo feature**, pinned
+to the audited crates.io archive `pendulum-planner = "=0.1.1"` (`Cargo.lock` +
+`--locked` in CI and `deploy.sh`). A normal build contains it:
 
 ```sh
 cd app
-cargo build --release --locked --target armv7-unknown-linux-gnueabihf --features pendulum
+cargo build --release --locked            # host binary
+# Battery cross-build (requires armv7 target + gcc-arm-linux-gnueabihf):
+cargo build --release --locked --target armv7-unknown-linux-gnueabihf
+# Custom build omitting Pendulum:
+cargo build --release --locked --no-default-features
 ```
 
-and pick it on the Plan tab (`planner = "pendulum"`). The default build does
-not contain it.
+and pick it on the Plan tab (`planner = "pendulum"`). Including it does not
+select it: `greedy` stays the default for a new install and an existing
+selection such as `dp` (**Optimal**) is unchanged.
 
-Caveats for manual `--features pendulum` builds: Pendulum is backtested and its
-memory footprint is now small, but it has not been timed or soak-tested on the
-battery's i.MX6 CPU. The host does not yet serialise planner runs (concurrent
-previews can stack CPU work on the single-core module) or catch panics from
-external planners (`catch_unwind`), and with `sell_from_battery` on, unmarked
-plugin discharges keep their planned power rather than following the house.
-Preview first and measure on hardware before selecting it as the active
-planner.
+### Host containment around external planners
+
+External planner runs are serialised inside the driver (one plan at a time):
+policy runs wait for the lock; concurrent web previews get an immediate HTTP
+409 `busy` response and the Plan page retries briefly only while that preview
+is still selected, so previews never stack solver CPU on the i.MX6. A panicking
+planner is caught and the host falls back to greedy instead of killing the
+policy thread. Unit tests cover panic fallback, single-flight execution and the
+409 path; `scripts/pendulum_smoke.sh` exercises the real HTTP API offline
+(planners list, sequential and concurrent previews, `min_slots = 10000`,
+peak-RSS check).
+
+### Pendulum caveats
+
+Pendulum 0.1.1 is backtested and passes its host-contract tests, but it has not
+been soak-tested on a battery's i.MX6 CPU yet (CI runs an offline preview smoke
+test; hardware timings are measured separately before release). With
+`sell_from_battery` on, unmarked plugin discharges keep their planned power
+rather than following the house; plugin/sidecar PV routing
+(`policy.optimizer.pv_routing`) is passed through since v0.38.0.
 
 ---
 

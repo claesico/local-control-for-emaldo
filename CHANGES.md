@@ -10,6 +10,13 @@
 - **Emaldo cloud: the phone app shows the battery level again.** In AI mode the
   app draws the battery tile only after `get_custom_schedulemode` (`0x46`) has
   been answered, and the driver never answered it.
+- **Stopping the driver no longer cuts the zeroing short.** `TimeoutStopSec` and
+  `TimeoutStartSec` in `lce-driver.service` go from 15/90 to 120 s each — the
+  same `lce --zero-setpoint` runs as `ExecStopPost` and `ExecStartPre`, and it
+  needs about 21 s for three awake inverters and 71 s while they sleep, so
+  systemd killed it before the last inverter was zeroed (and a start could fail
+  the same way). The updater now waits 360 s instead of 180 s before it restores
+  the previous version, to leave room for this.
 
 ## v0.38.0 — 2026-12-28
 

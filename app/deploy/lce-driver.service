@@ -19,7 +19,13 @@ ExecStartPre=-/root/emaldo-local/lce --zero-setpoint
 ExecStopPost=-/root/emaldo-local/lce --zero-setpoint
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=15
+# Also covers ExecStopPost. With family "auto" and the default 1.5 s timeout the
+# zeroing needs about 21 s for three awake inverters and 71 s while they sleep.
+# A shorter limit kills it before every inverter has been zeroed. The updater's
+# rollback timer (ROLLBACK_AFTER_SECS in update.rs) has to outlast this and the
+# start-side limit below: ExecStartPre runs the same zeroing before every start.
+TimeoutStopSec=120
+TimeoutStartSec=120
 MemoryMax=64M
 TasksMax=64
 LimitNOFILE=512

@@ -109,6 +109,7 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         | [0x93, 0xA0]
         | [0x1B, 0xA0]
         | [0x92, 0xA0]
+        | [0x46, 0xA0]
         | [0x20, 0xA0]
         | [0x25, 0xA0]
         | [0x33, 0xA0]
@@ -661,6 +662,19 @@ pub fn reserve_schedule_payload(full_wh: u32, emergency_pct: u8, smart_pct: u8) 
     p
 }
 
+/// `0x46` hourly custom schedule (58 bytes): the `0x18` layout plus an enable
+/// byte. The phone app asks for this instead of `0x1B` when it does not know
+/// the unit's firmware version, and in AI mode it draws the battery tile, with
+/// the state of charge, only once this has been answered. Like a real unit we
+/// report every hour as unset (0x80), which the app shows as plain AI.
+pub fn custom_schedule_payload(full_wh: u32, emergency_pct: u8, smart_pct: u8) -> Vec<u8> {
+    let mut p = reserve_schedule_payload(full_wh, emergency_pct, smart_pct);
+    p[2] = 5u8.min(emergency_pct); // lowpowerAlert, as in `price_track_payload`
+    p[3] = 2u8.min(emergency_pct); // batteryProtect
+    p.push(1); // enable
+    p
+}
+
 /// `0x5C` peak schedule (none configured).
 pub fn peak_schedule_payload() -> Vec<u8> {
     vec![0u8; 14]
@@ -836,6 +850,11 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             ))
         }
         [0x18, 0xA0] | [0x67, 0xA0] => Some(reserve_schedule_payload(
+            st.battery.capacity_wh as u32,
+            ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
+            ctx.reserve_percent.clamp(0.0, 100.0) as u8,
+        )),
+        [0x46, 0xA0] => Some(custom_schedule_payload(
             st.battery.capacity_wh as u32,
             ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
             ctx.reserve_percent.clamp(0.0, 100.0) as u8,
@@ -1016,6 +1035,18 @@ mod tests {
         assert_eq!(ours, real);
     }
 
+    /// The app reads bytes 0..=57 and needs one unset hour to show plain AI.
+    #[test]
+    fn custom_schedule_has_the_layout_the_app_decodes() {
+        let p = custom_schedule_payload(14_500, 4, 7);
+        assert_eq!(p.len(), 58);
+        assert_eq!(p[..4], [7, 4, 4, 2]);
+        assert!(p[4..52].iter().all(|&b| b == 0x80));
+        assert_eq!(p[52], 0);
+        assert_eq!(p[53..57], 14_500u32.to_le_bytes());
+        assert_eq!(p[57], 1);
+    }
+
     #[test]
     fn battery_allinfo_carries_the_soc_for_the_main_screen() {
         let mut st = State::default();
@@ -1139,6 +1170,8 @@ mod tests {
         let pt = read_payload([0x17, 0xA0], &[], &ctx).unwrap();
         assert_eq!((pt[0], pt[1]), (20, 10));
         assert_eq!(read_payload([0x16, 0xA0], &[], &ctx).unwrap(), vec![2, 1]);
+        assert_eq!(user_decision([0x46, 0xA0], &policy()), Decision::Read);
+        assert_eq!(read_payload([0x46, 0xA0], &[], &ctx).unwrap().len(), 58);
         assert_eq!(read_payload([0x02, 0xA0], &[], &ctx).unwrap().len(), 9);
     }
 

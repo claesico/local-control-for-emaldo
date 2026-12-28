@@ -7,6 +7,9 @@
   were swapped. Checked against a real unit's frames and uploads.
 - **Emaldo cloud: no statistics before the first battery reading**, so a
   restart no longer puts a 0 % state of charge into the app's chart.
+- **Emaldo cloud: the phone app shows the battery level again.** In AI mode the
+  app draws the battery tile only after `get_custom_schedulemode` (`0x46`) has
+  been answered, and the driver never answered it.
 
 ## v0.38.0 — 2026-12-28
 

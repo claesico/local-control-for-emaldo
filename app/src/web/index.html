@@ -1134,8 +1134,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <div class="help">Today's grid cost against the same day without the battery, in your currency.</div></div>
         <div class="srow"><label for="wz_sell">Sell battery energy to the grid</label><div class="f"><input id="wz_sell" type="checkbox"></div>
           <div class="help">Off: the battery only powers the house. On: it may also sell when the price is high enough.</div></div>
-        <div class="srow" id="wz_export_row" hidden><label for="wz_export_fee">Selling fee</label><div class="f"><input id="wz_export_fee" type="number" step="0.01" min="0" style="max-width:110px"> <span id="wz_export_unit">EUR</span> per kWh sold</div>
-          <div class="help">Not a bill: your electricity company pays you the spot price for each kWh you send to the grid, less a small fee it keeps (often a few cents or øre per kWh, in its price list as the fee for sold power). The planner only sells when the price beats that. Not sure? Keep the suggested value.</div></div>
+        <div class="srow" id="wz_export_row" hidden><label for="wz_export_fee">Selling fee</label><div class="f"><input id="wz_export_fee" type="number" step="0.01" style="max-width:110px"> <span id="wz_export_unit">EUR</span> per kWh sold</div>
+          <div class="help">Not a bill: your electricity company pays you the spot price for each kWh you send to the grid, less a small fee it keeps (often a few cents or øre per kWh, in its price list as the fee for sold power); a negative fee is a premium paid on top of spot. The planner only sells when the price beats that. Not sure? Keep the suggested value.</div></div>
       </div>
     </div>
     <div class="wiz-step" data-step="5" hidden>
@@ -1250,17 +1250,24 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_tariff_enabled">Tariff model</label><div class="f"><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div></div>
         <div class="srow"><label for="cfg_tariff_preset">Country preset</label><div class="f"><select id="cfg_tariff_preset">
           <option value="custom">custom</option><option value="dk">Denmark</option><option value="se">Sweden</option><option value="fi">Finland</option></select></div>
-          <div class="help">Fills typical values; check them against your bill.</div></div>
+          <div class="help">Fills typical values; check them against your bill. Tariff number fields must be filled (blank is not 0).</div></div>
         <div class="srow"><label for="cfg_grid_company">Grid company</label><div class="f"><input id="cfg_grid_company" class="pick" autocomplete="off" placeholder="as on your bill — click to pick"> <button id="eds-fetch" class="ghost" data-admin>Fetch hourly tariff</button></div>
           <div class="help" id="eds_msg">The owner of the grid you are connected to (nätägare / netselskab) — not the company that sells you the electricity. Pick it from the list or take it from the grid part of your bill.</div></div>
         <div class="srow"><label for="cfg_tariff_markup">Import markup (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_markup" type="number" step="0.001"></div>
-          <div class="help">Everything charged per kWh on top of the spot price: tax, grid tariff, retailer margin.</div></div>
-        <div class="srow" id="tariff_extra_row"><label for="cfg_tariff_hourly_extra">With the DK hourly tariff: other charges (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div></div>
-        <div class="srow"><label for="cfg_tariff_vat">VAT rate</label><div class="f"><input id="cfg_tariff_vat" type="number" step="0.001"></div>
-          <div class="help">0.25 = 25 %.</div></div>
+          <div class="help">Everything charged per kWh on top of the spot price: tax, grid tariff, retailer margin. Between −5 and 5 EUR/kWh after currency conversion.</div></div>
+        <div class="srow"><label for="cfg_tariff_import_share">Import spot markup (%)</label><div class="f"><input id="cfg_tariff_import_share" type="number" min="-100" max="100" step="any"></div>
+          <div class="help">Percentage of spot added before VAT (−100–100). Replaced by the hourly grid share when an hourly tariff applies.</div></div>
+        <div class="srow"><label for="cfg_tariff_export_share">Export spot markup (%)</label><div class="f"><input id="cfg_tariff_export_share" type="number" min="-100" max="100" step="any"></div>
+          <div class="help">Percentage of the spot price added to your export revenue, before the export fee, floor and optional VAT (−100–100). A negative share pays less than spot; the default 0 pays spot minus the fee. If that is below the export floor (default 0), the floor is paid instead.</div></div>
+        <div class="srow" id="tariff_extra_row"><label for="cfg_tariff_hourly_extra">With the DK hourly tariff: other charges (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_hourly_extra" type="number" step="0.001"></div>
+          <div class="help">Added on top of the hourly grid tariff. Between −5 and 5 EUR/kWh after currency conversion.</div></div>
+        <div class="srow"><label for="cfg_tariff_vat">VAT rate</label><div class="f"><input id="cfg_tariff_vat" type="number" min="0" max="1" step="0.001"></div>
+          <div class="help">0.25 = 25 %. Between 0 and 1 (0–100 %).</div></div>
         <div class="srow"><label for="cfg_tariff_vat_import">VAT on import</label><div class="f"><input id="cfg_tariff_vat_import" type="checkbox"></div></div>
-        <div class="srow"><label for="cfg_tariff_export_fee">Export fee (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_fee" type="number" step="0.001"></div></div>
-        <div class="srow"><label for="cfg_tariff_export_floor">Export floor (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_floor" type="number" step="0.001"></div></div>
+        <div class="srow"><label for="cfg_tariff_export_fee">Export fee (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
+          <div class="help">Subtracted from the spot price on export; a negative fee is a fixed premium paid on top of spot. Between −5 and 5 EUR/kWh after currency conversion.</div></div>
+        <div class="srow"><label for="cfg_tariff_export_floor">Export floor (<span class="cur">EUR</span>/kWh)</label><div class="f"><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
+          <div class="help">Export price is never lower than this (it may be negative). Between −5 and 5 EUR/kWh after currency conversion.</div></div>
       </div>
     </div>
 

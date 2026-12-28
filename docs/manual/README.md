@@ -407,6 +407,13 @@ The settings you are likely to touch:
   - **Sweden / Finland**: there is no open national grid-tariff feed, so enter
     your flat values by hand — the presets only pre-fill rough starting
     numbers.
+  - **Import / export spot markup (%)** models a retailer margin quoted as a
+    share of spot rather than a flat amount (for example Sweden's 5 % transfer
+    component). Import share is added before VAT (unless the hourly tariff
+    replaces it); export share is added to export revenue before the export fee,
+    export floor and optional VAT. A negative share reduces the amount paid;
+    export share defaults to 0. All tariff number fields must be filled (blank
+    is not 0); spot shares accept −100 to 100 %.
 - **Battery / hardware**
   - *Reserve (%)* — the discharge floor (§3).
   - *Absolute min SOC (%)* — the always-defended floor (§3). Default 20.

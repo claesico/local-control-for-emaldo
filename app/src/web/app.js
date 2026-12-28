@@ -3950,6 +3950,7 @@ async function emaldoDisable() {
 // unchanged relative to `base` are never sent, so stale copies of fields
 // this page does not manage cannot overwrite newer values.
 // `base` is the document `c` was derived from (defaults to the page's CFG).
+
 function diffLeaves(base, cur, path, out) {
   const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
   if (isObj(cur)) {
@@ -3976,6 +3977,8 @@ async function putConfig(c, base, extra) {
 }
 
 function fillSettingsFields(CFG) {
+  // A fresh config refill discards any unsaved preset's hourly grid share.
+  TARIFF_PRESET_HOURLY_SHARE = null;
   const m = CFG.mqtt || {}, pr = CFG.prices || {}, so = CFG.solar || {},
         hw = CFG.hardware || {}, dv = CFG.device || {};
   const po = (ROLE === "bridge" && CFG.driver && CFG.driver.policy) || CFG.policy || {};
@@ -4061,6 +4064,8 @@ function fillSettingsFields(CFG) {
   $("cfg_tariff_enabled").value = String(!!tf.enabled);
   $("cfg_tariff_preset").value = tf.preset || "custom";
   $("cfg_tariff_markup").value = tf.import_markup_eur_kwh ?? 0;
+  $("cfg_tariff_import_share").value = pct100(tf.import_markup_spot_share ?? 0);
+  $("cfg_tariff_export_share").value = pct100(tf.export_markup_spot_share ?? 0);
   $("cfg_tariff_hourly_extra").value = tf.hourly_extra_eur_kwh ?? 0;
   $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
@@ -4244,7 +4249,7 @@ function renderSetupOverview() {
   if (pr.enabled && !pr.area) checks.push(["prices", "No price area is set."]);
   if (!so.latitude && !so.longitude) checks.push(["prices", "No location: look up the address so the solar forecast and sunrise are right."]);
   if (so.enabled && !strings.length) checks.push(["solar", "The solar forecast is on but no panel string is set."]);
-  if (pr.enabled && (!tf.enabled || (!(tf.import_markup_eur_kwh > 0) && !(tf.hourly_grid_eur || []).length)))
+  if (pr.enabled && (!tf.enabled || (!(tf.import_markup_eur_kwh > 0) && !(tf.import_markup_spot_share > 0) && !(tf.hourly_grid_eur || []).length)))
     checks.push(["prices", "The tariff adds nothing to the spot price, so the planner sees prices far below your bill."]);
   if ((po.reserve_percent ?? 15) < (po.absolute_min_percent ?? 10)) checks.push(["battery", "The reserve is below the absolute minimum."]);
   const ul = $("set_checks");
@@ -4394,8 +4399,11 @@ function showSeFee() {
   $("use_se_fee").addEventListener("click", () => {
     const el = $("cfg_tariff_markup");
     el.dataset.eur = (c.ore_kwh + SE_TAX_AND_RETAIL_ORE) / 100 / sekPerEur();
+    // The Ei figure is a flat per-kWh markup: a preset's spot-percentage
+    // component would sit on top of it, so clear the share it filled.
+    $("cfg_tariff_import_share").value = 0;
     updateKrHints();
-    msg("eds_msg", "Import markup set from Ei's figures; check it against your bill and press Save settings.");
+    msg("eds_msg", "Import markup set from Ei's figures and the spot-percentage markup cleared; check it against your bill and press Save settings.");
   });
 }
 
@@ -4476,8 +4484,74 @@ function brightnessControls() {
   });
 }
 
-async function saveSettings() {
-  if (!CFG) return;
+// Percent ⇄ fraction for the spot-share fields, without float artifacts:
+// 0.07 * 100 reads 7.000000000000001, and 7.2 / 100 is not quite 0.072, so
+// the raw conversions both display dirty and diff dirty (an unchanged share
+// would be patched again on every save). Rounding at six decimals of the
+// percent — eight of the fraction — is exact for anything a bill shows.
+const pct100 = (frac) => Math.round(frac * 1e8) / 1e6;
+const frac100 = (pct) => Math.round(pct * 1e6) / 1e8;
+// A preset's hourly grid share has no field of its own; it rides here until
+// the save reads it (cleared whenever the form is refilled from the config
+// or switched to a preset that does not set it, such as custom).
+let TARIFF_PRESET_HOURLY_SHARE = null;
+// Mirrors TariffConfig::validation_error in tariff.rs: money bounds are in
+// EUR/kWh (fields may display kronor; data-rate converts back to EUR).
+const TARIFF_NUMBER_FIELDS = [
+  { id: "cfg_tariff_markup", label: "Import markup", min: -5, max: 5, eur: true },
+  { id: "cfg_tariff_import_share", label: "Import spot markup", min: -100, max: 100, pct: true },
+  { id: "cfg_tariff_export_share", label: "Export spot markup", min: -100, max: 100, pct: true },
+  { id: "cfg_tariff_hourly_extra", label: "Hourly-tariff other charges", min: -5, max: 5, eur: true },
+  { id: "cfg_tariff_vat", label: "VAT rate", min: 0, max: 1 },
+  { id: "cfg_tariff_export_fee", label: "Export fee", min: -5, max: 5, eur: true },
+  { id: "cfg_tariff_export_floor", label: "Export floor", min: -5, max: 5, eur: true },
+];
+const tariffFieldSpec = (id) => TARIFF_NUMBER_FIELDS.find((f) => f.id === id);
+
+// Convert a validated field to its stored value (EUR/kWh, spot fraction, or
+// VAT fraction). Never fall back to 0 on blank or non-finite input.
+function tariffFieldValue(id) {
+  const f = tariffFieldSpec(id), el = $(id);
+  const v = Number((el.value ?? "").toString().trim());
+  if (f.pct) return frac100(v);
+  if (f.eur) return v / (parseFloat(el.dataset.rate) || 1);
+  return v;
+}
+
+function tariffFieldError(id) {
+  const f = tariffFieldSpec(id), el = $(id);
+  const raw = el ? (el.value ?? "").toString().trim() : "";
+  if (!el || el.validity?.badInput) return f.label + " must be a valid number";
+  if (raw === "") return f.label + " must be a number; a blank field is not 0";
+  if (!Number.isFinite(Number(raw))) return f.label + " must be a finite number";
+  const v = tariffFieldValue(id);
+  if (!Number.isFinite(v)) return f.label + " must be a finite number";
+  // Spot shares have percentage bounds in the form and fraction bounds in
+  // storage; check against the matching unit.
+  const checked = f.pct ? Number(raw) : v;
+  if (checked < f.min || checked > f.max) {
+    const range = f.pct ? `${f.min}..${f.max} %` : f.eur ? `${f.min}..${f.max} EUR/kWh` : `${f.min}..${f.max}`;
+    return `${f.label} must be within ${range}${f.eur ? " after currency conversion" : ""}`;
+  }
+  return null;
+}
+
+// Save the Settings form as a dotted-key patch. `section` names the page
+// whose button was pressed: only the Base information save writes (and
+// validates) the tariff section — the Solar and EV charger buttons share
+// this handler, so their hidden tariff fields must neither fail their save
+// nor overwrite the stored tariff with stale values. Returns true only when
+// the configuration save and any attempted charger save both succeeded.
+async function saveSettings(section) {
+  const withTariff = section !== "solar" && section !== "ev";
+  if (!CFG) return false;
+  // Validate synchronously, before any network round-trip.
+  if (withTariff) {
+    for (const f of TARIFF_NUMBER_FIELDS) {
+      const why = tariffFieldError(f.id);
+      if (why) { msg("cfg_msg", why, "bad"); return false; }
+    }
+  }
   const c = JSON.parse(JSON.stringify(CFG));  // The schedule and the mode may have changed since this page loaded the
   // settings; keep the engine's current ones instead of the old copy.
   const fresh = await call("/api/v1/config");
@@ -4569,17 +4643,23 @@ async function saveSettings() {
     reserve_margin_percent: n("cfg_opt_margin", 0),
     ev_no_discharge: $("cfg_ev_no_discharge").checked,
     sell_from_battery: $("cfg_sell_from_battery").checked,
-    tariff: Object.assign((pol.optimizer && pol.optimizer.tariff) || {}, {
+    // The Solar and EV saves leave the whole tariff group at what was
+    // filled: the diff against the baseline then omits its leaves, so a
+    // stale hidden field cannot quietly rewrite the stored tariff.
+    tariff: Object.assign((pol.optimizer && pol.optimizer.tariff) || {}, withTariff ? {
       enabled: b("cfg_tariff_enabled"),
       preset: $("cfg_tariff_preset").value,
-      import_markup_eur_kwh: moneyEur("cfg_tariff_markup", 0),
-      hourly_extra_eur_kwh: moneyEur("cfg_tariff_hourly_extra", 0),
-      vat_rate: n("cfg_tariff_vat", 0),
+      import_markup_eur_kwh: tariffFieldValue("cfg_tariff_markup"),
+      import_markup_spot_share: tariffFieldValue("cfg_tariff_import_share"),
+      export_markup_spot_share: tariffFieldValue("cfg_tariff_export_share"),
+      hourly_extra_eur_kwh: tariffFieldValue("cfg_tariff_hourly_extra"),
+      vat_rate: tariffFieldValue("cfg_tariff_vat"),
       vat_on_import: $("cfg_tariff_vat_import").checked,
       grid_company: $("cfg_grid_company") ? $("cfg_grid_company").value.trim() : "",
-      export_fee_eur_kwh: moneyEur("cfg_tariff_export_fee", 0),
-      export_floor_eur_kwh: moneyEur("cfg_tariff_export_floor", 0),
-    }),
+      export_fee_eur_kwh: tariffFieldValue("cfg_tariff_export_fee"),
+      export_floor_eur_kwh: tariffFieldValue("cfg_tariff_export_floor"),
+    } : {}, withTariff && TARIFF_PRESET_HOURLY_SHARE !== null
+      ? { hourly_grid_share: TARIFF_PRESET_HOURLY_SHARE } : {}),
   });
   c.policy = pol;
   c.hardware = Object.assign(c.hardware || {}, {
@@ -4682,15 +4762,24 @@ async function saveSettings() {
   // The per-phase split is password-protected on the server: the field's
   // value rides along and is only checked when the save touches that group.
   const phasebalPw = $("cfg_phasebal_pw") ? $("cfg_phasebal_pw").value : "";
-  const r = await putConfig(c, null, phasebalPw ? { password: phasebalPw } : undefined);
+  const r = await putConfig(c, CFG, phasebalPw ? { password: phasebalPw } : undefined);
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+  if (!r.ok) {
+    // The charger settings ride on the same save: with the configuration
+    // rejected they are not written either, and no message below may claim
+    // success. (The Solar and EV buttons report the failure in their own
+    // corner instead of their "saved ✓".)
+    if ($("cfg_ocpp_on")) msg("ocpp_msg", "car charger not saved — the settings save failed", "warn");
+    return false;
+  }
   // The OCPP settings are saved by their own endpoint and read back from the
   // OCPP view, so do that BEFORE fillSettingsFields: fillSettingsFields
   // re-reads the charger checkboxes from the global OCPP view. Running it
   // first would re-check them from the stale view, and this POST would then
   // send the reverted values (e.g. "draw passes the grid meter" snapping back
   // on) and read the password field only after it was masked.
+  let ocppOk = true;
   if ($("cfg_ocpp_on")) {
     const body = { settings: {
       enabled: $("cfg_ocpp_on").checked,
@@ -4713,39 +4802,42 @@ async function saveSettings() {
     const pw = $("cfg_ocpp_pw").value;
     if (pw) body.settings.ocpp_password = pw;   // empty keeps the stored one
     const ro = await call("/api/v1/ocpp", body);
+    ocppOk = ro.ok;
     if (ro.ok) OCPP = ro.j;
     if (ro.status !== 403) msg("ocpp_msg",
       ro.ok ? "car charger saved" : "car charger: " + ((ro.j || {}).error || ro.status),
       ro.ok ? "" : "warn");
     renderOcpp();
   }
-  if (r.ok) {
-    CFG = j;
-    $("s_cfg").textContent = JSON.stringify(j, null, 2);
-    fillSettingsFields(j);
-    // Refresh `devices` so the Overview shows/hides Solar, EV and Keep-On at once.
-    loadStatus();
-  }
+  CFG = j;
+  $("s_cfg").textContent = JSON.stringify(j, null, 2);
+  fillSettingsFields(j);
+  // Refresh `devices` so the Overview shows/hides Solar, EV and Keep-On at once.
+  loadStatus();
+  return ocppOk;
 }
 
 // Country presets, mirroring TariffConfig::preset_values() in tariff.rs.
 // Selecting one fills the fields a new install should not have to work out
 // (VAT, typical grid tariff, export fee); the user still edits them freely.
 const TARIFF_PRESETS = {
-  dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
-  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_floor_eur_kwh: 0.0 },
+  dk: { preset: "dk", import_markup_eur_kwh: 0.05, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0165, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
+  se: { preset: "se", import_markup_eur_kwh: 0.056, import_markup_spot_share: 0.05, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.25, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
+  fi: { preset: "fi", import_markup_eur_kwh: 0.04, import_markup_spot_share: 0, hourly_grid_share: 0, hourly_extra_eur_kwh: 0.0, vat_rate: 0.255, vat_on_import: true, export_fee_eur_kwh: 0.01, export_markup_spot_share: 0, export_floor_eur_kwh: 0.0 },
 };
 
 function applyTariffPreset() {
   const p = TARIFF_PRESETS[$("cfg_tariff_preset").value];
+  TARIFF_PRESET_HOURLY_SHARE = p ? p.hourly_grid_share : null;
   if (!p) return;
   $("cfg_tariff_enabled").value = "true";
   $("cfg_tariff_markup").value = p.import_markup_eur_kwh;
-  if (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.tariff) {
-    CFG.policy.optimizer.tariff.import_markup_spot_share = p.import_markup_spot_share;
-    CFG.policy.optimizer.tariff.hourly_grid_share = p.hourly_grid_share;
-  }
+  $("cfg_tariff_import_share").value = pct100(p.import_markup_spot_share);
+  $("cfg_tariff_export_share").value = pct100(p.export_markup_spot_share);
+  // Fill the form only: CFG stays the saved document (the diff baseline),
+  // so the shares the preset changed still differ from it and reach the
+  // server in the save's patch. The hourly grid share (already stored in
+  // TARIFF_PRESET_HOURLY_SHARE above) has no field of its own.
   $("cfg_tariff_hourly_extra").value = p.hourly_extra_eur_kwh;
   $("cfg_tariff_vat").value = p.vat_rate;
   $("cfg_tariff_vat_import").checked = p.vat_on_import;
@@ -4999,7 +5091,15 @@ async function wzApply() {
   if ($("wz_addr").value.trim()) c.solar.address = $("wz_addr").value.trim();
   c.prices = Object.assign(c.prices || {}, { enabled: true, area, currency: "EUR", display_currency: "" });
   const op = c.policy.optimizer = c.policy.optimizer || {};
+  const prev = Object.assign({}, op.tariff);
+  const prevPreset = TARIFF_PRESETS[prev.preset];
   const tf = Object.assign(op.tariff || {}, TARIFF_PRESETS[dk ? "dk" : area.startsWith("SE") ? "se" : "fi"], { enabled: true });
+  // Re-running the guide must not wipe spot shares fine-tuned away from the
+  // previous preset's defaults. A share that still equals that preset's value
+  // follows the newly selected country instead.
+  for (const k of ["import_markup_spot_share", "export_markup_spot_share"]) {
+    if (prev[k] != null && (!prevPreset || prev[k] !== prevPreset[k])) tf[k] = prev[k];
+  }
   if (!dk) {
     tf.import_markup_eur_kwh = (parseFloat($("wz_markup").value) || 0) / wzRate();
     tf.vat_rate = parseFloat($("wz_vat").value) || 0;
@@ -5020,7 +5120,13 @@ async function wzApply() {
   }
   op.sell_from_battery = $("wz_sell").checked;
   if (op.sell_from_battery && $("wz_export_fee").value !== "") {
-    op.tariff.export_fee_eur_kwh = Math.max(0, parseFloat($("wz_export_fee").value) || 0) / wzRate();
+    // A negative fee is a premium to export (paid more than spot).
+    const fee = parseFloat($("wz_export_fee").value);
+    if (Number.isFinite(fee)) tf.export_fee_eur_kwh = fee / wzRate();
+  } else if (Number.isFinite(prev.export_fee_eur_kwh)) {
+    // A blank fee field (or selling off) keeps the stored fee instead of
+    // letting the preset overwrite it.
+    tf.export_fee_eur_kwh = prev.export_fee_eur_kwh;
   }
   if ($("wz_pv").value === "yes") {
     const own = $("wz_pv_conn").value === "own";
@@ -5104,7 +5210,7 @@ function wireDriverSettings() {
   });
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
   $("cfg_solar_strings").addEventListener("input", recountSolarStrings);
-  $("save-settings").addEventListener("click", saveSettings);
+  $("save-settings").addEventListener("click", () => saveSettings("base"));
   if ($("ocpp-toggle")) $("ocpp-toggle").addEventListener("click", ocppToggle);
   if ($("ocpp-charge-now")) $("ocpp-charge-now").addEventListener("click", () => ocppChargeNow(true));
   if ($("ocpp-cancel-now")) $("ocpp-cancel-now").addEventListener("click", () => ocppChargeNow(false));
@@ -5112,12 +5218,14 @@ function wireDriverSettings() {
   if ($("ocpp-stop")) $("ocpp-stop").addEventListener("click", () => ocppManual(false));
   if ($("ocpp_amps")) $("ocpp_amps").addEventListener("input", () => { $("ocpp_amps_val").textContent = $("ocpp_amps").value; });
   if ($("save-solar")) $("save-solar").addEventListener("click", async () => {
-    await saveSettings();
-    msg("solar_msg", "saved ✓");
+    // "solar": skip the hidden tariff fields (they are the Base
+    // information save's business) and only claim success on a real save.
+    const ok = await saveSettings("solar");
+    msg("solar_msg", ok ? "saved ✓" : "not all settings saved — see the error messages", ok ? "" : "warn");
   });
   if ($("save-evcfg")) $("save-evcfg").addEventListener("click", async () => {
-    await saveSettings();
-    msg("evcfg_msg", "saved ✓");
+    const ok = await saveSettings("ev");
+    msg("evcfg_msg", ok ? "saved ✓" : "not all settings saved — see the error messages", ok ? "" : "warn");
   });
   if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnableOrConnect);
   if ($("emaldo_disable")) $("emaldo_disable").addEventListener("click", emaldoDisable);

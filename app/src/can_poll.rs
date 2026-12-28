@@ -1095,7 +1095,7 @@ impl SeatWatch {
                     "error",
                     "can",
                     format!(
-                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {}` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
+                        "battery {}-{}: on the bus but not reporting (stuck) — capture raw frames with `lce probe can-poke {} {}`; vendor remedies: `lce probe can-reset {} {}` (cabinet seat power-cycle over CAN type 2, works without sidecar Bmtp) or `lce probe mcu-reset {} --mcu-port /dev/ttymxc2` (Bmtp 0x000b, 0-based pack index); stop vendor app / lce-driver first",
                         s.0, s.1, s.0, s.1, s.0, s.1, s.1.saturating_sub(1)
                     ),
                 );

@@ -509,9 +509,10 @@ lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
   `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
   `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
 - **Live-hardware caveat (observed on v0.29.0, 2026-12-16):** on live sidecars
-  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` times out if the
-  sidecar's **Bmtp** server is silent — the exact same condition under which
-  `probe mcu` times out on `0x1000–0x1012` (see `REGISTERS.md` "Live result on
+  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` timed out, like
+  `probe mcu` on `0x1000–0x1012`. On `/dev/mcu1` it cannot work: the kernel
+  module sends every write as a LoRa packet, so both commands now refuse that
+  node and need `--mcu-port /dev/ttymxc2` (see `REGISTERS.md` "Live result on
   the MCU link" and `DRIVER_OPERATION.md` §"The MCU link (sidecar)"). The web
   UI's MCU card (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not
   Bmtp, so it does not prove `0x000b` is reachable. `probe mcu-reset` already

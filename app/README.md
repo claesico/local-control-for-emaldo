@@ -133,7 +133,7 @@ binaries; bridge commands exist only in the developer build.
 ```bash
 # read-only diagnostics (never write setpoints; safe to run while the
 # vendor app owns the MCU only if the port is free):
-lce --mcu-probe [--mcu-port /dev/mcu1] [--mcu-timeout-ms N]
+lce --mcu-probe --mcu-port /dev/ttymxc2 [--mcu-timeout-ms N]
 lce --mcu-raw-dump SECS [--mcu-port /dev/mcu1]
 lce --can-probe [--can-iface can0] [--can-seconds N]
 lce [--config PATH] --prices-probe
@@ -142,8 +142,10 @@ lce [--config PATH] --prices-probe
 `--mcu-probe` sends the vendor app's read-only Bmtp set (0x1000/1001/1002/
 1003/1004/1005/1006/1007/1008/1009/100A/100E/100F/1011) and reads the
 HiSolar 0x0FA0×43 / 0x0FAF×18 blocks through 0x1012, then prints JSON.
-`--mcu-raw-dump` opens the device and prints whatever the kernel driver
-queues (it sends no user frames). `--can-probe` passively reassembles DIN
+It refuses `/dev/mcu1` on live: that is the kernel module's node, where every
+write is sent as a LoRa packet. `--mcu-raw-dump` opens the device and prints
+what arrives, on `/dev/mcu1` the received LoRa packets (it sends no user
+frames). `--can-probe` passively reassembles DIN
 pages and decodes the BAK battery TLV.
 
 **Recovering a stuck battery module (`lce probe mcu-reset`):** a pack that
@@ -152,8 +154,10 @@ poller) can be soft-reset through the housekeeping MCU with the vendor's
 `0x000b ResetModule` (`docs/BMTPSDK_WIRE_FORMAT.md` §8b):
 
 ```bash
-lce probe mcu-reset <INDEX>   # 0-based Bmtp pack index: CAN seat 1..3 -> 0..2
-lce probe mcu-reset mcu       # housekeeping MCU itself ([0x00, 0x00])
+# INDEX: 0-based Bmtp pack index, CAN seat 1..3 -> 0..2
+lce probe mcu-reset <INDEX> --mcu-port /dev/ttymxc2
+# the housekeeping MCU itself ([0x00, 0x00])
+lce probe mcu-reset mcu --mcu-port /dev/ttymxc2
 ```
 
 It sends `[0x01, INDEX]` and waits for the empty `ResetModuleRsp` ACK (a single
@@ -485,7 +489,8 @@ inverter path is Modbus RTU on the CH9344 ports (see
   the checksum's bytes reversed, so the standard slave walk does not reach it
   (`docs/EV_PROTOCOL.md`).
 - RS485 vs plain UART on the service port is untested (dongle decides);
-  `TIOCSRS485` is best-effort.
+  `TIOCSRS485` is best-effort. On the CH9344 ports it does nothing: that
+  driver (V2.0) has no such ioctl, the chip handles the direction itself.
 - History is local only: raw 5-minute samples for `history.raw_days` (default
   30), then one roll-up line per day kept for `history.rollup_days` (0 =
   forever, a year is a few hundred KiB). See `docs/HISTORY_FORMAT.md` for the

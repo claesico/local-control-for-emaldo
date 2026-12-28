@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **A power-off report from the MCU no longer kills the driver silently.** The
+  vendor's `mcu_driver.ko` sends SIGPWR to every process holding `/dev/mcu1`
+  open when the MCU reports a power-off, and the driver holds that node for the
+  inverter switches. It now logs the reason, writes the event log to flash and
+  exits with status 75; systemd zeroes the setpoint and restarts it, as before.
+- **Bmtp is refused on `/dev/mcu1`.** The kernel module sends every write there
+  as a LoRa packet, so `probe mcu`, `probe mcu-reset`, `--mcu-send` and
+  `mcu_protocol` could never reach the MCU and transmitted instead. The probes
+  now say so (use `--mcu-port /dev/ttymxc2`). With `mcu_protocol` on, the driver
+  logs it once and carries on as if it were off, and keeps `/dev/mcu1` open so
+  the inverter switches still work.
 - **Emaldo cloud: battery, house load and car no longer run backwards in the
   phone app.** Live power now uses the vendor's signs (battery discharge, solar
   and grid import positive; loads and the car negative) and carries the
@@ -17,6 +28,8 @@
   systemd killed it before the last inverter was zeroed (and a start could fail
   the same way). The updater now waits 360 s instead of 180 s before it restores
   the previous version, to leave room for this.
+- Docs: the MCU link, the e-ink modes and the CH9344 RS485 note corrected from
+  Emaldo's GPL source release.
 
 ## v0.38.0 — 2026-12-28
 

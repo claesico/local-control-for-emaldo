@@ -72,6 +72,7 @@ mod phasebal;
 mod planners;
 mod policy;
 mod poll;
+mod powerfail;
 mod price_forecast;
 mod prices;
 #[cfg(test)]
@@ -2245,6 +2246,9 @@ fn main() {
         }
     };
     let _ = std::fs::create_dir_all(&state_dir);
+    // Before the poll thread opens the MCU node: the kernel module signals
+    // whoever has it open when the MCU reports a power-off.
+    powerfail::install();
     // The OCPP lines (`logt!`) reach the web log through this process-wide sink.
     eventlog::install(telem.log().clone());
     // The event log (96 h) is kept in memory and appended to flash at most
@@ -2673,6 +2677,10 @@ fn main() {
     // Outdoor temperature for the load forecast, kept next to the history it
     // is matched against; idle until `policy.optimizer.load_temp` is on.
     outtemp::start(store.dir(), store.clone(), telem.clone());
+    // On the mcu_driver node Bmtp cannot run; the poller logs that and goes on
+    // as if `mcu_protocol` were off.
+    let bmtp =
+        cfg0.hardware.mcu_protocol && !mcu_proto::is_mcu_driver_node(&cfg0.hardware.mcu_port);
     if cfg0.hardware.simulate {
         telem.add_event(
             "warn",
@@ -2684,7 +2692,7 @@ fn main() {
         telem.add_event(
             "info",
             "hermes",
-            if cfg0.hardware.mcu_protocol {
+            if bmtp {
                 "bus disabled: MCU/Bmtp read-only telemetry"
             } else if cfg0.hardware.can_listen {
                 "bus disabled: MCU-sysfs + passive CAN telemetry (vendor app owns the UART)"
@@ -2693,7 +2701,7 @@ fn main() {
             },
         );
     }
-    if cfg0.hardware.mcu_protocol && cfg0.hardware.bus_enabled {
+    if bmtp && cfg0.hardware.bus_enabled {
         telem.add_event(
             "info",
             "hermes",
@@ -2852,7 +2860,7 @@ fn main() {
         dev_id,
         if cfg0.hardware.bus_enabled {
             "enabled"
-        } else if cfg0.hardware.mcu_protocol {
+        } else if bmtp {
             "disabled (MCU/Bmtp read-only)"
         } else if cfg0.hardware.can_listen {
             "disabled (MCU sysfs + passive CAN)"
@@ -2866,10 +2874,21 @@ fn main() {
         }
     );
 
-    // Park forever; threads do the work. SIGTERM kills us — systemd
-    // restarts; state is in the config file, nothing to flush.
+    // Threads do the work. SIGTERM kills us — systemd restarts; state is in
+    // the config file, nothing to flush. SIGPWR only sets a flag: say why we
+    // stop, keep the event log, and fail so that systemd zeroes the setpoint
+    // and restarts (see powerfail.rs).
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if powerfail::seen() {
+            telem.add_event(
+                "error",
+                "main",
+                "the MCU reported a power-off (SIGPWR from mcu_driver): stopping",
+            );
+            telem.log().flush_now();
+            std::process::exit(powerfail::EXIT_CODE);
+        }
     }
 }
 

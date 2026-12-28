@@ -389,6 +389,9 @@ pub struct EventLog {
     boot: u64,
     /// The writer thread waits here; a critical line wakes it.
     wake: (Mutex<()>, Condvar),
+    /// Held while lines are on their way to the disk, so `flush_now` cannot
+    /// return (and the process exit) in the middle of the writer's flush.
+    writing: Mutex<()>,
 }
 
 impl Default for EventLog {
@@ -397,6 +400,7 @@ impl Default for EventLog {
             inner: Mutex::new(Inner::default()),
             boot: now_unix(),
             wake: (Mutex::new(()), Condvar::new()),
+            writing: Mutex::new(()),
         }
     }
 }
@@ -532,6 +536,16 @@ impl EventLog {
     /// Append the pending lines to their day files when a flush is due (see the module
     /// comment). True when something was written.
     pub fn flush_at(&self, now: u64) -> bool {
+        self.flush(now, false)
+    }
+
+    /// Append whatever is pending now, due or not: the process is about to exit.
+    pub fn flush_now(&self) -> bool {
+        self.flush(now_unix(), true)
+    }
+
+    fn flush(&self, now: u64, force: bool) -> bool {
+        let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
         let (dir, taken, lines, was_crit) = {
             let mut guard = self.lock();
             let Inner { persist, names, .. } = &mut *guard;
@@ -544,7 +558,7 @@ impl EventLog {
             }
             let timer = now >= p.last_flush + FLUSH_EVERY;
             let critical = p.crit && now >= p.last_crit_flush + CRITICAL_MIN_GAP;
-            if !timer && !critical {
+            if !timer && !critical && !force {
                 return false;
             }
             p.last_flush = now;
@@ -1782,6 +1796,18 @@ mod tests {
         assert_eq!(segment_day("events-2026123.jsonl"), None);
         assert_eq!(segment_day("events-20261223.jsonl.tmp"), None);
         assert_eq!(segment_day("other.txt"), None);
+    }
+
+    #[test]
+    fn flush_now_writes_what_is_not_due_yet() {
+        let t = Tmp::new("now");
+        let now = now_unix();
+        let l = persisted(&t.0, now);
+        l.push("info", "main", "last words");
+        assert!(!l.flush_at(now + 1), "not due");
+        assert!(l.flush_now());
+        assert!(t.text(&day_of(now_unix())).contains("last words"));
+        assert!(!l.flush_now(), "nothing left");
     }
 
     #[test]

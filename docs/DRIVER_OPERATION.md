@@ -1107,6 +1107,44 @@ source and 1.0.4 live behaviour could differ, the version is noted below**.
 Do not hot-swap `/root/bin/mcu_driver.ko` on a running battery casually:
 removing/reloading it tears down UART2/Din state and resets the sidecar link.
 
+A few details from the source check that the subsections below do not cover:
+
+- **The sidecar itself** is an STM32F1-class MCU running RT-Thread (firmware
+  `1.0.4` on this unit); the kernel module is its Din/LoRa + remote-IO
+  interface, and the vendor app's Bmtp/`ww33_send` path lives on **UART3**
+  (`/dev/ttymxc2`) — read-only Bmtp probes there get no answers either (see
+  the live probe results below).
+- **Din answer masks map to MCU pins.** The IO-status report prints
+  `mask = N, status = X` per pin in dmesg: **188/189/190 = inverter 1/2/3**
+  (sysfs `inverter_0..2`), **191 = `ev_red`**, **198 = `ev_green`**,
+  **199 = `con_power`**, **201 = `network_4g_power`**, **204 = the module's
+  own supply**, **181 = backup battery charging**, **183 = DC input present**.
+- **Power-off report (`0xA3`) sends SIGPWR — and `lce` now handles it.** On Din
+  `DIN_CMD_REPORT_POWER_OFF`, the module calls `send_signal_to_user()`:
+  `send_sig(SIGPWR, task, 0)` to every `user_pid[]` opener of `/dev/mcu1`
+  (`SIGPWR`'s default action terminates the process). Before the poll thread
+  opens the node, `lce` installs a `SIGPWR` handler (`powerfail::install`) that
+  only sets an atomic flag (async-signal-safe); the main thread notices within
+  ~1 s, logs the reason, flushes the event log to flash
+  (`EventLog::flush_now`) and exits with status `75` (`EX_TEMPFAIL`), so
+  systemd zeroes the setpoint (`ExecStopPost`, `TimeoutStopSec=120` covers it)
+  and restarts the driver (`Restart=on-failure`; `ExecStartPre` zeroing is
+  covered by `TimeoutStartSec=120`). What makes the MCU send `0xA3` is not
+  visible in the source, and it has not been seen live (the handler is
+  exercised by a unit test that delivers `SIGPWR` to a worker thread and by a
+  simulate-mode run).
+- **`lce` refuses Bmtp on `/dev/mcu1`.** `mcu_proto::is_mcu_driver_node`
+  identifies the node by its char-device class
+  (`/sys/dev/char/<maj>:<min>/subsystem` canonicalizing to `…/class/mcu`;
+  verified live: `/dev/mcu1` is `243:0` with `subsystem -> /sys/class/mcu`),
+  and `Client::open` returns an error pointing to `/dev/ttymxc2`, so `probe
+  mcu`, `probe mcu-reset`, `--mcu-send` and `mcu_protocol` cannot use that
+  node (the emulator's FIFO/pty stand-in is not a char device of that class
+  and still works). With `mcu_protocol` left on for that node, the poller
+  logs `"mcu_protocol ignored on …"` once, counts Bmtp as off, and keeps the
+  gate fd held so the inverter switch writes still work.
+
+
 ### Port, node naming and why the device is `/dev/mcu1` on UART2
 
 - The platform driver `mcu_driver` matches DT **`compatible = "fsl,lora-uart"`**
@@ -1412,12 +1450,16 @@ per-pack current lasting tens of minutes is this bleed, not pack balancing.
   holds `/dev/mcu1` open (otherwise MCU switch writes drop silently and
   `sleep.sleeping = true` can be reported while inverters stay on).
 - **`mcu_protocol` stays false on live.** Bmtp on `/dev/mcu1` fails by
-  construction: `mcu_write` wraps non-raw writes in Din `0xF0` LoRa
-  transmit frames and `/dev/mcu1` readers receive only `0xA0` LoRa RX
-  payloads repacked into 32-byte rssi/snr/length slots (non-Din UART bytes
-  are discarded by the kernel parser). Bmtp on `/dev/ttymxc2` also timed
-  out in our tests, while Din IO at 115200 on UART2 answers. Enabling
-  `mcu_protocol` only logs a connect/timeout pair every few seconds.
+  construction — writes become LoRa transmit frames and readers get only
+  32-byte LoRa RX slots — and `lce` refuses to open that node for Bmtp at
+  all (logs `"mcu_protocol ignored on …"` once and counts Bmtp as off,
+  keeping the gate fd held). Bmtp on `/dev/ttymxc2` also timed out in our
+  tests: read-only probes on 2026-12-28 got **0 responses at both 9600
+  and 115200 baud** (all 14 read commands timed out at 500 ms; a 2 s
+  passive `--mcu-raw-dump` saw 0 bytes), so baud mismatch alone does not
+  explain that silence. Din IO at 115200 on UART2 answers. Enabling
+  `mcu_protocol` on a genuinely Bmtp-capable port still only makes sense
+  in a controlled window (the MCU is single-master).
 - **Never write MCU switch sysfs without an opener — and avoid a second
   opener while `lce` runs:** switch writes (`inverter_*`, `con_power`,
   `network_4g_power`, `ev_*`) drop silently with `no user open driver`

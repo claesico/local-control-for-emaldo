@@ -152,7 +152,8 @@ and `docs/API.md` for the REST API.
   normal Din device driven over `/dev/mcu1` via `mcu_driver.ko`; userspace uses
   **sysfs** (`/sys/class/mcu/mcu1/inverter_*`, `ev_red/green`, `con_power`,
   `mcu_status`, …) — the vendor app does the same via literal `echo N > …`
-  commands, not raw Bmtp frames (raw `write()` to `/dev/mcu1` fails EFAULT).
+  commands, not raw Bmtp frames (the module sends what is written to
+  `/dev/mcu1` as a LoRa packet; a raw `write()` was also seen to fail EFAULT).
 * Idle when unopened; polls while a process holds the device. Din frames parse
   when driven (`Din_data_analysis`, `Din_xor`), so the link is alive.
 * `temperature = -999` is the MCU's "no reading" sentinel, not a fault. The only

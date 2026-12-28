@@ -29,7 +29,7 @@ impl SerialPort {
     /// Open a device that may be either a tty or a raw character device.
     /// `/dev/mcu1` is a kernel char device (the UART is owned by the MCU
     /// driver), so `tcgetattr` returns ENOTTY there; that is not an error
-    /// for the read-only MCU/Bmtp path. TTYs are still configured 8N1.
+    /// for `--mcu-raw-dump`. TTYs are still configured 8N1.
     pub fn open_mcu(port: &str, baud: u32) -> Result<SerialPort, String> {
         Self::open_inner(port, baud, true)
     }
@@ -152,9 +152,10 @@ impl SerialPort {
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        // /dev/mcu1 is a message-oriented char device: its write() returns
-        // the driver's packet size (20 for a 12-byte Bmtp frame), not the
-        // number of user bytes consumed. std File::write_all would then
+        // /dev/mcu1 is a message-oriented char device: its write() wraps the
+        // bytes in a Din SEND_LORA frame and returns that frame's size (20
+        // for 12 bytes), not the number of user bytes consumed (Bmtp no
+        // longer goes there, `mcu_proto`). std File::write_all would then
         // slice past the end of the buffer and panic. Use one write() per
         // chunk and stop when the driver reports >= the remaining bytes.
         let mut off = 0usize;

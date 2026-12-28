@@ -355,9 +355,9 @@ ports.
 ### Live result on the MCU link
 
 The link is **not dead**. The MCU is alive and answers kernel-driver
-"Din" queries on UART2 at 115200; what is dead is the sidecar's **Bmtp
-application layer**, plus an operational trap that made the link look
-dead. Full Din protocol detail and the trap list are in
+"Din" queries on UART2 at 115200. Bmtp cannot run over that link (the
+kernel module sends every write as a LoRa packet), and an operational trap
+made the link look dead. Full Din protocol detail and the trap list are in
 [DRIVER_OPERATION.md](DRIVER_OPERATION.md) "The MCU link (sidecar)".
 Summary:
 
@@ -367,10 +367,12 @@ Summary:
   `--mcu` path; Bmtp polls there get **no answers either** (tested with
   `--mcu-probe --mcu-port /dev/ttymxc2`).
 - **Bmtp timeouts persist on both ports** (`mcu command 0x1000: timeout`
-  from `--mcu-probe` on `/dev/mcu1` and on `/dev/ttymxc2`). The
-  sidecar's Din IO layer responds (status/version/IO queries) while its
-  Bmtp server (in the firmware region beyond the shipped OTA artifact)
-  is silent — hung task or never reachable on this unit's link.
+  from `--mcu-probe` on `/dev/mcu1` and on `/dev/ttymxc2`). On
+  `/dev/mcu1` that is the kernel module's doing: the request goes out as
+  a LoRa packet and never reaches the MCU as a command. On
+  `/dev/ttymxc2` the cause is open. `--mcu-probe` uses
+  `hardware.mcu_baud` (default 115200), while `BMTPSDK_WIRE_FORMAT.md` §9
+  puts that bus at 9600; no probe at 9600 is on record.
 - Sysfs writes (`con_power` etc.) are silently dropped unless a process
   holds `/dev/mcu1` open (dmesg: `no user open driver`). All earlier
   "unreachable" tests wrote without an opener; with `exec 8<>/dev/mcu1`
@@ -380,8 +382,8 @@ Summary:
   pulse; no boot banner appears on the UART. The vendor's keepalive
   auto-reset fails the same way.
 - The kernel driver consumes Din response frames itself (they never
-  reach readers of `/dev/mcu1`); only non-Din bytes (i.e. a Bmtp
-  response, if one ever came) are delivered to userspace.
+  reach readers of `/dev/mcu1`); only received LoRa packets are delivered
+  to userspace.
 
 - `/dev/mcu1` has the write quirk: `write()` returns the driver's packet
   size (20) for a 12-byte Bmtp frame; `std::io::Write::write_all` panics.

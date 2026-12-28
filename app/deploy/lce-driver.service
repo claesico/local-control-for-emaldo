@@ -21,7 +21,8 @@ Restart=on-failure
 RestartSec=5
 # Also covers ExecStopPost. With family "auto" and the default 1.5 s timeout the
 # zeroing needs about 21 s for three awake inverters and 71 s while they sleep.
-# A shorter limit kills it before every inverter has been zeroed.
+# A shorter limit kills it before every inverter has been zeroed. The updater's
+# rollback timer (ROLLBACK_AFTER_SECS in update.rs) has to outlast this.
 TimeoutStopSec=120
 MemoryMax=64M
 TasksMax=64

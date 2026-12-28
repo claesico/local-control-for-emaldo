@@ -32,7 +32,10 @@ const TOKEN_FILE: &str = "update-token";
 /// Written by a freshly started program; checked by the rollback timer.
 const HEALTHY_FILE: &str = "update-healthy";
 const SERVICE: &str = "lce-driver";
-const ROLLBACK_AFTER_SECS: u32 = 180;
+/// Must outlast a slow restart: 3 s delay, up to 120 s to stop
+/// (`TimeoutStopSec`), up to 90 s to start (systemd's default) and
+/// `HEALTHY_AFTER`. Otherwise a good update is rolled back.
+const ROLLBACK_AFTER_SECS: u32 = 300;
 /// Timers are otherwise allowed to fire up to a minute late.
 const PRECISE: &str = "--timer-property=AccuracySec=1s";
 /// Run time after which a new program counts as healthy.
@@ -634,6 +637,26 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slow but good restart must not trigger the rollback.
+    #[test]
+    fn rollback_outlasts_the_slowest_restart() {
+        let unit = include_str!("../deploy/lce-driver.service");
+        let stop: u64 = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.parse().ok())
+            .expect("stop limit in seconds");
+        assert!(
+            !unit.contains("TimeoutStartSec="),
+            "the 90 below is the default"
+        );
+        let slowest = 3 + stop + 90 + HEALTHY_AFTER.as_secs();
+        assert!(
+            u64::from(ROLLBACK_AFTER_SECS) > slowest,
+            "needs {slowest} s"
+        );
+    }
 
     #[test]
     fn only_a_higher_version_number_counts_as_newer() {

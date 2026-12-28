@@ -52,7 +52,9 @@ pub struct Inputs<'a> {
     pub min_spread: f64,
     /// Wear cost EUR/kWh per unit of grid energy moved (applied per cycle).
     pub wear_eur_per_kwh: f64,
-    /// Housekeeping bleed, W (battery loses this at rest).
+    /// Housekeeping bleed, W (battery loses this at rest). The caller
+    /// passes its measured value only once the estimate has settled; until
+    /// then it passes 0 and `idle_cost_w` stands in (see below).
     pub self_consumption_w: f64,
     /// Slots the schedule pins to idle (hard constraint).
     pub forced_idle: &'a [i64],
@@ -85,7 +87,9 @@ pub struct Inputs<'a> {
     /// makes micro-arbitrage below the awake cost, and pointless 0-action
     /// slots, lose to Sleep on the DP's own account. The caller passes the
     /// doze threshold (`sleep.doze_pv_w`), which is exactly the PV level at
-    /// which running the inverters stops paying for itself.
+    /// which running the inverters stops paying for itself. It applies only
+    /// until the caller has a settled bleed measurement (`self_consumption_w`
+    /// > 0); the measured draw then replaces it.
     pub idle_cost_w: f64,
     /// The setpoint (W) the current slot is already running on, from the
     /// previous plan of the same slot; None at a slot boundary or on the
@@ -302,11 +306,22 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         }
         v
     };
+    let bleed_wh = inp.self_consumption_w.max(0.0) * slot_h;
     // Awake cost of slot k: the inverters' own draw, bought at the import
     // price of the hour. Charged for every action slot and for idle slots
     // outside sleep runs, so no plan slips past it by idling at a token
-    // wattage.
-    let awake_eur = |k: usize| -> f64 { inp.idle_cost_w.max(0.0) / 1000.0 * slot_h * import[k] };
+    // wattage. A measured draw (`self_consumption_w`) already leaves the pack
+    // as bleed in those slots, so only the part that did not (`drained_wh`
+    // short of it: an empty pack, or a rest rounded to its state band) is
+    // bought. `idle_cost_w` stands in until a settled draw is measured.
+    let awake_eur = |k: usize, drained_wh: f64| -> f64 {
+        let bought_wh = if bleed_wh > 0.0 {
+            (bleed_wh - drained_wh).max(0.0)
+        } else {
+            inp.idle_cost_w.max(0.0) * slot_h
+        };
+        bought_wh / 1000.0 * import[k]
+    };
 
     let steps = (span / GRID_WH).ceil().max(1.0) as usize;
     let band = span / steps as f64;
@@ -321,7 +336,6 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     };
 
     let start_idx = index_of(cap_wh * inp.soc / 100.0);
-    let bleed_wh = inp.self_consumption_w.max(0.0) * slot_h;
     // Wear is paid on every kWh moved, either way. The minimum spread is a
     // hurdle for a whole cycle, so only charging pays it: on both legs it
     // would count twice, and stored energy is already bought and past it.
@@ -398,7 +412,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             let e_now = energy_of(j);
             if forced[k] {
                 let j2 = index_of((e_now - bleed_wh).max(floor_wh_const));
-                value_cur[j] = value_next[j2] + awake_eur(k);
+                value_cur[j] = value_next[j2] + awake_eur(k, e_now - energy_of(j2));
                 arg[k][j] = (j2 as u16, 0);
                 continue;
             }
@@ -427,7 +441,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                     }
                 };
                 let c = step_cost(e_base, target_j, true).unwrap_or(0.0);
-                value_cur[j] = c + awake_eur(k) + value_next[target_j];
+                value_cur[j] = c + awake_eur(k, e_now - e_base) + value_next[target_j];
                 arg[k][j] = (target_j as u16, w as i32);
                 continue;
             }
@@ -470,8 +484,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 };
                 let cap_rev = bal.rev_eur * delivered_frac;
                 let energy_rev = f64::from(w.abs()) * slot_h / 1000.0 * bal.energy_rate;
-                value_cur[j] =
-                    base_cost - cap_rev - energy_rev + awake_eur(k) + value_next[target_j];
+                value_cur[j] = base_cost - cap_rev - energy_rev
+                    + awake_eur(k, e_now - e_base)
+                    + value_next[target_j];
                 arg[k][j] = (target_j as u16, w);
                 continue;
             }
@@ -494,11 +509,11 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 if can_sleep[k] {
                     0.0
                 } else {
-                    awake_eur(k)
+                    awake_eur(k, e_now - energy_of(j_rest))
                 }
             } else {
                 // Steering back into the balancing reserve band is a real move.
-                step_cost(e_base, j_rest, true).unwrap_or(0.0) + awake_eur(k)
+                step_cost(e_base, j_rest, true).unwrap_or(0.0) + awake_eur(k, e_now - e_base)
             };
             let mut best = value_next[j_rest] + rest_cost;
             let mut best_to = j_rest as u16;
@@ -524,7 +539,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 let Some(cost) = step_cost(e_base, target_j, false) else {
                     return;
                 };
-                let c = cost + awake_eur(k) + value_next[target_j];
+                let c = cost + awake_eur(k, e_now - e_base) + value_next[target_j];
                 let cmp = c - keep(net_w as i32);
                 if cmp < best_cmp {
                     best_cmp = cmp;
@@ -1670,6 +1685,92 @@ mod tests {
             "priced standby: sleep at the peak ({})",
             p.reason
         );
+    }
+
+    #[test]
+    fn dpp_measured_bleed_is_bought_only_when_the_pack_is_empty() {
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| (now + i as i64 * 900, 0.20, 0.20))
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 0.0;
+        i.sleep_min_slots = 0; // never sleeps: every slot burns standby
+        i.idle_cost_w = 150.0;
+        // Half full: the pack supplies the whole day's draw, nothing is
+        // bought or moved. The trajectory is the assertion: every slot
+        // rests at 0 W while the pack only slides down by the bleed
+        // (160 W x 24 h = 25.6 %), never charging, ending above the floor.
+        i.self_consumption_w = 160.0; // two state bands per slot
+        i.soc = 50.0;
+        let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().all(|s| s.power_w == 0.0),
+            "full: a slot moved power ({})",
+            p.reason
+        );
+        let ends: Vec<f64> = p.slots.iter().filter_map(|s| s.soc_end).collect();
+        let floor =
+            crate::optimizer::planner_floor_percent(i.reserve_percent, i.reserve_margin_percent);
+        let drained = 160.0 * 24.0 * 100.0 / 15000.0;
+        assert!(
+            !ends.is_empty()
+                && ends.windows(2).all(|w| w[1] <= w[0] + 0.01)
+                && (*ends.first().expect("ends") - 50.0).abs() < 0.5
+                && (*ends.last().expect("ends") - (50.0 - drained)).abs() < 0.5
+                && *ends.last().expect("ends") > floor,
+            "full: pack should just bleed down to {:.1} (floor {floor}), \
+             ends {:.1} -> {:?} ({})",
+            50.0 - drained,
+            ends.first().unwrap_or(&50.0),
+            ends.last(),
+            p.reason
+        );
+        assert!(p.est_saving_eur.abs() < 0.01, "full: {}", p.est_saving_eur);
+        // At the floor the grid supplies all of the measured draw, and a draw
+        // between two bands is no reason to charge the pack first: every slot
+        // rests while only the bleed is bought.
+        i.self_consumption_w = 200.0;
+        i.soc = 8.0;
+        let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().all(|s| s.power_w == 0.0),
+            "empty: a slot moved power ({})",
+            p.reason
+        );
+        let expected = 96.0 * 0.200 * 0.25 * 0.20;
+        assert!(
+            (p.est_saving_eur + expected).abs() < 0.01,
+            "empty: {} vs expected -{}",
+            p.est_saving_eur,
+            expected
+        );
+    }
+
+    #[test]
+    fn dpp_standby_is_not_counted_twice_when_waking_for_a_discharge() {
+        // One dearer quarter in a flat night. Serving the house there earns
+        // more than the awake quarter drains from the pack, but less than
+        // that drain plus the same draw billed again at the import price.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = if i == 48 { 0.30 } else { 0.20 };
+                (now + i as i64 * 900, p, 0.20)
+            })
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 800.0;
+        i.sleep_min_slots = 4;
+        i.self_consumption_w = 200.0;
+        i.idle_cost_w = 150.0;
+        let p = plan(&i).expect("plan");
+        assert_eq!(p.slots[48].intent, Intent::Discharge, "{}", p.reason);
+        assert_eq!(p.slots[20].intent, Intent::Sleep, "{}", p.reason);
+        // A drain dearer than what the quarter earns still sleeps through.
+        i.self_consumption_w = 600.0;
+        let p = plan(&i).expect("plan");
+        assert_eq!(p.slots[48].intent, Intent::Sleep, "{}", p.reason);
     }
 
     #[test]

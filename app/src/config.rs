@@ -1176,6 +1176,9 @@ pub struct SleepConfig {
     /// hourly probe wakes them for `probe_secs` to re-measure; PV at
     /// `wake_pv_w` or above ends the doze, as does any plan activity or
     /// the pre-wake window of the next non-sleep slot.
+    /// The DP planner also uses this as its awake-slot standby hurdle — but
+    /// only until a settled bleed measurement exists (see
+    /// `optimizer.self_consumption_w`); the measurement then replaces it.
     pub doze_pv_w: f64,
     pub doze_delay_secs: u64,
 }
@@ -1226,6 +1229,10 @@ pub struct OptimizerConfig {
     /// 0, shown as policy.self_consumption_w); >0 = fixed override. The
     /// optimizer uses it to buy the bleed directly from the grid in cheap
     /// slots ("hold") instead of round-tripping it through the battery.
+    /// The DP planner plans on the measurement only once it has settled
+    /// (about a quarter-hour after the first sample); until then
+    /// `sleep.doze_pv_w` stays its standby hurdle. A fixed override always
+    /// counts as settled.
     #[serde(default)]
     pub self_consumption_w: f64,
     /// Periodic balancing charge (the vendor's `full_charge_interval`):

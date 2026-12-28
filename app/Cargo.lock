@@ -605,6 +605,7 @@ dependencies = [
  "lce-proto",
  "libc",
  "pbkdf2",
+ "pendulum-planner",
  "rcgen",
  "ring",
  "rsa",
@@ -721,6 +722,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
+]
+
+[[package]]
+name = "pendulum-planner"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb9c5a9aeb93157344980581cbc89be27fe9d2e26b8d26ebfcce5f4fe5dc0b61"
+dependencies = [
+ "lce-planner-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

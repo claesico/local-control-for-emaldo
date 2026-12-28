@@ -14,10 +14,13 @@ description = "Lean Rust driver for the Emaldo Power Core 2.0 module. Phase 1: r
 # developer/research build option. Release binaries are driver-only.
 default = []
 bridge = []
+# Pendulum as an extra planner (docs/PLANNER_PLUGINS.md).
+pendulum = ["dep:pendulum-planner"]
 
 [dependencies]
 lce-proto = { path = "../bridge/crates/lce-proto" }
 lce-planner-api = { path = "../bridge/crates/planner-api" }
+pendulum-planner = { version = "0.1.1", features = ["lce"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
@@ -41,3 +44,8 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# pendulum-planner takes lce-planner-api from crates.io; use this tree's copy
+# so both sides share one `Planner` trait.
+[patch.crates-io]
+lce-planner-api = { path = "../bridge/crates/planner-api" }

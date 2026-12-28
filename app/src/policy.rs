@@ -5824,6 +5824,37 @@ Connection: close
             assert_eq!(rec.pv_routing, on);
         }
     }
+
+    #[cfg(feature = "pendulum")]
+    #[test]
+    fn pendulum_plans_what_the_schedule_runs() {
+        use crate::optimizer::Intent;
+        // 4 kW of sun over a 500 W house, all day.
+        let mut s = st_with(50.0);
+        s.solar.next_hours = (0..30)
+            .map(|h| crate::telemetry::SolarSlot {
+                start: s.prices.next_slots[0].start + h * 3600,
+                local_hhmm: String::new(),
+                power_w: 4000.0,
+            })
+            .collect();
+        let mut c = cfg_opt();
+        let plan = |c: &PolicyConfig| {
+            preview_plan_with_inputs(c, &s, "pendulum", None, None, &PlannerContext::default())
+                .expect("plan")
+        };
+        let p = plan(&c);
+        assert!(p.reason.contains("pendulum"), "{}", p.reason);
+        assert!(p.slots.iter().any(|s| s.power_w > 0.0), "{}", p.reason);
+        // Idle, and a charge target the pack has passed: the host runs 0 W, so
+        // the surplus must not be planned into the pack.
+        for code in [0x00, 20] {
+            c.override_slots = vec![code; 96];
+            for s in plan(&c).slots {
+                assert_eq!((s.intent, s.power_w), (Intent::Idle, 0.0), "{code}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

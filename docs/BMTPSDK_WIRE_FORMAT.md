@@ -616,7 +616,7 @@ Not framing, but they explain "no answer":
 
 | # | our code | vendor | note |
 |---|---|---|---|
-| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` (`app/src/config.rs:552-557`) | polls `/dev/ttymxc2` (vaddr `0x11852b1`); `docs/REGISTERS.md` records that bus as **9600 8N1** | on the reference unit the bmtp poller must be `/dev/ttymxc2` @ 9600 |
+| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` (`app/src/config.rs:552-557`) | polls `/dev/ttymxc2` (vaddr `0x11852b1`); `docs/REGISTERS.md` records that bus as **9600 8N1** | on the reference unit the bmtp poller must be `/dev/ttymxc2` @ 9600. **Live check 2026-12-28:** read-only `--mcu-probe` on `/dev/ttymxc2` got 0 responses at **9600 and at 115200** (and a 2 s passive dump saw 0 bytes), so the baud mismatch alone does not explain the silence on that unit — see `REGISTERS.md` "Live result on the MCU link" |
 | 9 | `SerialPort::open_mcu(path, baud)` — 8N1 assumed | `go.bug.st/serial` open, `setRawMode`, no parity/stop override observed in the bmtp path | parity/stop bits match if ours are 8N1 |
 
 ## 10. What our code should change

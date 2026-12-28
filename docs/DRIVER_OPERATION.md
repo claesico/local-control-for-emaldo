@@ -1158,7 +1158,10 @@ A few details from the source check that the subsections below do not cover:
 - Baud is hardcoded **`115200`** (`UART_BAUND 115200` and `imx_uart_set_clk`).
   `/dev/ttymxc2` is **UART3** (`status = "okay"` in `hp5000.dts`), the vendor
   app's `--mcu` Bmtp path (`ww33_send` request family) — a different UART from
-  the kernel driver's UART2.
+  the kernel driver's UART2. Read-only Bmtp probes on `/dev/ttymxc2` on the
+  reference unit (2026-12-28) timed out at **both 9600 and 115200** (`stty`
+  showed the port resting at 9600) with a silent RX line — see `REGISTERS.md`;
+  `mcu-reset` via `/dev/ttymxc2` remains untested on live hardware.
 
 ### Exact Din frame format and command/IO codes (`din.c`, `din.h`)
 

@@ -365,14 +365,19 @@ Summary:
   compatible `fsl,lora-uart`) claimed by `mcu_driver.ko` — there is no
   `ttymxc1` node. `/dev/ttymxc2` is UART3, the vendor app's default
   `--mcu` path; Bmtp polls there get **no answers either** (tested with
-  `--mcu-probe --mcu-port /dev/ttymxc2`).
+  `--mcu-probe --mcu-port /dev/ttymxc2` at 9600 and 115200 on 2026-12-28 —
+  0 responses at both; see below).
 - **Bmtp timeouts persist on both ports** (`mcu command 0x1000: timeout`
   from `--mcu-probe` on `/dev/mcu1` and on `/dev/ttymxc2`). On
   `/dev/mcu1` that is the kernel module's doing: the request goes out as
   a LoRa packet and never reaches the MCU as a command. On
-  `/dev/ttymxc2` the cause is open. `--mcu-probe` uses
-  `hardware.mcu_baud` (default 115200), while `BMTPSDK_WIRE_FORMAT.md` §9
-  puts that bus at 9600; no probe at 9600 is on record.
+  `/dev/ttymxc2` the cause is **not baud alone**: on 2026-12-28 a read-only
+  `--mcu-probe --mcu-port /dev/ttymxc2 --mcu-timeout-ms 500 --no-mcu-registers`
+  on the reference unit (vendor app stopped, no other opener of the port) got
+  **0 responses at both 9600 and 115200 baud** (`mcu_baud` is only settable via
+  `hardware.mcu_baud` in `--config`; there is no `--mcu-baud` CLI flag), and a
+  2 s passive `--mcu-raw-dump` on the same port saw **0 bytes** — see
+  `BMTPSDK_WIRE_FORMAT.md` §9 for the 9600 hypothesis this tests.
 - Sysfs writes (`con_power` etc.) are silently dropped unless a process
   holds `/dev/mcu1` open (dmesg: `no user open driver`). All earlier
   "unreachable" tests wrote without an opener; with `exec 8<>/dev/mcu1`

@@ -517,6 +517,10 @@ impl Engine {
             st.battery.power_w,
         );
         let bleed_ema = state.bleed.ema;
+        // The DP planner plans on the measured bleed only once it has
+        // settled (below); the raw EMA keeps feeding the defence hold and
+        // the doze decisions as before.
+        let bleed_settled = state.bleed.settled(now as i64);
 
         let setpoint_w;
         let reason;
@@ -885,6 +889,7 @@ impl Engine {
             s.policy.reason = reason.clone();
             s.policy.summary = summary;
             s.policy.self_consumption_w = bleed_ema;
+            s.policy.bleed_settled = bleed_settled;
             s.policy.fuse = fuse;
             s.control.writes_enabled = cs.writes_enabled;
             s.control.write_count = cs.write_count;
@@ -1163,13 +1168,24 @@ const BLEED_SETTLE_WAKE_SECS: i64 = 60;
 /// Seconds left out after the setpoint changes: the battery is still ramping
 /// to the new setpoint, so its power is not the loss at that setpoint.
 const BLEED_SETTLE_SETPOINT_SECS: i64 = 30;
+/// Seconds from the first accepted sample before the estimate counts as
+/// settled: only then does the DP planner plan on the measured bleed, and
+/// until then `sleep.doze_pv_w` stays its awake-slot hurdle — one early
+/// sample must not flip the micro-discharge economics. About a
+/// quarter-hour of samples.
+const BLEED_SETTLE_MIN_AGE_SECS: i64 = 900;
 
 /// Measured housekeeping bleed: an EMA of what the battery loses while the
 /// inverters are awake at setpoint 0 or at a small hold. Upward corrections
-/// weigh more so an undersized hold heals fast.
+/// weigh more so an undersized hold heals fast. The estimate is `settled()`
+/// once its first sample has aged past `BLEED_SETTLE_MIN_AGE_SECS`; the DP
+/// planner is only fed the measured value then.
 #[derive(Default)]
 struct BleedEstimator {
     ema: f64,
+    /// Unix time the current estimate's first sample was taken (`None`
+    /// until one exists): the age of the estimate, not of the latest one.
+    since: Option<i64>,
     /// No sample is taken before this time (settling).
     settle_until: i64,
     /// Last tick's state, to see a wake-up or a setpoint change. `None` on
@@ -1208,6 +1224,9 @@ impl BleedEstimator {
             _ => return,
         };
         if (0.0..1500.0).contains(&sample) {
+            if self.since.is_none() {
+                self.since = Some(now);
+            }
             self.ema = if self.ema <= 0.0 {
                 sample
             } else if sample > self.ema {
@@ -1216,6 +1235,15 @@ impl BleedEstimator {
                 self.ema * 0.95 + sample * 0.05
             };
         }
+    }
+
+    /// True when the estimate is measured and has aged past
+    /// `BLEED_SETTLE_MIN_AGE_SECS` since its first sample: the DP planner
+    /// may plan on it instead of `sleep.doze_pv_w` (see `PlanKey`). Before
+    /// that, a single early sample must not replace the configured hurdle.
+    fn settled(&self, now: i64) -> bool {
+        self.since
+            .is_some_and(|t0| now - t0 >= BLEED_SETTLE_MIN_AGE_SECS)
     }
 }
 
@@ -1229,6 +1257,10 @@ struct PlanKey {
     discharge_limit_w: i32,
     reserve_milli: i32,
     sleep_min: u32,
+    /// The DP plans on the measured bleed only once it has settled (a
+    /// fixed override always counts): replan when that flips, so the plan
+    /// does not keep the `idle_cost_w` hurdle past the settle moment.
+    bleed_settled: bool,
     balancing: bool,
     /// Fingerprint of reserved grid-balancing windows (task set / powers).
     gr_fingerprint: u64,
@@ -1259,6 +1291,7 @@ impl PlanKey {
             } else {
                 0
             },
+            bleed_settled: cfg.optimizer.self_consumption_w > 0.0 || st.policy.bleed_settled,
             balancing: full_charge_window(
                 cfg.optimizer.full_charge_interval_days,
                 cfg.optimizer.full_charge_last,
@@ -2809,6 +2842,16 @@ fn compute_plan(
     } else {
         st.policy.self_consumption_w
     };
+    // The DP's standby input. While the bleed measurement is still settling
+    // (a first sample must not replace the configured hurdle) it is
+    // withheld, so the DP keeps `idle_cost_w` as its awake-slot hurdle; a
+    // fixed override counts as settled. Greedy and external planners keep
+    // the raw value, as before.
+    let dp_self_consumption_w = if o.self_consumption_w > 0.0 || st.policy.bleed_settled {
+        self_consumption_w
+    } else {
+        0.0
+    };
     let estimated_from = st
         .prices
         .next_slots
@@ -2944,7 +2987,7 @@ fn compute_plan(
             round_trip_eff: o.round_trip_eff,
             min_spread: o.min_spread_eur_kwh,
             wear_eur_per_kwh: o.wear_eur_per_kwh,
-            self_consumption_w,
+            self_consumption_w: dp_self_consumption_w,
             forced_idle: &forced_idle,
             forced: &forced_actions,
             ev_slots: &ev_slots,
@@ -4360,6 +4403,37 @@ mod tests {
     }
 
     #[test]
+    fn bleed_estimate_settles_a_quarter_hour_after_its_first_sample() {
+        // The DP planner may plan on the measured bleed only once the
+        // estimate is settled; a single early sample must not replace the
+        // configured hurdle (dp::Inputs::idle_cost_w).
+        let mut b = BleedEstimator::default();
+        let mut t = 1_000_000;
+        // The first tick counts as a wake-up, so the wake-settle window
+        // passes before the first sample is taken.
+        assert!(!b.settled(t), "nothing measured yet");
+        for _ in 0..40 {
+            b.tick(t, false, Some(0), -80.0);
+            t += 5;
+        }
+        assert!((b.ema - 80.0).abs() < 1.0, "{}", b.ema);
+        let since = b.since.expect("a sample was taken");
+        assert_eq!(since, 1_000_000 + BLEED_SETTLE_WAKE_SECS);
+        // A minute of samples is not settled yet; the estimate settles one
+        // minimum age after its first sample, not at the first sample.
+        assert!(
+            !b.settled(t),
+            "settled {} s after the first sample",
+            t - since
+        );
+        assert!(!b.settled(since + BLEED_SETTLE_MIN_AGE_SECS - 1));
+        assert!(b.settled(since + BLEED_SETTLE_MIN_AGE_SECS));
+        // And without any sample the estimate never settles, however long
+        // the engine runs (inverters asleep or battery charging).
+        assert!(!BleedEstimator::default().settled(t + 10 * BLEED_SETTLE_MIN_AGE_SECS));
+    }
+
+    #[test]
     fn with_selling_on_only_a_planned_sale_keeps_its_power() {
         use crate::optimizer::Intent;
         let mut c = cfg_with("optimize");
@@ -5756,6 +5830,76 @@ Connection: close
                 .collect()
         };
         assert_ne!(sig(&g), sig(&d), "greedy and dp produced identical plans");
+    }
+
+    #[test]
+    fn dp_standby_hurdle_holds_until_the_bleed_estimate_settles() {
+        // A marginal discharge into one dear quarter breaks a sleep run.
+        // While the bleed measurement is still settling (one fresh sample),
+        // `sleep.doze_pv_w` stays the DP's standby hurdle and blocks it;
+        // once settled, the measured draw replaces the hurdle and the
+        // discharge — which pays for itself — is planned. That is the
+        // coverage idle_cost_w loses during settled measured-bleed
+        // operation.
+        let now = crate::telemetry::now_unix() as i64;
+        let mut s = State::default();
+        s.battery.soc_percent = 50.0;
+        s.battery.capacity_wh = 15000.0;
+        s.load.net_w = 100.0;
+        s.prices.next_slots = (0..96)
+            .map(|i| {
+                let p = if i == 48 { 0.45 } else { 0.20 };
+                PriceSlot {
+                    start: (now + i * 900) as u64,
+                    local_hhmm: String::new(),
+                    eur_kwh: p,
+                    estimated: false,
+                }
+            })
+            .collect();
+        // A measured bleed well under the ~150 W doze threshold (a fresh
+        // estimate at 60 W).
+        s.policy.self_consumption_w = 60.0;
+        let c = cfg_opt();
+        let mut plan_at = |settled: bool| {
+            s.policy.bleed_settled = settled;
+            preview_plan_with_inputs(&c, &s, "dp", None, None, &PlannerContext::default())
+                .expect("dp plan")
+        };
+        let early = plan_at(false);
+        assert_eq!(
+            early.slots[48].intent,
+            crate::optimizer::Intent::Sleep,
+            "unsettled: the standby hurdle keeps the sleep run ({})",
+            early.reason
+        );
+        let settled = plan_at(true);
+        assert_eq!(
+            settled.slots[48].intent,
+            crate::optimizer::Intent::Discharge,
+            "settled: the measured bleed frees the discharge ({})",
+            settled.reason
+        );
+        // Neither state churns the pack: no marginal charge/discharge
+        // cycling beyond the one house-sized discharge at the peak.
+        for (name, p) in [("unsettled", &early), ("settled", &settled)] {
+            assert!(
+                p.slots
+                    .iter()
+                    .all(|s| s.intent != crate::optimizer::Intent::Charge),
+                "{name}: the plan charges for nothing ({})",
+                p.reason
+            );
+            assert!(
+                p.slots
+                    .iter()
+                    .filter(|s| s.intent == crate::optimizer::Intent::Discharge)
+                    .count()
+                    <= 1,
+                "{name}: more than one discharge slot ({})",
+                p.reason
+            );
+        }
     }
 
     #[test]

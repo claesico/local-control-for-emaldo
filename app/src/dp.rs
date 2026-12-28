@@ -52,7 +52,9 @@ pub struct Inputs<'a> {
     pub min_spread: f64,
     /// Wear cost EUR/kWh per unit of grid energy moved (applied per cycle).
     pub wear_eur_per_kwh: f64,
-    /// Housekeeping bleed, W (battery loses this at rest).
+    /// Housekeeping bleed, W (battery loses this at rest). The caller
+    /// passes its measured value only once the estimate has settled; until
+    /// then it passes 0 and `idle_cost_w` stands in (see below).
     pub self_consumption_w: f64,
     /// Slots the schedule pins to idle (hard constraint).
     pub forced_idle: &'a [i64],
@@ -85,7 +87,9 @@ pub struct Inputs<'a> {
     /// makes micro-arbitrage below the awake cost, and pointless 0-action
     /// slots, lose to Sleep on the DP's own account. The caller passes the
     /// doze threshold (`sleep.doze_pv_w`), which is exactly the PV level at
-    /// which running the inverters stops paying for itself.
+    /// which running the inverters stops paying for itself. It applies only
+    /// until the caller has a settled bleed measurement (`self_consumption_w`
+    /// > 0); the measured draw then replaces it.
     pub idle_cost_w: f64,
     /// The setpoint (W) the current slot is already running on, from the
     /// previous plan of the same slot; None at a slot boundary or on the
@@ -309,7 +313,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // wattage. A measured draw (`self_consumption_w`) already leaves the pack
     // as bleed in those slots, so only the part that did not (`drained_wh`
     // short of it: an empty pack, or a rest rounded to its state band) is
-    // bought. `idle_cost_w` stands in until the draw is measured.
+    // bought. `idle_cost_w` stands in until a settled draw is measured.
     let awake_eur = |k: usize, drained_wh: f64| -> f64 {
         let bought_wh = if bleed_wh > 0.0 {
             (bleed_wh - drained_wh).max(0.0)
@@ -1693,16 +1697,47 @@ mod tests {
         i.load_w = 0.0;
         i.sleep_min_slots = 0; // never sleeps: every slot burns standby
         i.idle_cost_w = 150.0;
-        // Half full: the pack supplies the whole day's draw, nothing is bought.
+        // Half full: the pack supplies the whole day's draw, nothing is
+        // bought or moved. The trajectory is the assertion: every slot
+        // rests at 0 W while the pack only slides down by the bleed
+        // (160 W x 24 h = 25.6 %), never charging, ending above the floor.
         i.self_consumption_w = 160.0; // two state bands per slot
         i.soc = 50.0;
         let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().all(|s| s.power_w == 0.0),
+            "full: a slot moved power ({})",
+            p.reason
+        );
+        let ends: Vec<f64> = p.slots.iter().filter_map(|s| s.soc_end).collect();
+        let floor =
+            crate::optimizer::planner_floor_percent(i.reserve_percent, i.reserve_margin_percent);
+        let drained = 160.0 * 24.0 * 100.0 / 15000.0;
+        assert!(
+            !ends.is_empty()
+                && ends.windows(2).all(|w| w[1] <= w[0] + 0.01)
+                && (*ends.first().expect("ends") - 50.0).abs() < 0.5
+                && (*ends.last().expect("ends") - (50.0 - drained)).abs() < 0.5
+                && *ends.last().expect("ends") > floor,
+            "full: pack should just bleed down to {:.1} (floor {floor}), \
+             ends {:.1} -> {:?} ({})",
+            50.0 - drained,
+            ends.first().unwrap_or(&50.0),
+            ends.last(),
+            p.reason
+        );
         assert!(p.est_saving_eur.abs() < 0.01, "full: {}", p.est_saving_eur);
         // At the floor the grid supplies all of the measured draw, and a draw
-        // between two bands is no reason to charge the pack first.
+        // between two bands is no reason to charge the pack first: every slot
+        // rests while only the bleed is bought.
         i.self_consumption_w = 200.0;
         i.soc = 8.0;
         let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().all(|s| s.power_w == 0.0),
+            "empty: a slot moved power ({})",
+            p.reason
+        );
         let expected = 96.0 * 0.200 * 0.25 * 0.20;
         assert!(
             (p.est_saving_eur + expected).abs() < 0.01,

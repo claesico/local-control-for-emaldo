@@ -217,6 +217,11 @@ pub struct PolicyInfo {
     /// EMA). Feeds the optimizer's hold decisions; see policy.rs.
     #[serde(default)]
     pub self_consumption_w: f64,
+    /// Whether `self_consumption_w` has settled (its first sample is
+    /// `BLEED_SETTLE_MIN_AGE_SECS` old): only then does the DP planner plan
+    /// on it; before that `sleep.doze_pv_w` stays its awake-slot hurdle.
+    #[serde(default)]
+    pub bleed_settled: bool,
     /// Cost-aware plan (present when mode = "optimize").
     pub plan: crate::optimizer::Plan,
     /// Active planner id ("greedy" | "dp" | a third-party id), from the

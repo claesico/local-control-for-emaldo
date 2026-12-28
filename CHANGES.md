@@ -1,3 +1,13 @@
+## Unreleased
+
+- **Emaldo cloud: battery, house load and car no longer run backwards in the
+  phone app.** Live power now uses the vendor's signs (battery discharge, solar
+  and grid import positive; loads and the car negative) and carries the
+  `dual_power` field. In the 5-minute statistics, battery charge and discharge
+  were swapped. Checked against a real unit's frames and uploads.
+- **Emaldo cloud: no statistics before the first battery reading**, so a
+  restart no longer puts a 0 % state of charge into the app's chart.
+
 ## v0.38.0 — 2026-12-28
 
 - **Pendulum planner ships in every release binary** (default Cargo feature,

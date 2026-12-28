@@ -34,7 +34,7 @@
 //   * `fm` is `iostate.Powers.Filtered` (15 int16) and `m` its unfiltered
 //     twin. Indices 0..10 come from `collector.setPowers`:
 //       0 = EV load, 1 = keep-on/backup, 2 = addition (balance residual),
-//       3 = battery charge, 4 = battery discharge, 5..7 = MPPT 1..3,
+//       3 = battery discharge, 4 = battery charge, 5..7 = MPPT 1..3,
 //       8 = SoC %, 9 = grid import, 10 = grid export.
 //     Indices 13/14 are `state.InputLIn` / `state.OutputLIn`.
 //     Powers are in 100 W units (docs/REGISTERS.md: "Power fields ... are in
@@ -176,8 +176,10 @@ fn build_item(
     powers[0] = power_hw(vehicle.abs());
     powers[1] = power_hw(keepon.abs());
     powers[2] = power_hw(addition);
-    powers[3] = power_hw(battery.max(0.0)); // charging
-    powers[4] = power_hw((-battery).max(0.0)); // discharging
+    // Discharge first: in uploads captured from a real unit, load = import +
+    // [3] - [4] holds in every sample.
+    powers[3] = power_hw((-battery).max(0.0)); // discharging
+    powers[4] = power_hw(battery.max(0.0)); // charging
     powers[5] = power_hw(pv.max(0.0)); // MPPT 1 (aggregate; per-string split unavailable)
     powers[6] = 0;
     powers[7] = 0;
@@ -309,6 +311,12 @@ fn battery_temp_deci_c(st: &State) -> i16 {
     (avg * TEMP_DECI_C).round().clamp(-400.0, 1250.0) as i16
 }
 
+/// False until the first battery reading after a start. A sample sent before
+/// that would put a 0 % state of charge into the vendor's charts.
+pub fn ready(st: &State) -> bool {
+    st.battery.soc_percent > 0.0 || st.battery.capacity_wh > 0.0
+}
+
 /// Full `submit-v2` request payload as JSON for the gm=2 envelope.
 pub fn metrics_payload(
     device_id: &str,
@@ -368,11 +376,38 @@ mod tests {
         assert!(item.get("bh").is_none());
     }
 
+    /// Two samples a real unit uploaded (2026-12-10): 200 W discharge and
+    /// 1300 W charge.
+    #[test]
+    fn battery_slots_match_a_real_unit() {
+        for (grid, battery, load, discharge, charge) in
+            [(2900.0, -200.0, 31, 2, 0), (4400.0, 1300.0, 31, 0, 13)]
+        {
+            let mut st = State::default();
+            st.grid.net_w = grid;
+            st.battery.power_w = battery;
+            let fm = build_item(&st, 0, 30.0, 10.0).fm;
+            assert_eq!((fm[2], fm[3], fm[4]), (load, discharge, charge));
+        }
+    }
+
+    #[test]
+    fn no_sample_before_the_battery_has_been_read() {
+        let mut st = State::default();
+        st.grid.net_w = 1800.0;
+        assert!(!ready(&st));
+        st.battery.soc_percent = 96.0;
+        assert!(ready(&st));
+        st.battery.soc_percent = 0.0; // really empty
+        st.battery.capacity_wh = 14_500.0;
+        assert!(ready(&st));
+    }
+
     #[test]
     fn telemetry_maps_into_the_power_and_state_slots() {
         let mut st = State::default();
         st.grid.net_w = 1500.0; // import 1500 W -> 15
-        st.battery.power_w = 800.0; // charging -> fm[3]
+        st.battery.power_w = 800.0; // charging -> fm[4]
         st.battery.soc_percent = 55.4;
         st.pv.power_w = 2300.0; // MPPT 1
         st.vehicle_w = 120.0; // EV
@@ -414,8 +449,8 @@ mod tests {
         assert_eq!(fm[0], 1); // 120 W -> round(1.2) = 1
         assert_eq!(fm[1], 1); // 50 W -> round(0.5) = 1
         assert_eq!(fm[2], 28);
-        assert_eq!(fm[3], 8); // charging
-        assert_eq!(fm[4], 0); // discharging
+        assert_eq!(fm[3], 0); // discharging
+        assert_eq!(fm[4], 8); // charging
         assert_eq!(fm[5], 23); // MPPT 1
         assert_eq!(fm[6], 0);
         assert_eq!(fm[7], 0);
@@ -466,8 +501,8 @@ mod tests {
         let p = metrics_payload("d", "m", &st, 0, 30.0, 10.0);
         let v: Value = serde_json::from_str(&p).unwrap();
         let fm = v["data"][0]["fm"].as_array().unwrap();
-        assert_eq!(fm[3], 0); // no charge
-        assert_eq!(fm[4], 9); // 900 W discharge
+        assert_eq!(fm[4], 0); // no charge
+        assert_eq!(fm[3], 9); // 900 W discharge
         assert_eq!(fm[9], 0); // no import
         assert_eq!(fm[10], 6); // 600 W export
         assert_eq!(fm[8], 42);

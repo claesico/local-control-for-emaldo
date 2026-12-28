@@ -236,8 +236,11 @@ fn celsius_to_dkelvin(c: f64) -> u16 {
     ((c + 273.15) * 10.0).clamp(0.0, 65535.0) as u16
 }
 
-/// `0x30` power flow (20 bytes; the vendor's own battery/gun powers are
-/// ×100 W, the rest is derived the same way the e-ink panel does).
+/// `0x30` power flow (22 bytes, powers in ×100 W; the loads are derived the
+/// same way the e-ink panel does). The vendor counts what flows into the
+/// house as positive: grid import, solar and battery DISCHARGE are positive,
+/// the loads and the EV are negative, and together they add up to zero. Our
+/// own battery figure is positive while charging, so it is negated here.
 #[allow(clippy::too_many_arguments)]
 pub fn power_flow_payload(
     battery_w: f64,
@@ -255,19 +258,21 @@ pub fn power_flow_payload(
     // keep-on (the e-ink panel's "Addition" row).
     let addition = (solar_w + grid_w - battery_w - vehicle_w - keepon_w).max(0.0);
     let other = (house_load_w - addition).max(0.0);
-    let mut p = Vec::with_capacity(20);
-    p.extend_from_slice(&w(battery_w));
+    let mut p = Vec::with_capacity(22);
+    p.extend_from_slice(&w(-battery_w));
     p.extend_from_slice(&w(solar_w));
     p.extend_from_slice(&w(grid_w));
-    p.extend_from_slice(&w(addition));
-    p.extend_from_slice(&w(other));
-    p.extend_from_slice(&w(vehicle_w));
+    p.extend_from_slice(&w(-addition));
+    p.extend_from_slice(&w(-other));
+    p.extend_from_slice(&w(-vehicle_w));
     p.extend_from_slice(&u16le(0)); // ip2
     p.extend_from_slice(&u16le(0)); // op2
     p.push(u8::from(grid_valid));
     p.push(u8::from(bsensor_valid));
     p.push(0); // solar_efficiency
     p.push(u8::from(thirdparty_pv_on));
+    // dual_power: a real unit repeats the additional load here.
+    p.extend_from_slice(&w(-addition));
     p
 }
 
@@ -977,7 +982,7 @@ mod tests {
     fn power_flow_roundtrips_through_the_vendor_parser() {
         let p = power_flow_payload(2500.0, 1200.0, -800.0, 900.0, 0.0, 110.0, true, true, true);
         let pf = parse_power_flow(&p).expect("vendor client must parse our answer");
-        assert_eq!(pf.battery_w, 2500);
+        assert_eq!(pf.battery_w, -2500, "charging is negative on the wire");
         assert_eq!(pf.solar_w, 1200);
         assert_eq!(pf.grid_w, -800);
         assert!(pf.thirdparty_pv_on);
@@ -985,14 +990,30 @@ mod tests {
         // Balance residual: 1200 + (-800) - 2500 - 0 - 110 = -2210 → addition 0,
         // other load = house 900.
         assert_eq!(pf.addition_load_w, 0);
-        assert_eq!(pf.other_load_w, 900);
+        assert_eq!(pf.other_load_w, -900);
         // And a positive-residual case: battery discharging (−3000) ADDS to
         // the balance residual available for the house circuits.
         let p2 = power_flow_payload(
             -3000.0, 4000.0, 500.0, 2200.0, 700.0, 100.0, false, true, true,
         );
         let pf2 = parse_power_flow(&p2).unwrap();
-        assert_eq!(pf2.addition_load_w, 4000 + 500 + 3000 - 700 - 100);
+        assert_eq!(pf2.battery_w, 3000);
+        assert_eq!(pf2.ev_w, -700);
+        assert_eq!(pf2.addition_load_w, -(4000 + 500 + 3000 - 700 - 100));
+        assert_eq!(pf2.dual_power_w, Some(pf2.addition_load_w));
+    }
+
+    /// The frame a real unit sent while exporting 3.1 kW (docs/API.md).
+    #[test]
+    fn power_flow_matches_a_real_unit() {
+        let real = [
+            0x00, 0x00, 0x30, 0x00, 0xe1, 0xff, 0xef, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 3, 0,
+            0xef, 0xff,
+        ];
+        let mut ours =
+            power_flow_payload(0.0, 4800.0, -3100.0, 1700.0, 0.0, 0.0, false, true, true);
+        ours[18] = 3; // solar efficiency, which we do not know
+        assert_eq!(ours, real);
     }
 
     #[test]
@@ -1483,7 +1504,7 @@ mod tests {
         };
         let pf = parse_power_flow(&read_payload([0x30, 0xA0], &[], &ctx).unwrap()).unwrap();
         // The wire format carries ×100 W, so 1234 W truncates to 1200.
-        assert_eq!(pf.battery_w, 1200);
+        assert_eq!(pf.battery_w, -1200);
         assert!(pf.grid_valid); // meter 50 s old
         assert!(!pf.bsensor_valid); // no packs in the synthetic state
         let f = parse_fcr_state(&read_payload([0x45, 0xA0], &[], &ctx).unwrap()).unwrap();

@@ -187,11 +187,12 @@ pub fn slot_label(v: u8, low: u8, high: u8) -> String {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PowerFlow {
-    /// W, positive = charging.
+    /// W, positive = discharging, negative = charging.
     pub battery_w: i32,
     pub solar_w: i32,
     /// W, positive = import, negative = export.
     pub grid_w: i32,
+    /// The loads and the EV are negative while they consume.
     pub addition_load_w: i32,
     pub other_load_w: i32,
     pub ev_w: i32,

@@ -1,152 +1,255 @@
 # The e-ink panel: SE0420NQN23 / UC8276 on spi3.0
 
-Reverse-engineering record from 2026-11-29, all facts confirmed live on the
-unit unless marked otherwise. Method: kernel text/data dumps through
-`/dev/mem` (CONFIG_STRICT_DEVMEM unset on this 5.4.70 vendor kernel),
-`/proc/kallsyms`, Capstone disassembly of the built-in driver, the vendor
-dtb from the boot FAT partition, fbtft sysfs debug hex captures, and GPIO
-polling. This is the ground truth behind `app/src/panel.rs`.
+Reverse-engineering record started 2026-11-29 and **cross-checked on 2026-12-28
+against Emaldo's published GPL kernel source** (`u-boot`/`linux-5.4.70-hp5000-1.0.3`,
+repo: <https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources>)
+plus read-only checks on the live unit. This is the ground truth behind
+`app/src/panel.rs`.
 
-## Hardware / devicetree
+Earlier notes were made from `/dev/mem` kernel dumps, Capstone disassembly and
+live GPIO polling. Where those disassembly notes disagreed with the now-published
+C source or live runtime state, this document records the correction and keeps
+the note on why the older text misled.
+
+## Hardware / devicetree (confirmed in `hp5000.dts` and live DT)
 
 - Panel: Pervasive Displays 4.2" 400x300 1 bpp, driver IC UltraChip
-  **UC8276**. Framebuffer geometry: 400x300, stride 50, 15000 bytes
-  (fb0 advertises 15001 with a padding byte).
-- DT node `uc_8276@0` on spi3.0: `compatible = "UltraChip,uc8276"`,
-  `spi-max-frequency = <0x989680>` (10 MHz, mode 0 — no spi-cpol/cpha),
-  `buswidth = <8>`, `bpp = <1>`, `txbuflen = <0x3a98>` (15000).
-- Control pins (DT phandles resolved; all flags 0, no active-low
-  inversion at the gpiod layer):
-  - `reset-gpios` → **gpio-30** (RES, active low; idle HIGH)
-  - `dc-gpios` → **gpio-46** (data/command sideband pin, not a clocked bit)
-  - `rd-gpios` → **gpio-31** (the BUSY line — see polarity below)
-- Kernel driver: built-in vendor variant of notro's fbtft, `fb_uc8276`
-  (`fbtft_update_display` @ 0x809044f4, `write_vmem` @ 0x80905f0c,
-  `reset` @ 0x80905ea8 in the dump taken this date).
-- Ink polarity on the **controller's RAM plane** (the `0x13` payload):
-  a **cleared bit is dark, a set bit is white** — an all-zero frame driven
-  through a full refresh produced a black field, an all-0xFF frame clean
-  white paper (verified live 2026-11-29). The earlier fb0-era note "set
-  bit = dark" was an artifact of desynced (dropped) updates and is
-  retracted; `app/src/panel.rs` + the spidev renderer use the corrected
-  plane encoding.
+  **UC8276** (`SCREEN_VERSION` in U-Boot is `SE0420NQN23`). Framebuffer geometry:
+  400x300, stride 50, 15000 bytes.
+- DT node `uc_8276@0` on `&ecspi4` (`spi@2014000`, Linux `/dev/spidev3.0` — U-Boot
+  calls its controller naming differently, Linux `&ecspi4` maps to bus 3).
+  Live path: `/sys/firmware/devicetree/base/soc/aips-bus@2000000/spba-bus@2000000/spi@2014000/uc_8276@0`.
+- DT properties in `hp5000.dts` (`arch/arm/boot/dts/hp5000.dts`):
+  `compatible = "UltraChip,uc8276"`, `spi-max-frequency = <10000000>` (10 MHz,
+  mode 0 — no `spi-cpol`/`spi-cpha`), `buswidth = <8>`, `bpp = <1>`,
+  `txbuflen = <15000>` (`0x3a98`). All match the original DTB dump.
+- Control pins (all `GPIO_ACTIVE_HIGH` in `hp5000.dts`):
+  - `reset-gpios = <&gpio1 30 GPIO_ACTIVE_HIGH>` → **GPIO 30** (RES, active low
+    electrically per panel wiring; driver drives it low to reset).
+  - `dc-gpios = <&gpio2 14 GPIO_ACTIVE_HIGH>` → **GPIO 46** (`(2-1)*32 + 14`).
+  - `rd-gpios = <&gpio1 31 GPIO_ACTIVE_HIGH>` → **GPIO 31** (the BUSY line —
+    see polarity below). U-Boot's separate DT/driver call this same pin
+    `busy-gpios` instead of `rd-gpios`.
+- **Terminology note on flags:** in `dt-bindings/gpio/gpio.h`,
+  `GPIO_ACTIVE_HIGH` is literally `0` and `GPIO_ACTIVE_LOW` is `1`. The earlier
+  note "all flags 0, no active-low inversion at the gpiod layer" and
+  `GPIO_ACTIVE_HIGH` in `hp5000.dts` describe the **same thing**.
+- Kernel driver: built-in `CONFIG_FB_TFT_UC8276=y`
+  (`drivers/staging/fbtft/fb_uc8276.c`, SPDX `GPL-2.0+`), part of vendor's patched
+  fbtft staging set.
+- U-Boot also has a UC8276 driver (`drivers/video/uc8276.c`,
+  `CONFIG_DM_PANEL_UC8276=y`): vendor U-Boot initializes the panel at boot and
+  draws a built-in logo (`logoHello`) with a global-clear LUT (`lut_GC`), which
+  is why `fb_uc8276`'s `init_display()` has its reset+init block commented out
+  (`//if uboot had initialize uc8276`). Kernel `write_vmem` re-inits via mode
+  `0x20` and our `panel.rs` inits itself, so this only matters when switching
+  backends.
 
-## BUSY line polarity (this is where the vendor docs/code mislead)
+## BUSY line polarity (confirmed in source)
 
-Raw levels on gpio-31:
+Vendor source `EPD_refresh` loops on:
 
-- **LOW = busy** (controller processing: RAM write phase and waveform).
-- **HIGH = idle**, and also the level while the controller sits in reset or
-  shortly after a hardware reset.
+```c
+while (gpiod_get_value_cansleep(par->gpio.rd) == 0) { ... }
+```
 
-Evidence: after the vendor recovery sequence the line idles HIGH; during
-waveforms sampled by 50-100 ms polling it drops LOW for the waveform
-duration (diff ~0.7 s, full-class ~4.5 s); a hardware reset pulse drives it
-LOW while RES is held. `fb_uc8276`'s post-activation loop waits for the
-line to return HIGH with a ~2.7 s cap before logging
-`Hardware exception, get busy signal timeout (>2s), screen refresh failed`
-(the ">2s" text is stale; the measured cap is ~2.7 s).
+Because `rd` is `GPIO_ACTIVE_HIGH` (flag 0), `gpiod_get_value_cansleep` reads
+the raw GPIO level. Raw levels on gpio-31:
 
-## fb_uc8276 (the /dev/fb0 path)
+- **LOW (`0`) = busy** (controller processing: RAM write / waveform).
+- **HIGH (`1`) = idle**, including while held in reset or just after reset.
 
-- Trigger: **fb_deferred_io page faults** on the mmap + a delayed worker
-  (`fps=1` → ~1 s after the write). fsync/msync on the fd/mapping are not
-  the trigger and do not change behavior; every dirty-page flush runs a
-  whole update regardless of how little changed.
-- `write_vmem(par, offset, len)` reads **fb[0] as a mode byte** selecting
-  the waveform set for the whole update:
-  - `0x00`: diff — `0x13 + frame bytes [1..15000] + LUT set "diff" + 0x17 0xA5`
-  - `0x01`/`0x02`: full-class (longer-range LUT set), same stream shape
-  - `0x10`: alternate LUT set (registers partially shorter, 42-byte writes)
-  - `0xFF`: border only — `0x07 + 0xA5`
-  - `0x20`: **recovery**: HW reset, then the init commands below, then the
-    `0x01`-style stream. This is the sequence that reliably clears a wedged
-    or ghosted panel; our full refresh reproduces it.
-- Quirk: the frame payload for 0x13 **skips byte 0** (14950 bytes sent);
-  byte 0's pixels are stale as a result. Our backend sends all 15000.
-- LUT programming: five register writes — `0x20, 0x21, 0x24, 0x22, 0x23` —
-  each **56 bytes**, from static tables in kernel `.data`.
-- After activation (`0x17 0xA5`) it waits BUSY→HIGH (~2.7 s cap) and never
-  waits past the cap. Full waveforms (~4.5 s) always exceed it: the update
-  "fails", the panel keeps driving, and the next update (defio fires ~1 s
-  after any write) lands while BUSY is LOW and is ignored → glass vs
-  framebuffer desync = the black-bar failure mode. The vendor app's log
-  shows 392 such timeouts over this unit's life.
-- `/run/screen_state`: the driver reads one byte at update start and writes
-  back `'0'` (success) or `'1'` (busy timeout). The vendor Go app polls it
-  to decide whether a refresh happened. Our userspace driver maintains the
-  same file for compatibility.
+`panel.rs` (`busy()` returns `gpio_read(GPIO_BUSY) == 0`) matches this exactly.
 
-## Init commands (the 0x20 recovery sequence, exact)
+## What vendor `fb_uc8276.c` actually does per mode byte (`fb[0]`)
 
-HW reset (RES low pulse ≥10 ms), then:
+From `write_vmem()` in `drivers/staging/fbtft/fb_uc8276.c` (cross-checked
+2026-12-28; replaces the earlier disassembly-derived mode table where different):
 
-| cmd | data |
-|-----|------|
-| 0x00 | 3F CA |
-| 0x01 | 03 10 3F 3F 03 |
-| 0x06 | E7 E7 3D |
-| 0x60 | 22 |
-| 0x82 | 00 |
-| 0x30 | 09 |
-| 0x50 | 17 |
-| 0xE3 | 88 |
-| 0x61 | 01 90 01 2C (400 x 300) |
+| `fb[0]` byte | Vendor `write_vmem` action |
+|---|---|
+| `0x00` | `0x13` + frame stream, then **`lut_DU3`**, then `EPD_refresh` (`0x17 0xA5` + busy wait) |
+| `0x01` | `0x13` + frame stream, then **`lut_DU`**, then `EPD_refresh` |
+| `0x02` | `0x13` + frame stream, then **`lut_DU2`** (`lut_*_old` arrays), then `EPD_refresh` |
+| `0x10` | `0x13` + frame stream, then **`lut_GC`** (global-clear LUTs), then `EPD_refresh` |
+| `0x20` | **`reset()` + the 9 init commands, then `return 0`** — no `0x13` frame, no LUTs, no `0x17` activation inside that call (the next deferred update call sends a frame separately). |
+| `0xFF` | **`epd_sleep()`** — sends **`0x07` with data `0xA5` (UC8276 deep sleep)** and returns immediately — **not** "border only", and no activation or busy wait. |
+| anything else | `0x13` + frame stream + `EPD_refresh` **without** programming any LUT (no matching `if`) |
 
-A hardware reset without re-sending these commands leaves the controller
-un-initialized: subsequent plain diff updates then never assert BUSY (the
-panel does nothing). Recovery must be reset + these commands (the vendor's
-0x20 mode, and `Panel::update`'s busy-timeout path, both do exactly this).
+Corrections to earlier text:
 
-## Waveform LUT tables
+- Earlier notes said `0xFF` was "border only" — source shows it is **deep sleep**
+  (`epd_sleep`, `0x07 0xA5`).
+- Earlier notes said `0x20` sent "HW reset + init + the `0x01`-style stream" — in
+  source `0x20` **only resets and sends init commands and returns**. `panel.rs`'s
+  recovery behaviour (reset + init + full frame + `lut_DU` + activation) is a
+  deliberate combination of the vendor `0x20` reset/init with a full-class
+  update stream, not a verbatim single-call `0x20`.
+- Mode `0x01` and `0x02` are **not** the same waveform set: `0x01` calls `lut_DU`,
+  `0x02` calls `lut_DU2` (`lut_*_old` arrays).
+- `reset()` in vendor source pulses RES `1 ms` high / `1 ms` low / `1 ms` high
+  (`mdelay(1)` — earlier notes said "≥10 ms"). `panel.rs` uses a 20 ms low pulse
+  (datasheet-style, longer and safe).
 
-Dumped from the live kernel `.data` at 0x8126a000 (20 table pointers).
-Entries are packed at irregular strides (0x2c/0x38) while every write
-sends 56 bytes, so each 56-byte payload verbatim includes the head of the
-following entry — reproduce the byte ranges, not "logical" tables.
-`app/src/panel.rs` embeds both sets verbatim (generated from the dump;
-tests assert the captured lead/trail patterns):
+### Vendor frame-offset bug in `write_vmem` (explains horizontal shift on fb0)
 
-- diff set (used for mode 0x00): pointers 0x8126a008, 0x040, 0x06c, 0x098,
-  0x0d0 → registers 0x20, 0x21, 0x24, 0x22, 0x23; leads `01 16 02`,
-  `01 16 82`, `01 16 02`, `01 96 02`, `01 56 02`.
-- full set (mode 0x01): 0x8126a208, 0x240, 0x26c, 0x298, 0x2d0; leads
-  `01 14 02`, `01 14 82`, `01 54 42`, `01 94 82`, `01 54 42`.
-- The 0x10 set uses partly 42-byte payloads (visible in the wire capture);
-  our backend does not use that set.
+Source lines in `write_vmem`:
 
-Waveform durations measured on the idle→busy→idle edges: diff ≈ 0.7 s
-(paper→paper), real content diffs ≈ 1-2.4 s, full-class ≈ 4.5 s.
+```c
+EPD_WriteCMD(par, 0x13);
+if (len > 15000)
+    len = 15000;
+fbtft_write_buf_dc(par, vmem8 + 1, len, 1);
+```
 
-## The vendor-patched spidev (two traps)
+And `fbtft-core.c` passes `len = (end_line - start_line + 1) * line_length` — for
+a full screen `300 * 50 = 15000` (capping at 15000 does nothing). So vendor's fb0
+driver sends **`fb[1]` through `fb[15000]` = 15,000 bytes starting at byte 1**:
+it skips byte 0, **shifts the displayed image left by one byte (8 pixels)**, and
+reads **one byte past** the 15,000-byte image (`fb[15000]`). Earlier notes said
+"skips byte 0 (14950 bytes sent)" — the count 14950 was wrong; it sends 15,000
+bytes from offset +1. Our `panel.rs` sends all 15,000 bytes starting at
+`frame[0]`, avoiding the 8-pixel shift.
 
-`spidev` is available on the bus, but this kernel's copy is patched:
+## `EPD_refresh`, BUSY wait and `/run/screen_state` (source exact)
 
-1. **`SPI_IOC_WR_MODE` / `SPI_IOC_RD_MODE` are gone.** The ioctl switch in
-   `spidev_ioctl` (0x806f0ff8) has no request-nr-0 cases; unknown requests
-   return `ENOIOCTLCMD` → VFS turns it into **EINVAL**. Do not set mode or
-   max-speed via ioctl; the DT line setup (mode 0, 10 MHz) is already what
-   the device uses — the same setting `fb_uc8276` ran with.
-2. **Writes are capped at 420 bytes** (`spidev_write` @ 0x806f0bdc checks a
-   global `0x1a4` @ 0x8123fb6c, returns **EMSGSIZE**). The 15000-byte RAM
-   payload must be chunked; because DC is a sideband GPIO, CS gaps between
-   chunks are invisible to the controller (each byte is interpreted against
-   the DC pin level anyway). `app/src/panel.rs` chunks at 420.
+1. `filp_open("/run/screen_state", O_CREAT | O_RDWR, 0644)`, reads 1 byte into
+   `screen_now` (default `'2'` if empty/missing content).
+2. Sends `0x17` then `0xA5` (DC=1).
+3. Immediately enters `while (gpiod_get_value_cansleep(rd) == 0)` — **it never
+   waits for BUSY to assert LOW after `0x17`**! If the controller has not pulled
+   BUSY low yet at the first poll, the loop sees HIGH and exits immediately,
+   reporting success while the waveform hasn't finished.
+4. Timeout check: `ktime_get_coarse_real_ts64` comparing integer seconds
+   `(after.tv_sec - before.tv_sec) > 2` — whole-second difference ≥ 3, i.e.
+   **between ~2.0 s and ~3.0 s of real elapsed time (average ~2.5 s, ~2.7 s
+   commonly observed)**. That integer-`tv_sec` rounding is the exact reason the
+   log text says `">2s"` while our live polling measured "~2.7 s".
+5. On timeout: writes `'1'` to `/run/screen_state` (only if previous byte
+   wasn't already `'1'`) and logs `"Hardware exception, get busy signal timeout
+   (>2s), screen refresh failed"`. On loop exit: writes `'0'` if previous byte
+   wasn't already `'0'`.
+
+`panel.rs` (`wait_complete`) deliberately fixes both flaws for its own
+submissions: it waits for BUSY to assert LOW (`assert_cap` 600 ms) and then
+release to HIGH (`done_cap` 8 s), and maintains `/run/screen_state` for vendor
+compatibility.
+
+## Waveform LUT tables (verified against source)
+
+Vendor `lut_*` functions write registers in order **`0x20, 0x21, 0x24, 0x22,
+0x23`** — note the swapped `0x24`/`0x22` order.
+
+Array lengths in source `fb_uc8276.c`:
+
+- `lut_R20_*` and `lut_R22_*` are declared **56 bytes**.
+- `lut_R21_*`, `lut_R23_*` and `lut_R24_*` are declared **42 bytes** (in all four
+  sets `GC`, `DU`, `DU_old`, `DU_3` — not just `0x10` as earlier notes said).
+
+Yet every `lut_*()` function passes **`56`** to `fbtft_write_buf_dc` for **all
+five** registers — a vendor C overread that sends each 42-byte array **plus 14
+bytes from adjacent `.data` memory**. In the reference binary's `.data` layout,
+42-byte arrays sit on a 44-byte stride (42 + 2 alignment pad), so the next array's
+leading bytes start at payload offset `44` (with 2 pad bytes at `42..43`).
+
+We verified programmatically (2026-12-28) that:
+
+- `panel.rs` `LUT_DIFF` (5 × 56 bytes) matches source **`lut_DU3`** (mode `0x00`)
+  on **all five 42-byte prefixes (5/5)**, and its full 56-byte wire payloads
+  match the captured vendor wire stream (overlap included).
+- `panel.rs` `LUT_FULL` (5 × 56 bytes) matches source **`lut_DU`** (mode `0x01`)
+  on **all five 42-byte prefixes (5/5)**.
+
+Keep the 56-byte `LUT_LEN` and `panel.rs` tables as they are: sending 42 clean
+bytes would differ from what the vendor kernel actually clocks onto the wire.
+(U-Boot's separate `drivers/video/uc8276.c` `lut_GC` sends 42 for R21 cleanly,
+but Linux `fb_uc8276.c` sends 56.)
+
+Measured durations (live polling): diff ≈ 0.7 s paper→paper, real content diffs
+≈ 1–2.4 s, full-class ≈ 4.5 s.
+
+## `spidev` — source and live check (earlier "patched 420-byte cap" note retracted)
+
+Earlier notes claimed this kernel ships a patched `spidev.c` with
+`SPI_IOC_WR_MODE` / `SPI_IOC_RD_MODE` removed and writes capped at **420** bytes
+(`0x1a4` at `0x8123fb6c`), based on disassembly of `spidev_ioctl` and
+`spidev_write` from a `/dev/mem` dump. Both the GPL source and live runtime state
+show otherwise:
+
+- GPL `drivers/spi/spidev.c` is standard upstream 5.4 spidev: it **implements
+  `SPI_IOC_RD_MODE` (line 375) and `SPI_IOC_WR_MODE` (line 395)** and declares
+  **`static unsigned bufsiz = 4096;`** (line 84). No `420` / `0x1a4` constant
+  appears anywhere in `spidev.c` or `fbtft`.
+- Live read-only check on the battery (2026-12-28):
+  `/sys/module/spidev/parameters/bufsiz` = **`4096`**, and `/proc/cmdline` =
+  `console=ttymxc0,115200 root=/dev/mmcblk1p2 rootwait rw uboot_version=1.0.3 screen_version=SE0420NQN23`
+  (no `spidev.bufsiz` override).
+
+So `spidev` accepts writes up to **4096 bytes** per `write()`/`SPI_IOC_MESSAGE`
+(`EMSGSIZE` above `bufsiz`), and mode ioctls exist. The earlier 420/missing-ioctl
+readings were a disassembly misread (GCC's sparse ARM ioctl switch and adjacent
+data layout), not a vendor source patch.
+
+We still do not set mode/speed via ioctl in `panel.rs` — DT already sets mode 0
+and 10 MHz — and `SPIDEV_MAX_WRITE` remains **420** defensively: chunking is
+live-verified on this panel and, because DC is a sideband GPIO (not a clocked 9th
+bit), CS gaps between chunks do not change how UC8276 interprets bits.
 
 ## Userspace backend (`app/src/panel.rs`, `display_backend: "spidev"`)
 
-- Bring-up is idempotent: `driver_override=spidev`, unbind `fb_uc8276`,
-  bind `spidev`, export gpios 30/46/31. Requires root; `/dev/fb0`
-  disappears while it runs — the bridge role must stay on the fb backend
-  (the vendor app needs fb0).
-- Every update: wait BUSY→HIGH (idle) before submitting; after
-  `0x17 0xA5` wait for BUSY LOW (acknowledged) then HIGH (waveform done),
-  with generous caps (600 ms / 8 s) — no artificial 2.7 s cliff.
-- A busy-at-submission condition recovers with the vendor's own move:
-  reset + init commands + this update forced through the full stream.
-- `display_full_every` (default 900 s, 0=off) schedules the periodic
-  de-ghosting full refresh; the fb backend ignores it (and logs why — the
-  ~4.5 s waveform cannot be driven safely through a 2.7 s-capped driver).
-- `lce panel-probe` is a standalone diagnostic: it opens the panel
-  (service stopped) and logs every BUSY transition while running a full
-  and two diff updates.
+- Bring-up is idempotent: `driver_override=spidev`, unbind `fb_uc8276`, bind
+  `spidev`, export GPIOs 30/46/31. Requires root; `/dev/fb0` disappears while
+  it runs — the bridge role must stay on the fb backend (the vendor app needs
+  fb0).
+- Default update stream (`PanelOptions::default()` — unchanged from before):
+  - waits for BUSY HIGH before submitting;
+  - `full` (or periodic `display_full_every`, default 900 s): HW reset + 9 init
+    commands + full 15,000-byte `0x13` frame + `LUT_FULL` (`lut_DU`) + `0x17 0xA5`;
+  - otherwise: `0x13` frame + `LUT_DIFF` (`lut_DU3`) + `0x17 0xA5`;
+  - waits for BUSY LOW then BUSY HIGH (caps 600 ms / 8 s);
+  - maintains `/run/screen_state` and resets on timeout.
+- **`full` / `display_full_every` note:** our full-class path uses reset + init +
+  `lut_DU` (vendor mode `0x01` table). Vendor `fb[0]` `0x20` mode does only
+  reset+init on its own; `0x10` (global-clear `lut_GC`) is a separate vendor LUT
+  set we do not currently embed in `panel.rs` (if heavy ghosting ever persists
+  after `lut_DU` full refreshes, `lut_GC` is a candidate third table to test —
+  its 42-byte R21 data is in source `fb_uc8276.c`).
+
+### Optional experimental config flags (BOTH default `false`)
+
+Added 2026-12-28, in `hardware` of `config.json` (driver sub-object, as other
+`hardware.*` settings). **Neither has been tested on live panel glass yet — keep
+both `false` until tested on a bench battery with physical panel recovery
+possible.** Unit tests in `panel.rs` cover the plan logic and default-equivalence.
+
+1. `hardware.display_deep_sleep` (`false` default):
+   - When `true`, after each **successfully completed** update the backend calls
+     `Panel::deep_sleep()` — vendor's `0x07` + `0xA5` deep-sleep sequence (the
+     same command vendor `fb[0]==0xFF` uses) after confirming idle.
+   - Tracks `asleep` in `Panel`; the **next** `update()` wakes with a hardware
+     reset + full init and forces a **full-class** refresh (`LUT_FULL`) before
+     resuming normal diff updates (and sleeps again after each success if still
+     enabled).
+   - Live-togglable from reloaded config (`display.rs` refreshes `deep_sleep`
+     each loop pass). If a waveform times out, `deep_sleep` is **not** entered
+     and the existing reset recovery path runs.
+   - Purpose: reduce panel/controller idle draw and investigate standby power
+     savings. Risk to check live: wake-from-deep-sleep timing, first-waveform
+     ghosting, whether old-plane RAM is retained across deep sleep on this panel.
+2. `hardware.display_old_plane_init` (`false` default):
+   - When `true`, writes an all-`0xFF` white old-image plane once via `0x10` +
+     15,000 bytes after panel bring-up/initial reset+init and **before** the
+     first `0x13` frame stream — modelled on U-Boot's `PIC_display_clean` (which
+     writes `0xFF` to both `0x10` and `0x13`).
+   - Aligns the controller's old-image RAM baseline with clean white paper in
+     case U-Boot logo or stale RAM content is sitting in old-plane RAM (vendor
+     `write_vmem` never writes `0x10`).
+   - Written once per `Panel` instance (`old_plane_done` set only after the SPI
+     write succeeds, so an error retries on the next update).
+
+- `lce panel-probe` is a standalone diagnostic (uses default `PanelOptions` —
+  flags off): opens the panel (service stopped) and logs BUSY transitions
+  across a full and two diff updates. To exercise experimental flags live, set
+  them in `config.json` and run the driver on a test unit with the service
+  observed over SSH (never toggle panel backend flags on a unit whose only
+  access is the screen itself).

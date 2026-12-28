@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// Housekeeping-MCU sysfs reader. The vendor kernel driver exposes
-// /sys/class/mcu/mcu1/*; reading it is independent of the Modbus UART, so
-// this is the safe telemetry source on the live battery while the vendor
+// Housekeeping-MCU / LoRa-IO sidecar sysfs reader. The vendor kernel driver
+// exposes /sys/class/mcu/mcu1/*; reading it is independent of the Modbus UART,
+// so this is the safe telemetry source on the live battery while the vendor
 // app owns /dev/ttymxc2.
 //
-// Nodes seen on live hardware (2026-11-25): inverter_0..2, mcu_status,
-// con_power, temperature ("-999.00" when unpopulated), hardware_version,
-// mcu_version, inverter_factory, mcu_mode, updata_mode, ev_green, ev_red,
-// network_4g_power. `mcu_rst` is write-only and never touched. Values are
-// kept as raw strings; the encoding is vendor-specific and still being
-// validated (docs/REGISTERS.md).
+// Live module on the reference unit: /root/bin/mcu_driver.ko version 1.0.4
+// (loaded by /etc/rc.local, binds fsl,lora-uart on UART2 serial@21e8000; the
+// name `mcu1` comes from DT serial alias `serial1`, while its char minor is
+// allocated separately). Emaldo's published GPL source package contains
+// mcu_driver 1.0.5 (GPL-2.0-only in din.c/mcu_drv.c — do not paste into this
+// GPL-3.0-only crate).
+//
+// Nodes seen on live hardware (2026-11-25): inverter_0..2 (inverter 1..3 IOs
+// 0xBC..0xBE), mcu_status (from 1.0.5 source: THREE integers `charge dc_input
+// pwr_status` — backup-battery charge state, DC input present, MCU power
+// state — NOT inverter switch state; never WRITE to it: strings starting
+// `power_of` trigger Din_poweroff 0xF5!), con_power (0xC7, gates pack-side
+// comms/AUX — dangerous), temperature ("-999.00" sentinel when unpopulated),
+// hardware_version, mcu_version, inverter_factory, mcu_mode, updata_mode
+// (READ is side-effect-free; writing '1' sends Din_updata_mode 0xF3 into MCU
+// OTA mode), ev_green, ev_red, network_4g_power (0xC9 4G modem power rail).
+// `mcu_rst` is write-only (not open-gated; pulses reset GPIO high 100-500 ms)
+// and never touched. Values are kept as raw strings (docs/DRIVER_OPERATION.md
+// "The MCU link (sidecar)" for the full source cross-check).
 
 use crate::telemetry::McuState;
 use std::fs;
@@ -35,9 +48,12 @@ const EXTRA_NODES: &[&str] = &[
 ///
 /// `full = true` also reads the static identification nodes (`EXTRA_NODES`)
 /// — do that once at startup. The per-tick reader passes `false`: it only
-/// touches the live signals (the inverter switch states, `mcu_status` and
-/// `con_power`), which is all the sleep/switch logic needs and avoids
-/// re-reading dead data every few seconds.
+/// touches the live signals (`inverter_0..2`, `mcu_status` and `con_power`
+/// — note `mcu_status` is the 3-value power-status string, read-only here),
+/// which is all the sleep/switch logic needs and avoids re-reading dead
+/// data every few seconds. All reads here are pure sysfs show callbacks
+/// (show_mcu_status runs `Din_get_status` when users>0 but never powers off;
+/// only its store callback handles `power_off`).
 pub fn read_mcu(sysfs: &str, full: bool) -> McuState {
     let base = Path::new(sysfs);
     let mut st = McuState {

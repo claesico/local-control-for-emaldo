@@ -375,6 +375,20 @@ pub struct HardwareConfig {
     /// full-refresh mode byte).
     #[serde(default = "default_display_full_every")]
     pub display_full_every: u64,
+    /// EXPERIMENTAL (off by default; spidev userspace panel backend only):
+    /// put the UC8276 into deep sleep (`0x07 0xA5`) after each completed
+    /// update to cut panel idle power, waking it on the next update with a
+    /// hardware reset + init sequence and a full-class refresh. Must be
+    /// validated live on SE0420NQN23 glass before enabling on battery units.
+    #[serde(default)]
+    pub display_deep_sleep: bool,
+    /// EXPERIMENTAL (off by default; spidev userspace panel backend only):
+    /// write an all-white (`0xFF`) old-image plane via `0x10` once after panel
+    /// bring-up reset/init before the first new-plane stream (same two-plane
+    /// initialization U-Boot's `PIC_display_clean` performs), aligning the
+    /// controller's old-plane RAM baseline with white paper.
+    #[serde(default)]
+    pub display_old_plane_init: bool,
     /// Show the KeepOn (UPS/backup line output) row on the e-ink panel.
     /// False (default): the unit has no backup circuits — the raw 0x0FBF
     /// register only ever shows standby noise (~1 W per inverter), so the
@@ -2264,6 +2278,8 @@ impl Default for HardwareConfig {
             display_clear_on_start: true,
             display_backend: default_display_backend(),
             display_full_every: default_display_full_every(),
+            display_deep_sleep: false,
+            display_old_plane_init: false,
             display_ups_installed: false,
             display_timezone: default_display_timezone(),
             display_brightness: default_display_brightness(),

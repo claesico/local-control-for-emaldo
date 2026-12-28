@@ -10,12 +10,19 @@ that exposes the unit's internal disk to your computer as a normal USB drive;
 you then edit the files on that disk to set up **SSH access**, put the disk
 back, and boot the unit normally.
 
-> **A note on what we tried:** we also tried to open an interactive **serial
-> console** directly over the USB connection, but that **never worked** on this
-> unit (there is no reachable UART header either). Do not spend time chasing a
-> shell over the cable. The route that works — and the one this guide uses — is
-> **file transfer over USB**: load the modified rescue bootloader, then edit the
-> disk from your computer.
+> **A note on serial console over USB-C:** the default rescue image in this
+> guide (`u-boot-2024.01-ums.imx`) is built **without** USB serial gadget
+> support (`# CONFIG_USB_FUNCTION_ACM is not set` in `sources/u-boot/2024.01-ums.config`)
+> so that `ums 0 mmc 1` owns the USB controller exclusively and the eMMC comes
+> up straight as a USB disk. Consequently **it has no serial console on
+> `/dev/ttyACM*`** — do not expect a shell over the cable when using this image.
+> Earlier notes said serial console "never worked on this unit"; the precise
+> reason on this image is its UMS-only config (and there is no confirmed UART1
+> header either — see [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md)). An
+> **experimental** `2024.01-acm` variant in `sources/u-boot/` builds with CDC-ACM
+> console + UMS (`./build.sh 2024.01-acm`) and is **not live-tested yet**; do not
+> substitute it into this runbook on a customer's unit until verified on a
+> bench unit.
 
 When you finish this page you will have **SSH access** to the module (by editing
 its disk to add your key and enable SSH). Then continue to
@@ -62,6 +69,10 @@ its disk to add your key and enable SSH). Then continue to
 2. Disconnect the mains. The battery cells stay as they are — nothing in this
    guide touches them.
 3. Never hot-plug anything while the unit is powered.
+
+> Note: this image loads and runs entirely in RAM via SoC serial download
+> (`15a2:0080`) and does **not** write U-Boot to `mmcblk1boot0` or change the
+> installed U-Boot version on the battery.
 
 > The
 > [battery-powered alternative](#alternative-power-the-unit-from-its-own-supply-when-your-usb-port-is-not-enough)
@@ -195,9 +206,10 @@ its normal (battery) position — you only touch `SW2`.
 
 ## Step 4 — Load the rescue bootloader (eMMC becomes a USB drive)
 
-From the folder that contains the image (grab
-[`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx) from this
-tutorial if you have not downloaded it):
+Download both the image
+[`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx) and its
+[`images/SHA256SUMS`](images/SHA256SUMS) into the **same folder** (they are in
+this tutorial's `images/` directory), then run from that folder:
 
 ```sh
 sha256sum -c SHA256SUMS   # optional: verify against images/SHA256SUMS
@@ -214,10 +226,16 @@ lsblk
 
 Look for a new `sdX` with two partitions:
 
-| Partition | Size | Contents |
+| Partition | Size | Contents (exact files U-Boot looks for) |
 |---|---|---|
-| `/dev/sdX1` | ~500 MB FAT | kernel + device tree (boot) |
-| `/dev/sdX2` | ~3.1 GB ext3 | the Linux root filesystem — this is what we edit |
+| `/dev/sdX1` | ~500 MB FAT | **`zImage`** (kernel) and **`imx6ul-14x14-evk.dtb`** (device tree blob — vendor U-Boot's `findfdt` asks for this exact filename even though the kernel source file is `hp5000.dtb`) |
+| `/dev/sdX2` | ~3.1 GB ext3 | the Linux root filesystem (`/dev/mmcblk1p2`) — this is what we edit |
+
+> **Do not rename or delete `zImage` on `sdX1` casually.** Vendor U-Boot loads
+> `zImage` (env `image`) and `imx6ul-14x14-evk.dtb` (`fdt_file` after `findfdt`)
+> from `mmc 1:1`. If `zImage` cannot be loaded, **stock U-Boot falls back to
+> `run netboot`** (`dhcp`/BOOTP + TFTP over wired Ethernet — see
+> [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#network-boot-fallback-bootp--tftp--nfs)).
 
 > **One load per power session.** If `imx_usb` prints `do_command err=-7` on a
 > second attempt, the chip needs a power-cycle before it will accept an image

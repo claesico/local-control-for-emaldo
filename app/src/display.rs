@@ -408,6 +408,13 @@ impl Renderer {
                 return;
             }
         };
+        // Experimental options (both default false = legacy stream exactly).
+        // `old_plane_init` is only used before the first update; `deep_sleep`
+        // is refreshed from live config each loop tick below.
+        panel.set_options(crate::panel::PanelOptions {
+            deep_sleep: cfg.hardware.display_deep_sleep,
+            old_plane_init: cfg.hardware.display_old_plane_init,
+        });
         self.telem.add_event(
             "info",
             "display",
@@ -460,6 +467,7 @@ impl Renderer {
             // Re-read the store: the web UI can toggle the KeepOn row live.
             let hw = self.cfg.get().hardware;
             let ups = hw.display_ups_installed;
+            panel.set_deep_sleep(hw.display_deep_sleep);
             bl.retune(hw.display_brightness, hw.display_backlight_timeout_secs);
             let st = self.telem.current();
             let fp = Self::state_fingerprint(&st, ups);

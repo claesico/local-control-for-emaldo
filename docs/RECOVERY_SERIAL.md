@@ -18,12 +18,17 @@ Leave the adapter's 3.3 V line disconnected; the board supplies its own power.
 Cross the data lines — a straight-through connection produces silence, not
 garbage.
 
-## USB-C is not the console
+## USB-C is not the console on stock or UMS-rescue images
 
 The front USB-C port is the OTG data port, and a **charge-only cable gives no
-enumeration** with a host. It carries the SoC console only when u-boot is built
-to expose it, which is what the CDC-ACM port in `sources/u-boot/` provides; with
-the stock images it carries no console at all.
+enumeration** with a host. With stock images (and with our default UMS rescue
+image `u-boot-2024.01-ums.imx`) **it carries no serial console**: the UMS rescue
+image deliberately sets `# CONFIG_USB_FUNCTION_ACM is not set` so `ums 0 mmc 1`
+owns the USB controller as pure mass storage. U-Boot can expose a CDC-ACM serial
+console only in a build made for it (`sources/u-boot/` has an **experimental,
+untested-on-hardware** `./build.sh 2024.01-acm` variant using `CONSOLE_USB` and
+`USB_FUNCTION_ACM`); do not expect `/dev/ttyACM*` when following the standard
+UMS takeover steps.
 
 ## Pads and test points
 

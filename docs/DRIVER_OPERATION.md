@@ -878,6 +878,10 @@ interpret logs from older binaries:
   driver-controlled Power Core and check actual `inverter_0..2` reads
   and pack CAN bleed (`0.00 A` per pack) to confirm sleep physically
   engaged.
+  **Watchdog side-effect:** holding `mcu_gate` open also keeps the kernel
+  keep-alive timer active, which schedules a hardware `mcu_rst()` pulse
+  after >7 s of UART2 RX silence (`keep live failed mcu rst` in dmesg) —
+  see "The MCU link (sidecar)" below.
 - **Modbus `read cycle` timeouts during sleep are normal, not a dead
   driver or dead port.** The poller keeps reading attached UARTs on
   `poll_interval_secs` while `inverter_*` switches are held at `0`, so
@@ -1075,96 +1079,301 @@ heating (heat film)" running sensor and a "Battery heating mode" select.
 The web app shows a "Heating" row in the device tree, a per-pack "heating"
 tag, and a status line under the Battery heating settings.
 
-## The MCU link (sidecar)
+## The MCU link (sidecar / LoRa-IO controller)
 
-The housekeeping MCU (sidecar, STM32F1-class RT-Thread, firmware 1.0.4)
-is reached on live through the **kernel module `mcu_driver.ko`**, which
-claims **UART2** (`serial@21e8000`, alias `serial1`, compatible
-`fsl,lora-uart`) — there is no `/dev/ttymxc1` node. `/dev/ttymxc2` is
-UART3 (the vendor app's default `--mcu` path); nothing answers Bmtp
-there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
-115200`). The module exposes `/dev/mcu1` (raw byte device) plus
-`/sys/class/mcu/mcu1/*` attributes. RE'd from `/root/bin/mcu_driver.ko`
-(symbols intact):
+This section was re-checked on **2026-12-28** against Emaldo's published GPL
+`mcu_driver` source package (`mcu_driver-1.0.5`, repo
+<https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources>,
+files `my_uart/din.c`, `din.h`, `mcu_drv.c`, `mcu_drv.h`, `imx_uart.c`,
+`imx_uart.h`) plus read-only checks on the live battery.
 
-- **Din protocol** (not Bmtp): frames of type `0xF0`/`0xF1` with a
-  length, payload, 16-bit length echo and an XOR checksum
-  (`Din_data_packing`, `STR_Calcxor`). Query commands: `Din_get_version`,
-  `Din_get_temperature`, `Din_get_mcu_mode`, `Din_get_status`,
-  `Din_get_IO_status`. IO set: `Din_set_io(cmd, value)` where **cmd
-  `0xC7` (199) = con_power**; the IO-status report prints
-  `mask = N, status = X` in dmesg for each bit (masks 188–204 seen:
-  188–191 status group, 198/199/204 power group).
-- **The open gate.** Every sysfs show/store first checks a
-  userspace-open counter; without a process holding `/dev/mcu1` open,
-  writes are dropped and dmesg logs `no user open driver`. This — not a
-  dead link — is why a bare `echo 0 > con_power` "succeeds" but never
-  takes effect. For manual access: `exec 8<>/dev/mcu1` first.
-  The driver holds its own gate fd (`mcu_gate` in `app/src/poll.rs`)
-  whenever `inverter_switches` is on and `mcu_protocol` is off;
-  without it, a cold boot with nothing else opening the port leaves
-  its `inverter_N=1` re-asserts dropped.
-- **Reads are filtered.** The RX path parses Din response frames for its
-  own sysfs cache and does **not** deliver them to readers of
-  `/dev/mcu1` (and blocking reads are never woken — use non-blocking
-  reads if probing). Only non-Din bytes — i.e. a real Bmtp response —
-  would reach userspace. The vendor app's Bmtp write path is raw
-  passthrough, so Bmtp could in principle work; it just gets no answers.
-- **Keepalive.** While the port is open, an RX-timeout keepalive sends
-  Din temperature/mode queries and, after ~100 silent cycles, queues a
-  reset ("keep live failed mcu rst" → `mcu_rst`). With the driver
-  running, its gate fd keeps this keepalive active (it can revive a
-  crashed MCU); with the whole stack stopped, nothing does.
-- **`mcu_rst`** pulses a GPIO (`rst-gpio` in the DT node) high for
-  35–500 ms. On this unit the pulse has **no observable effect** (Din
-  answers continue through it; no boot banner). Treat it as inert.
-- **`con_power` semantics (live-tested, dead-man armed):**
-  writes are ACKed by the MCU (`mask = 199, status = 0/1`), but
-  `con_power=0` drops the whole battery-side CAN bus (flexcan bus-off),
-  while the inverters stay reachable over Modbus and the house meter
-  stays flat — it gates pack-side comms/AUX power, not the converter
-  bleed. It can also open pack 3's contactor, and the BAK BMS does not
-  reclose it on its own (a module reboot does not either) — only a full
-  physical power cycle does. Pack 3's contactor gates the converter's
-  DC feed: while it is open the bleed is zero on all packs, and once it
-  recloses the full ~165 W (3.0–3.1 A, matching the battery display's
-  own reading) flows **through pack 3 alone** (packs 1–2 idle). A flat
-  multi-amp per-pack current lasting tens of minutes is this bleed, not
-  pack balancing.
-- **OTA path.** Two channels exist: the kernel module embeds a full
-  **ymodem sender** (`ymodem_send`, `ymodem_updata`) over the Din UART,
-  plus `Din_updata_mode` / `Din_poweroff` commands; and the vendor
-  `/root/bin/ota` CLI drives the sidecar/cabinet update over
-  **`/dev/ttymxc2`** (cloud-router `ww33_send` request family) — UART3
-  is the sidecar's second UART (vendor Bmtp + ymodem bootloader live
-  there; UART2/Din is the kernel driver's link). The sidecar firmware
-  carries a ymodem receiver (`ota_task`, `FLASHStatus`) so the MCU
-  itself writes the received image to flash. Untested on live.
-  ⚠ Recovery risk: a failed flash has **no remote recovery** — `mcu_rst`
-  is inert on this unit, so the bootloader cannot be re-entered from
-  Linux; a bricked sidecar also controls `iot_pwr` (the module's own
-  rail). Flashing anything requires a physical-access recovery plan.
-  For the original goal this is moot: `con_power` does not gate the
-  bleed (see `DECISIONS.md` D5), so a custom "scheduled power-down"
-  firmware cannot reduce the housekeeping draw. The artifact being
-  partial is **by vendor design, not a bad download**: the manifest only
-  ever serves `latest` (`sidecar` is 1.0.4 over `min_version 1.0.3`),
-  the R2 bucket has no listing, the box caches no images, and
-  `/root/bin/ota` is push-only — the missing
-  ~25 KB exists only in the MCU's flash, and no Din/Bmtp/ymodem command
-  offers a memory readout. The one remaining way to the full image is
-  physical: an SWD debug connection to the sidecar MCU (subject to
-  STM32 readout protection). The `cabinet` image is the same RT-Thread
-  codebase (identical reset vector) and is the best available reference
-  for what the missing region implements.
+**Module version difference — read this before applying source details:**
+on our reference unit's rootfs the running kernel module is
+**`/root/bin/mcu_driver.ko` version `1.0.4`** (`srcversion=AB5DBD3973A884A17442E4E`,
+loaded by `/etc/rc.local` lines 21–22: `insmod /root/bin/mcu_driver.ko`), and
+`/sys/class/mcu/mcu1/mcu_version` reads `1.0.4` (sidecar firmware version).
+Emaldo's GPL source drop is **`mcu_driver` version `1.0.5`** (`DRV_VERSION
+"1.0.5"`, `MODULE_VERSION(DRV_VERSION)`). Open-gate strings and IO semantics
+match what we observed live on 1.0.4, but 1.0.5 source comments explicitly note
+lifecycle cleanups ("Creating them in mcu_open() used to leak a workqueue … on
+every open/close cycle" — workqueues are now created once in `mcu_probe` and
+torn down in `mcu_remove`), and 1.0.5's RX work calls `wake_up_interruptible`
+where our live 1.0.4 binary did not wake blocking readers. So **where 1.0.5
+source and 1.0.4 live behaviour could differ, the version is noted below**.
+Do not hot-swap `/root/bin/mcu_driver.ko` on a running battery casually:
+removing/reloading it tears down UART2/Din state and resets the sidecar link.
 
-The sidecar firmware (`sidecar-1.0.4.bin`, md5-matched to the vendor
-CDN) is itself only the **first 36.6 KB of the real image**: its
-vector table and const tables reference code up to `0x0800F525+`
-(`main()` thread entry at `0x0800F20C`), i.e. ~25 KB of the firmware
-(including the Bmtp server and the `con_pwr`/`iot_pwr` implementations)
-is not in the artifact. The manifest's `min_version 1.0.3` marks it an
-incremental image over whatever the chip already holds.
+### Port, node naming and why the device is `/dev/mcu1` on UART2
+
+- The platform driver `mcu_driver` matches DT **`compatible = "fsl,lora-uart"`**
+  — `&uart2` (`serial@21e8000`, `serial1` in `imx6ul.dtsi` aliases). It claims
+  the UART in kernel space, so there is **no `/dev/ttymxc1` node**.
+- The node name comes from the **serial alias ID**, not the char minor:
+  `sport->line = of_alias_get_id(np, "serial")` = `1`, and
+  `device_create(..., "mcu%d", sport->line)` creates **`/dev/mcu1`** while the
+  char minor is `find_first_zero_bit` (**minor 0**). Symlink seen live:
+  `/sys/class/mcu/mcu1 -> ../../devices/soc0/soc/2100000.aips-bus/21e8000.serial/mcu/mcu1`.
+- Baud is hardcoded **`115200`** (`UART_BAUND 115200` and `imx_uart_set_clk`).
+  `/dev/ttymxc2` is **UART3** (`status = "okay"` in `hp5000.dts`), the vendor
+  app's `--mcu` Bmtp path (`ww33_send` request family) — a different UART from
+  the kernel driver's UART2.
+
+### Exact Din frame format and command/IO codes (`din.c`, `din.h`)
+
+`Din_data_packing` builds frames with an ASCII `"Din"` header:
+
+| Offset | Length | Field |
+|---|---:|---|
+| 0 | 3 | ASCII `"Din"` (`44 69 6e`) |
+| 3 | 2 | **`total_len` u16 big-endian** = `8 + payload_len` (total bytes incl. XOR) |
+| 5 | 1 | `cmd` |
+| 6 | 1 | `data_len` (payload byte count, u8) |
+| 7 | `data_len` | payload |
+| last | 1 | XOR of **all preceding bytes** from offset 0 (`STR_Calcxor`) |
+
+Our earlier doc's "16-bit length echo" description was imprecise — it is a
+big-endian total packet length at bytes 3–4 (`result[3] = (index+1)>>8`,
+`result[4] = (index+1)&0xff`, where `index` ends right after the last payload
+byte). RX parser `Din_data_analysis` scans for `"Din"`, reads `(data[3]<<8) |
+data[4]` as big-endian length, checks XOR over `data[0 .. len-2]`, and walks
+repeated `(cmd, data_size, payload...)` triplets starting at offset 5.
+
+Commands and IO constants from `din.h` (GPL-2.0-only headers — facts listed
+here, not copied C code):
+
+- Commands: `0xF0` `DIN_CMD_SEND_LORA`, `0xF1` `DIN_CMD_SET_IO`, `0xF2` version,
+  `0xF3` `DIN_CMD_GOTO_UPDATA` (goto update), `0xF4` get status, **`0xF5`
+  `DIN_CMD_SET_POWER_OFF`**, `0xF6` get IO status, `0xF7` get MCU mode,
+  `0xF8` get temperature. Reports: `0xA0` `REC_LORA` … `0xA6` `REPORT_TEMPERATURE`.
+- IO IDs (sysfs attribute name on the left):
+  - `inverter_0` → **`MCU_INVERTER_1_IO` = `0xBC`** (PB12); `inverter_1` →
+    **`0xBD`** (PB13); `inverter_2` → **`0xBE`** (PB14). (Sysfs names are
+    zero-indexed relative to the `MCU_INVERTER_N_IO` macro names — source
+    `DEVICE_ATTR(inverter_0, … show_inverter_1, set_inverter_1)` confirms.)
+  - `con_power` → `0xC7` (PC7), `network_4g_power` → **`0xC9`** (PC9),
+    `ev_red` → `0xBF` (PB15), `ev_green` → `0xC6` (PC6).
+  - **Not in sysfs** (only raw Din `0xF1`): `MCU_IOT_PWREN_IO` = **`0xCC`**
+    (PC12 — the Linux module's **own power rail**; switching it off powers
+    down your own computer — never poke it), `MCU_BATT_CHRG_IO` `0xB5`,
+    `MCU_DC_DET_IO` `0xB7`.
+  - `network_4g_power` (`0xC9`) is an official way to **power-cycle the 4G
+    modem's power rail via the MCU** (useful for a hung SIMCom A76XX — cleaner
+    than USB unbind alone for some hangs). It obeys the open gate, drops 4G
+    connectivity while off (expected — use wired/LAN or Wi-Fi access to manage
+    it), and restores connectivity when set back to 1.
+
+### Open gate, concurrent-open bugs and keep-alive auto-reset watchdog
+
+- **The open gate (`sport->users`).** Sysfs stores for `inverter_*`, `con_power`,
+  `network_4g_power`, `ev_red`, `ev_green`, `updata_mode`, `mcu_status` and
+  `mcu_status` power-off checks `if (sport->users <= 0)` → prints
+  `"no user open driver"` and **returns `len` (success to `write()`!)** without
+  acting. `users` is incremented on `open()` and decremented on `release()`.
+  So `echo 1 > inverter_0` can exit 0 while doing nothing unless a process
+  holds `/dev/mcu1` open. Our driver holds `mcu_gate` in `poll.rs` while
+  `inverter_switches` is on and `mcu_protocol` is off. For manual sysfs access:
+  hold an fd open (`exec 8<>/dev/mcu1`) in a shell that stays alive, or better
+  do it while `lce`'s gate is held — with the caveat below about concurrent opens.
+- **`mcu_rst` is NOT open-gated.** `set_mcu_rst` checks only `buf[0] == '1'`
+  and immediately calls `mcu_rst()` — **any process can reset the sidecar even
+  when nobody holds `/dev/mcu1` open**.
+- **Reset pulse details and polarity mismatch.** `mcu_rst()` drives `rst-gpio`
+  (`of_get_named_gpio(..., "rst-gpio")` = `GPIO1_IO2` = `gpio-2`) to
+  `MCU_RESET_LEVEL = 1` for **`usleep_range(100000, 500000)` = 100–500 ms**
+  (earlier doc said 35–500 ms; minimum is 100 ms), then back to 0. DT declares
+  `rst-gpio = <&gpio1 2 GPIO_ACTIVE_LOW>`, but the driver uses legacy
+  `gpio_set_value` (which **ignores DT active-low flags**) with `MCU_RESET_LEVEL 1`.
+  Live testing on 1.0.4 showed no observable reset of Din answers from this
+  pulse — treat `mcu_rst` as unreliable on this unit (and never write `'1'` to
+  it expecting a safe no-op).
+- **Holding the gate open arms an automatic hardware MCU reset watchdog.**
+  `imx_uart_keep_live_timeout` runs **every 1 s while `sport->users > 0`**
+  (armed when first opener arrives, deleted when `users` returns to 0). While
+  not in `updata_mode`:
+  - on `hardware_version > 100` (`P2_MB_HARDWARE_VERSION_SRTAT` = 100, comment
+    "IoT2.3 hardware starts at 101") it sends `Din_get_temperature()` every
+    second as a heartbeat;
+  - after **5 s without any UART2 RX** (`last_receive_time + 5*HZ`), on hardware
+    `< 100` it also sends `Din_get_mcu_mode()`;
+  - after **>7 s without any UART2 RX** (`last_receive_time + 7*HZ`) it calls
+    `schedule_work(&rst_work)` and logs `"keep live failed mcu rst"`. `rst_work`
+    re-checks `now > last_receive_time + 5*HZ`, updates `last_receive_time`,
+    and calls **`mcu_rst()` (hardware reset pulse of 100–500 ms)**.
+
+  **Operational consequence:** our `mcu_gate` keeping `/dev/mcu1` open to enable
+  sleep-switch writes also keeps this watchdog running. On a unit where UART2
+  Din replies stop arriving for >7 s (deep sleep silence, sidecar wedge, wrong
+  port state), **the driver module itself will pulse the sidecar's reset pin
+  every ~7–8 s**. It can revive a wedged sidecar, but if sidecar resets disrupt
+  `inverter_*` or `con_power` state during sleep, check whether gate-holding is
+  triggering repeated `rst_work` (`dmesg | grep -E "keep live failed mcu rst|rst_work"`).
+  On `hardware_version` above 100 every open also sends periodic `0xF8`
+  temperature queries once per second.
+
+- **Avoid opening `/dev/mcu1` concurrently from a second process.** In 1.0.5
+  `mcu_open` calls `kfifo_alloc(&sport->rx_fifo, …)` **on every open** (without
+  freeing an existing kfifo when `users` was already > 0 — leaking the old one
+  and resetting `rx_buflen = 0`), calls `uart_init_buffer(sport)` (resets ring
+  buffer indices mid-stream) and sends 3 Din queries (`Din_get_version`,
+  `Din_get_status`, `Din_get_IO_status(MCU_ALL_IO)`). It also rejects a 21st
+  concurrent opener with `-ENOMEM` (`USERS_MAX = 20`). So running
+  `exec 8<>/dev/mcu1` from a manual shell **while `lce` is already holding
+  `mcu_gate`** resets the driver's RX fifo and buffers out from under it.
+  Prefer inspecting sysfs from `/sys/class/mcu/mcu1/` (reads work without any
+  extra open of `/dev/mcu1` beyond the existing gate fd) and only use manual
+  `/dev/mcu1` opens when `lce` is stopped.
+
+### RX path: LoRa records, NOT raw UART bytes — why `mcu_protocol` fails on `/dev/mcu1`
+
+Our earlier note here was backwards; the C source is unambiguous:
+
+- **Writes on `/dev/mcu1` in normal mode are wrapped in a LoRa-transmit Din
+  frame, not passed raw to UART.** `mcu_write` does:
+  - if `sport->updata_mode`: `uart_send(recv_buf, count)` (raw UART ring buffer,
+    max 512 B queued while IRQs off);
+  - else (`updata_mode == 0`): **`Din_send_lora(recv_buf, count)`**, which calls
+    `Din_data_packing(DIN_CMD_SEND_LORA (0xF0), data, length, …)` — wrapping the
+    bytes in a `"Din"` `0xF0` `SEND_LORA` command to send **as a LoRa radio
+    packet** (or LoRa modem TX queue), not as raw bytes on UART2.
+
+  So when `mcu_proto.rs` wrote Bmtp `00 00 01 …` frames to `/dev/mcu1`, they
+  were **wrapped inside Din `0xF0` LoRa transmit frames** — not sent raw to a
+  UART Bmtp endpoint. That is why Bmtp over `/dev/mcu1` got no answers.
+- **In normal mode, `/dev/mcu1` readers only receive `0xA0` `REC_LORA` payloads
+  in fixed 32-byte slots — non-Din UART bytes are never delivered.** In
+  `irq_work`, `rx_fifo` is only filled by `Din_data_analysis` when
+  `updata_mode == 0`. Non-Din bytes fail the `"Din"` header scan and are
+  **discarded, never queued to `rx_fifo`**. The **only** RX branch that calls
+  `kfifo_in` in normal mode is `case DIN_CMD_REC_LORA` (`0xA0`) →
+  `Din_lora_packet_fifo_in(payload, size, rssi, snr)` (notice the radio
+  `rssi` and `snr` parameters!):
+  - Drops anything with `size <= 0` or **`size > DIN_PACKET_LENGTH - 3` = 29
+    bytes** (silently ignored).
+  - Builds a **fixed 32-byte record** (`DIN_PACKET_LENGTH = 32`) initialized to
+    `0xFF`:
+    - bytes `0 .. size` = payload (`size` ≤ 29 B);
+    - byte `size` = `rssi` (signed byte);
+    - byte `size+1` = `snr` (signed byte);
+    - bytes `size+2` through `30` (all remaining bytes before byte 31) = `0xFF`
+      padding (none when `size == 29`);
+    - byte **31** = **`size`** (`(int8_t)size`, the payload length).
+
+  Even if a Bmtp response arrived encapsulated in `0xA0` LoRa reports, readers
+  would have to **unpack each 32-byte record** (`n = record[31]`; payload is
+  `record[0..n]`, and `size` must be ≤ 29) — a raw byte-stream parser like
+  `mcu_proto.rs` cannot parse `/dev/mcu1` RX directly.
+- **`rx_fifo` and read/wake semantics:**
+  - `rx_fifo` is **256 bytes** (`RX_FIFO_SIZE 256` — fits only 8 full 32-byte
+    slots at a time); `Din_lora_packet_fifo_in` drops new packets when
+    `rx_buflen >= RX_FIFO_SIZE` (full), logging `kfifo_in fail,fifo is full`.
+  - 1.0.5 `irq_work` calls `wake_up_interruptible(&sport->waitqueue)` at the
+    end of processing if `sport->rx_buflen > 0`. Our live **1.0.4** binary's
+    empirical behaviour was that blocking reads are never woken (`mcu_read`
+    `wait_event_interruptible` blocks) — consistent with a 1.0.4 vs 1.0.5 RX
+    wake difference — so continue to **use non-blocking / poll-with-timeout
+    reads** (`serial.rs` already opens with `poll()` + timeout and tolerates
+    `ENOTTY`). Note `mcu_poll` sets `POLLOUT` whenever `buf_lock` is free (it
+    does **not** check TX ring space), so never treat writable `poll()` as a
+    guarantee `write()` won't short-write.
+  - `mcu_write` returns `Din_send_lora`'s `char` return value in normal mode
+    (`uart_send` byte count truncated to signed 8-bit `char` on ARM): for a
+    packed frame length ≥ 128, that becomes **negative** and is returned as an
+    error from the kernel `.write()` syscall. Another reason to write only
+    small framed messages on `/dev/mcu1` in normal mode.
+- **Bottom line for `mcu_protocol`:** keep **`mcu_protocol` `false` on live**.
+  The sidecar's Bmtp app layer is silent on `/dev/ttymxc2` in our tests and
+  `/dev/mcu1` is a **Din/LoRa + remote-IO kernel interface**, not a transparent
+  UART to a Bmtp peer. Enabling `mcu_protocol` only logs connect/timeout pairs.
+
+### `mcu_status` and `updata_mode` — safety landmines (never write casually)
+
+1. **`mcu_status` (sysfs):**
+   - **Read (`cat`) is safe** (when `users > 0` it sends `Din_get_status()` and
+     sleeps ~100 ms to let the report update cache): returns
+     **`charge dc_input pwr_status`** — three space-separated integers
+     (`sport->mcu_batt_charge_status`, `mcu_batt_dc_input`, `mcu_pwr_status`
+     from Din `0xA1` report fields 2–4; `din.c` `Din_recv_io_batt_status` maps
+     `(batt_per, charge, dc_input, pwr_status, con_power_status)`). It is the
+     sidecar's power-supply status summary, **not** an inverter switch bitmask
+     — `mcu.rs` only stores it as a display string, which is fine.
+   - **Write is dangerous:** `set_mcu_status` calls **`Din_poweroff()` (`0xF5`)**
+     when `strncmp(buf, "power_off", strlen(power_off)-1) == 0` — with the
+     `strlen-1` bug that compares **8 bytes**, so **any string starting with
+     `"power_of"`** (e.g. `"power_off\n"`, `"power_of"`) triggers it (with an
+     opener holding `/dev/mcu1` open). Other writes are ignored. Never write
+     test strings to `mcu_status` on a real battery.
+2. **`updata_mode` (sysfs or ioctl) — enters sidecar MCU firmware-update mode:**
+   - Reading `updata_mode` (`show_updata_mode`) is pure and side-effect-free
+     (returns `0` or `1` — safe in `mcu.rs` `EXTRA_NODES`).
+   - Writing `'1'` (`set_updata_mode`) requires an open gate and sets
+     `sport->updata_mode = 1` **and calls `Din_updata_mode()` (`0xF3` — tell
+     sidecar MCU to enter update mode)**. While `updata_mode == 1`,
+     `/dev/mcu1` switches to raw `uart_send` / raw `rx_fifo` passthrough and
+     the keep-alive timer stops polling temperature and **stops scheduling
+     auto-resets** (intended for MCU firmware upload over UART2).
+   - **ioctl landmine (`MCU_SET_UPDATA_MODE`):** `mcu_ioctl` handles only
+     `_IOW('t', 0, int)` = **`0x40047400`**. The macro declares a 4-byte `int`,
+     but `mcu_ioctl` does `copy_from_user(&st8, pval, sizeof(uint8_t))` — it
+     reads **only 1 byte** (`st8`) and checks `if (st8 == 1) Din_updata_mode();`
+     and then `sport->updata_mode = st8`. And `ret` is initialized `-ENOTTY`
+     and **never set to 0** on this branch — so **the ioctl always returns
+     `ENOTTY` to userspace even when it succeeded and just commanded the MCU
+     into update mode**. Do not call ioctl `0x40047400` to probe for raw mode.
+   - Host-side exit from `updata_mode = 1` without sending `0xF3` to the MCU:
+     writing a value starting with something other than `'1'` (e.g. `0`) to
+     `updata_mode` sysfs (with an opener holding `/dev/mcu1` open) sets
+     `sport->updata_mode = 0` on the host driver and returns without calling
+     `Din_updata_mode()`. (Whether the sidecar MCU itself exited its update
+     mode is a separate question if a `0xF3` was already sent — power-cycling
+     is the reliable hardware reset for sidecar.)
+
+### `con_power` semantics (live-tested, dead-man armed — unchanged warning)
+
+`con_power` (`0xC7`) writes are ACKed by the MCU (`mask = 199, status = 0/1`), but
+`con_power=0` drops the whole battery-side CAN bus (flexcan bus-off) while the
+inverters stay reachable over Modbus and the house meter stays flat — it gates
+pack-side comms/AUX power, not the converter bleed. It can also open pack 3's
+contactor, and the BAK BMS does not reclose it on its own (a module reboot does
+not either) — only a full physical power cycle does. Pack 3's contactor gates
+the converter's DC feed: while it is open the bleed is zero on all packs, and
+once it recloses the full ~165 W (3.0–3.1 A, matching the battery display's own
+reading) flows **through pack 3 alone** (packs 1–2 idle). A flat multi-amp
+per-pack current lasting tens of minutes is this bleed, not pack balancing.
+
+### Sidecar firmware & OTA (and the `mcu_driver` 1.0.4 vs 1.0.5 gap)
+
+- **`ymodem` is in the live 1.0.4 `.ko` binary, NOT in Emaldo's 1.0.5 GPL source
+  package.** Our earlier symbol RE of `/root/bin/mcu_driver.ko` (1.0.4) found
+  embedded `ymodem_send` / `ymodem_updata` symbols. Emaldo's GPL drop for
+  `mcu_driver` **1.0.5** contains only `mcu_drv.o din.o imx_uart.o` in its
+  `Makefile` (`$(PROJ)-objs := mcu_drv.o din.o imx_uart.o`) and **no `ymodem`
+  functions appear anywhere in that source tree**. So the 1.0.5 GPL source
+  corresponds to a 1.0.5 module built from those three translation units
+  (simpler/different from the 1.0.4 binary shipped on this rootfs), and if you
+  compiled and installed 1.0.5 from that source you would **lose the 1.0.4
+  kernel-embedded ymodem sender** while `Din_updata_mode` (`0xF3`) is still
+  present. Another strong reason **not to overwrite `/root/bin/mcu_driver.ko`**
+  on a stock system with the 1.0.5 build.
+- The vendor `/root/bin/ota` CLI drives sidecar/cabinet updates over
+  **`/dev/ttymxc2`** (UART3 cloud-router `ww33_send` request family), not
+  `/dev/mcu1`. The sidecar firmware carries a ymodem receiver (`ota_task`,
+  `FLASHStatus`) so the MCU writes received image data to flash. Untested on live.
+  ⚠ Recovery risk: a failed flash has **no remote recovery** — `mcu_rst` is
+  unreliable on this unit, so the bootloader cannot be re-entered from Linux;
+  a bricked sidecar also controls `iot_pwr` (`0xCC`, the module's own rail).
+  Flashing anything requires a physical-access recovery plan (SWD notes in
+  `RECOVERY_HARDWARE.md`).
+- The published OTA `sidecar` artifact (observed 1.0.4 over `min_version` 1.0.3)
+  is only an incremental/partial image (first ~36.6 KB; vector/const tables
+  reference code up to `0x0800F525+`, ~25 KB missing including the Bmtp server
+  and `con_pwr`/`iot_pwr` implementations). The box caches no full images,
+  `/root/bin/ota` is push-only, and no Din/Bmtp/ymodem command offers flash
+  readout. Live `/proc/mtd` was also checked read-only on 2026-12-28 and is
+  **empty** (no MTD flash devices registered — `hp5000.dts`'s `qspi`
+  `n25q256a` node is not backed by an enabled QSPI controller driver in
+  `hp5000_config`), so there is no on-board MTD NOR to harvest firmware from.
+  Remaining route to a full image is physical SWD to the sidecar MCU (subject
+  to RDP readout protection — see `RECOVERY_HARDWARE.md`).
 
 ## Decisions and traps (why the operation looks like this)
 
@@ -1198,14 +1407,24 @@ incremental image over whatever the chip already holds.
   `DaylightGate` timers; `inverter_switches` must stay `true` so `mcu_gate`
   holds `/dev/mcu1` open (otherwise MCU switch writes drop silently and
   `sleep.sleeping = true` can be reported while inverters stay on).
-- **`mcu_protocol` stays false on live.** The sidecar's Bmtp app layer
-  is silent (0x1000 timeouts on both `/dev/mcu1` and `/dev/ttymxc2`)
-  while its Din IO layer answers at 115200; enabling it only logs a
-  connect/timeout pair every few seconds. See "The MCU link (sidecar)"
-  above for the full picture and the open-gate trap.
-- **Never write MCU sysfs without an opener:** `exec 8<>/dev/mcu1`
-  first, or the write is dropped with `no user open driver`. (The
-  driver keeps its own opener; this rule is for shells and probes.)
+- **`mcu_protocol` stays false on live.** Bmtp on `/dev/mcu1` fails by
+  construction: `mcu_write` wraps non-raw writes in Din `0xF0` LoRa
+  transmit frames and `/dev/mcu1` readers receive only `0xA0` LoRa RX
+  payloads repacked into 32-byte rssi/snr/length slots (non-Din UART bytes
+  are discarded by the kernel parser). Bmtp on `/dev/ttymxc2` also timed
+  out in our tests, while Din IO at 115200 on UART2 answers. Enabling
+  `mcu_protocol` only logs a connect/timeout pair every few seconds.
+- **Never write MCU switch sysfs without an opener — and avoid a second
+  opener while `lce` runs:** switch writes (`inverter_*`, `con_power`,
+  `network_4g_power`, `ev_*`) drop silently with `no user open driver`
+  unless a process holds `/dev/mcu1` open. However `mcu_open` resets the RX
+  kfifo/buffers on **every** open, so opening `/dev/mcu1` manually from a
+  shell while `lce` already holds `mcu_gate` resets the driver's buffers.
+  Read sysfs freely (reads don't need the gate); for writes, use the
+  driver's own controls or stop `lce` first before doing `exec 8<>/dev/mcu1`.
+  **Never write to `mcu_status` (`power_of…` powers off via MCU `0xF5`),
+  `updata_mode` (`1` triggers `0xF3` MCU update mode) or `mcu_rst`
+  (not open-gated).**
 - **`con_power=0` drops the battery CAN bus** (pack-side comms/AUX
   rail) and can open a pack contactor; it does not affect the inverter
   bleed. Always arm a dead-man restore and watch flexcan state.

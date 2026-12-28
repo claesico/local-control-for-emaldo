@@ -78,7 +78,11 @@ the debug UART as long as the board boots. This is a full root shell with no
 eMMC operation at all.
 
 - Look for a 3- or 4-pin header near the SoC, usually labelled `UART1` /
-  `DEBUG` / `CONSOLE`; the EVK reference design routes UART1 to `ttymxc0`.
+  `DEBUG` / `CONSOLE`. In `hp5000.dts` (`pinctrl_uart1`) UART1 is muxed on the
+  SoC's **`MX6UL_PAD_UART1_TX_DATA` (`UART1_DCE_TX`) and `MX6UL_PAD_UART1_RX_DATA`
+  (`UART1_DCE_RX`)** pads — those exact pad names (rather than generic test
+  points) are the right target when tracing continuity from the SoM if probing
+  again. Live `/proc/cmdline` confirmed `console=ttymxc0,115200` on this unit.
 - Connect a 3.3 V USB-TTL adapter: **GND–GND, RX–TX, TX–RX. Do not connect
   the 3.3 V line** unless you have confirmed the header's pinout; power comes
   from the unit itself.
@@ -123,12 +127,91 @@ vendored u-boot and the image re-flashed without opening the storage.
 
 This is the **proven recovery route on this unit**: with no console
 header found (§0), the working approach was SW2 both on (SDP), with SW1 set to
-USB power, then
-`imx_usb` loading a custom u-boot that carries the console **over the
-same USB-C cable** (CDC-ACM gadget, see `sources/u-boot/`) or exposes
-the eMMC as USB mass storage (`u-boot-2024.01-ums.imx`,
-`docs/TAKEOVER_RUNBOOK.md`). From that u-boot, `bootp`/tftp boots a
-rescue system with no local storage writes at all.
+USB power, then `imx_usb` loading a custom U-Boot **into RAM only** (nothing
+is flashed to `mmcblk1boot0`, and installed U-Boot version stays the stock
+`2021.04-g99885ff3` release `1.0.3`).
+
+Two distinct rescue images in `sources/u-boot/` (do not confuse them):
+
+- **`u-boot-2024.01-ums.imx` (default, live-proven, sha256 `e0a9140f…`):**
+  auto-runs **`ums 0 mmc 1`** and exposes the eMMC over USB-C as a USB mass
+  storage disk (`0525:a4a5`). It has **`CONFIG_USB_FUNCTION_ACM` disabled**
+  (`# CONFIG_USB_FUNCTION_ACM is not set` in `2024.01-ums.config`), so there is
+  **no serial console on `/dev/ttyACM*`** from this image and no interactive
+  U-Boot prompt. That is why `docs/takeover/USB.md` edits files directly on
+  the UMS-mounted disk rather than typing U-Boot commands. (Earlier notes
+  saying this image both gave a `/dev/ttyACM0` console and had no console
+  contradicted each other — this is the exact config explanation.)
+- **`u-boot-2024.01-acm.imx` (`./build.sh 2024.01-acm` — EXPERIMENTAL, NOT
+  live-tested on hardware):** builds from U-Boot **2024.01** (same version
+  lineage and vendor DDR DCD, not a downgrade) with `0001-imx6ull-cdc-acm-console.patch`
+  and `CONFIG_CONSOLE_USB=y` + `CONFIG_USB_FUNCTION_ACM=y`, and still defaults
+  to `BOOTCOMMAND="ums 0 mmc 1"` for USB disk access and inherits `bootdelay=2`
+  (2 s autoboot window). In theory, pressing a key on the USB CDC-ACM serial
+  port (`/dev/ttyACM*`, 115200 8N1) during that 2 s window stops autoboot at a
+  `=>` U-Boot prompt **before `ums` starts**, where you can run `ums 0 mmc 1`
+  for USB storage access on demand or `dhcp`/`bootp`/`tftp`/`netboot`. (Sending
+  Ctrl+C during UMS is the other intended way back, but see the single-gadget
+  note below.) **Only one USB gadget function is bound
+  to the ChipIdea UDC at a time** (per the patch's `g_dnl.c`/`f_acm.c` design):
+  while `ums` is active the `/dev/ttyACM*` node disconnects on the host and
+  re-enumerates when UMS exits. Test on a bench battery before ever using it
+  on a customer unit — never replace the proven UMS image with it blindly.
+
+<a id="network-boot-fallback-bootp--tftp--nfs"></a>
+### 1b. Network boot from stock U-Boot (`bootp`/DHCP + TFTP + NFS root)
+
+This is **built into the stock installed U-Boot** — you do not need to flash a
+custom bootloader at all to try it (but you do need LAN cabling and a DHCP +
+TFTP + NFS server on your LAN, and it is **not yet live-tested on a Power Core**;
+all values below come from published vendor U-Boot source `mx6ullevk.h` / `.config`).
+
+- Stock `bootcmd` runs `loadbootscript` → `loadimage` (`zImage` from `mmc 1:1`,
+  FAT p1) → and if `zImage` fails to load **falls back to `else run netboot`**.
+- `netboot` on i.MX6ULL uses **wired Ethernet `eth0` (`fec1`)** (`usb_net_cmd` is
+  empty on i.MX6ULL). With `ip_dyn=yes` it runs `dhcp` (BOOTP/DHCP + TFTP) to
+  fetch **`zImage`** and **`imx6ul-14x14-evk.dtb`**, then boots with
+  `console=ttymxc0,115200 root=/dev/nfs ip=dhcp nfsroot=${serverip}:${nfsroot},v3,tcp`.
+- How to try on a bench unit:
+  1. Over UMS (or with Linux up), **rename `zImage` to `zImage.bak`** on FAT p1
+     (non-destructive — restoring the name restores normal boot; keep
+     `imx6ul-14x14-evk.dtb` in place or serve a matching one over TFTP).
+  2. Attach wired LAN to a host running DHCP (with next-server/siaddr set) +
+     TFTP (serving `zImage` and `imx6ul-14x14-evk.dtb`) + NFS v3 TCP export of a
+     rescue rootfs. Set U-Boot `nfsroot` variable beforehand if needed (see
+     below on `fw_env.config`).
+  3. Power-cycle. U-Boot fails `loadimage` on local FAT, runs `netboot`, and
+     boots Linux with an NFS root. Once booted, mount `/dev/mmcblk1p2` locally
+     and run `chattr -i` + edits **from Linux on the unit itself** — which also
+     removes the limitation that editing immutable files over UMS needs a
+     Linux host (`chattr` on macOS/Windows over UMS doesn't work).
+
+Related stock U-Boot facts (useful before touching env or boot files):
+
+- Exact FAT p1 filenames U-Boot expects: **`zImage`** (`image` variable) and
+  **`imx6ul-14x14-evk.dtb`** (`fdt_file` after `findfdt`). If you build a kernel
+  from GPL source and copy `hp5000.dtb` onto FAT p1 under its original name,
+  stock U-Boot will NOT load it as DTB unless `fdt_file` is set accordingly —
+  name it **`imx6ul-14x14-evk.dtb`**.
+- U-Boot `boot.scr` script hook: `loadbootscript` loads the file named by env
+  **`bootfile`** and runs `source` on it. `bootfile` is **unset** by default on
+  stock units; setting `bootfile=boot.scr` makes U-Boot execute `boot.scr`
+  from FAT p1 at boot.
+- Env location: `mmc 1` (**eMMC user area**, `/dev/mmcblk1`, NOT `boot0`), offset
+  **`0xE0000`**, size **`0x2000`**. `/usr/bin/fw_printenv` exists on the rootfs
+  **but `/etc/fw_env.config` is missing by default** (live check 2026-12-28:
+  `fw_printenv` errors `Configuration file wrong or corrupted`). Before using
+  `fw_printenv`/`fw_setenv`, create `/etc/fw_env.config` with:
+  ```
+  /dev/mmcblk1 0xE0000 0x2000
+  ```
+  Verify read-only `fw_printenv` works before any `fw_setenv`.
+- U-Boot binary flashing (official `HP5000-BUILD.md` method, destructive if
+  wrong): `u-boot.imx` goes into `/dev/mmcblk1boot0` at **1 KiB offset** (`dd
+  if=u-boot.imx of=/dev/mmcblk1boot0 bs=1024 seek=1 conv=fsync` with
+  `/sys/block/mmcblk1boot0/force_ro` toggled 0 → 1). **Never** `dd` `u-boot.imx`
+  to offset 0 of `/dev/mmcblk1` (that wipes the partition table). Our normal
+  takeover never writes `boot0`.
 
 ### 2. eMMC image restore (fastest certain route)
 
@@ -197,3 +280,73 @@ every other protection lives in `/etc/hosts`, `/etc/dhcp/dhclient.conf` and
 | `metadata/metadata.txt` | full hardware/packages/units inventory |
 
 Verify each with `SHA256SUMS` in the same directory before use.
+
+## Hardware details verified from `hp5000.dts`, `.config` and live rootfs (2026-12-28)
+
+Cross-checked against published GPL source in
+<https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources>
+and read-only inspection of the live battery:
+
+- **QSPI NOR `n25q256a` (32 MB) in DT, but no MTD device live:** `hp5000.dts` has
+  `&qspi` with `flash0: n25q256a@0` (`micron,n25q256a`), but live `cat /proc/mtd`
+  is **empty** (`dev: size erasesize name`, zero devices) and `hp5000_config`
+  has no QSPI controller driver enabled (only `CONFIG_MTD_SPI_NOR=y`, which is
+  the flash chip layer, not the SoC QSPI controller). So there is **no
+  `/dev/mtd0` flash to read or dump** — do not hunt for sidecar firmware in
+  MTD. (The eMMC module was physically what you saw; `usdhc1` is `disabled`.)
+- **Serial / controller mapping from DTS:**
+  - `uart1` → `ttymxc0` console (115200); `uart2` (`serial1`, `0x21e8000`,
+    `fsl,lora-uart`, `rst-gpio` `GPIO1_IO2`) → claimed by `mcu_driver.ko`
+    (`/dev/mcu1`); `uart3` (`0x21f0000`, `/dev/ttymxc2`) → standard `imx_uart`
+    (`status = "okay"`).
+  - Only **FlexCAN1** (`&can1`) is `okay` (`can0` on Linux, muxed on
+    `UART3_RTS_B`/`UART3_CTS_B` pads); `can2` is `disabled` (`UART2_RTS/CTS_B`).
+    DTS has commented-out `WKUP to BMS`/`WAKUP from BMS` GPIOs on those same
+    UART3 CTS/RTS pads (GPIO 26/27) — BMS wake lines and CAN1 share those pads.
+  - Ethernet: only **`fec1`** (`eth0`, RMII, Micrel PHY at MDIO address `2`,
+    `KSZ8xxx` family) is enabled; `fec2` (`ethphy1` addr `1`) is `disabled`.
+  - eMMC runs on **`usdhc2` in 4-bit mode** (`pinctrl_usdhc2` has `DATA00..03`
+    only — `usdhc2_8bit` pinctrl groups exist in DT but are not referenced).
+- **Wi-Fi/BT and LTE modules on USB:**
+  - Wi-Fi/BT is **AIC8800D80 USB** (`a69c:8d81`), using modules in
+    `/lib/modules/5.4.70/` root: `aic8800_fdrv.ko` (**6.5.1**), `aic_load_fw.ko`
+    (**2.1**), `aic_btusb.ko` (**2.2.0**) — loaded by `/usr/bin/modules_setup`
+    from `aic8800_module_load.service`. Kernel-tree `aic_btusb` 2.1.0 is an
+    older in-tree variant; match versions when replacing modules (and AIC
+    device firmware blobs live in `/lib/firmware/aic8800D80/` — proprietary,
+    see `emaldo-power-core-gpl-sources/docs/WIRELESS_FIRMWARE.md`).
+  - Realtek modules (`rtk_btusb`, `rtl8723du`) exist in kernel `.config` but
+    are **not loaded** and have **no firmware files on rootfs** — not needed
+    on this board.
+  - LTE is SIMCom A76XX (`1e0e:9011`) — internal flash, no rootfs firmware.
+- **`mcu_driver` on rootfs is v1.0.4, loaded by `/etc/rc.local`, not `/lib/modules`:**
+  `/root/bin/mcu_driver.ko` version **1.0.4** (`srcversion=AB5DBD3973A884A17442E4E`),
+  `insmod`ed by `/etc/rc.local`. The GPL drop's `mcu_driver` source is **1.0.5**
+  (and lacks the 1.0.4 binary's `ymodem_*` functions — 1.0.5 builds only
+  `mcu_drv.o din.o imx_uart.o`). See `DRIVER_OPERATION.md` "The MCU link" before
+  touching it.
+- **`spidev` `bufsiz` is 4096 (not 420):** `/sys/module/spidev/parameters/bufsiz`
+  is `4096` on the live unit and `/proc/cmdline` has no override — matching GPL
+  `spidev.c`. (The earlier 420-byte cap note came from a disassembly misread.)
+- **GPIOs in `pinctrl_hog_1` and related hardware:**
+  - **`GPIO1_IO04` (gpio-4) — `/* HUB RESET */`**: USB hub reset line. Pulsing it
+    resets the USB hub that carries **Wi-Fi/BT (`wlan0`/`hci0`), LTE modem and
+    USB-serial adapters** — it will **kill Wi-Fi/LTE connectivity**. **Never**
+    pulse gpio-4 from an SSH session over Wi-Fi or LTE without a wired `eth0`
+    connection or an automatic timed local restore script on the box (you
+    will lock yourself out). Last-resort local hardware recovery lever only.
+  - `GPIO1_IO09` (gpio-9) — `/* soft reset input */` (`0xf080` input pull config).
+  - `GPIO1_IO05` (gpio-5) — `/* BMS RESET INPUT */` (`0xf080`).
+  - `GPIO1_IO19` (gpio-19) — listed as `MUTE_PAD` in `pinctrl_hog_1` **and** used
+    as `spk-ctl-gpios = <&gpio1 19 GPIO_ACTIVE_LOW>` on the **`es8316` audio codec**
+    (`i2c1` on `UART4_TX/RX` pads at 100 kHz, SAI2 audio, `CONFIG_SND_SOC_ES8316=y`,
+    `sound-es8316` speaker routing `HPOL/HPOR` → `Ext Spk`). Vendor comment on
+    that GPIO: `//T1.0 HIGH T2.0 T3.0 LOW` (board-revision polarity note), and
+    having GPIO 19 in both `pinctrl_hog_1` and `es8316` `spk-ctl-gpios` is a DT
+    pin-request overlap to keep in mind if speaker audio misbehaves. This codec
+    is what the power-button "beeps" go through (ALSA audio, not a simple buzzer
+    GPIO — if you ever want audible alerts from `lce`, use ALSA playback on
+    ES8316, not gpio-19 toggling directly while codec driver owns it).
+  - Backlight PWM (`pwm1`, `GPIO1_IO08` `PWM1_OUT`, 20 kHz, `brightness-levels`
+    gamma curve of 101 entries, `default-brightness-level = 50`) is documented
+    in `app/src/backlight.rs`.

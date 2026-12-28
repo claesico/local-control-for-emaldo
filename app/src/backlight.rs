@@ -2,16 +2,19 @@
 // Copyright (C) 2026 Johannes Wilm
 //
 // Front-panel backlight. The panel (UC8276 e-ink) has a pwm-backlight device
-// behind it: the DT node `backlight-display` binds the kernel's pwm-backlight
-// driver, which exposes the standard class at
-// /sys/class/backlight/backlight-display. `brightness` is the requested level
-// (max_brightness 100, linear scale to the PWM duty) and `bl_power` is the
-// on/off switch the kernel powers the light with (0 = on, 4 = FB_BLANK_POWERDOWN
-// = the DT's default off level). The vendor app's "set brightness and sound"
-// writes the same two files (reverse-engineered from internal/backlight:
-// "set back light value", "/sys/class/backlight/backlight-display/brightness",
-// "turn off backlight"); its slider is 0-100. Writing bl_power rather than 0 is
-// what turns the front light off without touching the drawing.
+// behind it: the DT node `backlight-display` (hp5000.dts, on pwm1 GPIO1_IO08
+// with period 50000 ns = 20 kHz PWM) binds the kernel's pwm-backlight driver,
+// which exposes the standard class at
+// /sys/class/backlight/backlight-display. `brightness` is a 0..max_brightness
+// INDEX into DT `brightness-levels` (101 entries: <0 3 5 8 10 ... 255> — a
+// perceptual gamma curve, NOT a linear PWM duty; `max_brightness` is 100 and
+// `default-brightness-level` in DT is 50, mapping to brightness-levels[50]).
+// `bl_power` is the on/off switch (0 = on, 4 = FB_BLANK_POWERDOWN).
+// The vendor app's "set brightness and sound" writes the same two files
+// (reverse-engineered from internal/backlight: "set back light value",
+// "/sys/class/backlight/backlight-display/brightness", "turn off backlight");
+// its slider is 0-100. Writing bl_power rather than 0 is what turns the
+// front light off without touching the drawing.
 //
 // The backlight is a host-sysfs thing, not a battery-bus write, so both roles
 // may use it: the bridge runs next to the vendor app (which sets its own level
@@ -27,7 +30,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_ROOT: &str = "/sys/class/backlight/backlight-display";
 
 /// FB_BLANK_POWERDOWN: what the kernel pwm-backlight driver uses to switch the
-/// light off (its DT `default-brightness-level` of 0 maps here).
+/// light off (`bl_power` 4; independent of DT `default-brightness-level`, which
+/// is 50 in hp5000.dts — brightness 0 also maps to brightness-levels[0] = 0).
 const BL_POWER_OFF: u8 = 4;
 const BL_POWER_ON: u8 = 0;
 

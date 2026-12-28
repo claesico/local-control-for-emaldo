@@ -138,9 +138,20 @@ storage, but would need a Linux environment to finish the repair.
 
 ## Vendor U-Boot boot flow, `boot.scr` hook and `bootp`/`netboot` fallback
 
+> **Scope — read first:** `netboot` is **not** a first-takeover method and is
+> **not** a way to take over a sealed unit by plugging in a network cable. For a
+> healthy unit — or even a factory-reset unit, which still has `zImage` on FAT p1
+> — `zImage` loads from eMMC and U-Boot runs `mmcboot`. Network boot runs **only**
+> if local `zImage` loading (or `mmc rescan`) already fails, or after you already
+> have shell/console access to invoke it. Use [`takeover/USB.md`](takeover/USB.md)
+> for takeover. `netboot` is useful only for (a) units whose local `zImage`/FAT is
+> **already** broken, and (b) optional bench kernel tests where you already have
+> shell access.
+
 Derived from the published vendor U-Boot source (`include/configs/mx6ullevk.h`,
-`.config`, `board/freescale/mx6ullevk/mx6ullevk.c`, `fs/fs.c`). **Source-verified;
-the network-boot path has not yet been live-tested on a Power Core bench unit.**
+`.config`, `board/freescale/mx6ullevk/mx6ullevk.c`, `fs/fs.c`), with read-only
+checks on the live battery (2026-12-28). **Source-verified; network boot itself
+has not yet been live-tested on a Power Core bench unit.**
 
 Stock `bootcmd` (`CONFIG_BOOTCOMMAND`):
 
@@ -169,6 +180,11 @@ Key values from vendor `.config` and `mx6ullevk.h`:
 - **U-Boot env storage:** `CONFIG_ENV_IS_IN_MMC=y`, `CONFIG_SYS_MMC_ENV_DEV=1`
   (`mmc 1` = eMMC **user area**, not `boot0`), **`CONFIG_ENV_OFFSET=0xE0000`**,
   **`CONFIG_ENV_SIZE=0x2000`** (8 KiB).
+  - Live read-only check on the reference battery (2026-12-28): the 8192-byte
+    block at `/dev/mmcblk1` offset `0xE0000` is **all zeros** (`0` bytes other
+    than `00`/`FF`) — U-Boot `saveenv` was **never run**, so the unit boots with
+    U-Boot's **compiled-in defaults** every time (any failed/corrupt env CRC
+    also falls back to these same compiled defaults).
   - `fw_printenv` binary exists on the rootfs (`/usr/bin/fw_printenv`), **but
     `/etc/fw_env.config` does NOT exist by default** (live check 2026-12-28:
     `fw_printenv` fails with `Configuration file wrong or corrupted`). To use
@@ -187,11 +203,13 @@ Key values from vendor `.config` and `mx6ullevk.h`:
 
 `loadbootscript` is `fatload mmc ${mmcdev}:${mmcpart} ${loadaddr}` — no filename
 argument, so U-Boot's `do_load` (`fs/fs.c`) falls back to **`env_get("bootfile")`**.
-`bootfile` is **unset** in stock env (`CONFIG_BOOTFILE` not defined), so
-`loadbootscript` prints `** No boot file defined **` and falls through to
-`zImage`. If you set `bootfile=boot.scr` (via `fw_setenv` after configuring
-`fw_env.config` and verifying `fw_printenv`), U-Boot loads `boot.scr` from FAT
-p1 into RAM and runs **`source`** on it before normal `zImage` boot.
+`bootfile` is **unset** on stock units (confirmed live: env block all zeros and
+`CONFIG_BOOTFILE` not defined in compiled defaults), so `loadbootscript` prints
+`** No boot file defined **` and falls through to `zImage`. If you set
+`bootfile=boot.scr` (via `fw_setenv` after configuring `fw_env.config` and
+verifying read-only `fw_printenv`), U-Boot loads `boot.scr` from FAT p1 into RAM
+and runs **`source`** on it before normal `zImage` boot (and if that script
+calls `bootz` itself it never returns to the normal `loadimage` path).
 
 ### Stock `netboot` (DHCP/`bootp` + TFTP + NFS root fallback)
 
@@ -207,18 +225,40 @@ runs `netboot`:
   downloads `${fdt_file}` (`imx6ul-14x14-evk.dtb`) to `0x83000000`, then `bootz`.
 - `netargs` sets `bootargs` to
   `console=ttymxc0,115200 root=/dev/nfs ip=dhcp nfsroot=${serverip}:${nfsroot},v3,tcp`
-  — a full diskless **NFS-root** boot environment.
+  — a **diskless NFS-root** boot environment (kernel `CONFIG_ROOT_NFS=y`,
+  `CONFIG_NFS_V3=y` verified in `hp5000_config`).
+- **`nfsroot` variable is unset by default on stock units.** `mx6ullevk.h` has no
+  `"nfsroot=..."` entry in `EXTRA_ENV_SETTINGS` and the live unit's env block is
+  all zeros (compiled defaults in effect). Left unset, `${nfsroot}` expands to
+  empty (`nfsroot=<serverip>:,v3,tcp`, which cannot mount). A working NFS test
+  must explicitly set `nfsroot` (e.g. `setenv nfsroot <server>:/export` before
+  `run netboot`) or override `bootargs` / set `bootfile` script. Also DHCP sets
+  `serverip` from next-server/siaddr — verify it matches your TFTP/NFS server,
+  and export NFS **v3 over TCP** (NFSv4-only exports won't mount with `,v3,tcp`).
 
-What this enables for rescue/takeover without replacing U-Boot in `boot0`:
-serve `zImage` + `imx6ul-14x14-evk.dtb` over TFTP and a rescue rootfs over NFS
-(`serverip` from DHCP next-server/siaddr; verify `nfsroot` path variable with
-`fw_printenv nfsroot` or set it explicitly), and temporarily rename `zImage` on
-FAT p1 over UMS to trigger `netboot` on next power-on. Once that rescue Linux is
-running over NFS, its own Linux can mount `/dev/mmcblk1p2` locally and clear the
-immutable `i` attribute with `chattr -i` — removing the "must mount ext3 over UMS
-from a Linux laptop" limitation. Test on a bench unit with LAN DHCP/TFTP/NFS first,
-and restore `zImage` afterwards. Conversely, do not accidentally remove `zImage`
-on a production unit without a TFTP/NFS server ready.
+**What it is actually good for (and not):**
+
+1. **Units whose local `zImage` / FAT p1 is *already* broken:** these already fall
+   into `netboot` on their own every power-on and already send DHCP/BOOTP on
+   wired `eth0`. On wired LAN with DHCP + TFTP (`zImage`, `imx6ul-14x14-evk.dtb`)
+   + NFSv3/TCP and `nfsroot` set, they can boot a rescue kernel/rootfs **without
+   opening the case** (still needs a wired Ethernet cable and previously set
+   `nfsroot`/bootargs — without `nfsroot` set, stock `netargs` still needs
+   `nfsroot` supplied via DHCP root-path or pre-set env, so pure out-of-the-box
+   rescue depends on what env variables DHCP populates — verify on bench; `dhcp`
+   in U-Boot also sets `rootpath` from DHCP option 17, **not** `nfsroot`).
+2. **Bench kernel testing once you already have shell access** (e.g. root SSH or
+   a verified U-Boot console from `2024.01-acm`): load a newly built GPL `zImage`
+   and DTB over TFTP and run `bootz` with a chosen `bootargs` (NFS root or
+   initramfs) **without renaming or deleting `zImage` on FAT p1** — local eMMC
+   `zImage` stays intact, so a failed network boot can simply be power-cycled to
+   return to normal boot.
+3. **Never use renaming/deleting `zImage` as a remote or unattended trigger.**
+   Removing local `zImage` on a field or Wi-Fi-only unit removes its fallback
+   and strands it (drops to unreachable U-Boot prompt or loops failed `netboot`)
+   until someone physically opens it. Any deliberate `netboot`-branch trigger
+   test belongs only on a physically attended bench unit with an immediate
+   restore plan (`ISSUES.md` §10).
 
 ## Rules learned the hard way
 

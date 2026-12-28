@@ -149,8 +149,12 @@ another registers, and `f_acm` guards stdio against NULL/unbound pointers):
      `2024.01-ums.config` has `CONFIG_CMD_BOOTP=y`, `CONFIG_CMD_DHCP=y`,
      `CONFIG_CMD_TFTPBOOT=y`, `CONFIG_FEC_MXC=y`) on **wired Ethernet `eth0`**
      (requires LAN cable; `netboot` uses `${image}`, `${fdt_file}`, NFS root
-     args from env — check env values with `printenv` first, because this
-     image's env offset is `0xC0000`, not stock `0xE0000`).
+     args from env — check/set env values with `printenv`/`setenv` first:
+     `netargs` needs `nfsroot` set explicitly (`setenv nfsroot <server>:/export`)
+     because `nfsroot` is unset by default, and `netboot` uses wired `eth0` only
+     (no Wi-Fi). This image's env offset is `0xC0000`, not stock `0xE0000`).
+     This is for bench kernel testing only, never a replacement for local
+     `zImage` on field units.
    Alternative: if it reaches UMS and binds `/dev/sdX`, sending **Ctrl+C**
    on the ACM console is meant to interrupt `ums` — but because the ACM
    interface is unbound during UMS on the single UDC, catching the prompt

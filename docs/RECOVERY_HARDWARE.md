@@ -159,59 +159,68 @@ Two distinct rescue images in `sources/u-boot/` (do not confuse them):
   on a customer unit — never replace the proven UMS image with it blindly.
 
 <a id="network-boot-fallback-bootp--tftp--nfs"></a>
-### 1b. Network boot from stock U-Boot (`bootp`/DHCP + TFTP + NFS root)
+### 1b. What stock U-Boot `netboot` (`bootp` / DHCP + TFTP + NFS) actually does
 
-This is **built into the stock installed U-Boot** — you do not need to flash a
-custom bootloader at all to try it (but you do need LAN cabling and a DHCP +
-TFTP + NFS server on your LAN, and it is **not yet live-tested on a Power Core**;
-all values below come from published vendor U-Boot source `mx6ullevk.h` / `.config`).
+Values below are from published vendor U-Boot source (`mx6ullevk.h`, `.config`)
+and live read-only checks; network boot itself is **not yet live-tested** on a
+Power Core (tracked in `ISSUES.md` §10).
 
-- Stock `bootcmd` runs `loadbootscript` → `loadimage` (`zImage` from `mmc 1:1`,
-  FAT p1) → and if `zImage` fails to load **falls back to `else run netboot`**.
-- `netboot` on i.MX6ULL uses **wired Ethernet `eth0` (`fec1`)** (`usb_net_cmd` is
-  empty on i.MX6ULL). With `ip_dyn=yes` it runs `dhcp` (BOOTP/DHCP + TFTP) to
-  fetch **`zImage`** and **`imx6ul-14x14-evk.dtb`**, then boots with
-  `console=ttymxc0,115200 root=/dev/nfs ip=dhcp nfsroot=${serverip}:${nfsroot},v3,tcp`.
-- How to try on a bench unit:
-  1. Over UMS (or with Linux up), **rename `zImage` to `zImage.bak`** on FAT p1
-     (non-destructive — restoring the name restores normal boot; keep
-     `imx6ul-14x14-evk.dtb` in place or serve a matching one over TFTP).
-  2. Attach wired LAN to a host running DHCP (with next-server/siaddr set) +
-     TFTP (serving `zImage` and `imx6ul-14x14-evk.dtb`) + NFS v3 TCP export of a
-     rescue rootfs. Set U-Boot `nfsroot` variable beforehand if needed (see
-     below on `fw_env.config`).
-  3. Power-cycle. U-Boot fails `loadimage` on local FAT, runs `netboot`, and
-     boots Linux with an NFS root. Once booted, mount `/dev/mmcblk1p2` locally
-     and run `chattr -i` + edits **from Linux on the unit itself** — which also
-     removes the limitation that editing immutable files over UMS needs a
-     Linux host (`chattr` on macOS/Windows over UMS doesn't work).
-
-Related stock U-Boot facts (useful before touching env or boot files):
-
-- Exact FAT p1 filenames U-Boot expects: **`zImage`** (`image` variable) and
-  **`imx6ul-14x14-evk.dtb`** (`fdt_file` after `findfdt`). If you build a kernel
-  from GPL source and copy `hp5000.dtb` onto FAT p1 under its original name,
-  stock U-Boot will NOT load it as DTB unless `fdt_file` is set accordingly —
-  name it **`imx6ul-14x14-evk.dtb`**.
-- U-Boot `boot.scr` script hook: `loadbootscript` loads the file named by env
-  **`bootfile`** and runs `source` on it. `bootfile` is **unset** by default on
-  stock units; setting `bootfile=boot.scr` makes U-Boot execute `boot.scr`
-  from FAT p1 at boot.
-- Env location: `mmc 1` (**eMMC user area**, `/dev/mmcblk1`, NOT `boot0`), offset
-  **`0xE0000`**, size **`0x2000`**. `/usr/bin/fw_printenv` exists on the rootfs
-  **but `/etc/fw_env.config` is missing by default** (live check 2026-12-28:
-  `fw_printenv` errors `Configuration file wrong or corrupted`). Before using
-  `fw_printenv`/`fw_setenv`, create `/etc/fw_env.config` with:
-  ```
-  /dev/mmcblk1 0xE0000 0x2000
-  ```
-  Verify read-only `fw_printenv` works before any `fw_setenv`.
-- U-Boot binary flashing (official `HP5000-BUILD.md` method, destructive if
-  wrong): `u-boot.imx` goes into `/dev/mmcblk1boot0` at **1 KiB offset** (`dd
+- **Not a takeover method.** For any unit that still loads `zImage` from FAT p1
+  (including factory-reset units — factory reset does not delete `zImage`),
+  stock `bootcmd` runs `mmcboot` and boots eMMC Linux. Plugging an Ethernet
+  cable into a DHCP/TFTP server and rebooting **cannot** force a healthy unit
+  to boot from network. Takeover still needs USB/UMS (`docs/takeover/USB.md`)
+  or existing root SSH.
+- **Where it runs by itself:** `bootcmd` runs `else run netboot` **only** when
+  `mmc rescan` fails or `zImage` cannot be loaded from FAT p1. So a unit with an
+  already-corrupted/missing `zImage` or broken FAT boot partition is already
+  broadcasting DHCP/BOOTP on wired `eth0` on every power-on — and on **wired
+  LAN only** (`usb_net_cmd` is empty on i.MX6ULL, `fec1` Micrel PHY; U-Boot has
+  no Wi-Fi driver, so Wi-Fi-only units cannot use this even when triggered).
+- **Env details that matter for `netboot` (verified live 2026-12-28):**
+  - Env lives in eMMC user area `/dev/mmcblk1` at `0xE0000` (size `0x2000`), **not**
+    `boot0`. On the reference unit that 8192-byte block is **all zeros** (env
+    never saved → runs U-Boot's compiled-in defaults, `bootfile` unset).
+  - `fw_printenv` is installed (`/usr/bin/fw_printenv`) but **`/etc/fw_env.config`
+    does not exist** (`Configuration file wrong or corrupted`). To use it, create
+    `/etc/fw_env.config` containing `/dev/mmcblk1 0xE0000 0x2000` and verify
+    read-only `fw_printenv` before any `fw_setenv` (bench first — see `ISSUES.md`).
+  - `netargs` sets `bootargs` to `console=ttymxc0,115200 root=/dev/nfs ip=dhcp
+    nfsroot=${serverip}:${nfsroot},v3,tcp` — **`nfsroot` variable is unset by
+    default** (`mx6ullevk.h` has no `nfsroot=` entry and DHCP sets `rootpath`,
+    not `nfsroot`), so `${nfsroot}` expands empty unless `nfsroot` is set
+    explicitly (e.g. `setenv nfsroot <server>:/export`) or `bootargs` is
+    supplied directly. Kernel config does support NFSv3 root
+    (`CONFIG_ROOT_NFS=y`, `CONFIG_NFS_V3=y`), and the server must export NFS
+    **v3 over TCP** (`,v3,tcp`), not NFSv4-only.
+- **Practical safe uses (once you already have access):**
+  - **Bench kernel test without touching `zImage`:** from root SSH set
+    `bootfile=boot.scr` to a `boot.scr` script that TFTP-loads a test kernel/DTB
+    (or supplies its own `bootargs` + initrd/NFS root) and runs `bootz` — keeping
+    stock `zImage` on FAT p1 untouched so a failed network boot can just be
+    power-cycled back to local boot (or script falls back to `run mmcboot` on
+    failed `dhcp`/`tftp` — `if tftp ...; then bootz ...; else run mmcboot; fi`).
+  - **Already-broken-`zImage` rescue on wired LAN:** a unit that *already* cannot
+    load local `zImage` will keep trying DHCP/TFTP on its own; provide `nfsroot`
+    via persistent env (`fw_setenv nfsroot ...` — note writing env turns the
+    all-zero env block into a saved env, verify `fw_printenv` after first write)
+    or DHCP/TFTP scripts to serve a rescue kernel + rootfs.
+- **Do NOT rename/delete `zImage` to force network boot remotely** on field or
+  Wi-Fi-only units — if LAN/TFTP/NFS isn't reachable you strand the box into an
+  unreachable U-Boot prompt until physical access. Any deliberate rename test
+  belongs on a **physically attended bench unit** (immediate UMS restore of
+  `zImage` on hand, followed by two clean cold boots).
+- **U-Boot binary flashing (official `HP5000-BUILD.md` method, destructive if
+  wrong):** `u-boot.imx` goes into `/dev/mmcblk1boot0` at **1 KiB offset** (`dd
   if=u-boot.imx of=/dev/mmcblk1boot0 bs=1024 seek=1 conv=fsync` with
   `/sys/block/mmcblk1boot0/force_ro` toggled 0 → 1). **Never** `dd` `u-boot.imx`
   to offset 0 of `/dev/mmcblk1` (that wipes the partition table). Our normal
   takeover never writes `boot0`.
+
+Exact FAT p1 filenames U-Boot expects remain **`zImage`** and
+**`imx6ul-14x14-evk.dtb`**: when building from GPL kernel source, rename the
+built `arch/arm/boot/dts/hp5000.dtb` to `imx6ul-14x14-evk.dtb` on FAT p1 (or set
+`fdt_file` explicitly), otherwise U-Boot looks for the wrong DTB filename.
 
 ### 2. eMMC image restore (fastest certain route)
 

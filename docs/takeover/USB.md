@@ -231,11 +231,13 @@ Look for a new `sdX` with two partitions:
 | `/dev/sdX1` | ~500 MB FAT | **`zImage`** (kernel) and **`imx6ul-14x14-evk.dtb`** (device tree blob — vendor U-Boot's `findfdt` asks for this exact filename even though the kernel source file is `hp5000.dtb`) |
 | `/dev/sdX2` | ~3.1 GB ext3 | the Linux root filesystem (`/dev/mmcblk1p2`) — this is what we edit |
 
-> **Do not rename or delete `zImage` on `sdX1` casually.** Vendor U-Boot loads
-> `zImage` (env `image`) and `imx6ul-14x14-evk.dtb` (`fdt_file` after `findfdt`)
-> from `mmc 1:1`. If `zImage` cannot be loaded, **stock U-Boot falls back to
-> `run netboot`** (`dhcp`/BOOTP + TFTP over wired Ethernet — see
-> [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#network-boot-fallback-bootp--tftp--nfs)).
+> **Leave `zImage` and `imx6ul-14x14-evk.dtb` alone during takeover.** Stock U-Boot
+> loads those two files from `mmc 1:1` and boots `mmcboot` from eMMC — it never
+> uses network boot when `zImage` loads (not even after a factory reset).
+> Plugging a computer or DHCP server into Ethernet does **not** trigger network
+> boot on a healthy unit. (The `netboot` fallback only exists for units that
+> *already* cannot load `zImage` — see
+> [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#network-boot-fallback-bootp--tftp--nfs).)
 
 > **One load per power session.** If `imx_usb` prints `do_command err=-7` on a
 > second attempt, the chip needs a power-cycle before it will accept an image

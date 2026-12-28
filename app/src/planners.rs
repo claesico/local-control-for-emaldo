@@ -18,7 +18,8 @@
 //   3. register it in `registry()` below (behind `#[cfg(feature = "...")]`).
 // See docs/PLANNER_PLUGINS.md for the full proposal.
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, TryLockError};
 
 use lce_planner_api as api;
 use lce_planner_api::Planner as _;
@@ -109,6 +110,20 @@ pub fn registry() -> Vec<Entry> {
         label: "Test (recorder)",
         order: 99,
         make: || Arc::new(InputRecorderPlanner),
+    });
+    #[cfg(test)]
+    v.push(Entry {
+        id: "test-panic",
+        label: "Test (panic)",
+        order: 99,
+        make: || Arc::new(tests::PanicPlanner),
+    });
+    #[cfg(test)]
+    v.push(Entry {
+        id: "test-concurrency",
+        label: "Test (concurrency)",
+        order: 99,
+        make: || Arc::new(tests::ConcurrencyPlanner),
     });
     v.sort_by_key(|e| e.order);
     v
@@ -424,25 +439,93 @@ fn from_api_intent(i: api::Intent) -> crate::optimizer::Intent {
     }
 }
 
-/// Run a planner by id with fallback: if it is unknown, missing, errors, or
-/// returns an invalid plan, fall back to greedy. Returns the plan and the id
-/// actually used ("greedy" on fallback) so callers can report it.
+/// External planners run one at a time inside the driver process. Policy runs
+/// wait for the lock; HTTP previews take it with `try_lock` (`with_preview_lock`)
+/// so concurrent web requests never stack planner CPU work on the single-core
+/// module. Plugin memory is bounded upstream (Pendulum 0.1.1), and this lock
+/// also prevents concurrent solver allocations in general.
+static EXTERNAL_RUN_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// True on a thread that already holds `EXTERNAL_RUN_LOCK` via
+    /// `with_preview_lock`, so `run` inside a preview does not self-deadlock.
+    static HOLDS_RUN_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returned immediately by `with_preview_lock` when another planner run holds
+/// the single-flight lock. Callers translate this to an HTTP 409 "busy"
+/// response instead of queueing CPU work.
+#[derive(Debug)]
+pub(crate) struct PlannerBusy;
+
+struct ResetRunLockFlag(bool);
+impl Drop for ResetRunLockFlag {
+    fn drop(&mut self) {
+        HOLDS_RUN_LOCK.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f` with the external-planner single-flight lock held, without waiting
+/// if another planner run is active. Re-entrant `run` calls on the same thread
+/// reuse the held lock (tracked by `HOLDS_RUN_LOCK`).
+pub(crate) fn with_preview_lock<T>(f: impl FnOnce() -> T) -> Result<T, PlannerBusy> {
+    let guard = match EXTERNAL_RUN_LOCK.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err(PlannerBusy),
+    };
+    let prev = HOLDS_RUN_LOCK.with(|c| c.replace(true));
+    let _reset = ResetRunLockFlag(prev);
+    let out = f();
+    drop(guard);
+    Ok(out)
+}
+
+/// Run a planner by id with single-flight serialisation, panic containment and
+/// greedy fallback: unknown, missing, erroring, panicking or invalid plugin
+/// plans fall back to greedy. Returns the plan and the id actually used
+/// ("greedy" on fallback) so callers can report it.
 pub fn run(planner_id: &str, input: &api::PlannerInput) -> (crate::optimizer::Plan, &'static str) {
+    if HOLDS_RUN_LOCK.with(|c| c.get()) {
+        return run_locked(planner_id, input);
+    }
+    let _guard = EXTERNAL_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    run_locked(planner_id, input)
+}
+
+fn run_locked(
+    planner_id: &str,
+    input: &api::PlannerInput,
+) -> (crate::optimizer::Plan, &'static str) {
     let chosen: Option<Arc<dyn api::Planner>> = if is_sidecar(planner_id) {
         Some(Arc::new(SidecarPlanner::new(planner_id)))
     } else {
         make_planner(planner_id)
     };
     match chosen {
-        Some(p) => match p.plan(input) {
-            Ok(plan) => match api::validate(&plan, input) {
-                Ok(()) => return (from_api_plan(plan), p.id()),
-                Err(e) => {
-                    eprintln!("planner {planner_id} returned an invalid plan ({e}); using greedy")
+        Some(p) => {
+            // A third-party planner must not be able to unwind through the
+            // policy thread (which would silently kill optimisation while the
+            // process stays up, so systemd never restarts it).
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.plan(input)));
+            match attempt {
+                Ok(Ok(plan)) => match api::validate(&plan, input) {
+                    Ok(()) => return (from_api_plan(plan), p.id()),
+                    Err(e) => eprintln!(
+                        "planner {planner_id} returned an invalid plan ({e}); using greedy"
+                    ),
+                },
+                Ok(Err(e)) => eprintln!("planner {planner_id} failed ({e}); using greedy"),
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic payload");
+                    eprintln!("planner {planner_id} panicked ({detail}); using greedy");
                 }
-            },
-            Err(e) => eprintln!("planner {planner_id} failed ({e}); using greedy"),
-        },
+            }
+        }
         None if planner_id != "greedy" => eprintln!("unknown planner {planner_id:?}; using greedy"),
         None => {}
     }
@@ -457,6 +540,40 @@ pub fn run(planner_id: &str, input: &api::PlannerInput) -> (crate::optimizer::Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) struct PanicPlanner;
+    impl api::Planner for PanicPlanner {
+        fn id(&self) -> &'static str {
+            "test-panic"
+        }
+        fn label(&self) -> &'static str {
+            "Test (panic)"
+        }
+        fn plan(&self, _input: &api::PlannerInput) -> Result<api::Plan, api::PlannerError> {
+            panic!("intentional planner panic from unit test");
+        }
+    }
+
+    static CONC_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CONC_MAX: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ConcurrencyPlanner;
+    impl api::Planner for ConcurrencyPlanner {
+        fn id(&self) -> &'static str {
+            "test-concurrency"
+        }
+        fn label(&self) -> &'static str {
+            "Test (concurrency)"
+        }
+        fn plan(&self, input: &api::PlannerInput) -> Result<api::Plan, api::PlannerError> {
+            let now = CONC_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            CONC_MAX.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            CONC_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            GreedyPlanner.plan(input)
+        }
+    }
 
     fn input() -> api::PlannerInput {
         api::PlannerInput {
@@ -622,5 +739,105 @@ mod tests {
             .iter()
             .all(|s| s.intent != crate::optimizer::Intent::Sleep));
         assert!((p.balancing_revenue_eur - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_panicking_plugin_falls_back_to_greedy_and_lock_stays_usable() {
+        let inp = input();
+        let (plan, used) = run("test-panic", &inp);
+        assert_eq!(used, "greedy");
+        assert!(!plan.slots.is_empty(), "greedy fallback produced a plan");
+        // Subsequent planners still acquire the lock and run normally.
+        let (_p2, used2) = run("dp", &inp);
+        assert_eq!(used2, "dp");
+    }
+
+    #[test]
+    fn planner_runs_are_single_flight_and_previews_never_queue() {
+        CONC_ACTIVE.store(0, Ordering::SeqCst);
+        CONC_MAX.store(0, Ordering::SeqCst);
+
+        // Concurrent policy-style calls all run the plugin, but never overlap.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let (_p, used) = run("test-concurrency", &input());
+                    used
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), "test-concurrency");
+        }
+        assert_eq!(CONC_MAX.load(Ordering::SeqCst), 1);
+
+        // While a preview holds the lock: same-thread run is re-entrant, a
+        // concurrent preview is refused without waiting on the lock, and a
+        // policy run waits for the lock and completes after it is released.
+        // All joins happen outside the lock so an assertion failure cannot
+        // leave the test deadlocked on a still-held mutex.
+        CONC_MAX.store(0, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Other unit tests may briefly hold the global planner lock; retry
+        // acquisition instead of making this test depend on Cargo's thread
+        // schedule.
+        let mut lock_attempts = 0;
+        let (h_preview, h_policy, preview_refused, policy_waited) = loop {
+            lock_attempts += 1;
+            assert!(
+                lock_attempts <= 500,
+                "preview lock stayed busy for 5 s ({lock_attempts} attempts)"
+            );
+            match with_preview_lock(|| {
+                let (_p, nested_used) = run("test-concurrency", &input());
+                assert_eq!(nested_used, "test-concurrency", "re-entrant run works");
+
+                let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+                let h_preview = std::thread::spawn(move || {
+                    let r = with_preview_lock(|| 123);
+                    busy_tx.send(r.is_err()).unwrap();
+                });
+
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let tx_thread = tx.clone();
+                let h_policy = std::thread::spawn(move || {
+                    entered_tx.send(()).unwrap();
+                    let (_p, used) = run("test-concurrency", &input());
+                    tx_thread.send(used).unwrap();
+                });
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("policy thread started");
+                std::thread::sleep(std::time::Duration::from_millis(70));
+                let policy_waited = rx.try_recv().is_err();
+                let preview_refused = busy_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (h_preview, h_policy, preview_refused, policy_waited)
+            }) {
+                Ok(v) => break v,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        assert!(
+            preview_refused.is_ok() && preview_refused.unwrap(),
+            "concurrent preview returned busy instead of queueing"
+        );
+        assert!(
+            policy_waited,
+            "policy planner run waited while preview held lock"
+        );
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            "test-concurrency"
+        );
+        h_preview.join().unwrap();
+        h_policy.join().unwrap();
+        assert_eq!(
+            CONC_MAX.load(Ordering::SeqCst),
+            1,
+            "never two planners at once"
+        );
     }
 }

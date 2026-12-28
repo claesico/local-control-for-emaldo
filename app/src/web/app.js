@@ -2404,6 +2404,7 @@ function preselectPlan() {
 let previewPlan = null;      // last previewed plan (for redraw on resize)
 let previewKey = "";         // planner id + settings the preview was computed for
 let previewInFlight = "";
+let previewBusyRetries = 0;
 
 function plannerSpecs(id) {
   const p = PLANNERS.find((x) => x.id === id);
@@ -2473,20 +2474,23 @@ async function refreshPlanView() {
   const savedSettings = mode === "optimize" ? resolvePlannerVals(planner, savedPlannerSettings(planner)) : {};
   const sameSettings = JSON.stringify(settings) === JSON.stringify(savedSettings);
   const matches = mode === appliedMode && (mode !== "optimize" || (planner === applied && sameSettings));
+  const key = planner + ":" + JSON.stringify(settings);
   if (mode !== "optimize") {
+    previewBusyRetries = 0;
     // No plan to show, but the recorded history and the prices still are.
     renderPlanner({ policy: { plan: { slots: [] }, mode }, recordedOnly: true });
     return;
   }
   if (matches && snap && snap.policy && snap.policy.plan && snap.policy.plan.slots && snap.policy.plan.slots.length) {
+    previewBusyRetries = 0;
     renderPlanner({ policy: snap.policy });
     return;
   }
   // Non-applied model or changed planner options: show the cached preview if
   // it is for this exact planner+settings, else fetch it once (never refetch
   // on every status tick).
-  const key = planner + ":" + JSON.stringify(settings);
   if (previewPlan && previewKey === key) {
+    previewBusyRetries = 0;
     renderPlanner({ policy: { plan: previewPlan, mode: "optimize" } });
     setPlanNote("Preview — " + planLabel(planner) + " (not applied). Click “Apply policy” to use it.");
     return;
@@ -2495,8 +2499,31 @@ async function refreshPlanView() {
   previewInFlight = key;
   showPlanMessage("Computing “" + planLabel(planner) + "” preview…");
   const r = await call("/api/v1/preview", { planner, mode: "optimize", settings });
-  previewInFlight = "";
+  if (previewInFlight === key) previewInFlight = "";
   const j = r.j || {};
+  if (r.status === 409 || j.busy === true) {
+    // Another planner run held the single-flight lock. Do not cache a greedy
+    // stand-in under this model's key and do not stack CPU work: retry only
+    // while the user still has this exact preview selected.
+    showPlanMessage("Another planner preview is running — retrying…");
+    if (previewBusyRetries < 20) {
+      previewBusyRetries += 1;
+      const retryKey = key;
+      setTimeout(() => {
+        const s = $("p_mode");
+        const nowOpt = s ? s.value : "auto";
+        const nowMode = planOptMode(nowOpt), nowPlanner = planOptPlanner(nowOpt);
+        const nowSettings = nowMode === "optimize" ? planSettings(nowPlanner) : {};
+        const nowKey = nowPlanner + ":" + JSON.stringify(nowSettings);
+        if (nowKey !== retryKey) return; // user moved on: drop stale retry
+        refreshPlanView();
+      }, 400);
+    } else {
+      showPlanMessage("Planner busy — select the model again to retry preview.");
+    }
+    return;
+  }
+  previewBusyRetries = 0;
   if (!r.ok) { showPlanMessage("Preview failed: " + (j.error || r.status)); return; }
   if (j.plannable && j.plan && j.plan.slots && j.plan.slots.length) {
     previewPlan = j.plan;

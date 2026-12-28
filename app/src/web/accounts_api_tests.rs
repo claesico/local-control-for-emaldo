@@ -699,3 +699,44 @@ fn gridrewards_http_snapshot_and_commands() {
     assert_eq!(code, 200);
     assert!(csv.starts_with("task_id,kind,start_unix"), "{csv}");
 }
+
+#[test]
+fn preview_returns_409_busy_instead_of_queuing_behind_an_active_planner() {
+    let server = server("preview-busy");
+    let admin = login(&server, "", ADMIN_PW);
+    // Other tests may briefly hold the global planner lock; wait for it.
+    let mut lock_attempts = 0;
+    let busy = loop {
+        lock_attempts += 1;
+        assert!(
+            lock_attempts <= 500,
+            "preview lock stayed busy for 5 s ({lock_attempts} attempts)"
+        );
+        match crate::planners::with_preview_lock(|| {
+            send(
+                &server,
+                "POST",
+                "/api/v1/preview",
+                &admin,
+                json!({"planner": "dp", "mode": "optimize"}),
+            )
+        }) {
+            Ok(v) => break v,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    assert_eq!(busy.0, 409, "expected HTTP 409, got {busy:?}");
+    assert_eq!(busy.1["busy"], json!(true));
+    assert_eq!(busy.1["ok"], json!(false));
+
+    // Once the active run finishes, normal previews are accepted again (200
+    // even if this bare test server has no price cache yet).
+    let after = send(
+        &server,
+        "POST",
+        "/api/v1/preview",
+        &admin,
+        json!({"planner": "greedy", "mode": "optimize"}),
+    );
+    assert_eq!(after.0, 200, "{after:?}");
+}

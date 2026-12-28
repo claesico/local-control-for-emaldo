@@ -1066,14 +1066,34 @@ impl WebServer {
                         crate::telemetry::now_unix() as i64,
                     ),
                 };
-                match crate::policy::preview_plan_with_inputs(
-                    &policy,
-                    &st,
-                    &planner,
-                    Some(&forecast),
-                    Some(&solar_cal),
-                    &ctx,
-                ) {
+                let planned = crate::planners::with_preview_lock(|| {
+                    crate::policy::preview_plan_with_inputs(
+                        &policy,
+                        &st,
+                        &planner,
+                        Some(&forecast),
+                        Some(&solar_cal),
+                        &ctx,
+                    )
+                });
+                let plan = match planned {
+                    Ok(plan) => plan,
+                    Err(crate::planners::PlannerBusy) => {
+                        // Another planner is running (policy tick or another
+                        // preview). Never queue CPU-heavy previews on the
+                        // module; tell the UI to retry if still selected.
+                        let _ = respond_json(
+                            stream,
+                            409,
+                            &serde_json::json!({
+                                "ok": false, "busy": true,
+                                "error": "another planner preview is running — retry shortly"
+                            }),
+                        );
+                        return;
+                    }
+                };
+                match plan {
                     Some(plan) => {
                         let _ = respond_json(
                             stream,

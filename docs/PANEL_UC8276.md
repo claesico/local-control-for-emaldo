@@ -61,6 +61,35 @@ the raw GPIO level. Raw levels on gpio-31:
 
 `panel.rs` (`busy()` returns `gpio_read(GPIO_BUSY) == 0`) matches this exactly.
 
+Additional fb0-path facts (from the original reverse engineering and the
+published source; the mode table below is the authoritative version):
+
+- Trigger: **fb_deferred_io page faults** on the mmap + a delayed worker
+  (`fps=1` → ~1 s after the write). fsync/msync on the fd/mapping are not
+  the trigger and do not change behavior; every dirty-page flush runs a
+  whole update regardless of how little changed. The vendor app's log shows
+  **392** `get busy signal timeout` occurrences over this unit's life — each
+  one a dropped update and glass/framebuffer desync.
+- `write_vmem(par, offset, len)` reads **fb[0] as a mode byte** selecting the
+  waveform set for the whole update (per-mode table below). Names in vendor
+  source: `0x00` = `lut_DU3` (our `LUT_DIFF`), `0x01` = `lut_DU` (our
+  `LUT_FULL`), `0x02` = `lut_DU2` — and in source `lut_*_DU` and
+  `lut_*_DU_old` are **byte-identical** (verified 5/5), so modes `0x01` and
+  `0x02` program identical LUT bytes. `0x10` = `lut_GC`; vendor comments
+  call `GC` the global refresh and `DU` a partial/direct update, so our
+  `full` refresh runs reset+init + a partial (`DU`) waveform, not `GC`.
+  `0xFF` = deep sleep (`epd_sleep`, `0x07 0xA5`); `0x20` = reset + init
+  commands only, with the next deferred update drawing the frame.
+- `/run/screen_state`: the driver reads one byte at update start and writes
+  back `'0'` (success) or `'1'` (busy timeout). The vendor Go app polls it
+  to decide whether a refresh happened. Our userspace driver maintains the
+  same file for compatibility.
+
+(The older "skips byte 0 / 14950 bytes" quirk note was corrected above: the
+real bug is the +1 offset with an unadjusted 15000-byte length — an 8-pixel
+shift plus a 1-byte overread. The ~2.7 s BUSY cap and the missing initial
+BUSY-assert wait are covered in the `EPD_refresh` section above.)
+
 ## What vendor `fb_uc8276.c` actually does per mode byte (`fb[0]`)
 
 From `write_vmem()` in `drivers/staging/fbtft/fb_uc8276.c` (cross-checked
@@ -85,8 +114,9 @@ Corrections to earlier text:
   recovery behaviour (reset + init + full frame + `lut_DU` + activation) is a
   deliberate combination of the vendor `0x20` reset/init with a full-class
   update stream, not a verbatim single-call `0x20`.
-- Mode `0x01` and `0x02` are **not** the same waveform set: `0x01` calls `lut_DU`,
-  `0x02` calls `lut_DU2` (`lut_*_old` arrays).
+- Modes `0x01` and `0x02` call **different C functions** (`lut_DU` vs `lut_DU2`),
+  but the `lut_*_DU` and `lut_*_DU_old` arrays are **byte-identical** in source
+  (verified 5/5), so both modes program the same LUT bytes.
 - `reset()` in vendor source pulses RES `1 ms` high / `1 ms` low / `1 ms` high
   (`mdelay(1)` — earlier notes said "≥10 ms"). `panel.rs` uses a 20 ms low pulse
   (datasheet-style, longer and safe).

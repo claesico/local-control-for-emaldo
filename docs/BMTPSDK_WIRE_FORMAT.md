@@ -509,9 +509,10 @@ lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
   `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
   `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
 - **Live-hardware caveat (observed on v0.29.0, 2026-12-16):** on live sidecars
-  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` times out if the
-  sidecar's **Bmtp** server is silent — the exact same condition under which
-  `probe mcu` times out on `0x1000–0x1012` (see `REGISTERS.md` "Live result on
+  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` timed out, like
+  `probe mcu` on `0x1000–0x1012`. On `/dev/mcu1` it cannot work: the kernel
+  module sends every write as a LoRa packet, so both commands now refuse that
+  node and need `--mcu-port /dev/ttymxc2` (see `REGISTERS.md` "Live result on
   the MCU link" and `DRIVER_OPERATION.md` §"The MCU link (sidecar)"). The web
   UI's MCU card (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not
   Bmtp, so it does not prove `0x000b` is reachable. `probe mcu-reset` already
@@ -615,7 +616,7 @@ Not framing, but they explain "no answer":
 
 | # | our code | vendor | note |
 |---|---|---|---|
-| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` (`app/src/config.rs:552-557`) | polls `/dev/ttymxc2` (vaddr `0x11852b1`); `docs/REGISTERS.md` records that bus as **9600 8N1** | on the reference unit the bmtp poller must be `/dev/ttymxc2` @ 9600 |
+| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` (`app/src/config.rs:552-557`) | polls `/dev/ttymxc2` (vaddr `0x11852b1`); `docs/REGISTERS.md` records that bus as **9600 8N1** | on the reference unit the bmtp poller must be `/dev/ttymxc2` @ 9600. **Live check 2026-12-28:** read-only `--mcu-probe` on `/dev/ttymxc2` got 0 responses at **9600 and at 115200** (and a 2 s passive dump saw 0 bytes), so the baud mismatch alone does not explain the silence on that unit — see `REGISTERS.md` "Live result on the MCU link" |
 | 9 | `SerialPort::open_mcu(path, baud)` — 8N1 assumed | `go.bug.st/serial` open, `setRawMode`, no parity/stop override observed in the bmtp path | parity/stop bits match if ours are 8N1 |
 
 ## 10. What our code should change

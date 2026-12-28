@@ -261,6 +261,41 @@ impl Splitter {
     }
 }
 
+/// Why Bmtp cannot run on the `mcu_driver` node; see `is_mcu_driver_node`.
+pub const DRIVER_NODE_REFUSAL: &str = "this is the mcu_driver kernel node: \
+every write there is sent as a LoRa packet, never as an MCU command. Bmtp needs \
+the MCU's own UART (/dev/ttymxc2, see docs/BMTPSDK_WIRE_FORMAT.md)";
+
+/// Where the kernel lists character devices by `major:minor`.
+pub const SYS_DEV_CHAR: &str = "/sys/dev/char";
+
+/// True when `path` is a node of the vendor's `mcu_driver.ko` (`/dev/mcu1` on
+/// live). The module's `mcu_write()` wraps every write as Din command 0xF0
+/// `SEND_LORA`, and its read side only queues received LoRa packets (0xA0), so
+/// a Bmtp request there is a radio transmission that nothing can answer.
+///
+/// Told apart by the device class, not the name: the emulator's `/dev/mcu1` is
+/// a FIFO or a pty, where Bmtp works.
+pub fn is_mcu_driver_node(path: &str) -> bool {
+    is_mcu_driver_node_in(path, std::path::Path::new(SYS_DEV_CHAR))
+}
+
+/// `is_mcu_driver_node` with the sysfs directory given (tests).
+pub fn is_mcu_driver_node_in(path: &str, sys_dev_char: &std::path::Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.file_type().is_char_device() {
+        return false;
+    }
+    let dev = md.rdev();
+    let class = sys_dev_char
+        .join(format!("{}:{}", libc::major(dev), libc::minor(dev)))
+        .join("subsystem");
+    std::fs::canonicalize(class).is_ok_and(|p| p.file_name().is_some_and(|n| n == "mcu"))
+}
+
 pub struct Client {
     path: String,
     baud: u32,
@@ -271,6 +306,9 @@ pub struct Client {
 
 impl Client {
     pub fn open(path: &str, baud: u32, timeout: Duration) -> Result<Client, String> {
+        if is_mcu_driver_node(path) {
+            return Err(DRIVER_NODE_REFUSAL.into());
+        }
         Ok(Client {
             path: path.to_string(),
             baud,
@@ -1028,10 +1066,10 @@ pub fn registers_u16(data: &[u8], len: u8) -> Vec<u16> {
     }
 }
 
-/// Read-only raw RX dump used to diagnose the /dev/mcu1 transport. Opening
-/// the device makes the vendor kernel driver send its own DIN version/status
-/// queries; any bytes queued in that time (and later) are printed. Sends no
-/// user frames.
+/// Read-only raw RX dump. On a UART it prints whatever arrives. On the
+/// `mcu_driver` node (`/dev/mcu1`) it prints received LoRa packets, 32 bytes
+/// each (payload up to 29 bytes, RSSI, SNR, and the size in the last byte):
+/// the kernel module keeps the Din answers to itself. Sends no user frames.
 pub fn raw_dump(path: &str, baud: u32, duration: Duration) -> Result<usize, String> {
     let mut port = SerialPort::open_mcu(path, baud)?;
     let deadline = Instant::now() + duration;
@@ -1072,6 +1110,33 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mcu_driver_node_is_told_by_its_device_class() {
+        // /dev/null (char 1:3) stands in for the node; the fake sysfs decides
+        // which class it belongs to.
+        let sys = std::env::temp_dir().join(format!("lce-mcu-class-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        let entry = sys.join("1:3");
+        std::fs::create_dir_all(&entry).unwrap();
+        for class in ["mcu", "tty"] {
+            std::fs::create_dir_all(sys.join("class").join(class)).unwrap();
+        }
+        let link = entry.join("subsystem");
+        assert!(!is_mcu_driver_node_in("/dev/null", &sys), "no class known");
+        std::os::unix::fs::symlink(sys.join("class/tty"), &link).unwrap();
+        assert!(!is_mcu_driver_node_in("/dev/null", &sys), "a tty is fine");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(sys.join("class/mcu"), &link).unwrap();
+        assert!(is_mcu_driver_node_in("/dev/null", &sys));
+        // The emulator's stand-ins are not character devices of that class.
+        let plain = sys.join("mcu1");
+        std::fs::write(&plain, b"").unwrap();
+        assert!(!is_mcu_driver_node_in(plain.to_str().unwrap(), &sys));
+        assert!(!is_mcu_driver_node_in("/no/such/node", &sys));
+        assert!(!is_mcu_driver_node("/dev/null"), "the real sysfs");
+        let _ = std::fs::remove_dir_all(&sys);
+    }
 
     // Captured from the vendor app on the emulator (ttymxc2_traffic.log):
     // ReadMcuInfo request, Id=0x0001, no data.

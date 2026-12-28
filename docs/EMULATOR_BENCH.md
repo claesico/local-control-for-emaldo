@@ -170,7 +170,7 @@ text out in functab order.
   Do **not** use a real fbdev driver: `register_framebuffer` makes fbcon take
   over and `soft_cursor -> sys_imageblit` oopses with this vmalloc screen
   (`fbcon=nodefer` does not help; it forces the takeover).
-- **MCU** = `/dev/ttymxc2` (emulator) / `/dev/mcu1` (live). The captured
+- **MCU** = `/dev/ttymxc2`. The captured
   frames are **Bmtp over the vendor tower serial codec**, not raw Modbus
   (corrected 2026-11-25):
 
@@ -191,7 +191,8 @@ text out in functab order.
 
   `internal/mcuclient` + `bmtp/codec`/`bmtp/xorsum` implement this; on live
   `mcu_driver.ko` wraps `/dev/mcu1` writes in a DIN frame
-  (`Din_data_packing(0xF0)`) and queues parsed DIN TLVs on read.
+  (`Din_data_packing(0xF0)`, `SEND_LORA`) and queues received LoRa packets
+  on read, so Bmtp does not go through that node.
   `emulator/fake_mcu.py` answers the read-only poll set and was accepted by
   the vendor app (SOC moved 0→74 %, no error icon). The app's power tiles
   remain 0 because they are fed by the master/cloud state, not the local

@@ -41,9 +41,13 @@ pub struct Poller {
     mcu: Mutex<Option<crate::mcu_proto::Client>>,
     /// The kernel mcu driver drops every sysfs store with "no user open
     /// driver" unless the device node is held open. In driver mode nothing
-    /// else opens it (the Bmtp client does, but only in mcu_protocol mode),
-    /// so hold this gate fd whenever we assert the inverter switches.
+    /// else opens it (the Bmtp client refuses that node), so hold this gate
+    /// fd whenever we assert the inverter switches.
     mcu_gate: Mutex<Option<std::fs::File>>,
+    /// `mcu_proto::SYS_DEV_CHAR`; tests point it at a fake sysfs.
+    sys_dev_char: std::path::PathBuf,
+    /// The "Bmtp stays off on the mcu_driver node" warning has been given.
+    bmtp_refused: std::sync::atomic::AtomicBool,
     /// Set once the MCU poll loop has been given its own thread.
     mcu_started: std::sync::atomic::AtomicBool,
     /// True once the static MCU identification nodes (version, temperature,
@@ -83,6 +87,8 @@ impl Poller {
             cmd_tx: tx,
             mcu: Mutex::new(None),
             mcu_gate: Mutex::new(None),
+            sys_dev_char: mcu_proto::SYS_DEV_CHAR.into(),
+            bmtp_refused: std::sync::atomic::AtomicBool::new(false),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
             family: Mutex::new(None),
@@ -122,7 +128,7 @@ impl Poller {
             // polled once per bus tick (poll_loop); running run_mcu() here
             // would never return and the controller would never get the
             // bus, failing every write with "bus not connected".
-            if cfg.hardware.mcu_protocol && !cfg.hardware.bus_enabled {
+            if me.bmtp_on(&cfg) && !cfg.hardware.bus_enabled {
                 me.run_mcu(&rx);
                 continue;
             }
@@ -221,7 +227,7 @@ impl Poller {
                 format!("serial connected {} port(s)", opened.len()),
             );
             me.bus.attach_all(opened);
-            if cfg.hardware.mcu_protocol {
+            if me.bmtp_on(&cfg) {
                 me.poll_mcu_tick(&rx);
             }
             if let Err(e) = me.poll_loop(&rx, dead) {
@@ -289,7 +295,7 @@ impl Poller {
     /// thread: doing so starved every inverter write with "bus not connected".
     /// The thread is not joined; it ends with the process, like the bus thread.
     fn ensure_mcu_thread(this: &Arc<Poller>) {
-        if !this.cfg.get().hardware.mcu_protocol {
+        if !this.bmtp_on(&this.cfg.get()) {
             return;
         }
         if this
@@ -338,9 +344,31 @@ impl Poller {
         }
     }
 
+    /// Bmtp polling is wanted and `mcu_port` can carry it. On the kernel
+    /// module's own node it cannot (`mcu_proto::is_mcu_driver_node`): there
+    /// `mcu_protocol` counts as off, which also keeps the gate fd held.
+    fn bmtp_on(&self, cfg: &crate::config::Config) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hw = &cfg.hardware;
+        let refused =
+            hw.mcu_protocol && mcu_proto::is_mcu_driver_node_in(&hw.mcu_port, &self.sys_dev_char);
+        if self.bmtp_refused.swap(refused, SeqCst) != refused && refused {
+            self.telem.add_event(
+                "warn",
+                "mcu",
+                format!(
+                    "mcu_protocol ignored on {}: {}",
+                    hw.mcu_port,
+                    mcu_proto::DRIVER_NODE_REFUSAL
+                ),
+            );
+        }
+        hw.mcu_protocol && !refused
+    }
+
     fn poll_mcu(&self) {
         let cfg = self.cfg.get();
-        if cfg.hardware.inverter_switches && !cfg.hardware.mcu_protocol {
+        if cfg.hardware.inverter_switches && !self.bmtp_on(&cfg) {
             let base = std::path::Path::new(&cfg.hardware.mcu_sysfs);
             let mut gate = self.mcu_gate.lock().unwrap();
             if !base.is_dir() {
@@ -418,7 +446,7 @@ impl Poller {
         let mut last_error = String::new();
         loop {
             let cfg = self.cfg.get();
-            if !cfg.hardware.mcu_protocol {
+            if !self.bmtp_on(&cfg) {
                 return;
             }
             let timeout = Duration::from_millis(cfg.hardware.mcu_timeout_ms.max(100));
@@ -1297,6 +1325,8 @@ mod tests {
             cmd_tx: tx,
             mcu: Mutex::new(None),
             mcu_gate: Mutex::new(None),
+            sys_dev_char: mcu_proto::SYS_DEV_CHAR.into(),
+            bmtp_refused: std::sync::atomic::AtomicBool::new(false),
             mcu_started: std::sync::atomic::AtomicBool::new(false),
             mcu_full_read: std::sync::atomic::AtomicBool::new(false),
             family: Mutex::new(None),
@@ -1312,6 +1342,45 @@ mod tests {
         let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
         let poller = poller_with_cfg(cfg.clone());
         (cfg, poller)
+    }
+
+    #[test]
+    fn bmtp_on_the_mcu_driver_node_counts_as_off_and_keeps_the_gate() {
+        let (cfg, poller) = probe_poller("mcu-node");
+        let dir = cfg.dir().join("sys");
+        // /dev/null (char 1:3) stands in for the node, in class `mcu`.
+        std::fs::create_dir_all(dir.join("1:3")).unwrap();
+        std::fs::create_dir_all(dir.join("class/mcu")).unwrap();
+        std::os::unix::fs::symlink(dir.join("class/mcu"), dir.join("1:3/subsystem")).unwrap();
+        let mut c = cfg.get();
+        c.hardware.mcu_protocol = true;
+        c.hardware.inverter_switches = true;
+        c.hardware.mcu_port = "/dev/null".into();
+        c.hardware.mcu_sysfs = dir.to_string_lossy().into_owned();
+        cfg.set_runtime(c);
+        let mut poller = Arc::into_inner(poller).unwrap();
+        let refusals = |p: &Poller| {
+            let ev = p.telem.events();
+            ev.iter()
+                .filter(|e| e.message.contains("mcu_protocol ignored"))
+                .map(|e| e.n)
+                .sum::<u32>()
+        };
+
+        // An ordinary device: Bmtp is on, its client holds the port.
+        assert!(poller.bmtp_on(&cfg.get()));
+        poller.poll_mcu();
+        assert!(poller.mcu_gate.lock().unwrap().is_none());
+        assert_eq!(refusals(&poller), 0);
+
+        // The kernel module's node: off, said once, and the gate is held so
+        // that the inverter switch writes are not dropped.
+        poller.sys_dev_char = dir;
+        assert!(!poller.bmtp_on(&cfg.get()));
+        poller.poll_mcu();
+        poller.poll_mcu();
+        assert!(poller.mcu_gate.lock().unwrap().is_some());
+        assert_eq!(refusals(&poller), 1);
     }
 
     #[test]

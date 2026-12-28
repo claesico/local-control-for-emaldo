@@ -218,15 +218,18 @@ pub struct HardwareConfig {
     /// single `serial_port`. On HiSolar live: USB3, USB0, USB2.
     #[serde(default)]
     pub inverter_ports: Vec<String>,
-    /// Read-only Bmtp polling over the housekeeping MCU
-    /// (`/dev/mcu1` on live, `/dev/ttymxc2` on the emulator). Off by
-    /// default: the MCU is single-master and the vendor app owns it while
-    /// the vendor stack runs. Only enable in a controlled window.
+    /// Read-only Bmtp polling over the housekeeping MCU's UART
+    /// (`/dev/ttymxc2`). Off by default: the MCU is single-master and the
+    /// vendor app owns it while the vendor stack runs. Only enable in a
+    /// controlled window. Ignored while `mcu_port` is the `mcu_driver` node
+    /// (`/dev/mcu1` on live), where every write goes out as a LoRa packet.
     #[serde(default)]
     pub mcu_protocol: bool,
+    /// The node held open so that the MCU sysfs accepts writes, and the port
+    /// for Bmtp when `mcu_protocol` is on.
     #[serde(default = "default_mcu_port")]
     pub mcu_port: String,
-    /// Only applied to a tty; /dev/mcu1 is a raw char device whose UART is
+    /// Only applied to a tty; /dev/mcu1 is a char device whose UART is
     /// configured by the MCU kernel driver.
     #[serde(default = "default_mcu_baud")]
     pub mcu_baud: u32,

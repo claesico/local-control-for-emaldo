@@ -293,6 +293,15 @@ cargo build --release --locked --target armv7-unknown-linux-gnueabihf --features
 and pick it on the Plan tab (`planner = "pendulum"`). The default build does
 not contain it.
 
+Caveats for manual `--features pendulum` builds: Pendulum is backtested and its
+memory footprint is now small, but it has not been timed or soak-tested on the
+battery's i.MX6 CPU. The host does not yet serialise planner runs (concurrent
+previews can stack CPU work on the single-core module) or catch panics from
+external planners (`catch_unwind`), and with `sell_from_battery` on, unmarked
+plugin discharges keep their planned power rather than following the house.
+Preview first and measure on hardware before selecting it as the active
+planner.
+
 ---
 
 ## 7. Questions for discussion with Martin

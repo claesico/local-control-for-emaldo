@@ -233,6 +233,7 @@ impl api::Planner for DpPlanner {
 pub(crate) struct RecordedPluginInput {
     pub(crate) load_now_w: f64,
     pub(crate) load: Vec<(i64, f64)>,
+    pub(crate) pv_routing: bool,
 }
 
 #[cfg(test)]
@@ -254,6 +255,7 @@ impl api::Planner for InputRecorderPlanner {
         *PLUGIN_INPUT.lock().unwrap() = Some(RecordedPluginInput {
             load_now_w: input.load_now_w,
             load: input.load.clone(),
+            pv_routing: input.pv_routing,
         });
         GreedyPlanner.plan(input)
     }

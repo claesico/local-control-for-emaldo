@@ -404,6 +404,83 @@ fn the_theme_survives_a_config_put_and_reaches_the_role_probe() {
 }
 
 #[test]
+fn tariff_config_values_are_validated() {
+    let server = server("tariff");
+    let admin = login(&server, "admin", ADMIN_PW);
+    // A realistic share pair goes through and is stored.
+    let ok = json!({
+        "policy.optimizer.tariff.import_markup_spot_share": 0.05,
+        "policy.optimizer.tariff.export_markup_spot_share": -0.02,
+    });
+    assert_eq!(send(&server, "POST", "/api/v1/config", &admin, ok).0, 200);
+    let t = &server.cfg.get().policy.optimizer.tariff;
+    assert_eq!(t.import_markup_spot_share, 0.05);
+    assert_eq!(t.export_markup_spot_share, -0.02);
+    // The bounds themselves are inclusive.
+    let edges = json!({
+        "policy.optimizer.tariff.import_markup_spot_share": 1.0,
+        "policy.optimizer.tariff.export_markup_spot_share": -1.0,
+        "policy.optimizer.tariff.vat_rate": 1.0,
+    });
+    assert_eq!(
+        send(&server, "POST", "/api/v1/config", &admin, edges).0,
+        200
+    );
+    // Out of range is refused with a named error, and nothing is changed.
+    let before = server.cfg.get().policy.optimizer.tariff.clone();
+    for (key, v) in [
+        ("import_markup_spot_share", json!(1.5)),
+        ("export_markup_spot_share", json!(-1.5)),
+        ("hourly_grid_share", json!(150.0)),
+        ("vat_rate", json!(2.5)),
+        ("vat_rate", json!(-0.1)),
+        ("export_fee_eur_kwh", json!(9.0)),
+        ("hourly_extra_eur_kwh", json!(-9.0)),
+        ("import_markup_spot_share", json!(1e300)),
+        ("export_markup_spot_share", json!(1e300)),
+        ("import_markup_eur_kwh", json!(1e300)),
+        ("export_floor_eur_kwh", json!(-1e300)),
+    ] {
+        let patch = json!({ &format!("policy.optimizer.tariff.{key}"): v });
+        let (status, reply) = send(&server, "POST", "/api/v1/config", &admin, patch);
+        assert_eq!(status, 400, "{key} = {v}: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("policy.optimizer.tariff"),
+            "{reply}"
+        );
+    }
+    // A non-finite entry in the hourly list cannot be written either.
+    let hourly = json!({"policy.optimizer.tariff.hourly_grid_eur": [0.05, 1000000.0]});
+    let (status, reply) = send(&server, "POST", "/api/v1/config", &admin, hourly);
+    assert_eq!(status, 400, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("hourly_grid_eur"));
+    assert_eq!(
+        serde_json::to_value(&server.cfg.get().policy.optimizer.tariff).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    // The whole-document path is guarded the same way (a stale page cannot
+    // sneak a broken share past via its full copy).
+    let doc = send(&server, "GET", "/api/v1/config", &admin, Value::Null).1;
+    let mut bad = doc.clone();
+    bad["policy"]["optimizer"]["tariff"]["export_markup_spot_share"] = json!(150.0);
+    let (status, reply) = send(
+        &server,
+        "POST",
+        "/api/v1/config",
+        &admin,
+        json!({"config": bad}),
+    );
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(
+        serde_json::to_value(&server.cfg.get().policy.optimizer.tariff).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+}
+
+#[test]
 fn the_grid_owner_list_is_for_admin_sessions_only() {
     // GET /api/v1/tariff/dk/owners reaches Energi Data Service, so it sits
     // behind the default-deny gate: nobody without a session, nobody viewing,

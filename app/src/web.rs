@@ -2008,6 +2008,17 @@ impl WebServer {
             );
             return;
         }
+        // A non-finite or out-of-range tariff would poison every computed
+        // price and the plan built on them: refuse like the fuse guard above
+        // instead of clamping silently.
+        if let Some(why) = in_cfg.policy.optimizer.tariff.validation_error() {
+            let _ = respond_json(
+                stream,
+                400,
+                &serde_json::json!({"error": format!("invalid policy.optimizer.tariff: {why}")}),
+            );
+            return;
+        }
         // A DK grid-tariff overlay only makes sense for a DK price area; clear
         // it when the area changes away from DK so it is never misapplied.
         let new_dk = area_is_dk(&in_cfg.prices.area);

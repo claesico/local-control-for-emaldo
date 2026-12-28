@@ -4,8 +4,9 @@
 // Buy/sell price model: turns a raw spot price (EUR/kWh) into the price the
 // house actually pays for importing a kWh and receives for exporting one.
 //
-//   import = (spot + import_markup + spot_share * spot) * (1 + vat)
-//   export = (spot + export_spot_share * spot - export_fee).max(export_floor) * (1 or vs. vat, per flags)
+//   import = (spot + import_markup + import_markup_spot_share * spot) * (1 + vat)
+//   export = (spot * (1 + export_markup_spot_share) - export_fee)
+//            .max(export_floor) * (vat_on_export ? 1 + vat : 1)
 //
 // `markup` bundles the fixed per-kWh layers a retailer/grid adds on top of the
 // spot price: netselskab tariff, systemtarif, elafgift (energy tax), and the
@@ -20,7 +21,17 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Price layers. All EUR/kWh except the percentage fields.
+/// Sane bounds for the configured numbers, enforced by the config API (see
+/// `validation_error`) and mirrored by the web form: per-kWh amounts in EUR
+/// (a real tariff is cents; ±5 covers any bill many times over), the spot
+/// shares as fractions within −1..=1 (the UI edits them as percentages), and
+/// the VAT rate within 0..=1.
+const MAX_EUR_KWH: f64 = 5.0;
+const MAX_SPOT_SHARE: f64 = 1.0;
+const MAX_VAT_RATE: f64 = 1.0;
+
+/// Price layers. Monetary values are EUR/kWh; `*_spot_share`, `hourly_grid_share`
+/// and `vat_rate` are unitless fractions (0.05 = 5 %).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TariffConfig {
@@ -120,6 +131,9 @@ impl TariffConfig {
         // (Fix ported from Hannes Westman's fork: we used to assume the feed
         // quoted the spot VAT-inclusive, which left the energy component
         // without any VAT.)
+        if self.vat_on_import && !self.vat_rate.is_finite() {
+            return finite_price_or_spot(f64::NAN, spot);
+        }
         let vat = if self.vat_on_import {
             self.vat_rate.max(0.0)
         } else {
@@ -136,7 +150,11 @@ impl TariffConfig {
             }
             _ => (self.import_markup_eur_kwh, self.import_markup_spot_share),
         };
-        (spot + flat + share * spot) * (1.0 + vat)
+        let price = (spot + flat + share * spot) * (1.0 + vat);
+        // A config file edited by hand bypasses the API's validation: if the
+        // model would come out non-finite, fall back to the spot (as a
+        // disabled tariff would) instead of poisoning the plan with inf/NaN.
+        finite_price_or_spot(price, spot)
     }
 
     /// Export price (EUR/kWh received) for a spot price.
@@ -144,13 +162,25 @@ impl TariffConfig {
         if !self.enabled {
             return spot;
         }
-        let base = (spot + self.export_markup_spot_share * spot - self.export_fee_eur_kwh)
-            .max(self.export_floor_eur_kwh);
-        if self.vat_on_export {
+        if !self.export_markup_spot_share.is_finite()
+            || !self.export_fee_eur_kwh.is_finite()
+            || !self.export_floor_eur_kwh.is_finite()
+            || (self.vat_on_export && !self.vat_rate.is_finite())
+        {
+            return finite_price_or_spot(f64::NAN, spot);
+        }
+        let uncapped = spot + self.export_markup_spot_share * spot - self.export_fee_eur_kwh;
+        if !uncapped.is_finite() {
+            return finite_price_or_spot(uncapped, spot);
+        }
+        let base = uncapped.max(self.export_floor_eur_kwh);
+        let price = if self.vat_on_export {
             base * (1.0 + self.vat_rate.max(0.0))
         } else {
             base
-        }
+        };
+        // Same guard as `import_price_at`: never hand out inf/NaN.
+        finite_price_or_spot(price, spot)
     }
 
     /// Sensible starting values for a country, applied by the UI when the
@@ -221,6 +251,67 @@ impl TariffConfig {
             },
             _ => Self::default(),
         }
+    }
+
+    /// Why the config API must refuse this tariff, or `None` when its values
+    /// can produce sane prices: every number finite and within the bounds
+    /// above. Refused rather than clamped, so a broken client cannot slip a
+    /// NaN share or a tenfold VAT into the planner unnoticed.
+    pub fn validation_error(&self) -> Option<String> {
+        fn check(name: &str, v: f64, min: f64, max: f64) -> Option<String> {
+            if !v.is_finite() {
+                Some(format!("{name} must be a finite number"))
+            } else if v < min || v > max {
+                Some(format!("{name} must be within {min}..={max}"))
+            } else {
+                None
+            }
+        }
+        for (name, v) in [
+            ("import_markup_eur_kwh", self.import_markup_eur_kwh),
+            ("hourly_extra_eur_kwh", self.hourly_extra_eur_kwh),
+            ("export_fee_eur_kwh", self.export_fee_eur_kwh),
+            ("export_floor_eur_kwh", self.export_floor_eur_kwh),
+        ] {
+            if let Some(why) = check(name, v, -MAX_EUR_KWH, MAX_EUR_KWH) {
+                return Some(why);
+            }
+        }
+        for (name, v) in [
+            ("import_markup_spot_share", self.import_markup_spot_share),
+            ("hourly_grid_share", self.hourly_grid_share),
+            ("export_markup_spot_share", self.export_markup_spot_share),
+        ] {
+            if let Some(why) = check(name, v, -MAX_SPOT_SHARE, MAX_SPOT_SHARE) {
+                return Some(why);
+            }
+        }
+        if let Some(why) = check("vat_rate", self.vat_rate, 0.0, MAX_VAT_RATE) {
+            return Some(why);
+        }
+        for (h, v) in self.hourly_grid_eur.iter().enumerate() {
+            if let Some(why) = check(
+                &format!("hourly_grid_eur[{h}]"),
+                *v,
+                -MAX_EUR_KWH,
+                MAX_EUR_KWH,
+            ) {
+                return Some(why);
+            }
+        }
+        None
+    }
+}
+
+/// Keep computed prices finite even when a hand-edited config overflows or
+/// contains NaN; a non-finite spot falls back to 0 rather than into a planner.
+fn finite_price_or_spot(price: f64, spot: f64) -> f64 {
+    if price.is_finite() {
+        price
+    } else if spot.is_finite() {
+        spot
+    } else {
+        0.0
     }
 }
 
@@ -446,5 +537,126 @@ mod tests {
         for spot in [-0.2, 0.0, 0.3] {
             assert_eq!(restored.export_price(spot), t.export_price(spot));
         }
+    }
+
+    #[test]
+    fn validation_accepts_real_tariffs_and_refuses_broken_numbers() {
+        // The presets and a realistic custom tariff pass, boundaries included.
+        for p in ["dk", "se", "fi", "custom"] {
+            assert_eq!(TariffConfig::preset_values(p).validation_error(), None);
+        }
+        let real = TariffConfig {
+            enabled: true,
+            import_markup_eur_kwh: 0.056,
+            import_markup_spot_share: 0.05,
+            export_markup_spot_share: -0.05,
+            export_fee_eur_kwh: -0.02, // a premium to export
+            export_floor_eur_kwh: -0.15,
+            vat_rate: 0.25,
+            hourly_grid_eur: vec![0.06; 24],
+            ..Default::default()
+        };
+        assert_eq!(real.validation_error(), None);
+        let edges = TariffConfig {
+            import_markup_eur_kwh: 5.0,
+            hourly_extra_eur_kwh: -5.0,
+            export_fee_eur_kwh: -5.0,
+            export_floor_eur_kwh: 5.0,
+            import_markup_spot_share: 1.0,
+            hourly_grid_share: -1.0,
+            export_markup_spot_share: 1.0,
+            vat_rate: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(edges.validation_error(), None);
+        // Non-finite and out-of-range values are refused, with the field named.
+        let mut t = real.clone();
+        for share in [f64::NAN, f64::INFINITY, 1.5, -1.5] {
+            t.import_markup_spot_share = share;
+            assert!(
+                t.validation_error()
+                    .unwrap()
+                    .contains("import_markup_spot_share"),
+                "{share}"
+            );
+        }
+        t = real.clone();
+        t.export_markup_spot_share = 1.01;
+        assert!(t
+            .validation_error()
+            .unwrap()
+            .contains("export_markup_spot_share"));
+        t = real.clone();
+        t.hourly_grid_share = f64::NEG_INFINITY;
+        assert!(t.validation_error().unwrap().contains("hourly_grid_share"));
+        t = real.clone();
+        t.vat_rate = -0.1;
+        assert!(t.validation_error().unwrap().contains("vat_rate"));
+        t.vat_rate = 1.5;
+        assert!(t.validation_error().unwrap().contains("vat_rate"));
+        t = real.clone();
+        t.export_fee_eur_kwh = 6.0;
+        assert!(t.validation_error().unwrap().contains("export_fee_eur_kwh"));
+        t = real.clone();
+        t.export_floor_eur_kwh = f64::NAN;
+        assert!(t
+            .validation_error()
+            .unwrap()
+            .contains("export_floor_eur_kwh"));
+        t = real.clone();
+        t.hourly_grid_eur = vec![0.06, f64::NAN];
+        assert!(t.validation_error().unwrap().contains("hourly_grid_eur"));
+        // A short list keeps its tolerated fallback behaviour.
+        t.hourly_grid_eur = vec![0.06; 23];
+        assert_eq!(t.validation_error(), None);
+    }
+
+    #[test]
+    fn a_broken_tariff_falls_back_to_spot_instead_of_inf_or_nan() {
+        // A config file edited by hand bypasses the API's validation, so the
+        // price model itself must never return a non-finite price: it falls
+        // back to the spot, like a disabled tariff would.
+        let huge = TariffConfig {
+            enabled: true,
+            import_markup_spot_share: f64::MAX,
+            export_markup_spot_share: f64::MAX,
+            export_fee_eur_kwh: -f64::MAX,
+            ..Default::default()
+        };
+        for spot in [0.30, 1e300] {
+            assert!(huge.import_price(spot).is_finite());
+            assert!(huge.export_price(spot).is_finite());
+        }
+        // Finite inputs whose product overflows must fall back to spot.
+        let overflowing = TariffConfig {
+            enabled: true,
+            import_markup_spot_share: 1e308,
+            export_markup_spot_share: 1e308,
+            ..Default::default()
+        };
+        assert_eq!(overflowing.import_price(1e300), 1e300);
+        assert_eq!(overflowing.export_price(1e300), 1e300);
+        let nan = TariffConfig {
+            enabled: true,
+            import_markup_eur_kwh: f64::NAN,
+            export_fee_eur_kwh: f64::NAN,
+            ..Default::default()
+        };
+        assert_eq!(nan.import_price(0.30), 0.30);
+        assert_eq!(nan.export_price(0.30), 0.30);
+        for t in [&huge, &nan] {
+            assert!(t.import_price(f64::INFINITY).is_finite());
+            assert!(t.export_price(f64::NAN).is_finite());
+            assert!(t.import_price_at(0.30, Some(0)).is_finite());
+        }
+        let nan_vat = TariffConfig {
+            enabled: true,
+            vat_rate: f64::NAN,
+            vat_on_import: true,
+            vat_on_export: true,
+            ..Default::default()
+        };
+        assert_eq!(nan_vat.import_price(0.30), 0.30);
+        assert_eq!(nan_vat.export_price(0.30), 0.30);
     }
 }

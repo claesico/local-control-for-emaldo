@@ -257,6 +257,8 @@ example:
           "enabled": false,              // off: import == export == spot
           "preset": "custom",            // dk | se | fi | custom (seeds defaults only)
           "import_markup_eur_kwh": 0,    // spot + this (netselskab + tax + retail)
+          "import_markup_spot_share": 0, // fraction of spot added to import (0.05 = 5 %)
+          "export_markup_spot_share": 0, // fraction of spot added to export revenue
           "vat_rate": 0, "vat_on_import": true,
           "export_fee_eur_kwh": 0, "export_floor_eur_kwh": 0, "vat_on_export": false,
           "hourly_grid_eur": [],         // 24 hourly values; set by the DK fetch
@@ -280,7 +282,11 @@ example:
 - **Sweden / Finland** have no equivalent open national feed; the `se`/`fi`
   presets only pre-fill rough flat values. Enter your own netselskab/retailer
   numbers in Settings or the config file — otherwise those values are
-  estimates.
+  estimates. Spot-linked retailer markups can be entered as percentages in
+  `import_markup_spot_share` / `export_markup_spot_share` (stored as fractions,
+  −1..=1; export defaults to 0). Export price is `(spot * (1 + share) - fee)`
+  raised to `export_floor`, with optional VAT. Tariff API writes reject blank,
+  non-finite or out-of-range numbers (per-kWh amounts ±5 EUR/kWh, VAT 0..=1).
 - The keyless upstreams (Energi Data Service, Nominatim, MET Norway,
   Open-Meteo) are rate-limited in the web API; repeated calls return HTTP 429
   with a `retry_after` hint.

@@ -439,7 +439,9 @@ physically discharge, and excess over house load exports at the meter.
 Because the inverter **latches** the setpoint register, a stopped
 driver must not leave a live command behind: the unit runs
 `lce --zero-setpoint` as `ExecStopPost=` (between crash
-restarts too) and `ExecStartPre=`.
+restarts too) and `ExecStartPre=`. With sleeping inverters every read
+times out and each of the two takes about 71 s, so a restart needs
+about 2.5 minutes; `TimeoutStopSec=120` leaves room for that.
 
 > **`hardware.inverter_ports` must list the actual inverter channels of the
 > unit.** Before non-zero setpoint writes, `control.rs` (`ensure_startup_zero`,

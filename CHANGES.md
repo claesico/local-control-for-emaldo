@@ -1,5 +1,6 @@
 ## Unreleased
 
+<<<<<<< HEAD
 - **Emaldo cloud: battery, house load and car no longer run backwards in the
   phone app.** Live power now uses the vendor's signs (battery discharge, solar
   and grid import positive; loads and the car negative) and carries the
@@ -10,6 +11,12 @@
 - **Emaldo cloud: the phone app shows the battery level again.** In AI mode the
   app draws the battery tile only after `get_custom_schedulemode` (`0x46`) has
   been answered, and the driver never answered it.
+=======
+- **Stopping the driver no longer cuts the zeroing short.** `TimeoutStopSec` in
+  `lce-driver.service` goes from 15 to 120 s. `lce --zero-setpoint` needs about
+  21 s for three awake inverters and 71 s while they sleep, so systemd killed it
+  before the last inverter was zeroed.
+>>>>>>> a96d5d8 (deploy: give the driver's zero-on-stop time to finish)
 
 ## v0.38.0 — 2026-12-28
 

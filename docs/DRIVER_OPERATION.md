@@ -580,7 +580,7 @@ would loosen a limit are refused with the reason.
 Updates & Logs → *Software update* (`app/src/update.rs`) installs newer
 releases of this repository's `lce` binary from GitHub: checksum-verified,
 test-run before the swap, and a systemd timer rolls back to the kept
-previous version after 3 minutes unless the new program reports itself
+previous version after 6 minutes unless the new program reports itself
 healthy (60 s uptime with live telemetry). A read-only GitHub token
 (`update-token`, 0600) is stored on the device; the repository name is
 fixed in the code. When a newer release is found, *Show changes* lists the

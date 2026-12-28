@@ -1,35 +1,52 @@
-## Unreleased
+## v0.39.0 — 2026-12-28
 
-- **A power-off report from the MCU no longer kills the driver silently.** The
-  vendor's `mcu_driver.ko` sends SIGPWR to every process holding `/dev/mcu1`
-  open when the MCU reports a power-off, and the driver holds that node for the
-  inverter switches. It now logs the reason, writes the event log to flash and
-  exits with status 75; systemd zeroes the setpoint and restarts it, as before.
-- **Bmtp is refused on `/dev/mcu1`.** The kernel module sends every write there
-  as a LoRa packet, so `probe mcu`, `probe mcu-reset`, `--mcu-send` and
-  `mcu_protocol` could never reach the MCU and transmitted instead. The probes
-  now say so (use `--mcu-port /dev/ttymxc2`). With `mcu_protocol` on, the driver
-  logs it once and carries on as if it were off, and keeps `/dev/mcu1` open so
-  the inverter switches still work.
+- **DP counts inverter standby draw once** (PR #73 by @martinlykkeolesen).
+  When measured housekeeping bleed is available, the DP costs rest slots at
+  that measured draw instead of adding `idle_cost_w` on top of the pack
+  drain. Measured bleed is used only once the estimate has settled (15 min);
+  until then the `idle_cost_w` micro-discharge hurdle still applies, and the
+  two states are tracked in telemetry and the plan cache key.
+- **Tariff spot markups for import and export are editable in Settings**
+  (PR #74 by @claesico, with post-review fixes). Country presets, custom
+  positive or negative spot shares and negative export fees save through the
+  real dotted-key config patch; Solar/EV saves neither fail on nor overwrite
+  hidden tariff fields; save status only reports success when the saves
+  succeeded. Blank, non-finite and out-of-range tariff numbers are refused by
+  both the form and the server, price calculations stay finite, and percent ↔
+  fraction conversions no longer create rounding-only patches.
+- **A power-off report from the MCU no longer kills the driver silently**
+  (PR #80). The vendor's `mcu_driver.ko` sends SIGPWR to every process holding
+  `/dev/mcu1` open when the MCU reports a power-off, and the driver holds that
+  node for the inverter switches. It now logs the reason, writes the event log
+  to flash and exits with status 75; systemd zeroes the setpoint and restarts
+  it, as before.
+- **Bmtp is refused on `/dev/mcu1`** (PR #80). The kernel module sends every
+  write there as a LoRa packet, so `probe mcu`, `probe mcu-reset`,
+  `--mcu-send` and `mcu_protocol` could never reach the MCU and transmitted
+  instead. The probes now say so (use `--mcu-port /dev/ttymxc2`). With
+  `mcu_protocol` on, the driver logs it once and carries on as if it were off,
+  and keeps `/dev/mcu1` open so the inverter switches still work.
 - **Emaldo cloud: battery, house load and car no longer run backwards in the
-  phone app.** Live power now uses the vendor's signs (battery discharge, solar
-  and grid import positive; loads and the car negative) and carries the
-  `dual_power` field. In the 5-minute statistics, battery charge and discharge
-  were swapped. Checked against a real unit's frames and uploads.
+  phone app** (PR #76 by @pylenius). Live power now uses the vendor's signs
+  (battery discharge, solar and grid import positive; loads and the car
+  negative) and carries the `dual_power` field. In the 5-minute statistics,
+  battery charge and discharge were swapped. Checked against a real unit's
+  frames and uploads.
 - **Emaldo cloud: no statistics before the first battery reading**, so a
-  restart no longer puts a 0 % state of charge into the app's chart.
+  restart no longer puts a 0 % state of charge into the app's chart (PR #76).
 - **Emaldo cloud: the phone app shows the battery level again.** In AI mode the
   app draws the battery tile only after `get_custom_schedulemode` (`0x46`) has
-  been answered, and the driver never answered it.
-- **Stopping the driver no longer cuts the zeroing short.** `TimeoutStopSec` and
-  `TimeoutStartSec` in `lce-driver.service` go from 15/90 to 120 s each — the
-  same `lce --zero-setpoint` runs as `ExecStopPost` and `ExecStartPre`, and it
-  needs about 21 s for three awake inverters and 71 s while they sleep, so
-  systemd killed it before the last inverter was zeroed (and a start could fail
-  the same way). The updater now waits 360 s instead of 180 s before it restores
-  the previous version, to leave room for this.
+  been answered, and the driver never answered it (PR #76).
+- **Stopping the driver no longer cuts the zeroing short** (PR #79).
+  `TimeoutStopSec` and `TimeoutStartSec` in `lce-driver.service` go from
+  15/90 to 120 s each — the same `lce --zero-setpoint` runs as `ExecStopPost`
+  and `ExecStartPre`, and it needs about 21 s for three awake inverters and
+  71 s while they sleep, so systemd killed it before the last inverter was
+  zeroed (and a start could fail the same way). The updater now waits 360 s
+  instead of 180 s before it restores the previous version, to leave room
+  for this.
 - Docs: the MCU link, the e-ink modes and the CH9344 RS485 note corrected from
-  Emaldo's GPL source release.
+  Emaldo's GPL source release (PR #80).
 
 ## v0.38.0 — 2026-12-28
 
@@ -57,8 +74,6 @@
   plugin discharges keep `power_w` with selling on, as documented. By
   @martinlykkeolesen in PR #72 (sale marking moves to explicit planner-side
   marks in a later `lce-planner-api` change).
-- Not included (still open, held after review): #73 (DP standby accounting
-  rework) and #74 (tariff spot-share UI) pending fixes.
 
 ## v0.37.4 — 2026-12-27
 

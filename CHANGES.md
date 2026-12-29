@@ -1,4 +1,4 @@
-## Unreleased
+## v0.39.1 — 2026-12-29
 
 - **Emaldo cloud: handle and answer CloudConn ASCII magic directives on E2E**
   (`app/src/vendor_cloud/`). Frames from `A0="SERVER"` whose `METHOD` is a

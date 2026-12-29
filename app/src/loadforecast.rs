@@ -38,11 +38,24 @@ const DEFAULT_LOAD_W: f64 = 400.0;
 /// consumption in W for day-of-week `d` (0 = Sunday) at quarter `q`.
 #[derive(Clone, Debug)]
 pub struct LoadForecast {
+    /// Present only when the latest history row explicitly enables external AC.
+    pub ac: Option<AcProfile>,
     pub weekday_quarter: Vec<f64>,
     /// True once any bucket had enough samples to be trusted.
     pub learned: bool,
     /// Outdoor-temperature term added on top of the profile, when in use.
     pub temp: Option<TempTerm>,
+}
+
+/// Coverage is quarter-specific: never mix a learned net bucket with a new
+/// production forecast. The net profile has no heating or solar adjustment.
+#[derive(Clone, Debug)]
+pub struct AcProfile {
+    pub scope: String,
+    pub ready: Vec<bool>,
+    pub net_known: Vec<bool>,
+    pub net: Box<LoadForecast>,
+    pub add_back: f64,
 }
 
 /// The heating share of the load: `w_per_degree` W for every degree the
@@ -186,12 +199,16 @@ pub fn build(samples: &[Sample]) -> LoadForecast {
 /// they are left out; when that leaves nothing to learn from (the temperature
 /// history does not reach the recorded days yet), the plain profile is used.
 pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
+    build_profile(samples, temp, false)
+}
+
+fn build_profile(samples: &[Sample], temp: Option<TempTerm>, signed: bool) -> LoadForecast {
     let mut temp = temp.filter(|t| t.w_per_degree > 0.0 && !t.series.is_empty());
     let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); 7 * QUARTERS];
     let mut by_quarter: Vec<Vec<f64>> = vec![Vec::new(); QUARTERS];
     let (mut extra_sum, mut extra_n) = (0.0, 0usize);
     for s in samples {
-        if s.load <= 0.0 {
+        if !s.load.is_finite() || (!signed && s.load <= 0.0) {
             continue;
         }
         let load = match &temp {
@@ -212,7 +229,7 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
     if temp.is_some() {
         let enough = buckets.iter().any(|b| b.len() >= MIN_BUCKET);
         if !enough {
-            return build_with(samples, None);
+            return build_profile(samples, None, signed);
         }
         if let Some(t) = temp.as_mut() {
             t.mean_extra_w = extra_sum / extra_n.max(1) as f64;
@@ -259,6 +276,7 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
         }
     }
     LoadForecast {
+        ac: None,
         weekday_quarter,
         learned,
         temp: temp.filter(|_| learned),
@@ -270,16 +288,94 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
 /// added when it is switched on and a temperature series has been fetched
 /// (`outtemp.rs` keeps it next to the history).
 pub fn from_dir_with(dir: &std::path::Path, cfg: &crate::config::LoadTempConfig) -> LoadForecast {
-    let samples = crate::history::load(dir);
+    let records = crate::history::learning::records(dir);
+    let active = if crate::acsolar::current_config().is_some() && crate::acsolar::requested().is_none() { None } else { records.last().and_then(|r| r.ac_solar.as_ref()).map(|a| if a.rejected.is_some() { -1.0 } else { a.add_back })
+        .or_else(|| crate::acsolar::requested().map(|m| if crate::acsolar::context().2.is_some() { -1.0 } else { m })) };
+    let samples: Vec<_> = if active.is_some() {
+        records.iter().filter(|r| r.ac_solar.is_some()).filter_map(|r| r.corrected()).collect()
+    } else {
+        // Turning the option off restores the original raw-data behaviour.
+        records.iter().map(|r| r.sample.clone()).collect()
+    };
     let temp = if cfg.enabled && cfg.w_per_degree > 0.0 {
         crate::outtemp::load_cached(dir).map(|s| TempTerm::new(cfg, s))
-    } else {
-        None
-    };
-    match temp {
-        Some(t) => build_with(&samples, Some(t)),
-        None => build(&samples),
+    } else { None };
+    let mut f = if active.is_some() { build_profile(&samples, temp, true) } else { build_with(&samples, temp) };
+    if let Some(add_back) = active {
+        let mut counts = vec![0usize; QUARTERS];
+        for s in &samples { counts[local_dow_quarter(s.t).1] += 1; }
+        // Smoothing includes both neighbours; all three must have coverage.
+        let ready: Vec<_> = (0..QUARTERS).map(|q| {
+            [(q + QUARTERS - 1) % QUARTERS, q, (q + 1) % QUARTERS]
+                .iter().all(|i| counts[*i] >= MIN_BUCKET)
+        }).collect();
+        f.learned = ready.iter().any(|r| *r);
+        let net_samples: Vec<_> = records.iter().filter_map(|r| r.signed_net()).collect();
+        let mut net_known = vec![false; QUARTERS];
+        for s in &net_samples { net_known[local_dow_quarter(s.t).1] = true; }
+        // Do not smooth signed fallback over missing quarters using defaults.
+        let mut net = build_profile(&net_samples, None, true);
+        let mut net_quarters = vec![Vec::new(); QUARTERS];
+        for s in &net_samples { net_quarters[local_dow_quarter(s.t).1].push(s.load); }
+        for (q, values) in net_quarters.into_iter().enumerate() {
+            if !values.is_empty() {
+                let value = median(values);
+                for d in 0..7 { net.weekday_quarter[d * QUARTERS + q] = value; }
+            }
+        }
+        f.ac = Some(AcProfile { scope: crate::acsolar::context().0, ready, net_known, net: Box::new(net), add_back });
     }
+    f
+}
+
+/// Prepare once before planner dispatch, including all extended horizon slots.
+/// None means legacy behaviour. Net fallback is split into consumption and
+/// surplus because the planner contract expects nonnegative load and PV.
+pub fn ac_series(
+    f: Option<&LoadForecast>, times: &[i64], current_load: f64, current_net: f64,
+    scale: f64, pv: &[(i64, f64)],
+) -> Option<(Vec<(i64, f64)>, Vec<(i64, f64)>)> {
+    if crate::acsolar::current_config().is_some() && crate::acsolar::requested().is_none() { return None; }
+    let missing = || Some((times.iter().map(|t| (*t,current_load.max(0.0)*scale)).collect(),
+                              times.iter().map(|t| (*t,0.0)).collect()));
+    if crate::acsolar::blocked() { return missing(); }
+    let Some(f) = f else { return if crate::acsolar::requested().is_some() { missing() } else { None }; };
+    let Some(ac) = f.ac.as_ref() else { return if crate::acsolar::requested().is_some() { missing() } else { None }; };
+    let trusted = ac.add_back >= 0.0 && ac.scope == crate::acsolar::context().0;
+    let now = crate::telemetry::now_unix() as i64;
+    let mut loads = Vec::with_capacity(times.len());
+    let mut solar = Vec::with_capacity(times.len());
+    for &t in times {
+        let q = local_dow_quarter(t).1;
+        let production = pv.iter().filter(|(s, _)| *s <= t && t < *s + 3600)
+            .max_by_key(|(s, _)| *s).map(|(_, w)| *w).unwrap_or(0.0);
+        if !trusted {
+            // Topology/mode is untrusted: no historical net and no PV credit.
+            loads.push((t, current_load.max(0.0) * scale));
+            solar.push((t, 0.0));
+        } else if ac.ready[q] {
+            loads.push((t, f.at(t).max(0.0) * scale));
+            solar.push((t, production));
+        } else if ac.add_back == 0.0 && !ac.net_known[q] {
+            // A verified gross meter still measures gross load during an AC
+            // collection gap. No reconstruction or training is needed here.
+            loads.push((t, current_load.max(0.0) * scale));
+            solar.push((t, production));
+        } else {
+            // An instantaneous export cannot justify surplus in later slots.
+            let net = if ac.net_known[q] {
+                ac.net.at(t)
+            } else if t <= now && now < t + SECS_PER_QUARTER {
+                current_net
+            } else {
+                current_net.max(0.0)
+            };
+            // A margin raises demand, never an already measured surplus.
+            loads.push((t, net.max(0.0) * scale));
+            solar.push((t, (-net).max(0.0)));
+        }
+    }
+    Some((loads, solar))
 }
 
 #[cfg(test)]

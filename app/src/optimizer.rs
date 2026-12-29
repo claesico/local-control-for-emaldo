@@ -184,12 +184,8 @@ fn series_at(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
 }
 
 fn pv_at(pv: &[(i64, f64)], t: i64) -> f64 {
-    // Nearest sample within the hour.
-    pv.iter()
-        .filter(|(s, _)| (*s - t).abs() < 3600)
-        .max_by_key(|(s, _)| -*s) // prefer the latest start <= t when equal distance
-        .map(|(_, v)| *v)
-        .unwrap_or(0.0)
+    // Keep quarter-hour AC surplus aligned with its corresponding load.
+    series_at(pv, t, 0.0)
 }
 
 /// Build a plan. Only slots at/after `now` are planned.
@@ -775,6 +771,15 @@ pub(crate) fn annotate_balancing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ac_solar_quarters_do_not_lag() {
+        let pv = [(0, 0.0), (900, 600.0), (1800, 200.0), (2700, 0.0)];
+        for (t, expected) in pv {
+            assert_eq!(pv_at(&pv, t), expected);
+        }
+        assert_eq!(pv_at(&[(0, 123.0), (3600, 456.0)], 2700), 123.0);
+    }
 
     fn base(now: i64) -> Inputs<'static> {
         // Leak-free static slices are inconvenient; build owned then leak for test.

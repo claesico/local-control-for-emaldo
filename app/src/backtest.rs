@@ -361,7 +361,7 @@ pub fn run(samples: &[Sample], policy: &PolicyConfig) -> Report {
 
 /// Convenience for the CLI/web: run on a history directory.
 pub fn run_dir(dir: &std::path::Path, policy: &PolicyConfig) -> Report {
-    let samples = crate::history::load(dir);
+    let samples = crate::history::learning::replay(dir);
     run(&samples, policy)
 }
 

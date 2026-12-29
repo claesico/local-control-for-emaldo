@@ -1778,12 +1778,51 @@ pub enum ExternalPvKind {
     Growatt,
     /// SunSpec over Modbus TCP (SolarEdge and most others).
     Sunspec,
+    /// Huawei SUN2000 holding registers.
+    Huawei,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcPlanning {
+    #[default]
+    Off,
+    Net,
+    Gross,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalPvSource {
+    pub kind: ExternalPvKind,
+    pub host: String,
+    pub port: u16,
+    pub unit_id: u8,
+}
+
+impl ExternalPvSource {
+    pub fn as_config(&self) -> ExternalPvConfig {
+        ExternalPvConfig {
+            enabled: true,
+            kind: self.kind,
+            host: self.host.clone(),
+            port: self.port,
+            unit_id: self.unit_id,
+            ..Default::default()
+        }
+    }
 }
 
 /// External solar inverter read over Modbus TCP (see extpv.rs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalPvConfig {
+    /// Maintained by Rust saves; prevents reviving profiles after A -> B -> A.
+    #[serde(rename = "_learning_epoch")]
+    pub(crate) learning_epoch: String,
+    pub topology_confirmed: bool,
+    pub external_limit_w: u32,
+    pub planning: AcPlanning,
+    pub additional: Vec<ExternalPvSource>,
     pub enabled: bool,
     pub kind: ExternalPvKind,
     /// IP address or host name of the inverter (or of the Modbus TCP gateway).
@@ -1795,6 +1834,11 @@ pub struct ExternalPvConfig {
 impl Default for ExternalPvConfig {
     fn default() -> Self {
         ExternalPvConfig {
+            learning_epoch: String::new(),
+            topology_confirmed: false,
+            external_limit_w: 0,
+            planning: AcPlanning::Off,
+            additional: Vec::new(),
             enabled: false,
             kind: ExternalPvKind::default(),
             host: String::new(),
@@ -1806,13 +1850,43 @@ impl Default for ExternalPvConfig {
 }
 
 impl ExternalPvConfig {
+    pub fn planning_mode(&self) -> AcPlanning {
+        if self.enabled {
+            self.planning
+        } else {
+            AcPlanning::Off
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.enabled && !self.host.trim().is_empty()
     }
 
     pub fn valid(&self) -> bool {
+        if self.additional.len() > 7
+            || !self.valid_endpoint()
+            || (self.enabled
+                && (self.planning != AcPlanning::Off || !self.additional.is_empty())
+                && !self.active())
+        {
+            return false;
+        }
+        let key = |host: &str, port, unit| {
+            (host.trim().trim_end_matches('.').to_ascii_lowercase(), port, unit)
+        };
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(key(&self.host, self.port, self.unit_id));
+        self.additional.iter().all(|s| {
+            !s.host.trim().is_empty()
+                && s.as_config().valid_endpoint()
+                && seen.insert(key(&s.host, s.port, s.unit_id))
+        })
+    }
+
+    fn valid_endpoint(&self) -> bool {
         let host = self.host.trim();
         let host_ok = host.len() <= 253
+            && (host.is_empty() || host.chars().any(|c| c.is_ascii_alphanumeric()))
             && host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
@@ -3228,7 +3302,8 @@ impl Store {
 
     /// Replace the in-memory config without writing the file (runtime-only
     /// CLI overrides such as --mcu-port / --can-iface).
-    pub fn set_runtime(&self, cfg: Config) {
+    pub fn set_runtime(&self, mut cfg: Config) {
+        crate::acsolar::preserve_epoch(&self.get().external_pv, &mut cfg.external_pv);
         *self.inner.write().unwrap() = cfg;
     }
 
@@ -3241,6 +3316,7 @@ impl Store {
             let _ = fs::create_dir_all(dir);
         }
         let mut cfg = cfg.clone();
+        crate::acsolar::preserve_epoch(&self.get().external_pv, &mut cfg.external_pv);
         cfg.policy.clamp_power_limits();
         let old = fs::read_to_string(&self.path).unwrap_or_default();
         let text = shared::merge_driver_doc(&old, &cfg)?;

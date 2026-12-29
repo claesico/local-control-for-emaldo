@@ -40,6 +40,7 @@ mod ev_driver;
 mod ev_schedule;
 mod ev_transaction;
 mod evtap;
+mod acsolar;
 mod extpv;
 mod font;
 mod fuse;
@@ -2608,6 +2609,7 @@ fn main() {
     }
     // Rolling history for the chart, the learned forecasts and long-term
     // trend data. Retention is re-read from the config every sample.
+    acsolar::publish(store.get().external_pv.planning_mode(), None);
     {
         let store = store.clone();
         history::start(state_dir.clone(), telem.clone(), move || {

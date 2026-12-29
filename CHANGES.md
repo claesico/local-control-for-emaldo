@@ -1,4 +1,4 @@
-## Unreleased
+## v0.39.2 — 2026-12-29
 
 - **Settings checkbox for connecting to Emaldo (off by default)**: `Base
   information → Integrations → Emaldo cloud` now has a plain `Connect to

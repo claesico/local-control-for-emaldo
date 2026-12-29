@@ -290,15 +290,28 @@ fn store_plan(config_dir: &Path, plan: VendorPlan, now: u64) -> bool {
 }
 
 /// Record a decrypted `0x1A`/`0x91` override-table write as a vendor plan.
-/// The table covers the local day in quarter-hour slots: `0x80` = follow
-/// smart (no plan content), 0..=100 charge-to %, 129..=255 discharge-to %
-/// (`normalize_slot`). Payload layout: `[high, low, range_override,
-/// slot_count, slots...]`. Byte 2 is `0x00` on app "AI range" tables that
-/// still carry real slot targets (same rule as `override_write_args`), so
-/// tables with non-`0x80` slots are recorded regardless of byte 2. Only
-/// non-96/192 tables, truncated tables and all-`0x80` tables (hands off to
-/// AI) carry no plan and are skipped. Returns true when a changed plan was
-/// stored.
+/// Payload layout: `[high, low, range_override, slot_count, slots...]`.
+/// Byte 2 is `0x00` on app "AI range" tables that still carry real slot
+/// targets (same rule as `override_write_args`), so tables with non-`0x80`
+/// slots are recorded regardless of byte 2. Only non-96/192 tables,
+/// truncated tables and all-`0x80` tables (hands off to AI) carry no plan
+/// and are skipped. Returns true when a changed plan was stored.
+///
+/// Time anchoring verified in bmt-go 2.36.8 `ReserveScheduledAiData`:
+/// `parseScheduledBmtpData` (`0x56a8a4`) copies `span[i*k..(i+1)*k]` straight
+/// into `HoursData[i]` (no rotation); `GetByTime` (`0x569fd4`) looks up by
+/// local clock hour (`absSec()%86400/3600`) and expires entries whose
+/// `UpdateAt` (stamped `time.Now()` on import for hours with any byte != 0x80)
+/// is older than 24 h (`time.Since > 86400s` resets slices to `0x80`). A
+/// 96-slot table is thus clock-indexed over a 24 h window from `now`: indices
+/// below the current quarter slot already passed today and next run tomorrow
+/// morning. We rotate 96-slot tables into a forward 24 h timeline starting at
+/// the current quarter so `VendorCloudPlanner` (linear `start_time + i*gap`)
+/// places every slot at its next occurrence. (`0x80` normalizes to `0` here
+/// only because the full-plan `VendorPlan` format has no follow-base code;
+/// live `0x1A` actuation does not use `VendorPlan` — `set_override` keeps raw
+/// `0x80` bytes in `policy.override_slots` where policy treats them as
+/// "no override", distinct from `0x00` idle.)
 pub fn record_override_plan(config_dir: &Path, payload: &[u8], now: u64) -> bool {
     let high = payload.first().copied().unwrap_or(0);
     let low = payload.get(1).copied().unwrap_or(0);
@@ -310,14 +323,25 @@ pub fn record_override_plan(config_dir: &Path, payload: &[u8], now: u64) -> bool
     if slots_raw[..slot_count].iter().all(|&s| s == 0x80) {
         return false;
     }
-    let slots: Vec<i32> = slots_raw[..slot_count]
+    let mut slots: Vec<i32> = slots_raw[..slot_count]
         .iter()
         .map(|&s| normalize_slot(i64::from(s)))
         .collect();
+    let now_i = i64::try_from(now).unwrap_or(0);
+    let (start_time, slots) = if slot_count == 96 {
+        let tt = now as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&tt, &mut tm) };
+        let now_slot = ((tm.tm_hour * 60 + tm.tm_min) / 15).max(0) as usize;
+        slots.rotate_left(now_slot.min(95));
+        ((now_i / SLOT_SECS) * SLOT_SECS, slots)
+    } else {
+        (local_midnight(now_i), slots)
+    };
     let plan = VendorPlan {
         recorded_at: now,
         source: "e2e:0x1a".to_string(),
-        start_time: local_midnight(i64::try_from(now).unwrap_or(0)),
+        start_time,
         gap_secs: SLOT_SECS,
         timezone: String::new(),
         smart: high.min(100),
@@ -857,12 +881,26 @@ mod tests {
         p
     }
 
+    fn test_now_slot(now: u64) -> usize {
+        let tt = now as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&tt, &mut tm) };
+        ((tm.tm_hour * 60 + tm.tm_min) / 15).max(0) as usize
+    }
+
     #[test]
     fn record_override_plan_stores_actionable_table() {
         let cfg = temp_dir("ovr");
         let now = 1_800_000_000u64;
-        // follow-smart, charge-to-60%, follow-smart, discharge-to-56%:
-        let payload = override_payload(&[0x80, 60, 0x80, 200]);
+        let now_slot = test_now_slot(now);
+        // Place follow-smart, charge-to-60%, follow-smart, discharge-to-56%
+        // in consecutive clock slots starting at the current quarter slot.
+        let mut raw = vec![0x80u8; 96];
+        raw[now_slot] = 0x80;
+        raw[(now_slot + 1) % 96] = 60;
+        raw[(now_slot + 2) % 96] = 0x80;
+        raw[(now_slot + 3) % 96] = 200;
+        let payload = override_payload(&raw);
         assert!(record_override_plan(&cfg, &payload, now));
         let stored = load_plan(&plan_path(&cfg)).unwrap();
         assert_eq!(stored.source, "e2e:0x1a");
@@ -872,13 +910,65 @@ mod tests {
         assert!(stored.slots[4..].iter().all(|s| *s == 0));
         assert_eq!(stored.smart, 15);
         assert_eq!(stored.emergency, 15);
-        // start_time is a local midnight of the recording instant
-        let mid = local_midnight(now as i64);
-        assert!(mid <= now as i64 && now as i64 - mid < 86_400);
-        assert_eq!(stored.start_time, mid);
+        // start_time is the current quarter-hour slot start (forward 24 h table).
+        let now_i = now as i64;
+        assert_eq!(stored.start_time, (now_i / SLOT_SECS) * SLOT_SECS);
+        assert!(stored.start_time <= now_i && now_i - stored.start_time < SLOT_SECS);
         // identical re-send: refresh only
         assert!(!record_override_plan(&cfg, &payload, now + 5));
         assert_eq!(load_plan(&plan_path(&cfg)).unwrap().recorded_at, now + 5);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn record_override_plan_wraps_past_clock_slots_into_tomorrow() {
+        let cfg = temp_dir("ovrwrap");
+        let now = 1_800_000_000u64;
+        let now_i = now as i64;
+        let now_slot = test_now_slot(now);
+        // Every clock slot gets a distinct-ish non-sentinel value so we can
+        // verify the exact permutation of all 96 slots after rotation.
+        let mut raw = [0x80u8; 96];
+        for (i, v) in raw.iter_mut().enumerate() {
+            *v = (1 + (i % 100)) as u8; // 1..=100 charge targets, never 0x80
+        }
+        let mut p = vec![50u8, 20, 1, 96];
+        p.extend_from_slice(&raw);
+        assert!(record_override_plan(&cfg, &p, now));
+        let stored = load_plan(&plan_path(&cfg)).unwrap();
+        assert_eq!(stored.slots.len(), 96);
+        assert_eq!(stored.start_time, (now_i / SLOT_SECS) * SLOT_SECS);
+
+        for (orig_idx, &raw_byte) in raw.iter().enumerate() {
+            // Rotated position in stored.slots:
+            let k = (orig_idx + 96 - now_slot) % 96;
+            assert_eq!(
+                stored.slots[k],
+                i32::from(raw_byte),
+                "slot orig {orig_idx} at rotated {k}"
+            );
+            let entry_start = stored.start_time + k as i64 * SLOT_SECS;
+            assert!(
+                entry_start + SLOT_SECS > now_i,
+                "slot {orig_idx} placed in the past: {entry_start} <= {now_i}"
+            );
+            // Clock time-of-day (seconds within local day via localtime_r) matches orig_idx*900:
+            let tt = entry_start as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe { libc::localtime_r(&tt, &mut tm) };
+            let local_sec = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+            assert_eq!(
+                local_sec,
+                (orig_idx * 900) as libc::c_int,
+                "orig {orig_idx}"
+            );
+        }
+        // Explicit midnight wrap example: original slot 0 (00:00) is at k = 96 - now_slot;
+        // when now_slot > 0 its timestamp is strictly after `now` (tomorrow, not today 00:00).
+        if now_slot > 0 {
+            let k0 = 96 - now_slot;
+            assert!(stored.start_time + k0 as i64 * SLOT_SECS > now_i);
+        }
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -925,8 +1015,9 @@ mod tests {
         let stored = load_plan(&plan_path(&cfg)).unwrap();
         assert_eq!(stored.source, "e2e:0x1a");
         assert_eq!(stored.slots.len(), 96);
-        assert_eq!(stored.slots[10], 90);
-        assert_eq!(stored.slots[20], -56);
+        let now_slot = test_now_slot(now);
+        assert_eq!(stored.slots[(10 + 96 - now_slot) % 96], 90);
+        assert_eq!(stored.slots[(20 + 96 - now_slot) % 96], -56);
         assert_eq!(stored.smart, 76);
         assert_eq!(stored.emergency, 18);
         let _ = std::fs::remove_dir_all(&cfg);

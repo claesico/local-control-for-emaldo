@@ -1,5 +1,22 @@
 ## Unreleased
 
+- **Passive `0x1A` plan recording (`record_override_plan`): 96-slot time wrap fixed**
+  (`app/src/vendor_cloud/plan.rs`). Verified in stock `bmt-go` 2.36.8
+  `ReserveScheduledAiData.parseScheduledBmtpData` (`0x56a8a4`) and `GetByTime`
+  (`0x569fd4`): `SchedulesData` maps directly into `HoursData[i]` by clock
+  hour (no import-time rotation), and hours with non-`0x80` bytes are stamped
+  `UpdateAt = time.Now()` and expire after **24 h** (`time.Since > 86400 s`
+  resets them to `0x80`). Clock slots before the current quarter therefore run
+  **tomorrow**, inside the 24 h window — which `lce`'s live `set_override` /
+  `override_slots` path already did correctly. The passive recorder had
+  stamped 96-slot tables at `local_midnight` unrotated, placing those
+  tomorrow-morning slots in the past so the optional `emaldo` planner skipped
+  them; it now rotates 96-slot tables by the current local quarter slot with
+  `start_time` aligned to that quarter (192-slot recording left unchanged).
+  Documented that `0x80` normalizes to `0` only inside the full-plan
+  `VendorPlan` snapshot format (live `set_override` keeps raw `0x80` bytes and
+  policy treats them as no-override, distinct from `0x00` idle).
+
 - **Vendor MQTT schedule parity (Phase 1) — watch enabled with Emaldo switch, actuation still strictly opt-in:**
   - `apply_emaldo_switch(true)` (the **Emaldo servers** Enable button / `POST /api/v1/emaldo/enable`) now also sets `vendor_cloud.mqtt_watch = true`, opening the module's `iot/<id>/down/cmd` MQTT session. Enabling never turns on `vendor_cloud.commands.control` or `gridrewards.allow_fast_fcr` — both stay at their existing values (default `false`). Plan/override capture remains passive.
   - Verified against `bmt-go` 2.36.8 disassembly (`internal/mqtt/handler.CmdDomain.Register` @ `0x84468c`): stock registers exactly four verbs on `iot/<id>/down/cmd` — `set_fcr_schedule`, `set_complex_fcr_schedule`, `set_mfrr_schedule`, and **`set_mfrr_eam_schedule`** (`del_fcr_tasks` is a `cloudr`/local route, not a stock `down/cmd` verb). `lce` now handles all four stock verbs plus `del_fcr_tasks` (kept for existing controllers/E2E) and the `set_fcr_complex_schedule` alias.

@@ -77,7 +77,7 @@ block (live-validated; names confirmed against the vendor
 |---|---|---|---|
 | 0x0FB1 | 0x22 | u16 echo of the 0x0FD8 setpoint | 3 → 1500 right after FC16 |
 | 0x0FB2 | 0x24 | **grid frequency ×1000 (mHz, u16; 50000 = 50.000 Hz)** — the vendor's FCR/balancing frequency input (as s16, 50000 reads −15536 ≈ −1550). Decoded into `InverterState.balancing_freq_hz` | `hisolar.ReadBalancingData` @ `0xc5b1ac` (iot v2.35.x); `GRID_REWARDS.md` |
-| 0x0FB4 | 0x28 | battery voltage ×10 (0.1 V). Doubles as the **charge-path diagnostic**: with the pack connected it reads pack voltage (52–54 V); with the BAK charge MOS open it reads the charger open-circuit voltage ≈ 0x0FDA/10 (55.6–55.8 V at 560) while current stays 0 | 52.8 → 53.6 V while charging; 55.8 V at 0 A on 2026-12-03 = open charge MOS |
+| 0x0FB4 | 0x28 | battery voltage ×10 (0.1 V). Doubles as the **charge-path diagnostic**: with the pack connected it reads pack voltage (52–54 V); with the BAK charge MOS open it reads the charger open-circuit voltage ≈ 0x0FDA/10 (55.6–55.8 V at 560) while current stays 0 | 52.8 → 53.6 V while charging; 55.8 V at 0 A = open charge MOS |
 | 0x0FB5 | 0x2A | battery current ×10 (0.1 A), **+ = charge** | −1.0 → +25.3 A at +1.5 kW |
 | 0x0FB6 | 0x2C | battery power W, **+ = charge** (vendor negates internally: its struct field is + = discharge) | −53 → +1356 W ≈ V×I |
 | 0x0FBD | 0x3A | grid frequency ×100 | 4999–5005 |
@@ -280,14 +280,27 @@ poll cycle; values are raw — semantics of the flags still vendor-specific):
 
 ## MCU protocol: Bmtp over the vendor "tower" serial codec
 
-The housekeeping MCU speaks the Bmtp message protocol over `/dev/mcu1`
-(live) / `/dev/ttymxc2` (emulator); the MCU is a register bridge/IO
-controller. Evidence: `internal/mcuclient`, `bmtp/codec`, `bmtp/xorsum`,
-`sockets/devfile` in the vendor binary, the live `mcu_driver.ko`, and the
-emulator capture. On this unit the MCU link does not carry inverter
-telemetry (the live inverter path is Modbus RTU on the CH9344 ports), but
-the HiSolar 0x0FA0/0x0FDx map is also readable **through command 0x1012**
-over the MCU.
+> **Scope:** Bmtp below is the **`BmtMcu` path** (`McuAddr`, default
+> `/dev/ttymxc2`), which `app` uses only when `IotReader.Version() == 1` — on
+> `HP5000` (`configs.InitModel` sets `McuAddr = "/dev/ttymxc2"` and
+> `features.BmtMcu()` is `true`) or on hosts **without CH9344 ports** (such as
+> the QEMU emulator, where `FileExists` fails for `/dev/ttyCH9344USB3/0/2` and
+> `Version` resolves to `1`). On `PC1-BAK15-HS10` with CH9344 ports present,
+> `Version == 2` and `features.Sidecar()` is `true` (`BmtMcu` is `false`), so
+> `app` **does not use `/dev/ttymxc2` for Bmtp**: inverters use Modbus RTU on
+> CH9344 (`ProvideHermes`) and the sidecar uses `sidecar.New` (sysfs/Din on
+> `/dev/mcu1` via `mcu_driver.ko`, ymodem `updata_mode` for OTA). Details in
+> `DRIVER_OPERATION.md` §"Why PC1 does not use Bmtp on UART3".
+
+The `BmtMcu` endpoint speaks the Bmtp message protocol over `McuAddr`
+(default `/dev/ttymxc2` on HP5000 / emulator `/dev/ttymxc2` pty); it acts as
+a register bridge/IO controller. Evidence: `internal/mcuclient`, `bmtp/codec`,
+`bmtp/xorsum`, `sockets/devfile` in the vendor binary, and the emulator
+capture (`mcu_driver.ko` belongs to the separate Din/LoRa sidecar on UART2).
+On our live PC1 unit the MCU/sidecar link does not carry inverter telemetry
+(the live inverter path is Modbus RTU on the CH9344 ports). Where a Bmtp MCU
+*is* present, the HiSolar 0x0FA0/0x0FDx map is also readable **through
+command 0x1012** over Bmtp.
 
 ### Wire frame (little-endian)
 
@@ -361,27 +374,24 @@ made the link look dead. Full Din protocol detail and the trap list are in
 [DRIVER_OPERATION.md](DRIVER_OPERATION.md) "The MCU link (sidecar)".
 Summary:
 
-- The mcu link on live is **UART2** (`serial@21e8000`, alias `serial1`,
+- The mcu/sidecar link on live is **UART2** (`serial@21e8000`, alias `serial1`,
   compatible `fsl,lora-uart`) claimed by `mcu_driver.ko` — there is no
-  `ttymxc1` node. `/dev/ttymxc2` is UART3, the vendor app's default
-  `--mcu` path; Bmtp polls there get **no answers either** (tested with
-  `--mcu-probe --mcu-port /dev/ttymxc2` at 9600 and 115200 on 2026-12-28 —
-  0 responses at both; see below).
-- **Bmtp timeouts persist on both ports** (`mcu command 0x1000: timeout`
-  from `--mcu-probe` on `/dev/mcu1` and on `/dev/ttymxc2`). On
-  `/dev/mcu1` that is the kernel module's doing: the request goes out as
-  a LoRa packet and never reaches the MCU as a command. On
-  `/dev/ttymxc2` the cause is **not baud alone**: on 2026-12-28 a read-only
-  `--mcu-probe --mcu-port /dev/ttymxc2 --mcu-timeout-ms 500 --no-mcu-registers`
-  on the reference unit (vendor app stopped, no other opener of the port) got
-  **0 responses at both 9600 and 115200 baud** (`mcu_baud` is only settable via
-  `hardware.mcu_baud` in `--config`; there is no `--mcu-baud` CLI flag), and a
-  2 s passive `--mcu-raw-dump` on the same port saw **0 bytes** — see
-  `BMTPSDK_WIRE_FORMAT.md` §9 for the 9600 hypothesis this tests.
+  `ttymxc1` node. `/dev/ttymxc2` is UART3: on PC1 it is the `McuAddr` default
+  string for the `Version == 1` / HP5000 Bmtp MCU path, **which `app` does not
+  use on PC1** when CH9344 ports exist (`Version == 2`, `features.Sidecar()`).
+  Bmtp polls there get **no answers either**.
+- **Bmtp gets no responses on either port on live PC1.** On `/dev/mcu1` the
+  kernel module sends every write out as a LoRa packet rather than as an MCU
+  command. On `/dev/ttymxc2` there is **no Bmtp endpoint on PC1**: raw read-only
+  probes (no platform-byte filtering, vendor app not running) get **0 RX bytes**
+  at every baud from 4800 to 460800 (including 57600, the vendor default baud
+  when `McuAddr` has no `:BAUD`), on passive listens, and for read-only Din
+  `0xF2`/`0xF4` or `\r\n` — even though pinmux (`uart3grp` on pins 41/42) and
+  UART3 TX interrupts on `21ec000.serial` work. See `DRIVER_OPERATION.md`
+  §"Why PC1 does not use Bmtp on UART3".
 - Sysfs writes (`con_power` etc.) are silently dropped unless a process
-  holds `/dev/mcu1` open (dmesg: `no user open driver`). All earlier
-  "unreachable" tests wrote without an opener; with `exec 8<>/dev/mcu1`
-  held, writes reach the MCU and are ACKed.
+  holds `/dev/mcu1` open (dmesg: `no user open driver`); while an opener
+  holds `/dev/mcu1` open, writes reach the MCU and are ACKed.
 - `mcu_rst` (GPIO pulse via the kernel driver) has **no observable
   effect** on this unit: Din answers continue uninterrupted through the
   pulse; no boot banner appears on the UART. The vendor's keepalive
@@ -390,17 +400,18 @@ Summary:
   reach readers of `/dev/mcu1`); only received LoRa packets are delivered
   to userspace.
 
-- `/dev/mcu1` has the write quirk: `write()` returns the driver's packet
-  size (20) for a 12-byte Bmtp frame; `std::io::Write::write_all` panics.
-  The driver uses a single-write loop that tolerates this (fixed in
-  `app/src/mcu.rs`).
-- Consequence: the MCU read set is implemented and bench-validated, but
-  `hardware.mcu_protocol` stays **false** on live. The live read paths are
-  the CAN/BMS bus and the b-sensor/meter.
+- `/dev/mcu1` write size quirk in normal mode: `write()` returns the wrapped
+  Din `0xF0` packet size (20 bytes for a 12-byte payload), not the input byte
+  count. `app/src/mcu.rs` uses a single-write loop that tolerates this.
+- Consequence: the Bmtp read set is implemented and bench-validated for
+  `Version == 1` / `BmtMcu` environments, but `hardware.mcu_protocol` stays
+  **false** on PC1 live. The live read paths are the CAN/BMS bus, the
+  b-sensor/meter, and CH9344 Modbus.
 
 ### Emulator validation of the MCU path
 
-`emulator/ttymxc2-stub.py` logs the vendor app's requests; the new
+`emulator/ttymxc2-stub.py` logs the vendor app's requests in the emulator
+(where absence of CH9344 nodes puts `app` in `Version == 1` Bmtp mode);
 `emulator/fake_mcu.py` answers the read set with synthetic values. With it,
 the vendor app accepted the frames (SOC moved from 0 to 74 %, no error
 icon) and the Rust `--mcu-probe` decoded input/output powers, registers,
@@ -414,7 +425,7 @@ layout/pclntab).
 | `row data(0x3600 --0x3660)LE` | Go packs string literals back to back. The string is `逆变器row data(0x3600 --0x3660)` (31 bytes, used in `invt/plugins/uploadinvertererror`). The `LE` is the start of the next string, `LE Create Connection (0x08\|0x000D)`, a BLE HCI command name — not a byte-order hint. |
 | Byte order | **Big-endian**, standard Modbus: `reg = b[2i]<<8 \| b[2i+1]`. 32-bit values put the **high word at the lower address** (the register names say `_S32高16位` = "S32 high 16 bits"). |
 | Read function | The RTU client (`socket/modbus.rtuClient`) only implements **FC03 ReadHoldingRegisters**, FC06 and FC16. Nothing uses FC04. |
-| `/dev/ttymxc2` | The **`--mcu`** link to the housekeeping MCU ("sidecar"). The inverters are on the CH9344 USB-to-8×UART bridge (see Buses). |
+| `/dev/ttymxc2` | UART3 = `McuAddr` for the `Version == 1` / HP5000 `BmtMcu` path (unused by `app` on PC1 with CH9344 present). On PC1 the sidecar is on `/dev/mcu1` (Din/sysfs) and the inverters are on the CH9344 USB-to-8×UART bridge. |
 | SOC register | Not 0x3018 (that is the INVT **power on/off command/status** register). SOC comes from the battery BMS (see Battery) over CAN, or battery `emd` Modbus `0x102E`. |
 | Slave ids | INVT inverter slave = **1** (each inverter has its own UART). Emaldo `emd` battery slave = **2** (Modbus); our live packs are BAK on CAN. 247 does not appear anywhere. |
 | 0x3600 block | Belongs to the **INVT** inverter driver only (`invt.(*adaptation).RegisterStartAddress` = `0x3600`, `RegisterDataMaxLength` = `0x61`). HiSolar / HiSolar-40 start at **4000 (0xFA0)**, which is where `invS.GetData 4090/4062` comes from. BST starts at `0xFE06`. |
@@ -429,7 +440,7 @@ layout/pclntab).
 | `--inv-bst-ac-addr` | `/dev/ttyCH9344USB7` | BST AC unit |
 | `--b-sensor-addr` | `/dev/ttyCH9344USB1` | B-sensor (grid CT/meter) |
 | `--ev-addr` | `/dev/ttyCH9344USB4` | EV charger |
-| `--mcu` | `/dev/ttymxc2` | vendor default; on live nothing answers there. The real sidecar link is `/dev/mcu1` via `mcu_driver.ko` on UART2 (`serial@21e8000`, 115200, Din protocol) — see DRIVER_OPERATION.md "The MCU link (sidecar)" |
+| `--mcu` | `/dev/ttymxc2` | `McuAddr` (`toml:"mcu"`); vendor default string, optional `:BAUD` suffix (no `:BAUD` → **57600** default baud, not 9600). Opened for Bmtp only in `Version == 1` mode (HP5000 / emulator without CH9344). On live PC1 nothing answers there and `app` never opens it; the real sidecar link is `/dev/mcu1` via `mcu_driver.ko` on UART2 (`serial@21e8000`, 115200, Din protocol) — see DRIVER_OPERATION.md "The MCU link (sidecar)" |
 | `--read-inv-data-quantity` | `0` | overrides the INVT read length (0 = use 0x61) |
 | `--support-battery-type` | `bst,emd,bak` | battery protocols the resolver will accept |
 | `--inv-battery-charging-voltage` | `56000` | written to INVT 0x3107 (mV) |
@@ -485,13 +496,13 @@ decode this live. Modbus RTU carries the polled inverter registers above.
 
 ## INVT (other models — reference only)
 
-## BST (Power Store PS1-BAK10-HS10) — recovered 2026-12-13
+## BST (Power Store PS1-BAK10-HS10)
 
 Model-string note: the `BAK15` / `BAK10` / `BAK5` number is the **nominal
 energy of the product line** (Core 15 / Store 10 / Pulse 5 kWh ≈ 3 / 2 / 1
 modules of ~5 kWh), not this unit's serial capacity; `HS10` is common to all
 three. A Store cabinet hosts 3 slots, so a 3-module Store reads ~15 kWh while
-still reporting the `BAK10` line string (owner, 2026-12-14). Do not infer the
+still reporting the `BAK10` line string. Do not infer the
 module count from the string — read it from the CAN bank (`Modules N`).
 
 The Store runs the vendor's third inverter driver (`inverters/bst`), on the
@@ -547,14 +558,14 @@ the family is detected, and the pre-write snapshot/rollback cover 0xFE1D.
 read the aligned pair `0xFE1C x2` rather than the vendor's `0xFE1D x1`,
 because our FC03 client refuses 1-register requests (7-byte framing) and
 both `0xFE1C` and `0xFE1D` lie inside the `0xFE06 x24` block.
-The 24-register field decode is now partly mapped against live Store
-captures (2026-12-14, idle + a latched ±1000 W/phase setpoint): `0xFE11`
+The 24-register field decode is partly mapped from live Store captures
+(idle + a latched ±1000 W/phase setpoint): `0xFE11`
 phase voltage x0.1, `0xFE13` grid frequency x0.01, `0xFE1D` the setpoint
 echo (confirmed). The power-like fields `0xFE14`/`0xFE15` (opposite signs)
 and `0xFE1A`/`0xFE1B` move with power, but on the discharge side `0xFE14`
 read ~+999 for a +1000 W/phase setpoint while the pack only moved ~-7.98 A
 (~415 W) on CAN — **confirmed as the commanded/target value, not measured
-battery power** (owner re-test 2026-12-14).
+battery power**.
 `poll::read_once_bst` therefore decodes only frequency + phase voltage into
 named fields and leaves per-inverter power at 0 until a measured register is
 confirmed with the pack charge-MOS closed; the pack truth is the CAN BMS, and

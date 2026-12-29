@@ -101,7 +101,7 @@ high. It is *not* a Linux input device (the only `event0` key is
 `KEY_POWER`) and it is *not* the Din IO-status the kernel driver consumes
 — the vendor `monitor` read it with `github.com/warthog618/go-gpiocdev`
 (libgpiod) on the same line. `gpioget gpiochip0 27` reads it fine
-(verified live 2026-12-09), so it is reachable from userspace exactly
+(verified live), so it is reachable from userspace exactly
 like that.
 
 The vendor **`/root/bin/monitor`** ("IoT Monitor Service", `btnservice`)
@@ -364,7 +364,7 @@ state written when the web UI switch enables the feature:
   masked like other secrets in the settings API. `base_url`/`data_url` in
   config.toml are deliberately ignored — on a takeover box they are pinned
   to the unit itself, and this leg always uses the real vendor hosts.
-- **Cadences** are the values proven live in 2026-11 (`bucket/driver-
+- **Cadences** are the values proven live (`bucket/driver-
   vendor-cloud.md`): re-login every `login_interval_secs` (600 s — every
   successful login rotates the vendor-side session identity, and the
   vendor's unbind threshold is ~20 min; raise to 3600 s if the official
@@ -460,7 +460,7 @@ leave room for that (the updater's rollback window was raised to
 > startup probes (48 of 54 passes on this unit: `USB0` when listed first, then
 > `USB2` after config was cut to `[USB2, USB3]`), and a brief `d934b99` doc
 > note calling `USB0` "unpopulated" was a misdiagnosis — live FC03 `0x0FA0`
-> and `0x0FD8` reads on `USB0` (2026-12-22) proved a working third inverter
+> and `0x0FD8` reads on `USB0` proved a working third inverter
 > there (it had been left on a latched +200 W setpoint outside Driver fan-out
 > after being removed from `inverter_ports`). Omitted channels are never
 > attached or steered by the poller/fan-out — only configured ports get
@@ -823,8 +823,8 @@ Only two settings are exposed in the Setup UI (*Sleep when idle* →
   also keeps an idle daytime unit out of dynamic doze.
 
 **Doze quirks fixed in v0.33.8 ([#68](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/68)).**
-These three behaviours were observed live on 2026-12-22 on v0.33.7, fixed in
-v0.33.8, and are documented here both for how v0.33.8 behaves and to help
+These behaviours differ between v0.33.7 and v0.33.8 and are documented
+here both for how v0.33.8 behaves and to help
 interpret logs from older binaries:
 
 1. **Charge held to 0 W by hard limits now counts as idle for doze.**
@@ -925,8 +925,8 @@ interpret logs from older binaries:
   recovers.** Policy clears `last_sent` during sleep and immediately sends
   a setpoint on the tick `want_sleep` turns `false` — before the 1 s sleep
   thread has necessarily finished switching `inverter_*` to `1`, and
-  while inverters are still in their ~15–25 s Modbus boot window. Live on
-  2026-12-22 (v0.33.7, which still labelled wakes `slot ended`) this looked
+  while inverters are still in their ~15–25 s Modbus boot window. On v0.33.7
+  (which labelled wakes `slot ended`) this looks
   like: `inverters on (slot ended)` → within ~10 s `write max_power=0
   partial: 1 ok, ["inv0: read block: timeout"]` (or 2 of 3) → ~10–15 s later
   `written+verified` / `verified on 3 inverter(s)` and `read cycle` clean
@@ -960,7 +960,7 @@ interpret logs from older binaries:
   runs), and `DaylightGate` starts fresh (`off = false`, `armed_since =
   None`) so dynamic doze waits at least another `doze_delay_secs`
   (5 min) of continuous idle before re-entering — and forgets hourly probe
-  phase. Live-verified 2026-12-22: doze offs at ~12:50:02 and ~12:54:55
+  phase. Example sequence: doze offs at ~12:50:02 and ~12:54:55
   were followed by Driver restarts at 12:50:29 and 12:58:11 that put
   switches straight back to `1 1 1`. If you only want to check status or
   logs during doze, don't restart the service; if you intentionally want
@@ -1067,7 +1067,7 @@ The guard runs in the CAN poller **through sleep as well**: the films are
 pack-side (DC), powered from the pack and commanded over CAN, which stays
 alive while asleep — sleep only switches the inverters (AC side) through
 the housekeeping MCU, never the BMS. So a battery warming itself in pause
-mode is unaffected by sleep. Verified on live hardware 2026-12-18: a
+mode is unaffected by sleep. Verified on live hardware: a
 bounded `7E E3 01` pulse to pack 1:1 flipped state block 6 byte[5] 0x10 to
 heating and back to idle on `7E E3 02`, and the pack warmed even at 16–21 °C
 — a direct command is not temperature-gated inside the pack. (The pulse ran
@@ -1085,11 +1085,11 @@ tag, and a status line under the Battery heating settings.
 
 ## The MCU link (sidecar / LoRa-IO controller)
 
-This section was re-checked on **2026-12-28** against Emaldo's published GPL
-`mcu_driver` source package (`mcu_driver-1.0.5`, repo
+This section is based on Emaldo's published GPL `mcu_driver` source package
+(`mcu_driver-1.0.5`, repo
 <https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources>,
 files `my_uart/din.c`, `din.h`, `mcu_drv.c`, `mcu_drv.h`, `imx_uart.c`,
-`imx_uart.h`) plus read-only checks on the live battery.
+`imx_uart.h`) and read-only checks on live hardware.
 
 **Module version difference — read this before applying source details:**
 on our reference unit's rootfs the running kernel module is
@@ -1111,9 +1111,13 @@ A few details from the source check that the subsections below do not cover:
 
 - **The sidecar itself** is an STM32F1-class MCU running RT-Thread (firmware
   `1.0.4` on this unit); the kernel module is its Din/LoRa + remote-IO
-  interface, and the vendor app's Bmtp/`ww33_send` path lives on **UART3**
-  (`/dev/ttymxc2`) — read-only Bmtp probes there get no answers either (see
-  the live probe results below).
+  interface. **On PC1 (`PC1-BAK15-HS10`) the vendor app does not use Bmtp on
+  UART3 for the sidecar at all** — its sidecar path is `sidecar.New` (sysfs +
+  ymodem on `/dev/mcu1` over UART2), and Bmtp (`BmtMcu` on `McuAddr` =
+  `/dev/ttymxc2`) is the separate HP5000 / `IotReader.Version()==1`
+  architecture (see §"Why PC1 does not use Bmtp on UART3" below). Read-only
+  Bmtp probes on UART3 get no answers because nothing is supposed to run
+  Bmtp there on PC1.
 - **Din answer masks map to MCU pins.** The IO-status report prints
   `mask = N, status = X` per pin in dmesg: **188/189/190 = inverter 1/2/3**
   (sysfs `inverter_0..2`), **191 = `ev_red`**, **198 = `ev_green`**,
@@ -1156,12 +1160,14 @@ A few details from the source check that the subsections below do not cover:
   char minor is `find_first_zero_bit` (**minor 0**). Symlink seen live:
   `/sys/class/mcu/mcu1 -> ../../devices/soc0/soc/2100000.aips-bus/21e8000.serial/mcu/mcu1`.
 - Baud is hardcoded **`115200`** (`UART_BAUND 115200` and `imx_uart_set_clk`).
-  `/dev/ttymxc2` is **UART3** (`status = "okay"` in `hp5000.dts`), the vendor
-  app's `--mcu` Bmtp path (`ww33_send` request family) — a different UART from
-  the kernel driver's UART2. Read-only Bmtp probes on `/dev/ttymxc2` on the
-  reference unit (2026-12-28) timed out at **both 9600 and 115200** (`stty`
-  showed the port resting at 9600) with a silent RX line — see `REGISTERS.md`;
-  `mcu-reset` via `/dev/ttymxc2` remains untested on live hardware.
+  `/dev/ttymxc2` is **UART3** (`status = "okay"` in `hp5000.dts`) — a different
+  UART from the kernel driver's UART2. It is the default `McuAddr` string for
+  the Bmtp `McuAddr` path, which `app` opens for Bmtp only in `Version == 1` mode
+  (HP5000 `BmtMcu` feature or hosts without CH9344 ports) — **not on PC1 live**.
+  Raw read-only probes on `/dev/ttymxc2` on the reference unit get **0 RX bytes**
+  across baud rates from 4800 to 460800 (including the vendor default 57600) —
+  see §"Why PC1 does not use Bmtp on UART3"; `mcu-reset` via `/dev/ttymxc2` is
+  untested on live hardware.
 
 ### Exact Din frame format and command/IO codes (`din.c`, `din.h`)
 
@@ -1399,26 +1405,131 @@ per-pack current lasting tens of minutes is this bleed, not pack balancing.
   kernel-embedded ymodem sender** while `Din_updata_mode` (`0xF3`) is still
   present. Another strong reason **not to overwrite `/root/bin/mcu_driver.ko`**
   on a stock system with the 1.0.5 build.
-- The vendor `/root/bin/ota` CLI drives sidecar/cabinet updates over
-  **`/dev/ttymxc2`** (UART3 cloud-router `ww33_send` request family), not
-  `/dev/mcu1`. The sidecar firmware carries a ymodem receiver (`ota_task`,
-  `FLASHStatus`) so the MCU writes received image data to flash. Untested on live.
+- **Sidecar firmware update transport:** `/root/bin/ota` does **not** open
+  a serial port itself — its `main.*` functions (`main.startUpgrade` `0x2d7da0`,
+  `main.upgrade` `0x2d82ec`, `main.sdk` / `main.sdkAddr` globals) make it an
+  **SDK client CLI** that submits upgrade requests to a daemon over an SDK
+  address (it has no code references to `/dev/ttymxc2`). Sidecar firmware
+  updates run inside `app` in
+  `internal/hermes/peripherals/sidecar.(*Sidecar).UpgradeFirmware` (`0xc7a184`):
+  it writes `"1"` to **`/sys/class/mcu/mcu1/updata_mode`** (switching UART2
+  `/dev/mcu1` to raw passthrough and sending Din `0xF3`), exchanges **ymodem**
+  frames (`ymodem.(*YModem).BytesWithHeader` / `Bytes` via `otaSend` →
+  `devfile.Write`/`Read` on `/dev/mcu1`, logging `"ota send %d/%d"` and
+  `"ota send EOT"`), and reads `updata_mode` back to verify. Sidecar OTA
+  therefore runs as **ymodem on UART2 (`/dev/mcu1`)**, not over `/dev/ttymxc2`.
+  The sidecar firmware carries a ymodem receiver (`ota_task`, `FLASHStatus`).
+  Untested on live.
   ⚠ Recovery risk: a failed flash has **no remote recovery** — `mcu_rst` is
   unreliable on this unit, so the bootloader cannot be re-entered from Linux;
   a bricked sidecar also controls `iot_pwr` (`0xCC`, the module's own rail).
   Flashing anything requires a physical-access recovery plan (SWD notes in
   `RECOVERY_HARDWARE.md`).
-- The published OTA `sidecar` artifact (observed 1.0.4 over `min_version` 1.0.3)
+- The published OTA `sidecar` artifact (1.0.4, `min_version` 1.0.3)
   is only an incremental/partial image (first ~36.6 KB; vector/const tables
-  reference code up to `0x0800F525+`, ~25 KB missing including the Bmtp server
-  and `con_pwr`/`iot_pwr` implementations). The box caches no full images,
-  `/root/bin/ota` is push-only, and no Din/Bmtp/ymodem command offers flash
-  readout. Live `/proc/mtd` was also checked read-only on 2026-12-28 and is
+  reference code up to `0x0800F525+`, ~25 KB missing — including the
+  `communicate` frame callback and `lora` thread bodies and `con_pwr`/`iot_pwr`
+  logic; whether a Bmtp server exists in this firmware is unconfirmed). The
+  box caches no full images, and no Din/Bmtp/ymodem command offers flash
+  readout. Live `/proc/mtd` is
   **empty** (no MTD flash devices registered — `hp5000.dts`'s `qspi`
   `n25q256a` node is not backed by an enabled QSPI controller driver in
   `hp5000_config`), so there is no on-board MTD NOR to harvest firmware from.
   Remaining route to a full image is physical SWD to the sidecar MCU (subject
   to RDP readout protection — see `RECOVERY_HARDWARE.md`).
+
+### Why PC1 does not use Bmtp on UART3
+
+Sources: `iot-v2.35.3-reference.bin` disassembly and Go type metadata,
+`invdatatracker` DWARF, `mcu_driver-1.0.5` C source, `sidecar-1.0.4.bin` prefix
+disassembly, and read-only raw serial probes on live PC1 hardware without
+running the vendor app. Function addresses below are for v2.35.3 (the `57600`
+baud default also holds in v2.36.8).
+
+- **Product feature split: `BmtMcu` (Bmtp MCU) vs `Sidecar` (Din/LoRa sidecar).**
+  In `internal/product`:
+  - `(*features).BmtMcu` (`0x51a218`) returns `model == "HP5000"`.
+  - `(*features).Sidecar` (`0x51a528`) returns `model != "HP5000"`.
+  (`themis/master/foundation/techspecs.(*features).BmtMcu` at `0x8d0c58` also
+  checks `"HP5000"`.) On `PC1-BAK15-HS10` (`/root/.model`), the product uses
+  **`Sidecar`**, not `BmtMcu`.
+- **`configs.InitModel` sets `McuAddr` for HP5000, not PC1.** In `invdatatracker`
+  (`configs.InitModel` at `0x28c598`, `configs.Default` of type `configs.Conf`,
+  `McuAddr` at offset `+0x120`), `McuAddr = "/dev/ttymxc2"` is written **only for
+  `"HP5000"`**, whereas for `"PC1-BAK15-HS10"` (length 14) and `"VB1-BAK5-HS10"`
+  (length 13) it writes the `/dev/ttyCH9344USB*` ports and leaves `McuAddr`
+  untouched.
+- **`app` only opens `McuAddr` (`/dev/ttymxc2`) for Bmtp in `Version == 1` mode.**
+  In `iot.Start.func5`, the Bmtp `McuAddr` client block (`NewSerUdp` →
+  `ProvideMcuConn` → `tower/connfork.New` → `ProvideMcuClient` → `ProvideMcu`,
+  `0xe279a4`–`0xe27c90`) has **one external entry branch**: `beq 0xe279a4` at
+  `0xe2749c` when `IotReader.Version() == 1`. When `Version != 1` it takes the
+  `ProvideSpy` (`hermes_spy`) / `ProvideHermes` branch (`0xe274a0` onward) —
+  peripherals over direct serial or Hermes rather than Bmtp through an MCU.
+- **`IotReader.Version()` selects `Version = 2` whenever inverter serial ports
+  or `HermesAddr` exist** (`rosetta/hardware/iot.(*manager).Resolve` at
+  `0x519f34`; `Version()` returns the stored value):
+  - `Version = 2` if `conf.HermesAddr` (`toml:"hermes_addr"`, flag default `""`)
+    is non-empty, **or** `filesystem.FileExists` (`FileSystem` interface method
+    `Fun[6]` at vtable `+36`) is true for a non-empty `conf.InvAAddr` / `InvBAddr`
+    / `InvCAddr` (flags `inv-a-addr`/`inv-b-addr`/`inv-c-addr` defaulting to
+    `/dev/ttyCH9344USB3`, `/dev/ttyCH9344USB0`, `/dev/ttyCH9344USB2`).
+  - `Version = 1` only when `HermesAddr` is empty and none of those device files
+    exist.
+  - On PC1 with CH9344 present (`/root/config.toml` has no `mcu`, `hermes*` or
+    `inv*` keys, and `monitor` passes `app` only `-ppid=<pid>` on the command
+    line), `/dev/ttyCH9344USB0..3` exist → **`Version = 2`** → **`app` never
+    opens `/dev/ttymxc2` for Bmtp**.
+- **Why the vendor app emits Bmtp on `/dev/ttymxc2` in the QEMU emulator:** QEMU
+  has no CH9344 USB bridge, so `/dev/ttyCH9344USB3/0/2` do not exist and
+  `HermesAddr` is `""` → `Resolve` returns **`Version = 1`**. In that mode `app`
+  uses the `McuAddr` Bmtp path (`/dev/ttymxc2`) and `ProvideSidecarModule`
+  returns `sidecarm.Nop`. Emulator captures therefore show a mode PC1 does not
+  enter on real hardware.
+- **PC1's sidecar path in `app` is sysfs/Din + ymodem (`sidecar.New`), not Bmtp.**
+  `ProvideSidecarModule` (`0xdc2c5c`) branches on `IotReader.Version()`: `== 1`
+  returns `sidecarm.Nop`; `!= 1` calls `sidecar.New` (`0xc786b8`). `sidecar.New`
+  opens `/sys/class/mcu/mcu1/{ev_red,ev_green,mcu_status,con_power,inverter_0..2}`
+  (`Version()` does `os.ReadFile("/sys/class/mcu/mcu1/mcu_version")`) and opens
+  `/dev/mcu1` only for `UpgradeFirmware` (ymodem in `updata_mode` over UART2).
+  `app.log` having no Bmtp traffic and Din/sysfs working are both normal on PC1.
+- **`McuAddr` baud rate when Bmtp is used (`Version == 1`):** `confparser` has no
+  baud flag; `serudp.ParseAddr` (`0xd4592c`) splits a serial `McuAddr` on `":"`
+  into `{Device, BaudRate}` (`BaudRate` at offset 8). Without a `:BAUD` suffix,
+  `BaudRate = 0`, and `sockets/serial.buildOptions` replaces `0` with **`57600`**
+  (`0x4db7e0`; v2.36.8 `serial.buildOptions` at file offset `0x5199f0`), opened
+  8N1 (`Mode.Size = 8`). `serial.SetBaudRate` has no callers in `app`, and
+  `monitor` launches `/root/bin/app` with only `-ppid=%d` (no `--mcu` flag). An
+  explicit `"/dev/ttymxc2:9600"` in `--mcu` or `toml mcu = "/dev/ttymxc2:9600"`
+  overrides the default. PTY-based serial captures do not reveal this baud
+  because PTYs ignore termios speed settings, and `stty` on an unopened tty only
+  reports the kernel's default termios (9600).
+- **Live raw UART3 probe results on PC1 (vendor app not running, only
+  `/dev/ttymxc2` opened):** a raw-termios reader with no platform-byte filtering
+  records **0 RX bytes** for all of:
+  - passive listens at 9600, 57600, 115200;
+  - read-only Bmtp `Read*` frames (`0x1003`, `0x1005`, `0x1000`, `0x1011`,
+    `0x1001`) at 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800;
+  - read-only Din `GET_VERSION` (`0xF2`) / `GET_STATUS` (`0xF4`) at 9600, 57600,
+    115200, and bare `\r\n` at 57600 and 115200.
+  The i.MX6 side of UART3 works: live pinctrl maps `MX6UL_PAD_UART3_TX_DATA` and
+  `MX6UL_PAD_UART3_RX_DATA` to `21ec000.serial` (`uart3grp`), and
+  `/proc/interrupts` for `21ec000.serial` counts TX interrupts for outgoing
+  frames. Nothing on the far end of UART3 answers on its RX line, consistent
+  with PC1 not wiring UART3 to an active Bmtp/Din command endpoint.
+- **Sidecar firmware UARTs (`sidecar-1.0.4.bin` prefix):** STM32 USART2
+  (`0x40004400`, PA2/PA3) is initialized at `0x08004d5c` at 115200 8N1 with RXNE +
+  IDLE interrupts enabled and a frame callback (`0x0800ce25`, in the missing
+  tail) registered by the `communicate` thread init (`0x08004ca8`) — the UART2
+  Din link. USART1 (`0x40013800`, PA9/PA10) has an init at `0x08008198` that
+  enables `UE` only (no RX interrupt), and is otherwise written only by
+  `0x08006438` (polling TX, `\n` → `\r\n`) from the `rt_kprintf` logger
+  `0x0800668c` — a debug log console, used by `main` (`0x80009bc`) to print
+  `"App        build time ..."` at boot. USART3 (`0x40004800`) is not referenced
+  in the 36.6 KB prefix (any second-UART server code would be in the missing
+  tail). `factorytest` `lora_test_tb` (`0x15f24`) confirms `/dev/mcu1` raw I/O
+  is a LoRa radio channel: it writes the 16-byte `/root/.device_id` to
+  `/dev/mcu1` and expects a 32-byte read back starting with that ID within 2 s.
 
 ## Decisions and traps (why the operation looks like this)
 
@@ -1456,13 +1567,13 @@ per-pack current lasting tens of minutes is this bleed, not pack balancing.
   construction — writes become LoRa transmit frames and readers get only
   32-byte LoRa RX slots — and `lce` refuses to open that node for Bmtp at
   all (logs `"mcu_protocol ignored on …"` once and counts Bmtp as off,
-  keeping the gate fd held). Bmtp on `/dev/ttymxc2` also timed out in our
-  tests: read-only probes on 2026-12-28 got **0 responses at both 9600
-  and 115200 baud** (all 14 read commands timed out at 500 ms; a 2 s
-  passive `--mcu-raw-dump` saw 0 bytes), so baud mismatch alone does not
-  explain that silence. Din IO at 115200 on UART2 answers. Enabling
-  `mcu_protocol` on a genuinely Bmtp-capable port still only makes sense
-  in a controlled window (the MCU is single-master).
+  keeping the gate fd held). On PC1 live Bmtp on `/dev/ttymxc2` is also dead:
+  vendor `app` itself never opens it (`Version == 2` when CH9344 ports exist),
+  and raw-byte probes got **0 bytes at 57600 and 7 other bauds** as well as to
+  read-only Din/CR-LF — so it is not a baud or `lce` framing mismatch. Din IO at
+  115200 on UART2 answers. Enabling `mcu_protocol` on a genuinely Bmtp-capable
+  port (HP5000 `BmtMcu` or `Version == 1` mode) still only makes sense in a
+  controlled window (the MCU is single-master).
 - **Never write MCU switch sysfs without an opener — and avoid a second
   opener while `lce` runs:** switch writes (`inverter_*`, `con_power`,
   `network_4g_power`, `ev_*`) drop silently with `no user open driver`

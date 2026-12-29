@@ -12,15 +12,22 @@ to what the vendor firmware emits, and the field order / length field / checksum
 **confirmed** by the binary *and* by a real captured vendor frame
 (`00 00 01 06 00 15 00 05 10 00 00 06`, see §7).
 
-So **the framing is not why the MCU stays silent.** Three real (non-framing) differences were
-found and are listed in §9; the two that can plausibly cause silence are:
+So **the framing is not why Bmtp gets no answers on PC1.** Two non-framing points
+matter (details in §9):
 
-1. **wrong device/baud** — the vendor's bmtp poller drives `/dev/ttymxc2` (string at vaddr
-   `0x11852b1`); our `config.rs` defaults to `mcu_port = /dev/mcu1` with
-   `mcu_baud = 115200`, while `docs/REGISTERS.md` records that bus as **9600 8N1**.
+1. **PC1 does not use Bmtp on `McuAddr` (`/dev/ttymxc2`) or on `/dev/mcu1`.** Vendor
+   `app` only opens Bmtp `McuAddr` when `IotReader.Version() == 1` (HP5000 `BmtMcu`
+   feature, or hosts without CH9344 ports such as QEMU). On `PC1-BAK15-HS10` with
+   CH9344 present `Version == 2` and `Sidecar` is used instead (sysfs/Din on
+   `/dev/mcu1`, ymodem `updata_mode` for OTA). When `McuAddr` *is* used, its default
+   baud without `:BAUD` is **57600** 8N1, not 9600 (`serudp.ParseAddr` +
+   `serial.buildOptions`). Our `config.rs` defaults to `mcu_port = /dev/mcu1`
+   (`mcu_driver.ko`), which never delivers Bmtp because every write is wrapped as
+   a LoRa TX frame.
 2. **our decoder is stricter than the vendor's** — the vendor never validates
    `ProtocolVersion` or `Platform`; `decode()`/`Splitter` drop any reply whose
-   `frame[2] != 0x01`. A reply with a different platform byte would be silently discarded.
+   `frame[0] != 0x00` or `frame[2] != 0x01`. A reply with another platform byte
+   would be silently discarded.
 
 Additionally, `TYPE_ERROR = 0x02` is **not a wire value**: errors are sent as type `1` and
 flagged out-of-band (§6). Harmless for us today (`is_response()` accepts both) but wrong as a
@@ -508,18 +515,16 @@ lce probe mcu-reset mcu [--mcu-port /dev/ttymxc2] [--mcu-timeout-ms N]
   PTY end-to-end test) and run live on the ARM QEMU bench against
   `fake_mcu.py` (`probe mcu-reset 2` → `cmd=000b data=0102` → empty ACK, exit 0;
   `probe mcu-reset mcu` → `cmd=000b data=0000` → empty ACK, exit 0).
-- **Live-hardware caveat (observed on v0.29.0, 2026-12-16):** on live sidecars
-  (`mcu_driver.ko` on UART2 + `/dev/mcu1`), `probe mcu-reset` timed out, like
-  `probe mcu` on `0x1000–0x1012`. On `/dev/mcu1` it cannot work: the kernel
-  module sends every write as a LoRa packet, so both commands now refuse that
-  node and need `--mcu-port /dev/ttymxc2` (see `REGISTERS.md` "Live result on
-  the MCU link" and `DRIVER_OPERATION.md` §"The MCU link (sidecar)"). The web
-  UI's MCU card (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not
-  Bmtp, so it does not prove `0x000b` is reachable. `probe mcu-reset` already
-  uses the same `mcu_proto::Client` / `SerialPort::open_mcu` path as
-  `poll.rs`/`probe mcu`; there is no separate probe init/baud flag that makes
-  a silent Bmtp server answer. For units whose sidecar Bmtp layer is silent,
-  use the non-Bmtp cabinet seat power-cycle in §8c instead.
+- **Live-hardware scope on PC1:** `0x000b` is part of the Bmtp `McuAddr`
+  (`Version == 1` / HP5000 `BmtMcu`) path, not PC1's sidecar link. On PC1,
+  `/dev/mcu1` is Din/LoRa (every write becomes a LoRa packet), and `lce` refuses
+  Bmtp on that node (`is_mcu_driver_node`); Bmtp `McuAddr` on `/dev/ttymxc2` is
+  not served on PC1 either (0 responses across 4800–460800 baud, and vendor
+  `app` does not open it in `Version == 2` mode). The web UI's MCU card
+  (`mcu_version`, `mcu_mode`, `con_power`) is **sysfs/Din**, not Bmtp, so it does
+  not prove `0x000b` is reachable. On PC1 units use the non-Bmtp cabinet seat
+  power-cycle in §8c instead. See `DRIVER_OPERATION.md` §"Why PC1 does not use
+  Bmtp on UART3".
 - Do not confuse `0x000b` with `0x0002 BatteryShipControl` (ship mode) or
   `0x0010 ResetInverter`.
 
@@ -591,7 +596,7 @@ open their charge MOS on every power cycle (re-closed by the driver's
 against `fake_bms.py` with `BMS_STUCK_SEATS=1_2` (silent before, `off_ack=1`,
 `on_ack=1`, `reporting_after=true` after).
 
-**Live field result (Leif, 2026-12-16, `v0.29.1`):** on a module stuck after an
+**Live field result (reported for `lce` v0.29.1):** on a module stuck after an
 interrupted vendor OTA (`off_reply=[00]`, `on_reply=[01]`), `can-reset` did
 **not** revive the pack (`reporting_after=false`). The vendor's IoT-button
 reset + app recommissioning (Ethernet) **did** revive all three packs, but its
@@ -616,7 +621,7 @@ Not framing, but they explain "no answer":
 
 | # | our code | vendor | note |
 |---|---|---|---|
-| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` (`app/src/config.rs:552-557`) | polls `/dev/ttymxc2` (vaddr `0x11852b1`); `docs/REGISTERS.md` records that bus as **9600 8N1** | on the reference unit the bmtp poller must be `/dev/ttymxc2` @ 9600. **Live check 2026-12-28:** read-only `--mcu-probe` on `/dev/ttymxc2` got 0 responses at **9600 and at 115200** (and a 2 s passive dump saw 0 bytes), so the baud mismatch alone does not explain the silence on that unit — see `REGISTERS.md` "Live result on the MCU link" |
+| 8 | `mcu_port` default `/dev/mcu1`, `mcu_baud` default `115200` | Bmtp `McuAddr` (`--mcu` flag / `toml:"mcu"`, default `"/dev/ttymxc2"`), **only opened when `IotReader.Version() == 1`** (HP5000 `BmtMcu` feature or no CH9344 nodes such as the emulator). Baud is `"/dev/...:BAUD"` via `serudp.ParseAddr` (`0xd4592c`); without `:BAUD` `BaudRate=0` → `serial.buildOptions` default **57600** 8N1 (`0x4db7e0`, also in v2.36.8) — **not 9600** (`stty` on an unopened port shows kernel default 9600; emulator PTYs ignore baud). | on PC1 with CH9344 present `Version == 2`, so vendor `app` never opens `/dev/ttymxc2` for Bmtp (`BmtMcu` is HP5000-only; PC1 uses `Sidecar` = sysfs/Din + ymodem on UART2). Raw-byte probes on `/dev/ttymxc2` get **0 bytes at 4800–460800 baud** (and for read-only Din/CR-LF) — see `DRIVER_OPERATION.md` §"Why PC1 does not use Bmtp on UART3". `mcu_protocol` must stay **false** on PC1 live. |
 | 9 | `SerialPort::open_mcu(path, baud)` — 8N1 assumed | `go.bug.st/serial` open, `setRawMode`, no parity/stop override observed in the bmtp path | parity/stop bits match if ours are 8N1 |
 
 ## 10. What our code should change
@@ -630,9 +635,11 @@ Not framing, but they explain "no answer":
 3. Relax `decode()`/`Splitter` to match the vendor: accept any `frame[0]`/`frame[2]` (or at
    least don't *require* `frame[2] == 1`), and gate on the XOR only. This removes a silent
    drop path.
-4. Fix the deployment default for the bmtp poller: `/dev/ttymxc2` @ **9600 8N1**, not
-   `/dev/mcu1` @ 115200 (`config.rs::default_mcu_port` / `default_mcu_baud`). This is the most
-   likely cause of the MCU never answering.
+4. Keep `mcu_protocol` **`false`** on PC1 live. `/dev/mcu1` is the Din/LoRa sidecar node
+   (`mcu_driver.ko` wraps writes as LoRa TX), and on PC1 `app` does not use Bmtp on
+   `/dev/ttymxc2` either (`IotReader.Version() == 2` when CH9344 ports exist;
+   `features.BmtMcu()` is HP5000-only). Where Bmtp `McuAddr` *is* used (`Version == 1`),
+   its default baud without `:BAUD` is **57600**, and `/dev/mcu1` is never a Bmtp port.
 
 ## 11. Not determined (stated rather than guessed)
 

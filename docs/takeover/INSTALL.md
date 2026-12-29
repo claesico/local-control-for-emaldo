@@ -150,7 +150,7 @@ pgrep -x app                                # no output
 
 > On units where the vendor stack was **removed** (units moved out of `/etc`,
 > binaries renamed to `*.disabled` — see
-> [DRIVER_OPERATION.md](../DRIVER_OPERATION.md#the-iot-button-factory-reset--removed)),
+> [DRIVER_OPERATION.md](../DRIVER_OPERATION.md#the-iot-button-factory-reset-removed-reused-for-ev-charging)),
 > `systemctl is-enabled monitor` reports "No such file"; that is fine — there is
 > nothing left to disable or race.
 

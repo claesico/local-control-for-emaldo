@@ -1384,6 +1384,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_mqtt_dprefix">Discovery prefix</label><div class="f"><input id="cfg_mqtt_dprefix"></div>
           <div class="help" id="cfg_mqtt_hint"></div></div>
       </div>
+      <h3>Emaldo cloud</h3>
+      <div class="sgrid">
+        <div class="srow"><label for="cfg_emaldo_connect">Connect to Emaldo's servers</label><div class="f"><input id="cfg_emaldo_connect" type="checkbox"></div>
+          <div class="help">Off by default. While unticked, nothing is sent to Emaldo's servers: E2E relay, MQTT watch, metrics upload and plan fetch all stay idle (and all stop within ~1 s after unticking and saving). Tick to keep the official Emaldo app and cloud presence online using the battery's own device token from <code>/root/config.toml</code> — no Emaldo account login needed. Vendor control writes stay off unless separately enabled. Metrics, Grid rewards and optional account linking are on the <b>Emaldo servers</b> tab.</div></div>
+      </div>
     </div>
 
     <!-- Expert -->

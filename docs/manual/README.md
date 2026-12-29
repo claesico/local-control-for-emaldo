@@ -450,7 +450,10 @@ The settings you are likely to touch:
 - **MQTT / Home Assistant** — broker address and credentials (§9).
 - **Emaldo servers tab** — the Emaldo servers connection and the one switch
   for it and Grid rewards are together at the top of the **Emaldo servers**
-  tab. Off by default. Press **Enable** to turn both on using the battery's
+  tab. Off by default: you can also tick/untick the plain **Connect to Emaldo's
+  servers** checkbox under **Base information → Integrations → Emaldo cloud**
+  (unticked means zero data is sent to Emaldo's servers). Press **Enable** to
+  turn both on using the battery's
   own device token (from `/root/config.toml`) — no Emaldo account login is
   needed. Daily planning stays on your chosen planner (such as Pendulum).
   Linking an Emaldo account is **optional** and only needed to pull the phone

@@ -315,6 +315,16 @@ fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     );
     assert_eq!(code, 200, "{reply}");
     assert!(server.cfg.get().vendor_cloud.enabled);
+    // Unticking the Settings checkbox patches vendor_cloud.enabled back off.
+    let (code, reply) = send(
+        &server,
+        "POST",
+        "/api/v1/config",
+        &admin,
+        json!({"vendor_cloud.enabled": false}),
+    );
+    assert_eq!(code, 200, "{reply}");
+    assert!(!server.cfg.get().vendor_cloud.enabled);
 
     let (code, reply) = send(&server, "POST", "/api/v1/emaldo/disable", &admin, json!({}));
     assert_eq!(code, 200, "{reply}");

@@ -4006,6 +4006,9 @@ function fillSettingsFields(CFG) {
   $("cfg_mqtt_prefix").value = m.topic_prefix || "emaldo/powercore";
   $("cfg_mqtt_disc").value = String(m.ha_discovery !== false);
   $("cfg_mqtt_dprefix").value = m.discovery_prefix || "homeassistant";
+  if ($("cfg_emaldo_connect") && ROLE !== "bridge") {
+    $("cfg_emaldo_connect").checked = !!(CFG.vendor_cloud && CFG.vendor_cloud.enabled);
+  }
   $("cfg_prices_enabled").value = String(!!pr.enabled);
   $("cfg_prices_area").value = pr.area || "";
   $("cfg_prices_currency").value = pr.currency || "EUR";
@@ -4696,6 +4699,15 @@ async function saveSettings(section) {
   if ($("ev_window")) c.hardware.ev_window = $("ev_window").value.trim();
   if ($("ev_charge_now_h")) c.hardware.ev_charge_now_hours = Math.max(1, Math.min(24, Math.round(n("ev_charge_now_h", 4))));
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
+  if ($("cfg_emaldo_connect") && ROLE !== "bridge") {
+    // Only touch vendor_cloud when the checkbox actually changed; otherwise
+    // leave c untouched so diffLeaves never emits a vendor_cloud patch from
+    // this form (including partial test configs that omit vendor_cloud).
+    const on = $("cfg_emaldo_connect").checked;
+    if (on !== !!(CFG.vendor_cloud && CFG.vendor_cloud.enabled)) {
+      c.vendor_cloud = Object.assign({}, c.vendor_cloud || {}, { enabled: on });
+    }
+  }
   if ($("cfg_brand") && ROLE !== "bridge") {
     c.web = Object.assign(c.web || {}, { brand_name: $("cfg_brand").value.trim() || DEFAULT_BRAND });
     setBrand(c.web.brand_name);
@@ -4828,6 +4840,10 @@ async function saveSettings(section) {
   CFG = j;
   $("s_cfg").textContent = JSON.stringify(j, null, 2);
   fillSettingsFields(j);
+  if ($("cfg_emaldo_connect") && ROLE !== "bridge" && j.vendor_cloud && typeof j.vendor_cloud.enabled === "boolean") {
+    EMALDO_ENABLED = j.vendor_cloud.enabled;
+    updateGridRewardsTab();
+  }
   // Refresh `devices` so the Overview shows/hides Solar, EV and Keep-On at once.
   loadStatus();
   return ocppOk;

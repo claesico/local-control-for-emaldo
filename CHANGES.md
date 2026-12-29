@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Settings checkbox for connecting to Emaldo (off by default)**: `Base
+  information → Integrations → Emaldo cloud` now has a plain `Connect to
+  Emaldo's servers` checkbox bound to `vendor_cloud.enabled`. It defaults to
+  off (`VendorCloudConfig::default().enabled == false`, `#[serde(default)]` on
+  `Config::vendor_cloud`), and while off every vendor-cloud subsystem — E2E
+  relay, REST/metrics/plan fetch and MQTT `down/cmd` watch — stays idle and
+  sends nothing to Emaldo. Toggling and pressing **Save settings** sends only
+  the `vendor_cloud.enabled` dotted patch and updates the Emaldo tab state.
+
 - **Emaldo servers / Grid rewards switch works on the device token alone — no
   account login required** (`app/src/web.rs`, `app/src/web/{index.html,app.js}`,
   `app/src/vendor_cloud/mod.rs`). The E2E relay, MQTT passive watch, metrics

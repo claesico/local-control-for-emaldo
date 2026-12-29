@@ -210,7 +210,10 @@ separate `gridrewards.enabled`, `gridrewards.ui_enabled`, CLI flag or env
 override; the Grid rewards tab is shown exactly while this switch is on. The
 web UI exposes it on the **Emaldo servers** tab (which also holds Grid
 rewards) and works on the battery's own device token — **no account sign-in
-required**:
+required**. A plain **"Connect to Emaldo's servers"** checkbox for the same
+switch also sits under **Base information → Integrations → Emaldo cloud**
+(**off by default**; while unticked, E2E, MQTT watch, metrics and plan fetch
+are all idle and send nothing to Emaldo).
 
 - Press **Enable** (`POST /api/v1/emaldo/enable`). The driver reads `cloud_token`
   and `home_id` from the gateway's `/root/config.toml` (or the `vendor_cloud`

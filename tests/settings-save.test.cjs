@@ -37,7 +37,7 @@ const STUBS = ['msg', 'setBrand', 'setFlowStyle', 'setFlowUnit', 'setTheme', 'se
   'refreshSavings', 'renderOcpp', 'loadStatus', 'resetPlanPlannerValues', 'updateDkRow',
   'updateKrHints', 'renderSolarStrings', 'renderEvFuseSummary', 'updateEvTabs',
   'applyOcppUi', 'renderLimitsSummary', 'renderSetupOverview', 'preselectPlan',
-  'loadSchedState', 'resetRate', 'openTab', 'wzClose', 'loadConfig'];
+  'loadSchedState', 'resetRate', 'openTab', 'wzClose', 'loadConfig', 'updateGridRewardsTab'];
 
 function fixture() {
   const fields = new Map();
@@ -78,6 +78,7 @@ function fixture() {
   };
   const ctx = vm.createContext({
     CFG: clone(stored), ROLE: 'driver', DEFAULT_BRAND: 'LCE', EUR_SETTINGS: [],
+    EMALDO_ENABLED: false,
     OCPP: {}, FX: {}, snap: null, OWNERS: null, sellFromCfg: null,
     SCHED: { active: false, repeat: false, manual: false }, RECOMMENDED: 'dp',
     $: field,
@@ -149,6 +150,26 @@ test('an unchanged save sends no patch at all (nothing is re-sent)', async () =>
   assert.ok(await f.ctx.saveSettings());
   assert.deepEqual(f.configPosts(), []);
   assert.ok(f.calls.some((c) => c.url === '/api/v1/config' && c.body === null));  // the read-back GET
+});
+
+test('Connect to Emaldo servers checkbox is off by default and patches only vendor_cloud.enabled', async () => {
+  const f = fixture();
+  const cb = f.field('cfg_emaldo_connect');
+  assert.equal(cb.checked, false, 'default is unchecked');
+  assert.ok(await f.ctx.saveSettings());
+  assert.equal(f.stored().vendor_cloud, undefined, 'untouched checkbox adds no vendor_cloud config');
+
+  cb.checked = true;
+  assert.ok(await f.ctx.saveSettings());
+  assert.equal(f.stored().vendor_cloud.enabled, true);
+  assert.deepEqual(f.configPosts().at(-1).body, { 'vendor_cloud.enabled': true });
+  assert.equal(f.ctx.EMALDO_ENABLED, true);
+
+  cb.checked = false;
+  assert.ok(await f.ctx.saveSettings());
+  assert.equal(f.stored().vendor_cloud.enabled, false);
+  assert.deepEqual(f.configPosts().at(-1).body, { 'vendor_cloud.enabled': false });
+  assert.equal(f.ctx.EMALDO_ENABLED, false);
 });
 
 test('the main Save settings button runs Base saving even though click passes an Event', async () => {

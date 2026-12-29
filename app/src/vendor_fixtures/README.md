@@ -1,0 +1,93 @@
+# Vendor on-battery logic golden fixtures (Unicorn ELF execution)
+
+These binary fixtures were generated offline by executing the real 32-bit ARM
+machine code of the stock IoT firmware binary (`iot-v2.36.8-unpacked.elf`,
+`gitlab.sca.im/server/bmt-go`) in Unicorn 2.1.4 (ARM mode, VFP enabled, runtime
+allocation/memory helpers hooked or running natively, interface calls served by
+controlled Python callbacks on synthetic `itab` tables). They let `cargo test`
+verify the Rust translations bit-for-bit without Unicorn or the firmware ELF.
+
+Every vector was cross-checked at generation time against an independent Python
+reference model; all suites had zero mismatches.
+
+## Files and binary layouts (all integers little-endian, floats IEEE-754 LE `f64`)
+
+### `linrules_match.bin` — `linrules` `Rule1..Rule4.Match`
+Source functions (VAs in the ELF):
+- `Rule1.Match` `0xc97574`
+- `Rule2.Match` `0xc97870`
+- `Rule3.Match` `0xc97d94`
+- `Rule4.Match` `0xc98370`
+
+Layout:
+- bytes `0..4`: magic `LRM1`
+- bytes `4..8`: `u32` record count (`15933`)
+- each record is **34 bytes**:
+  - 10 bytes packed `FactorInputs` (see below)
+  - four 6-byte rule results in order **Rule1, Rule2, Rule3, Rule4**, each:
+    `score u8, mode u8, policy u8, flag u8, duration u16`
+
+### `linrules_calc.bin` — `linpricetrack.(*handler).calc`
+Source function: `0xc98980` (runs real `Match` via static itabs, real winner loop,
+real fallback `WithFlag`, and real `policy.ensure*` functions `0xc0709c..0xc073b4`).
+
+Layout:
+- bytes `0..4`: magic `LRC1`
+- bytes `4..8`: `u32` record count (`20000`)
+- each record is **17 bytes**:
+  - 10 bytes packed `FactorInputs` (see below)
+  - 6 bytes final `Limp` after `ensure*`: `mode u8, policy u8, flag u8, pad u8, duration u16`
+  - 1 byte `rule_code`: `0` = `Explain` nil (`Pull()==false`), `d` = `"default"`,
+    `1`/`2`/`3`/`4` = `"rule1"`/`"rule2"`/`"rule3"`/`"rule4"`
+
+### Packed 10-byte `FactorInputs`
+- byte 0 (`buy_price` bits): `0x01 IsNegative`, `0x02 GreaterThanS1`,
+  `0x04 GreaterThanS2`, `0x08 LessThanC1`, `0x10 LessThanC2`,
+  `0x20 LessThanEqualS1`, `0x40 LessThanEqualS2`
+- byte 1: `MpptEfficiency` (`u8`)
+- bytes 2..4: `ReserveKind` (`u16`)
+- bytes 4..6: `ReservePeakShavingKind` (`u16`)
+- byte 6: `BuyAdditionCond` (`i8` raw byte)
+- byte 7: `0x01 IsSellBackToGridEnabled`, `0x02 IsSellingProtectLimited`,
+  `0x04 IsThirdPartyPv`, `0x08 IsSocAdditionalConditionSatisfied`,
+  `0x10 IsSurplusAdditionalConditionSatisfied`, `0x20 IsEvCharging`,
+  `0x40 IsPeakShavingTriggered`, `0x80 HasAdditionalLoad`
+- byte 8: `0x01 IsActualSocAllowCharge`, `0x02 IsActualSocAllowDischarge`,
+  `0x04 M2PVConditions`, `0x08 IsPvDistPreferLoad`, `0x10 IsPeakShavingEnabled`,
+  `0x20 ShouldPeakShavingCapacityAlert`, `0x40 HasBSensor` (`ds.HasBSensor()`),
+  `0x80 Support3` (`spt.Support(3)`)
+- byte 9: `0x01 Pull` (`ds.Pull()`), `0x02 HasBuiltInPv` (`feat.BuiltInPv()`),
+  `0x04 NegPriceAdditionalSupported`, `0x08 PvSupplyCustomizationSupported`
+
+### `bac_energy.bin` — `calcEnergyChargeAllowTimes` / `calcEnergyDischargeAllowTimes`
+Source functions: `0x80a1dc` (charge) and `0x80a4dc` (discharge). `bg.MaxSoc()`
+served by an `itab` stub returning `max_soc_guideline` float32.
+
+Layout:
+- magic `BAC1`, `u32` count (`4000`), then **53-byte** packed records:
+  `is_charge u8, threshold f64, power f64, soc f64, full_energy_wh f64,
+   max_soc_guideline f64, time_unit_ns i64, expected_allow_times i32`.
+
+### `bac_blocks.bin` — `buyadditioncond` `TimeBlockers.Update`, `GetByTimeOffset`, `TimeBlocker.calcAllowance`
+Source functions: `Update` `0x80af58` (includes `appendTimeBlock` `0x80b338` and its
+price-rank stable sort closures), `GetByTimeOffset` `0x80b694`, `calcAllowance`
+`0x80ab80`. `EnergyDurationCalculator` `ChargeAllowTimes`/`DischargeAllowTimes`
+served by `itab` stubs returning the vector's `charge_allow_times` /
+`discharge_allow_times` integers; the stub records the `remaining` slice passed to
+`DischargeAllowTimes` so `GetBlockerRemainingTimeUnitOffsetByNow` is verified too.
+Zap logging methods and uncontended mutex lock/unlock functions were no-op hooked
+(single-threaded emulation); all other instructions run native ELF machine code.
+
+Ops run continuously against ONE `TimeBlockers` instance (so empty-price `Update`
+early-returns test preservation of the previous `List`).
+
+Layout:
+- magic `BACB`, `u32` op count, then `op_count` ops:
+  - tag `1` (`Update` + expected blocks):
+    `c2_scaled i32` (`c2 = c2_scaled / 10000.0`), `s1_scaled i32`, `n_prices u32`,
+    `n_prices` × `price_scaled i32` (`price = k / 10000.0`),
+    `n_blocks u16`, then per block:
+    `kind i8, n_at u16, n_at × i32 allow_times, n_ser u16, n_ser × i32 allow_times_serial`.
+  - tag `2` (`GetByTimeOffset` + `calcAllowance` query):
+    `time_offset i32, charge_allow_times i32, discharge_allow_times i32`,
+    expected `allowance i8, reason i8, rem_called u8, n_rem u16, n_rem × i32 remaining`.

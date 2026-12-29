@@ -45,6 +45,7 @@ mod font;
 mod fuse;
 mod geo;
 // [gridrewards] self-contained grid-rewards / FCR / mFRR module.
+mod allowance;
 mod eventlog;
 mod gridrewards;
 mod hardlimits;
@@ -52,6 +53,7 @@ mod hardware;
 mod history;
 mod https;
 mod iot_button;
+mod linrules;
 mod loadforecast;
 mod logship;
 mod mcu;

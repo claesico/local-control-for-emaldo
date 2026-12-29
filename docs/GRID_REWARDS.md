@@ -2,8 +2,9 @@
 
 Status: **implemented and live-validated on hardware** (2026-12-20), **off by
 default**. Grid rewards shares the single Emaldo cloud switch
-(`driver.vendor_cloud.enabled`) and is enabled together with it after a
-one-time Emaldo account sign-in on the **Emaldo servers** tab (see
+(`driver.vendor_cloud.enabled`) and is enabled together with it on the
+**Emaldo servers** tab using the battery's device token (no account sign-in
+needed; optional UAC link for the app plan table — see
 [`DRIVER_OPERATION.md`](DRIVER_OPERATION.md#emaldo-cloud-and-grid-rewards-one-opt-in-switch-off-by-default)).
 There is no separate `gridrewards.enabled`, `gridrewards.ui_enabled`,
 `--grid-rewards-ui` flag or `LCE_GRID_REWARDS_UI` env switch. Fast FCR

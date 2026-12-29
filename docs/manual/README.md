@@ -448,18 +448,20 @@ The settings you are likely to touch:
   lets them run simultaneously; a warning appears if the household fuse is
   unset or smaller than their combined maximum current. See `docs/EV_CHARGER.md` for the OCPP wallbox details.
 - **MQTT / Home Assistant** — broker address and credentials (§9).
-- **Emaldo servers tab** — the Emaldo servers login and the one switch for
-  the Emaldo servers connection and Grid rewards are together at the top of
-  the **Emaldo servers** tab. Off by default. To turn it on, enter your Emaldo
-  email and password once and press **Connect and enable**; use a **separate
-  Emaldo account** from the one in your phone app (invite it to the same home
-  in the app) — Emaldo allows one active app session per account, so the phone
-  account would be logged out. The driver signs in to Emaldo's user
-  authentication, keeps only the revocable OAuth refresh token on the device
-  (never the password), and enables the Emaldo servers connection and Grid
-  rewards together. **Disable** turns both off without deleting the token.
-  The Grid rewards status and settings cards appear on the same tab while
-  enabled.
+- **Emaldo servers tab** — the Emaldo servers connection and the one switch
+  for it and Grid rewards are together at the top of the **Emaldo servers**
+  tab. Off by default. Press **Enable** to turn both on using the battery's
+  own device token (from `/root/config.toml`) — no Emaldo account login is
+  needed. Daily planning stays on your chosen planner (such as Pendulum).
+  Linking an Emaldo account is **optional** and only needed to pull the phone
+  app's plan table (`plan_fetch` for the "Emaldo cloud" planner): expand
+  *Optional: link an Emaldo account*, enter a **separate Emaldo account** from
+  the one in your phone app (invite it to the same home in the app — Emaldo
+  allows one active app session per account, so the phone account would be
+  logged out) and press **Sign in and link account**. The driver keeps only
+  the revocable OAuth refresh token on the device (never the password).
+  **Disable** turns both off without deleting the token. The Grid rewards
+  status and settings cards appear on the same tab while enabled.
 - **Password** — change the admin password.
 
 ## 8. Updates & Logs tab (advanced)

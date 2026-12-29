@@ -1,3 +1,32 @@
+## Unreleased
+
+- **Emaldo servers / Grid rewards switch works on the device token alone — no
+  account login required** (`app/src/web.rs`, `app/src/web/{index.html,app.js}`,
+  `app/src/vendor_cloud/mod.rs`). The E2E relay, MQTT passive watch, metrics
+  uplink (`submit-v2`), telemetry snapshot (`submit-sync-24h`) and passive plan
+  capture all already authenticate with the module's `cloud_token` from
+  `/root/config.toml` (`gm=2`). Previously the UI switch, `POST
+  /api/v1/emaldo/enable` and the config-API gate refused to enable
+  `vendor_cloud.enabled` until a UAC email/password sign-in had stored a
+  refresh token, and forced `plan_fetch = true` with it. Now **Enable** (and
+  enabling via the config API) works as soon as `load_identity` finds a device
+  `cloud_token`/`home_id` (or a UAC account is linked), turns on
+  `vendor_cloud.enabled` and `metrics`, and sets `plan_fetch` only when a UAC
+  account is linked (`uac::has_credentials` is also checked in the REST loop so
+  a hand-set `plan_fetch: true` without credentials never spams refresh
+  errors). Daily planning stays on the selected planner (`pendulum`), which
+  already uses `lce`'s own price data. Account sign-in moves into an optional
+  collapsible "link an Emaldo account" section (`POST /api/v1/emaldo/connect`)
+  that only adds the UAC `get-charging-discharging-plans-v2-minute` pull
+  (`uac:plan`), with the separate-account warning kept (one active app session
+  per account). `GET /api/v1/emaldo` also reports `device_ready`.
+- **Docs:** added `docs/ISSUES.md` #14 on obtaining Emaldo's plan without user
+  login and the field reports that the battery behaves differently from the
+  phone app's plan, with the live-verified `gm=2` vs `gm=6` endpoint matrix and
+  `iot_config` staleness caveat. Corrected `get-electricity-price-percents-v2`
+  availability notes (works on `gm=2` with `page`/`page_size`, returns
+  `price_gap`) and recorded the gateway 2.36.8 vs 2.37.3 `bhsdk`/`cloudr` diff.
+
 ## v0.39.1 — 2026-12-29
 
 - **Emaldo cloud: handle and answer CloudConn ASCII magic directives on E2E**

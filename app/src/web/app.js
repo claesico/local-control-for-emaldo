@@ -3867,8 +3867,10 @@ async function loadConfig() {
   if (snap && snap.ev) renderEv(snap.ev);
 }
 
-// Emaldo cloud + Grid rewards: one switch, gated by a one-time UAC sign-in
-// with the account email/password. The password is sent once and never kept.
+// Emaldo cloud + Grid rewards: one switch. Enabling works on the battery's
+// own device token (/root/config.toml cloud_token) with no account login;
+// linking an Emaldo account via UAC is optional and only adds plan_fetch
+// (the phone app's plan table). The password is sent once and never kept.
 let EMALDO_STATUS = null;
 function renderEmaldoStatus(s) {
   EMALDO_STATUS = s || null;
@@ -3878,14 +3880,18 @@ function renderEmaldoStatus(s) {
     if (!s) {
       status.textContent = "…";
     } else if (s.enabled) {
-      status.innerHTML = "Enabled" + (s.connected ? " · connected" + (s.email ? " as " + esc(s.email) : "") : "");
+      status.innerHTML = "Enabled · device token" + (s.connected
+        ? " · account linked" + (s.email ? " as " + esc(s.email) : "") + (s.plan_fetch ? " (app plan pull on)" : "")
+        : " (no account needed)");
     } else {
-      status.innerHTML = "Disabled" + (s.connected ? " · account connected" + (s.email ? " as " + esc(s.email) : "") : " · no account connected");
+      status.innerHTML = "Disabled" + (s.connected
+        ? " · account linked" + (s.email ? " as " + esc(s.email) : "")
+        : (s.device_ready ? " · ready on battery device token" : " · no device token found"));
     }
   }
   if ($("emaldo_enable")) {
     $("emaldo_enable").hidden = !!(s && s.enabled);
-    $("emaldo_enable").textContent = (s && s.connected) ? "Enable" : "Connect and enable";
+    $("emaldo_enable").textContent = "Enable";
   }
   if ($("emaldo_disable")) $("emaldo_disable").hidden = !(s && s.enabled);
   updateGridRewardsTab();
@@ -3896,31 +3902,41 @@ async function loadEmaldo() {
   if (r.ok && r.j) renderEmaldoStatus(r.j);
 }
 
-async function emaldoEnableOrConnect() {
-  const email = ($("emaldo_email") && $("emaldo_email").value || "").trim();
-  const password = ($("emaldo_password") && $("emaldo_password").value) || "";
-  const connected = !!(EMALDO_STATUS && EMALDO_STATUS.connected);
-  msg("emaldo_msg", "connecting…");
-  let r;
-  if (connected && !email && !password) {
-    r = await call("/api/v1/emaldo/enable", {});
-  } else {
-    if (!email || !password) {
-      msg("emaldo_msg", "Enter your Emaldo email and password once to connect the account.", "warn");
-      return;
-    }
-    r = await call("/api/v1/emaldo/connect", { email, password });
-  }
+async function emaldoEnable() {
+  msg("emaldo_msg", "enabling…");
+  const r = await call("/api/v1/emaldo/enable", {});
   const j = r.j || {};
   if (r.ok && j.ok !== false) {
-    if ($("emaldo_password")) $("emaldo_password").value = "";
-    msg("emaldo_msg", "enabled — Emaldo servers and Grid rewards are on", "");
+    msg("emaldo_msg", "enabled — Emaldo servers and Grid rewards are on (device token)", "");
     renderEmaldoStatus(j.status);
     await loadConfig();
     loadStatus();
     loadGridRewards();
   } else {
     msg("emaldo_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
+  }
+}
+
+async function emaldoConnectAccount() {
+  const email = ($("emaldo_email") && $("emaldo_email").value || "").trim();
+  const password = ($("emaldo_password") && $("emaldo_password").value) || "";
+  if (!email || !password) {
+    msg("emaldo_connect_msg", "Enter an Emaldo email and password to link an account (optional).", "warn");
+    return;
+  }
+  msg("emaldo_connect_msg", "signing in…");
+  const r = await call("/api/v1/emaldo/connect", { email, password });
+  const j = r.j || {};
+  if (r.ok && j.ok !== false) {
+    if ($("emaldo_password")) $("emaldo_password").value = "";
+    msg("emaldo_connect_msg", "account linked — app plan pull enabled", "");
+    msg("emaldo_msg", "", "");
+    renderEmaldoStatus(j.status);
+    await loadConfig();
+    loadStatus();
+    loadGridRewards();
+  } else {
+    msg("emaldo_connect_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
     $("emaldo_password") && ($("emaldo_password").value = "");
   }
 }
@@ -5227,9 +5243,10 @@ function wireDriverSettings() {
     const ok = await saveSettings("ev");
     msg("evcfg_msg", ok ? "saved ✓" : "not all settings saved — see the error messages", ok ? "" : "warn");
   });
-  if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnableOrConnect);
+  if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnable);
+  if ($("emaldo_connect_account")) $("emaldo_connect_account").addEventListener("click", emaldoConnectAccount);
   if ($("emaldo_disable")) $("emaldo_disable").addEventListener("click", emaldoDisable);
-  if ($("emaldo_password")) $("emaldo_password").addEventListener("keydown", (e) => { if (e.key === "Enter") emaldoEnableOrConnect(); });
+  if ($("emaldo_password")) $("emaldo_password").addEventListener("keydown", (e) => { if (e.key === "Enter") emaldoConnectAccount(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_prices_display")) $("cfg_prices_display").addEventListener("change", resetRate);

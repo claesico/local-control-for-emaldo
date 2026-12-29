@@ -284,14 +284,28 @@ fn grid_rewards_tab_follows_the_single_emaldo_switch() {
 }
 
 #[test]
-fn emaldo_enable_requires_a_one_time_account_sign_in() {
+fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     let server = server("emaldo");
     let admin = login(&server, "admin", ADMIN_PW);
     let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
     assert_eq!(status["enabled"], json!(false));
     assert_eq!(status["connected"], json!(false));
 
-    // Directly flipping the config switch is refused before any UAC sign-in.
+    // Without device identity (no /root/config.toml on a test host and no
+    // overrides) and without UAC credentials, enabling is refused cleanly.
+    let (code, reply) = send(&server, "POST", "/api/v1/emaldo/enable", &admin, json!({}));
+    assert_eq!(code, 400, "{reply}");
+    assert!(!server.cfg.get().vendor_cloud.enabled);
+
+    // With the battery's device identity (normally read from /root/config.toml),
+    // enabling works with no user login: cloud leg + metrics on, UAC plan_fetch off.
+    {
+        let mut c = server.cfg.get();
+        c.vendor_cloud.cloud_token = "device-tok".into();
+        c.vendor_cloud.home_id = "home-1".into();
+        c.vendor_cloud.device_id = "DEV123".into();
+        server.cfg.save(&c).unwrap();
+    }
     let (code, reply) = send(
         &server,
         "POST",
@@ -299,16 +313,25 @@ fn emaldo_enable_requires_a_one_time_account_sign_in() {
         &admin,
         json!({"vendor_cloud.enabled": true}),
     );
-    assert_eq!(code, 400, "{reply}");
-    assert!(reply["error"].as_str().unwrap_or("").contains("Connect"));
+    assert_eq!(code, 200, "{reply}");
+    assert!(server.cfg.get().vendor_cloud.enabled);
+
+    let (code, reply) = send(&server, "POST", "/api/v1/emaldo/disable", &admin, json!({}));
+    assert_eq!(code, 200, "{reply}");
     assert!(!server.cfg.get().vendor_cloud.enabled);
 
     let (code, reply) = send(&server, "POST", "/api/v1/emaldo/enable", &admin, json!({}));
-    assert_eq!(code, 400, "{reply}");
-    assert!(!server.cfg.get().vendor_cloud.enabled);
+    assert_eq!(code, 200, "{reply}");
+    let cfg = server.cfg.get();
+    assert!(cfg.vendor_cloud.enabled);
+    assert!(!cfg.vendor_cloud.plan_fetch);
+    assert!(cfg.vendor_cloud.metrics);
+    let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
+    assert_eq!(status["device_ready"], json!(true));
+    assert_eq!(status["connected"], json!(false));
 
-    // Once the sign-in has stored a refresh token, the same switch enables
-    // the official cloud leg, its data/plan fetch and Grid rewards together.
+    // Linking an account (stored refresh token) turns on the UAC app-plan pull
+    // together with the cloud leg and metrics.
     std::fs::write(
         server.cfg.dir().join("vendor_cloud_uac.json"),
         r#"{"refresh_token":"rt","access_token":"","expires_at":0,"email":"person@example.test"}"#,

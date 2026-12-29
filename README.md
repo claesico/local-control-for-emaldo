@@ -108,10 +108,11 @@ The driver does not need Emaldo's servers. While those servers are still up —
 and as long as Emaldo does not block it — the driver can **additionally** hold
 the unit's presence there: the cloud keeps seeing an online gateway, the
 official phone app keeps working, and the vendor's grid-rewards bookkeeping
-keeps counting. It is **off by default** and enabled with a one-time Emaldo
-account sign-in in the web UI (**Base information → Integrations → Emaldo
-cloud, official app and Grid rewards**); the driver stores only a revocable
-OAuth refresh token, never the password.
+keeps counting. It is **off by default** and enabled in the web UI (**Emaldo
+servers** tab) with the battery's own device token from `/root/config.toml` —
+no account login is needed. Linking an Emaldo account is optional and only
+needed for pulling the phone app's plan table (`plan_fetch`); if linked, the
+driver stores only a revocable OAuth refresh token, never the password.
 
 Treat it as opportunistic: it can stop working the moment Emaldo changes or
 closes their side, and it is meaningless once their servers disappear.

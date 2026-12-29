@@ -259,9 +259,11 @@ pub struct VendorCloudConfig {
     pub metrics_secs: u64,
     /// Auto-fetch the vendor's charge/discharge plan through the app's
     /// user-auth UAC OAuth2 path (gm=6 + JWE; issue #62) and record it for
-    /// the selectable "Emaldo cloud" planner. Needs the UAC account connected
-    /// once from the web UI; the OAuth refresh token lives only in the 0600
-    /// `<state_dir>/vendor_cloud_uac.json` state file.
+    /// the selectable "Emaldo cloud" planner. Optional: needs a linked UAC
+    /// account (connected from the web UI); the OAuth refresh token lives
+    /// only in the 0600 `<state_dir>/vendor_cloud_uac.json` state file.
+    /// Without it the leg runs on the device `cloud_token` alone and daily
+    /// planning stays on the configured planner (e.g. pendulum).
     pub plan_fetch: bool,
     /// Plan polling cadence (clamped 300..86400 s; default 1 h).
     pub plan_refresh_secs: u64,
@@ -2369,7 +2371,10 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
         // Independent of the device-plane login above; uses the seeded UAC
         // refresh token and records the normalised plan for the selectable
         // "Emaldo cloud" planner.
-        if cfg.plan_fetch && last_plan.elapsed() >= Duration::from_secs(cfg.plan_refresh_secs) {
+        if cfg.plan_fetch
+            && uac::has_credentials(&state_dir)
+            && last_plan.elapsed() >= Duration::from_secs(cfg.plan_refresh_secs)
+        {
             last_plan = Instant::now();
             let mut dev = ident.clone();
             if dev.device_id.is_empty() {

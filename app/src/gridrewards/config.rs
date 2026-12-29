@@ -2,8 +2,9 @@
 //
 // Configuration for grid rewards (`driver.gridrewards` in config.json).
 // Off by default; enabled together with the single Emaldo cloud switch
-// (`driver.vendor_cloud.enabled`) after the one-time UAC sign-in. All fields
-// have safe serde defaults so existing installations are unaffected.
+// (`driver.vendor_cloud.enabled`) from the Emaldo servers tab (using the
+// battery's device token; UAC sign-in optional). All fields have safe serde
+// defaults so existing installations are unaffected.
 
 use serde::{Deserialize, Serialize};
 

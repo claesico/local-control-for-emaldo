@@ -5,7 +5,7 @@ deleted: their mechanics go into the current-state docs (`EV_PROTOCOL.md`,
 `REGISTERS.md`, `FINDINGS.md`, `DRIVER_OPERATION.md`) and the change history into
 `CHANGES.md`.
 
-_Last reviewed 2026-12-28._
+_Last reviewed 2026-12-29._
 
 ## 1. Unvalidated fields in the 0x0FA0 gauge block
 - `0x0FBE` (temperature-ish, scale unconfirmed), `0x0FA5..0x0FAD` (names
@@ -62,7 +62,7 @@ is external to `lce`:
   PDF of 2026-10-27 predates the Emaldo–CheckWatt split) integrates with
   `lce`'s webhook/task API. See `docs/GRID_REWARDS.md` §7.4. Because of
   this Grid rewards is off by default and shared with the Emaldo cloud switch
-  (enabled together only after the one-time Emaldo account sign-in).
+  (enabled together from the Emaldo servers tab on the battery's device token).
   `gridrewards.allow_fast_fcr` defaults to
   `false` until the operator enables it after `gridrewards_benchmark` and a
   live rehearsal. Downward balancing (charging) requires a fresh grid meter
@@ -459,3 +459,67 @@ or takeover-complete chime); nothing in `lce` depends on it.
   sound alerts would require a bench-tested DT fix (kernel rebuild from GPL
   source — see item 12). Remove from `ISSUES.md` once answered and documented in
   `FINDINGS.md` (or add a small opt-in sound-alert feature if clean).
+
+## 14. Obtaining Emaldo's plan without user login — and phone plan vs. battery behaviour
+
+- **Question:** can `lce` obtain the charge/discharge plan Emaldo's servers
+  produce for a battery **without** asking the owner to sign in with an Emaldo
+  user account in our web UI? It may not be obtainable at all without user OAuth.
+- **Owner reports that motivate this:** several battery owners report that
+  their battery **does something entirely different from the plan shown in the
+  phone app**. So even when we fetch the phone's plan table, that table is not
+  proven to be what the battery actually executes.
+- **What works with no user login (device `cloud_token` from
+  `/root/config.toml`, `gm=2`, verified live 2026-12-29):**
+  - E2E relay (`CloudConn`), MQTT `iot/<id>/down/cmd` passive watch, metrics
+    uplink (`/bmt/metrics/auth/submit-v2/`) and telemetry snapshot
+    (`/bmt/submit-sync-24h/` with `exte_info`).
+  - `/bmt/get-electricity-price-percents-v2/` (requires `page` and `page_size`;
+    returns `userPrices`, `percent` and `price_gap` — 15-minute slot spacing)
+    and `/bmt/get-electricity-price-percents/` (24 hourly values).
+  - `/bmt/get-default-price-percent/` (`PricesTemplate`: `c1..s2`,
+    `smart_reserve`, `plenty_reserve`, `emergency_reserve`, `sub_template`),
+    `/bmt/get_master_config/` (`reserve_mode`, `area`, `peak_shaving`),
+    `/bmt/is-support-price-tracking/` and `/bmt/get-global-config/`.
+  - `/bmt/get-config-info/` with `field_types: ["iot_config"]` returns the
+    cloud's stored `iot_config`, including `srs` (reserve thresholds and
+    24-hour `Weekdays`/`Weekends` charge-to/discharge-to curves) and `srsav2`
+    (`HoursData`, 24 hours × 4 `Slice` values with per-hour `UpdateAt`, `-128`
+    for unset slices) plus `sl` (timezone/area). **Caveat:** `iot_config` is
+    only as fresh as the module's last `iot_config` upload — on our battery
+    `srsav2` `UpdateAt` was `2026-11-24`, so it is a stored setting, not a
+    freshly computed daily plan.
+- **Blocked on `gm=2` (requires `gm=6` user OAuth + JWE + Bearer):**
+  `https://dp.emaldo.com/bmt/stats/get-charging-discharging-plans-v2-minute/`
+  (and `-v3`, `-v2`, and base `/get-charging-discharging-plans/`) answers
+  `Status=-12` with device `gm=2`, and `404` on `api.emaldo.com`. That endpoint
+  is what the phone app renders (`hope_charge_discharges`). Firmware 2.36.8 and
+  latest 2.37.3 have identical `bhsdk` endpoint URLs (74 methods, 57 paths) and
+  identical `cloudr` routes except `sync_telemetry_config`, so newer firmware
+  does not add a device-plane plan URL.
+- **What we have and have not seen on push channels:** on live `lce` capture
+  (after `v0.39.1` fixes) Emaldo pushed only hourly `get_prices_setting`
+  directives (answered once per probe; retransmissions stopped) and hourly
+  `force-logout` notices (caused by our `login_interval_secs: 3600` session
+  rotation). We have **never observed** a server push of plan content on either
+  E2E or MQTT (`set_reserve_setting`, `set_clustering_reserve_setting`, `sd`,
+  FCR/mFRR schedule verbs), while the module's local LevelDB holds
+  `ReserveScheduledAi` `HoursData` and `srs` values, and `0x1A` override tables
+  arrive from the phone app (`UserConn`). Hypotheses for phone plan ≠ battery
+  behaviour to test: (a) the phone table is a cloud display/forecast artifact
+  and the module executes its own local schedule/reserve logic or pendulum-like
+  planner from prices + `PricesTemplate`; (b) plan delivery only happens when
+  specific modes/contracts are active (grid rewards/Bixia, price-tracking mode,
+  `reserve_mode`); (c) a different push route or MQTT topic carries it only
+  after a trigger we have not reproduced (e.g. post-day-ahead-price publish
+  window around 12:00–13:00 UTC, or `request_fetch_price` /
+  `request_update_prices_setting` / `set_price`).
+- **Next steps / close criteria:** on a stock or dual-captured module, correlate
+  at the same timestamp: phone `get-charging-discharging-plans-v2-minute`
+  (`hope_charge_discharges`), module LevelDB `HoursData`/`srs`, and
+  `vendor_cloud_server.jsonl` / MQTT `down/cmd` traffic over at least a full
+  day-ahead price publication cycle and any app schedule/mode changes. Either
+  find a reproducible device-token source or push trigger for the executed plan,
+  or establish and document that the phone plan table is display-only and does
+  not drive the module — then remove this item from `ISSUES.md` and record the
+  mechanism in `FINDINGS.md` / `MQTT_CHANNEL.md`.

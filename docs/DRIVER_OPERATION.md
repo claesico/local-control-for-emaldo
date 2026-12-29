@@ -208,21 +208,32 @@ folder): delete `app/src/vendor_cloud/` plus the
 one setting, `driver.vendor_cloud.enabled` (default **false**). There is no
 separate `gridrewards.enabled`, `gridrewards.ui_enabled`, CLI flag or env
 override; the Grid rewards tab is shown exactly while this switch is on. The
-web UI exposes it once on the **Emaldo servers** tab (which also holds Grid
-rewards) and requires a one-time Emaldo account sign-in:
+web UI exposes it on the **Emaldo servers** tab (which also holds Grid
+rewards) and works on the battery's own device token — **no account sign-in
+required**:
 
-- Enter the Emaldo **email and password** and press **Connect and enable**
-  (`POST /api/v1/emaldo/connect`). The driver signs in through Emaldo's UAC
-  endpoint (`/api/v1/auth/login-protected`), stores only the revocable OAuth
-  refresh token in the 0600 state file `<state_dir>/vendor_cloud_uac.json`,
-  and sets `vendor_cloud.enabled`, `plan_fetch` and `metrics` on together.
-  The password is never stored or logged. **Use a separate Emaldo account from
-  the one in the phone app**, invited to the same home: Emaldo allows one
-  active app session per account, so the same account would log the phone app
-  out; the invited-member account has been verified to fetch the plan.
-- Enabling the switch through the config API before any account sign-in is
-  refused. **Disable** turns the feature off without deleting the refresh
-  token, so enabling again does not ask for the password a second time.
+- Press **Enable** (`POST /api/v1/emaldo/enable`). The driver reads `cloud_token`
+  and `home_id` from the gateway's `/root/config.toml` (or the `vendor_cloud`
+  config overrides) and sets `vendor_cloud.enabled` and `metrics` on; `plan_fetch`
+  is set to whether a UAC account is linked (off when none is). Daily planning
+  stays on the configured planner (e.g. Pendulum), which uses `lce`'s own price
+  data. Enabling without device identity and without a linked account is refused
+  (400). Enabling through the config API is likewise accepted once a device
+  identity or linked account is present.
+- **Optional account link** (**Emaldo servers** tab → *Optional: link an Emaldo
+  account*, `POST /api/v1/emaldo/connect` with **email and password**): the
+  driver signs in through Emaldo's UAC endpoint
+  (`/api/v1/auth/login-protected`), stores only the revocable OAuth refresh
+  token in the 0600 state file `<state_dir>/vendor_cloud_uac.json`, and sets
+  `vendor_cloud.enabled`, `plan_fetch` and `metrics` on together. This is only
+  needed for the phone app's plan table (`plan_fetch`). The password is never
+  stored or logged. **Use a separate Emaldo account from the one in the phone
+  app**, invited to the same home: Emaldo allows one active app session per
+  account, so the same account would log the phone app out; the invited-member
+  account has been verified to fetch the plan.
+- **Disable** turns the feature off without deleting the refresh token, so
+  enabling again after an account link does not ask for the password a second
+  time.
 
 **What it does, in order of aggressiveness (all behind
 `driver.vendor_cloud.enabled`, default false):**
@@ -298,8 +309,9 @@ rewards) and requires a one-time Emaldo account sign-in:
   The device cloud token cannot call the user-auth stats endpoint
   (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so
   there are two user-session paths:
-  - **Automatic** (`vendor_cloud.plan_fetch`, set on by the one-time UI
-    enable): the REST thread refreshes the UAC/OAuth2 refresh token from
+  - **Automatic** (`vendor_cloud.plan_fetch`, set on when enabling with a
+    linked UAC account or by the optional account sign-in): the REST thread
+    refreshes the UAC/OAuth2 refresh token from
     that interactive sign-in at `uac.emaldo.com` (`/api/v1/auth/refresh`)
     and polls the read-only plan endpoint on `dp.emaldo.com` with `gm=6` +
     JWE + `Authorization: Bearer` (issue #62), every `plan_refresh_secs`
@@ -337,7 +349,8 @@ rewards) and requires a one-time Emaldo account sign-in:
   produces exactly zero vendor traffic; the two background threads idle.
 
 Configuration lives in the `driver` sub-object of config.json; this is the
-state written when the web UI switch enables the feature:
+state written by a device-token enable from the web UI switch (linking a UAC
+account also sets `plan_fetch` to `true`):
 
     "driver": {
       "vendor_cloud": {
@@ -350,7 +363,7 @@ state written when the web UI switch enables the feature:
         "sync24h_secs": 21600,
         "metrics": true,
         "metrics_secs": 300,
-        "plan_fetch": true,
+        "plan_fetch": false,
         "plan_refresh_secs": 3600,
         "commands": { "diagnostics": true, "control": false, "ack_ota": true }
       }

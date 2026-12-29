@@ -830,18 +830,26 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <section id="gridrewards" hidden>
   <div class="card" data-pane="driver">
     <h2>Emaldo servers and Grid rewards</h2>
-    <p class="muted small">One login and one switch for both features: the connection that keeps the official Emaldo app online on Emaldo's servers, and Grid rewards. Both are off by default. Turning them on requires signing in once with email and password (UAC); Grid rewards is enabled together with it.</p>
-    <p class="small"><b>Use a separate Emaldo account here, not the one in your phone app.</b> Emaldo allows only one active app session per account, so signing in with your phone account would log the phone app out (“abnormal account”). Create a second Emaldo account and invite it to the same home from the Emaldo app, then enter that account here.</p>
+    <p class="muted small">One switch for both features: the connection that keeps the official Emaldo app online on Emaldo's servers, and Grid rewards. Both are off by default. No account login is needed: enabling uses the battery's own device token (already in <code>/root/config.toml</code>) for the E2E relay, MQTT watch and metrics uplink, and enables Grid rewards with it. Daily planning stays on your selected planner (for example Pendulum); Emaldo server pushes are captured passively.</p>
     <div class="sgrid">
       <div class="srow"><label>Status</label><div class="f"><span id="emaldo_status" class="small">…</span></div>
-        <div class="help">Shows whether the Emaldo servers connection and Grid rewards are on, and which Emaldo account is connected.</div></div>
-      <div class="srow"><label for="emaldo_email">Emaldo email</label><div class="f"><input id="emaldo_email" type="email" autocomplete="username"></div></div>
-      <div class="srow"><label for="emaldo_password">Emaldo password</label><div class="f"><input id="emaldo_password" type="password" autocomplete="current-password"></div>
-        <div class="help">Used only for the one-time sign-in. The password is never stored or logged; only the revocable OAuth refresh token is kept in a 0600 state file on this device.</div></div>
+        <div class="help">Shows whether the Emaldo servers connection and Grid rewards are on, and whether an optional Emaldo account is linked.</div></div>
     </div>
-    <p data-admin><button id="emaldo_enable" class="primary">Connect and enable</button>
+    <p data-admin><button id="emaldo_enable" class="primary">Enable</button>
       <button id="emaldo_disable" class="ghost" hidden>Disable</button>
       <span class="muted small" id="emaldo_msg"></span></p>
+    <details class="small">
+      <summary><b>Optional:</b> link an Emaldo account (only for the phone app's plan table)</summary>
+      <p class="muted small">The phone app's precomputed daily plan (<code>get-charging-discharging-plans-v2-minute</code>) is only available with user OAuth, not the device token. Linking an account turns on <code>plan_fetch</code> for that table (the selectable “Emaldo cloud” planner) in addition to everything above. It is not needed for Pendulum, prices, Grid rewards or the app connection.</p>
+      <p class="small"><b>If you link an account, use a separate Emaldo account — not the one in your phone app.</b> Emaldo allows only one active app session per account, so signing in with your phone account would log the phone app out (“abnormal account”). Create a second Emaldo account and invite it to the same home from the Emaldo app, then enter that account here.</p>
+      <div class="sgrid">
+        <div class="srow"><label for="emaldo_email">Emaldo email (optional)</label><div class="f"><input id="emaldo_email" type="email" autocomplete="username"></div></div>
+        <div class="srow"><label for="emaldo_password">Emaldo password (optional)</label><div class="f"><input id="emaldo_password" type="password" autocomplete="current-password"></div>
+          <div class="help">Used only for the sign-in. The password is never stored or logged; only the revocable OAuth refresh token is kept in a 0600 state file on this device.</div></div>
+      </div>
+      <p data-admin><button id="emaldo_connect_account" class="ghost">Sign in and link account</button>
+        <span class="muted small" id="emaldo_connect_msg"></span></p>
+    </details>
   </div>
 
   <div id="gr_cards">

@@ -163,8 +163,23 @@ timezone: "Europe/Stockholm", delivery_area: "SE4", flag: 1}`.
 * `/bmt/stats/get-charging-discharging-plans-v3/` on `dp.emaldo.com` (`gm=6`
   user token, `{home_id, id, model}`) returns an **hourly** 24-slot plan
   (`hope_charge_discharges`) plus `market_prices`, `forecast_solars`, etc.
-  `get-electricity-price-percents-v2` and `get-prices-timeunit` returned 404 on
-  `api.emaldo.com` and `dp.emaldo.com`.
+* `/bmt/get-electricity-price-percents-v2/` on `api.emaldo.com` works with the
+  **device `cloud_token` (`gm=2`)** when `page` and `page_size` are supplied
+  (`{day, id, model, month, year, page: 1, page_size: 140}` — omitting
+  `page`/`page_size` returns `-54`, and `dp.emaldo.com` or dropping `<APP_ID>`
+  returns 404). Response: `{percent: […], userPrices: […], price_gap: 15,
+  total, gmtime}` — `price_gap` (minutes per slot) supplies the time-unit
+  granularity. The module's `NewPricesFetchFunc` calls this exact `v2`
+  endpoint (`GetElecPricePercentsOfFlexTimeUnit`, `page`/`page_size`), which
+  is how the module pulls price series without a user session.
+* `/bmt/get-prices-timeunit/` returned 404 on `api.emaldo.com` and
+  `dp.emaldo.com` for `{home_id, id, model}` (`gm=2` device and `gm=6` user).
+* Firmware versions checked: gateway 2.36.8 and **2.37.3** (2.37.3 is live OTA
+  `latest_version` and `min_version` as of 2026-12-29; UPX-unpacked and
+  diffed). `bhsdk` has the identical 74 `(*bh)` methods and 57 endpoint paths
+  in both; `cloudr` `CommandString` routes are unchanged except one addition
+  `sync_telemetry_config`. Phone APK used for decompiled sources is
+  `3.0.0` (versionCode 86, Nov 2026).
 
 Note for implementers: the device JWT is **accepted** on the module plane
 (`/bmt/*` above) and **rejected** on the app-plane plan/stats endpoints. Price

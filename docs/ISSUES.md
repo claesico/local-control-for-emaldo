@@ -72,6 +72,17 @@ is external to `lce`:
   tested 2-inverter HiSolar unit measured 100–112 ms verified writes).
 - **Bridge role limitation:** preserves the vendor app's FCR stack only when
   a vendor-cloud path exists (vendor app ≤ v2.35.x only).
+- **Bixia / Emaldo vendor-program verification still open:** with MQTT `down/cmd`
+  handling implemented behind `vendor_cloud.commands.control`
+  (`docs/GRID_REWARDS.md` §3.1), two vendor-program items remain unresolved:
+  (a) **live capture of a real Emaldo/Bixia MQTT dispatch on an active contract**
+      to verify EAM verbs/codes end to end and the ACK topic (stock uses an
+      MQTT v5 `Response Topic` property or fallback `iot/<id>/up/resp`; our
+      MQTT 3.1.1 `mqtt_watch` session cannot read v5 properties and publishes
+      to both bare `up/resp` and `up/resp/<verb>`), plus **Emaldo's high-frequency
+      FCR log upload required for payout settlement (not implemented in `lce`)**;
+  (b) **formal TSO/Bixia prequalification and FCR-D timing validation of `lce`'s
+      Modbus actuation loop** (MCU `0x0016` offload not implemented — see bullet above).
 
 ## 5. EV ramp reservation: not yet verified against a real car
 

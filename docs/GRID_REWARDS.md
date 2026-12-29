@@ -60,12 +60,14 @@ Where `lce` stands today:
   stack, and `lce` decodes its read-only E2E `0x45` state. However, Emaldo
   starts and stops balancing over **vendor MQTT** (`iot/<bmt_id>/down/cmd`),
   *not* E2E, and reports settlement/capability data back to the vendor cloud.
-  In local mode `lce` closes vendor egress, does not mirror logins/beacons
-  (`app/src/bridge/vendor.rs`), does not relay vendor MQTT, and answers
-  `get-home-fcr-*` REST calls with `Status: 0` (`app/src/bridge/api.rs`). Paid
-  participation through the vendor app therefore requires restoring/relaying
-  the vendor cloud path — which only works on vendor app **≤ v2.35.x** anyway
-  (v2.35.7 / v2.36.8 DoH defeats the bridge's DNS pins).
+  In bridge local mode `lce` closes vendor egress, does not mirror
+  logins/beacons (`app/src/bridge/vendor.rs`), does not relay vendor MQTT, and
+  answers `get-home-fcr-*` REST calls with `Status: 0` (`app/src/bridge/api.rs`).
+  Paid participation through the vendor app therefore requires
+  restoring/relaying the vendor cloud path — which only works on vendor app
+  **≤ v2.35.x** anyway (v2.35.7 / v2.36.8 DoH defeats the bridge's DNS pins).
+  (That bridge-mode limitation is separate from standalone `lce`'s own
+  `vendor_cloud.mqtt_watch` session on `iot/<id>/down/cmd`, see §3.1.)
 - **Payouts:** software alone does not create revenue. TSO ancillary-service
   markets require a prequalified asset and an aggregator / balance-responsible
   party (BRP). `lce` provides the local control, measurement and webhook
@@ -171,39 +173,197 @@ FCR eligibility and runtime arbitration:
 
 ### 3.1 Cloud → module
 
-**MQTT** (`iot/<bmt_id>/down/cmd`, handled by `internal/mqtt/fcr.go`,
-`fcr_complex.go`, `mfrr.go`; this is the *only* registered MQTT command class
-per `docs/BMTPSDK_WIRE_FORMAT.md` §8b):
+**MQTT** (`iot/<bmt_id>/down/cmd`): verified by disassembly of 2.36.8
+`internal/mqtt/handler.CmdDomain.Register` @ `0x84468c` (all VAs below are
+2.36.8). `CmdDomain` is the **only** command domain registered on MQTT in
+2.36.8: it subscribes on `iot/%s/down/cmd` (format string `0xefe28b`, length 15)
+and registers **exactly four verbs**:
 
-- `set_fcr_schedule` → `model.FcrScheduleCmd` / `model.FcrTaskParams`
-- `set_complex_fcr_schedule` → `cloudr.SetFcrComplexScheduleReq`
-- `set_mfrr_schedule` → `model.MfrrScheduleCmd` / `model.MfrrScheduleTask`
-- `del_fcr_tasks` → `cloudr.DeleteFcrTasksCmdReq` (`{type, params: [id…]}`)
+| Verb on `down/cmd` | Envelope struct (Go rtype VA) | `payload` struct (Go rtype VA) |
+|---|---|---|
+| `set_fcr_schedule` (key `0xeffcd4`, len 16) | `model.FcrScheduleCmd` (`0x1d513a0`) | `model.FcrTaskParams` (`0x1d99e38`) |
+| `set_complex_fcr_schedule` (key `0xf0f746`, len 24) | `model.FcrComplexScheduleCmd` (`0x1d5141c`) | `model.FcrComplexScheduleTask` (`0x1d72fac`) |
+| `set_mfrr_schedule` (key `0xf01d3e`, len 17) | `model.MfrrScheduleCmd` (`0x1d51498`) | `model.MfrrScheduleTask` (`0x1d99f74`) |
+| `set_mfrr_eam_schedule` (key `0xf09696`, len 21) | `model.MfrrEamScheduleCmd` (`0x1d51514`) | `model.MfrrEamScheduleTask` (`0x1d8dd6c`) |
+
+- Envelopes are **plain unencrypted JSON** unmarshaled by `types.Helper.Unmarshal`
+  (`0x83f628`, `encoding/json/v2`) into structs with tags `json:"cmd"`,
+  `json:"trace_id"`, `json:"ver"`, `json:"bmt_id"`, `json:"payload"` — i.e.
+  `{"cmd": "<verb>", "trace_id": "…", "ver": "…", "bmt_id": "…", "payload": {…}}`.
+- **`del_fcr_tasks` is NOT one of the four stock MQTT `down/cmd` verbs** in
+  2.36.8. `del_fcr_tasks` exists as a `cloudr`/local route
+  (`cloudr.DeleteFcrTasksCmdReq` `{type, params: [id…]}`, invalid param → error
+  code 18 `"invalid delete fcr task param"`). On stock MQTT task stops use
+  **`kind = 0`** with the task `id` in `payload.id`.
+- **`kind` and `kind=0` stop semantics (verified in `fcrctrl`, 2.36.8):**
+  - `FcrKind` values: `0` off, `1` FCR-N, `2` FCR-D Down, `3` FCR-D Up, `11`
+    mFRR Up, `12` mFRR Down, `100` FCR-D complex (`FcrKind.String` `0x50bfa4`;
+    `IsMFRR` `0x50bf40` is true for `{0, 11, 12}`).
+  - `set_fcr_schedule` → `ctrl.SetSchedule` (`0x7db964`): accepts `kind` in
+    `{0, 1, 2, 3, 11, 12, 100}`, anything else returns error code **4**
+    (`"fcr kind is unknown"`). `Kind == 0` branches at `0x7dba84` to
+    `(*ctrl).abort(ID)` at `0x7dbb38` **before** any power/duration checks.
+  - `set_mfrr_schedule` → `ctrl.SetMfrrSchedule` (`0x7dc3ec`) and
+    `set_mfrr_eam_schedule` → `ctrl.SetMfrrEamSchedule` (`0x7dce50`): `kind=0`
+    calls `(*ctrl).abort(ID)` (`0x7dc660` / `0x7dd300`); non-zero `kind` must be
+    **11 or 12**, otherwise code **4**. `abort` (`0x7dd398`) → `abortTask`
+    (`0x7dd460`) calls task-store `Abort([]string{ID})` on that task id.
+- **mFRR `activation_type`, `bidding_capacity` and `test_case` (verified):**
+  - `activation_type` (`u8`) is copied to `InsertTaskParams.ActivationType`
+    (`0x842d34` for mFRR, `0x843b5c` for EAM; field offset 177) and then to
+    `Task.ActivationType` (`NewMfrrTaskFromParams` `0x7e4cb0..0x7e4cb4`, byte
+    offset 161). A full-text scan finds **no read of `Task.ActivationType` in
+    `fcrctrl` / `cmreserve` / `frr`**: it is persisted metadata, not a timing or
+    direction switch. Charge/discharge direction comes from `kind` (11 =
+    discharge Up, 12 = charge Down).
+  - `bidding_capacity` (`i64`) does **not** override `max_power` / `maxPower`:
+    `mfrrScheduleParams` (`0x842d44`) copies `max_power` into
+    `InsertTaskParams.MaxPower` and `bidding_capacity` separately into
+    `BiddingCapacity` (offset 80); `setCmSchedule` (`0x7dcd8c`) maps `MaxPower`
+    to `SetCmScheduleParams.ReservedPower` and `NewMfrrTaskFromParams`
+    (`0x7e4bc0`) maps `MaxPower` to `Task.MaxPower`. `BiddingCapacity` lands on
+    `Task.BiddingCapacity` (offset 84) for pre-VPP/bid bookkeeping.
+  - `test_case` / `testCase` selects prequalification waveforms when non-zero
+    (`prequalification.newFCRGridProvider` `0x619d4c`: FCR-N `testCase` 2 =
+    `NStepGridProvider`, 3 = `NSineGridProvider` using `testSineCycleTime` /
+    `testSineTotalCycles`, 4 = `NLERGridProvider`; FCR-D cases 1/3/4).
+    `FcrTestCase.ISMFRRPQ` (`0x50bb14`) marks **`testCase` 5 and 6** as mFRR PQ
+    tests (`FcrTestCase.String` `0x50bb40`: `5 → "15"`, `6 → "30"`). In normal
+    mFRR (`test_case == 0`), `SetMfrrSchedule` routes to `setCmSchedule`
+    (`0x7dc854`) → `cmReserve.SetSchedule` (`0x7b092c`), which checks
+    quarter-hour alignment (minutes `{15, 30, 45, 0}` → code **7**) and lead
+    time (code **9** `"the start time is not 5 minutes earlier"`).
+  - `pqFrequency` only sets `Task.PQFrequency` (`csvlogconst.CsvPQFrequency`,
+    CSV logging cadence), never power.
 
 ```text
-FcrTaskParams (json):
-  id, kind (u8), maxPower (int, W), start (int64, unix), minutes (int64),
-  force (bool), testCase (u16), testSineCycleTime (u16), testSineTotalCycles (u16),
+FcrTaskParams (json, model.FcrTaskParams @ 0x1d99e38):
+  id, kind (u8), maxPower (int, W), bidding_capacity (i64),
+  start (int64, unix), minutes (int64), force (bool),
+  testCase (u16), testSineCycleTime (u16), testSineTotalCycles (u16),
   caption, exampleFile, remoteLogDir, dryRun (bool), pqFrequency (u8), logFormat (u8),
   postHighFreqDataCounter (i8),
   soc_preparation (bool), preparation_data_type (u8),
   preparation_upper_limit (f32), preparation_lower_limit (f32)
 
-SetFcrComplexScheduleReq (json):
+model.FcrComplexScheduleTask (json, @ 0x1d72fac — note `model.*`, not `cloudr.*`, on MQTT):
   id, start, minutes, dryRun, force, logFormat,
-  tasks: [SetFcrScheduleReq…], postHighFreqDataCounter
+  tasks: [FcrTaskParams…], postHighFreqDataCounter
 
-MfrrScheduleTask (json):
-  id, kind (u8: 11 up, 12 down, 0 stop), activation_type (u8),
-  start_time, activation_time, end_time, minutes, max_power (snake_case),
-  force, test_case (u8), remote_log_dir, log_format, postHighFreqDataCounter,
+MfrrScheduleTask (json, model.MfrrScheduleTask @ 0x1d99f74):
+  kind (u8), activation_type (u8), start_time, end_time, activation_time,
+  minutes, max_power (int W, snake_case), bidding_capacity (i64), force (bool),
+  test_case (u8), remote_log_dir, id, log_format, postHighFreqDataCounter,
   soc_preparation, preparation_data_type, preparation_upper_limit, preparation_lower_limit,
   ramp_up_duration_sec, ramp_down_duration_sec, log_extend_duration_sec
+
+MfrrEamScheduleTask (json, model.MfrrEamScheduleTask @ 0x1d8dd6c — exact tag order):
+  id, kind (u8), activation_type (u8), start_time (i64), end_time (i64),
+  max_power (int W), force (bool), dry_run (bool — snake_case!),
+  remote_log_dir, log_format (u8), postHighFreqDataCounter (i8),
+  log_extend_duration_sec (i64), ramp_up_duration_sec (i64), ramp_down_duration_sec (i64)
+  (NO `minutes`, NO `activation_time`, NO `bidding_capacity`, NO `soc_preparation`, NO `test_case`)
 ```
 
+**EAM timing and dry-run (verified in 2.36.8):**
+- `mfrrEamScheduleParams` (`0x8438c0`) builds `InsertTaskParams` with
+  `MFRRActivationTime = start_time` (`0x843ba4`), `MFRREndTime = end_time`
+  (`0x843bb0`) and `Duration = end_time - start_time`; `NewMfrrTaskFromParams`
+  sets `Task.StartTime = MFRRActivationTime` and `Task.EndTime = MFRREndTime`.
+  `SetMfrrEamSchedule` rejects non-positive duration (and ramp durations that
+  do not fit) with code **16** (`"invalid task duration"`, `0x7dd0b4`) and maps
+  late/invalid receive windows to code **9** (`0x7dd28c`).
+- Unlike non-EAM mFRR (`setCmSchedule`), `SetMfrrEamSchedule` / `RefreshMFRREAM`
+  (`0x7e8008`) do **not** apply the quarter-hour modulo check:
+  `classifyMFRREAMReceiveTime` (`0x7e4144`) classifies `now < start_time` vs an
+  already-started window (`start_time <= now < end_time`, which is accepted).
+- EAM `dry_run` (`bool`) and FCR `dryRun` set `Task.DryRun` (offset 80), read by
+  stock `updateFcr` / `updateMfrr` (`ldrb […, #80]` @ `0x7dea08`, `0x7df75c`) to
+  suppress power actuation.
+
+**MQTT responses / ACKs (`model.CmdAck` `0x1d25b98`, `model.FcrScheduleResult` `0x1d02534`):**
+- JSON tags: `CmdAck` = `{"cmd,omitempty": string, "code": int, "result,omitempty": any}`;
+  `result` = `{"bmt_id": string, "task_ids": []string}`.
+- All handlers call `types.Helper.Publish` (`0x83f4d0`) on success, handler error
+  and JSON unmarshal error; `Helper.Publish` hardcodes **QoS 1** (`mov r0, #1;
+  strb [sp,#24]` at `0x83f514`) and publishes to `msg.GetResponseTopic()` (MQTT
+  v5 response-topic property of the incoming message) when non-empty, falling
+  back to `handler.fallbackAckTopic` = `fmt.Sprintf("iot/%s/up/resp", deviceID)`
+  (`CmdDomain.Register` `0x84473c`, format string `iot/%s/up/resp` @ `0xefcc30`,
+  length 14 — **no `<verb>` suffix in the stock fallback topic itself**; the
+  `<verb>` suffix arrives via the MQTT v5 response topic or cloud convention).
+- Verified values inside `CmdAck`:
+  - `cmd` = envelope `cmd` string (`[envelope+0]`).
+  - `code` = **0 on success** (zero-initialised struct on the success publish
+    path `0x843760..0x843870` / `0x8410f4..`); on handler error
+    `base/error.GetCodeByError` (`0x6248b8`) looks up a 19-entry map of
+    `errors.errorString` globals and `uxth`-truncates the code to uint16. When
+    unmapped (`ok == false`), `mvn r1, #0` + `uxth` yields **65535** (positive
+    integer `65535` in JSON, not `-1`).
+  - `result.bmt_id` = `handler.deviceID` (module's own device id, offset 28 of
+    handler); stock `result.task_ids` is a 1-element slice `[]string{payload.ID}`.
+  - The 19 `GetCodeByError` codes (mapped in non-address order to globals
+    `0x1e671c0..0x1e67250`; verified from each error string):
+    `1` task is busy, `2` task is overlaping, `3` task id exists, `4` fcr kind is
+    unknown, `5` unknown complex task, `6` not supported, `7` activation time
+    must be at quarter hour (0, 15, 30, 45 minutes), `8` task conflict,
+    `9` the start time is not 5 minutes earlier, `10` task save failed,
+    `11` not signed, `12` task is activated, `13` forced setting error,
+    `14` invalid mfrr time config, `15` cm task is overlaping, `16` invalid task
+    duration, `17` cm window conflict, `18` invalid delete fcr task param,
+    `19` maximum bid capacity cannot be zero.
+
+**What `lce` implements today (Phase 1) vs stock:**
+- `lce` (standalone driver, not bridge mode) can hold the `iot/<id>/down/cmd`
+  session with `vendor_cloud.mqtt_watch = true`. Enabling the **Emaldo servers**
+  switch (`apply_emaldo_switch(true)`) now sets `mqtt_watch = true`
+  automatically; it remains `false` by default in config.
+- `mqtt_watch` logs every push and records plan-shaped payloads passively. For
+  vendor schedule verbs — the four stock verbs plus `del_fcr_tasks` and the
+  `set_fcr_complex_schedule` alias — it routes into the Grid rewards command
+  funnel (`gridrewards/commands.rs`) **only when `vendor_cloud.commands.control`
+  is `true` (default `false`)**, and publishes a QoS 1 `CmdAck` JSON on **both
+  `iot/<id>/up/resp`** (stock's bare fallback topic) **and `iot/<id>/up/resp/<verb>`**
+  (per-verb path): because `mqtt_watch` uses an MQTT 3.1.1 session, an EMQX broker
+  strips MQTT v5 Response Topic properties on delivery, so exact v5
+  `GetResponseTopic()` targeting cannot be honoured without a v5 client (see §7.4):
+  - `code: 0`, `result: {bmt_id: <id>, task_ids: [affected task ids]}` on success
+    (new/replaced task id on insert/complex; cancelled id(s) on `kind=0` stops
+    and `del_fcr_tasks`).
+  - non-zero `code` on rejection — mapped from `GetCodeByError` categories where
+    identifiable (`2` overlap, `3` duplicate id, `4` bad kind, `5` bad complex
+    sub-task, `6` unsupported/`testCase`, `7` quarter-hour, `9` lead time, `16`
+    duration/time bounds, `18` missing/invalid stop or delete id, `14` ramp time
+    config) and `65535` for unmapped errors — with `task_ids: []`.
+  - `commands.control = false` (`Decision::Ignore`) also returns a non-zero ACK
+    (`code: 65535`) and logs clearly that nothing was executed, rather than
+    silently dropping.
+- Supported task semantics in `lce`: `kind=0` cancels by non-empty `id` via
+  `TaskStore::cancel` (idempotent `Ok` for an unknown non-empty id, empty `id`
+  rejected; local prequal runs untouched); `del_fcr_tasks` accepts `id`,
+  `params` and `task_ids`; `force=true` replaces same-id tasks and aborts
+  overlapping unfinished tasks in one atomic store update (mirroring stock
+  `tasks.refresh` delete-conflicts-then-insert at `0x7e7e70`); `max_power`
+  governs power (`bidding_capacity` never overrides it); `activation_type` is
+  metadata-only; EAM uses `start_time`/`end_time` without a quarter-hour check;
+  `Task.dry_run` computes status only and never emits a bus directive or
+  settlement record (fixed in `engine.rs` — previously `Task.dry_run` was not
+  checked there).
+- **Non-zero `testCase` / `test_case` is explicitly rejected by `lce`**
+  (`Err("unsupported vendor testCase N …")`, MQTT `code: 6` "not supported") so
+  stock prequalification waveforms never silently run as constant-power blocks.
+  Use `lce`'s own reviewed `gridrewards_prequal_start` (`TestWaveform` +
+  `PrequalRun`, dry-run by default) for prequalification rehearsals instead.
+- **`emulator/mqtt_pub.py` and local controllers:** `lce`'s MQTT/REST command
+  handler (`commands::dispatch` → `gridrewards::commands::dispatch`) still
+  accepts the vendor verbs directly for bench/controllers (and E2E `cloudr`
+  `set_*` schedule verbs route through the same funnel behind `control`).
+
 `emulator/mqtt_pub.py` already crafts `set_fcr_schedule` and `set_mfrr_schedule`
-frames for the QEMU bench, and `lce`'s MQTT/REST command handler accepts the
-same four verbs (`app/src/gridrewards/commands.rs`).
+frames for the QEMU bench. Note `get_prices_setting` is not a stock MQTT
+`down/cmd` verb in 2.36.8 (its string reference is in `cloudr.init` @ `0xcfe144`,
+i.e. E2E); `lce` also keeps its existing `get_prices_setting` reply on MQTT for
+compatibility, which does not collide with any stock MQTT handler.
 
 **Local / `cloudr` routes:** `get_fcr_state`, `get_fcr_tasks_info`,
 `get_fcr_reward`, `get_fcrreward_requireinfo`, `read-fcr-reward-setting`,
@@ -484,13 +644,21 @@ To remove grid rewards entirely, delete `app/src/gridrewards/` and the
    }}
    ```
    - `kind`: `1` FCR-N, `2` FCR-D Down, `3` FCR-D Up, `100` FCR-D Complex
-     (`set_complex_fcr_schedule` with `tasks: [{kind: 3, maxPower: …}, {kind: 2, maxPower: …}]`),
-     `11` mFRR Up (discharge), `12` mFRR Down (charge).
-   - mFRR activations must fall on a 15-minute boundary ≥ 6 minutes ahead
-     (unless `force: true`); overlapping tasks are rejected.
-   - `del_fcr_tasks` / `gridrewards_task_cancel` aborts;
-     `gridrewards_pause` / `gridrewards_resume` pauses actuation (including
-     live prequalification).
+     (`set_complex_fcr_schedule` or its alias `set_fcr_complex_schedule` with
+     `tasks: [{kind: 3, maxPower: …}, {kind: 2, maxPower: …}]`), `11` mFRR Up
+     (discharge), `12` mFRR Down (charge). `kind: 0` on the vendor
+     `set_*_schedule` verbs stops/cancels the task with that `id` (empty `id`
+     is rejected).
+   - Non-EAM mFRR activations must fall on a 15-minute boundary ≥ 6 minutes
+     ahead (unless `force: true`). `set_mfrr_eam_schedule` uses `start_time`
+     and `end_time` directly (no quarter-hour rule; `dry_run` supported and
+     never actuates). Non-overlapping or `force: true` tasks are accepted;
+     `force: false` rejects duplicate ids and overlaps.
+   - Non-zero `testCase` / `test_case` is rejected explicitly (`unsupported
+     vendor testCase N`) — never run as constant power (see §3.1).
+   - `del_fcr_tasks` (accepts `id`, `params` or `task_ids`) /
+     `gridrewards_task_cancel` aborts; `gridrewards_pause` /
+     `gridrewards_resume` pauses actuation (including live prequalification).
 4. **Validate & enable fast FCR:**
    - Switch Work mode to **Auto** or **Idle** (no schedule override / manual
      charge) and run the benchmark — it re-writes the current setpoint on the
@@ -562,6 +730,13 @@ inverters on `USB2`/`USB3`:
   only after running `gridrewards_benchmark` and a live prequalification
   rehearsal on your own installation. Formal TSO prequalification still
   requires an aggregator/BRP witness and an AC power-quality measurement.
+- **Vendor MQTT `down/cmd` gates (`mqtt_watch`, `commands.control`):** enabling
+  the Emaldo switch turns on `vendor_cloud.mqtt_watch` (`iot/<id>/down/cmd`), but
+  executing vendor FCR/mFRR/complex/EAM schedule verbs still requires
+  `vendor_cloud.commands.control = true` (default `false`). Without it, `lce`
+  answers with `code: 65535` and executes nothing. Fast FCR droop actuation also
+  requires `gridrewards.allow_fast_fcr = true`; non-zero `testCase` / `test_case`
+  waveforms are rejected outright (§3.1).
 - **MCU `0x0016` offload (Option B):** not required for Option A on tested
   hardware; units whose RS485 latency cannot meet sub-second FCR-D slew could
   add a Bmtp `0x0016` backend later (wire structs are in §3.2; sidecar Bmtp
@@ -574,8 +749,17 @@ inverters on `USB2`/`USB3`:
   (`gridrewards.uplink` webhook + our tasks):
 
   - **Emaldo Grid Rewards / Flexible Grid Rewards (vendor program):** runs
-    in Emaldo's own firmware/cloud ("AI mode"), which `lce` replaces — it
-    does not call `lce`'s grid rewards API. Emaldo tried to acquire
+    in Emaldo's own firmware/cloud ("AI mode"), which `lce` replaces — its
+    schedules reach the module over MQTT `iot/<id>/down/cmd` (and E2E `cloudr`),
+    not `lce`'s local `gridrewards` HTTP API. With `mqtt_watch` on, `lce` can
+    now observe and (behind `commands.control`) execute the four stock MQTT
+    schedule verbs including `set_mfrr_eam_schedule` and ACK them (§3.1).
+    **Still not covered by `lce` for vendor-program payout parity:** Emaldo's
+    high-frequency FCR log upload to Emaldo's cloud for settlement verification
+    (`lce` only writes its local settlement log and optional operator webhook),
+    and any live dispatch on an active Bixia contract — live Bixia/Emaldo
+    schedule dispatch has never yet been observed or verified end to end.
+    Emaldo tried to acquire
     CheckWatt, was blocked by Swedish regulators, and signed a cooperation
     deal instead (2026-01-08); under that deal CheckWatt's platform settled
     Emaldo's program in the background without extra home hardware. Emaldo

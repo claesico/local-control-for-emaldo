@@ -212,7 +212,12 @@ pub fn server_decision(name: &str, p: &Policy) -> Decision {
     // command funnel as MQTT.
     if matches!(
         n.as_str(),
-        "set_fcr_schedule" | "set_complex_fcr_schedule" | "set_mfrr_schedule" | "del_fcr_tasks"
+        "set_fcr_schedule"
+            | "set_complex_fcr_schedule"
+            | "set_fcr_complex_schedule"
+            | "set_mfrr_schedule"
+            | "set_mfrr_eam_schedule"
+            | "del_fcr_tasks"
     ) {
         return if p.control {
             Decision::Dispatch
@@ -1370,6 +1375,24 @@ mod tests {
             ),
             Decision::Dispatch
         );
+        for verb in ["set_mfrr_eam_schedule", "set_fcr_complex_schedule"] {
+            assert_eq!(
+                server_decision(
+                    verb,
+                    &Policy {
+                        control: true,
+                        ..Policy::default()
+                    }
+                ),
+                Decision::Dispatch,
+                "{verb}"
+            );
+            assert_eq!(
+                server_decision(verb, &p),
+                Decision::Ignore("control disabled"),
+                "{verb}"
+            );
+        }
         // Unknown server verbs stay closed.
         assert!(matches!(
             server_decision("magic_get_pv_status", &p),

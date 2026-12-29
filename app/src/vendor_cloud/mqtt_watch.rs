@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// Passive MQTT downlink observer: the module's `iot/<id>/down/cmd` session.
+// Vendor MQTT downlink watch: the module's `iot/<id>/down/cmd` session.
 //
 // The vendor module holds a permanent MQTT session on the vendor broker; the
 // cloud pushes per-device commands there — FCR/mFRR grid-rewards schedule
 // dispatch, AI schedule / plan directives (`set_reserve_setting`-style
 // payloads carrying the `sd` slot table), and prices-settings probes. This
-// observer replicates that session so the driver sees the same pushes:
+// watcher replicates that session so the driver sees the same pushes:
 // every frame lands in the directives log, plan-shaped payloads are recorded
 // for the selectable "Emaldo cloud" planner, FCR/mFRR schedule verbs are
-// routed into the driver's gridrewards funnel (behind `commands.control`,
-// exactly like the E2E verbs), and `get_prices_setting` requests are
-// answered stock-style on `iot/<id>/up/resp/<verb>` from the device-plane
-// price template. It never actuates anything outside that funnel.
+// routed into the driver's gridrewards funnel ONLY when `commands.control`
+// is true (default false) and acknowledged at QoS 1 on both `iot/<id>/up/resp`
+// (stock fallback topic) and `iot/<id>/up/resp/<verb>` with a stock-shaped
+// `model.CmdAck` body (non-zero `code` on ignore or
+// rejection, so the cloud never mistakes an unexecuted command for success).
+// Fast FCR actuation additionally requires `gridrewards.allow_fast_fcr`
+// (default false), and `dry_run` tasks never emit a bus directive.
+// `get_prices_setting` requests are answered stock-style on
+// `iot/<id>/up/resp/get_prices_setting` from the device-plane price template
+// (stock 2.36.8 registers `get_prices_setting` on E2E `cloudr`, not MQTT
+// `down/cmd` — string ref only in `cloudr.init` `0xcfe144` — so keeping our
+// existing MQTT reply causes no conflict with a stock handler).
 //
 // Credentials and transport (recovered from app.bin, verified live
 // 2026-12-27; see docs/MQTT_CHANNEL.md):
@@ -41,8 +49,8 @@ use serde_json::json;
 
 use super::commands::{server_decision, Decision};
 use super::{load_identity, plan, Telem};
-use crate::commands::{dispatch, CmdCtx};
 use crate::config::Store;
+use crate::gridrewards::commands::TaskOutcome;
 use crate::mqtt;
 
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 600;
@@ -51,14 +59,22 @@ const SESSION_TICK_SECS: u64 = 30;
 const DP_ORIGIN: &str = "https://dp.emaldo.com";
 const API_ORIGIN: &str = "https://api.emaldo.com";
 
-/// The vendor's grid-rewards dispatch verbs (MQTT down/cmd); the driver's
-/// gridrewards engine natively implements them (see gridrewards/commands.rs).
-const FCR_MFRR_VERBS: [&str; 4] = [
+/// Vendor grid-rewards schedule verbs handled on `down/cmd` by `lce`:
+/// stock 2.36.8 `CmdDomain.Register` (`0x84468c`) registers exactly four on
+/// `iot/%s/down/cmd`: `set_fcr_schedule`, `set_complex_fcr_schedule`,
+/// `set_mfrr_schedule`, `set_mfrr_eam_schedule`. We also handle `del_fcr_tasks`
+/// (a `cloudr`/local route in stock, kept for existing controllers) and the
+/// `set_fcr_complex_schedule` alias.
+const FCR_MFRR_VERBS: [&str; 6] = [
     "set_fcr_schedule",
     "set_complex_fcr_schedule",
     "set_mfrr_schedule",
+    "set_mfrr_eam_schedule",
+    "set_fcr_complex_schedule",
     "del_fcr_tasks",
 ];
+
+const VENDOR_ACK_UNMAPPED_CODE: i64 = 65_535;
 
 /// Observer thread body: open a `down/cmd` session whenever the vendor leg
 /// and the watch flag are on; back off on errors; close when disabled.
@@ -85,7 +101,7 @@ pub fn run(store: Arc<Store>, telem: Telem, ctrl: super::Ctrl) {
 
 /// One MQTT session, until the access token nears expiry or the watch is
 /// disabled. `Ok(())` means "closed cleanly, re-check the config".
-fn session(store: &Arc<Store>, telem: &Telem, ctrl: &super::Ctrl) -> Result<(), String> {
+fn session(store: &Arc<Store>, telem: &Telem, _ctrl: &super::Ctrl) -> Result<(), String> {
     let ident = load_identity(&store.get().vendor_cloud.sanitized())?;
     let now = unix_s();
     let (token, exp) = fetch_token(&ident)?;
@@ -104,7 +120,6 @@ fn session(store: &Arc<Store>, telem: &Telem, ctrl: &super::Ctrl) -> Result<(), 
     let handler = Arc::new(MqttHandler {
         store: store.clone(),
         telem: telem.clone(),
-        ctrl: ctrl.clone(),
         device_id: ident.device_id.clone(),
         template: template.clone(),
         first: AtomicBool::new(true),
@@ -299,7 +314,6 @@ fn mqtts_url(broker: &str) -> String {
 struct MqttHandler {
     store: Arc<Store>,
     telem: Telem,
-    ctrl: super::Ctrl,
     device_id: String,
     template: Arc<Mutex<Option<serde_json::Value>>>,
     first: AtomicBool,
@@ -362,34 +376,62 @@ impl MqttHandler {
             );
             return;
         }
-        if FCR_MFRR_VERBS.contains(&verb.as_str()) {
+        // Vendor MQTT schedule verbs: only a JSON object whose `cmd` field
+        // matches a handled verb is executed/ACKed (stock envelope uses `cmd`).
+        if let Some(cmd_verb) = v
+            .get("cmd")
+            .and_then(|x| x.as_str())
+            .filter(|cv| FCR_MFRR_VERBS.contains(cv))
+        {
             let policy = self.store.get().vendor_cloud.command_policy();
-            match server_decision(&verb, &policy) {
+            let decision = server_decision(cmd_verb, &policy);
+            let mut dispatched = None;
+            match &decision {
                 Decision::Dispatch => {
-                    let ctx = CmdCtx {
-                        cfg: self.store.clone(),
-                        telem: self.telem.clone(),
-                        ctrl: self.ctrl.clone(),
-                        walk: None,
-                        ev: None,
-                        source: "vendor_mqtt",
-                    };
-                    let res = dispatch(&verb, &v, &ctx);
-                    self.telem.add_event(
-                        "info",
-                        super::SOURCE,
-                        format!(
-                            "mqtt down/cmd verb {verb:?} dispatched into the gridrewards funnel: {}",
-                            res.as_deref().unwrap_or("ok")
-                        ),
+                    let res = crate::gridrewards::commands::dispatch_vendor(
+                        cmd_verb,
+                        &v,
+                        self.store.gridrewards(),
                     );
+                    match &res {
+                        Ok(out) => self.telem.add_event(
+                            "info",
+                            super::SOURCE,
+                            format!(
+                                "mqtt down/cmd verb {cmd_verb:?} executed (task_ids {:?}): {}",
+                                out.task_ids, out.message
+                            ),
+                        ),
+                        Err(e) => self.telem.add_event(
+                            "warn",
+                            super::SOURCE,
+                            format!("mqtt down/cmd verb {cmd_verb:?} rejected (not executed): {e}"),
+                        ),
+                    }
+                    dispatched = Some(res);
                 }
                 Decision::Ignore(reason) => self.telem.add_event(
-                    "info",
+                    "warn",
                     super::SOURCE,
-                    format!("mqtt down/cmd verb {verb:?} ignored ({reason})"),
+                    format!(
+                        "mqtt down/cmd verb {cmd_verb:?} NOT executed ({reason}; set vendor_cloud.commands.control=true to allow vendor schedule dispatch)"
+                    ),
                 ),
                 _ => {}
+            }
+            let publishes = vendor_publish_for(&self.device_id, cmd_verb, &decision, dispatched);
+            if !publishes.is_empty() {
+                for (topic, bytes, qos) in &publishes {
+                    client.publish(topic, bytes, *qos);
+                }
+                self.telem.add_event(
+                    "info",
+                    super::SOURCE,
+                    format!(
+                        "published vendor MQTT ACK for {cmd_verb} on up/resp and up/resp/{cmd_verb} ({} topics, QoS 1)",
+                        publishes.len()
+                    ),
+                );
             }
         }
 
@@ -455,6 +497,125 @@ pub(super) fn prices_setting_reply_for(tpl: Option<&serde_json::Value>) -> serde
         "s2": get("s2", 5),
         "name": name,
     })
+}
+
+/// Stock error codes from `base/error.GetCodeByError` (`0x6248b8` in 2.36.8),
+/// extracted from the 19 global `errors.errorString` values mapped 1..19:
+///   1 "task is busy", 2 "task is overlaping", 3 "task id exists",
+///   4 "fcr kind is unknown", 5 "unknown complex task", 6 "not supported",
+///   7 "activation time must be at quarter hour (0, 15, 30, 45 minutes)",
+///   8 "task conflict", 9 "the start time is not 5 minutes earlier",
+///   10 "task save failed", 11 "not signed", 12 "task is activated",
+///   13 "forced setting error", 14 "invalid mfrr time config",
+///   15 "cm task is overlaping", 16 "invalid task duration",
+///   17 "cm window conflict", 18 "invalid delete fcr task param",
+///   19 "maximum bid capacity cannot be zero".
+///
+/// Map `lce`'s validation rejection strings onto the matching stock category
+/// where one is clear, else stock's unmapped code: stock does `uxth` of `-1`
+/// (`mvn r1, #0` at `0x840fd8` / `0x843644`) which yields unsigned `65535`,
+/// stored into `CmdAck.Code` (`int`) — so it serializes as positive `65535`.
+fn vendor_error_code(err: &str) -> i64 {
+    if err.contains("overlaps") {
+        2
+    } else if err.contains("already exists") {
+        3
+    } else if err.contains("complex sub-task")
+        || err.contains("complex FCR requires")
+        || err.contains("complex schedule requires")
+        || err.contains("unknown complex task")
+    {
+        5
+    } else if err.contains("unknown balancing kind")
+        || err.contains("not an FCR product")
+        || err.contains("not an mFRR product")
+    {
+        4
+    } else if err.contains("unsupported") || err.contains("not supported") {
+        6
+    } else if err.contains("15-minute boundary") || err.contains("quarter hour") {
+        7
+    } else if err.contains("too soon") {
+        9
+    } else if err.contains("missing task id") {
+        18
+    } else if err.contains("invalid task duration")
+        || err.contains("end_time must be after")
+        || err.contains("minutes must be")
+    {
+        16
+    } else if err.contains("ramp duration") {
+        14
+    } else {
+        VENDOR_ACK_UNMAPPED_CODE
+    }
+}
+
+/// Stock-shaped `model.CmdAck` JSON body (`{cmd, code, result: {bmt_id, task_ids}}`)
+/// and QoS 1 (`Helper.Publish` hardcodes QoS 1 at `0x83f514`).
+///
+/// Verified in 2.36.8 handlers (`mfrrEamScheduleCmdHandler.handle` success
+/// path `0x843760..0x843870`, `mfrrScheduleCmdHandler.handle` `0x8428f8..0x842a08`,
+/// `fcrScheduleCmdHandler.handle` `0x8410f4..0x841204`): `CmdAck` fields are
+/// `cmd` (envelope `cmd`), `code` (zero on success, `GetCodeByError` uint16 on
+/// error) and `result` = `FcrScheduleResult{bmt_id: handler.deviceID, task_ids}`.
+fn vendor_mqtt_ack(
+    verb: &str,
+    res: &Result<Vec<String>, (i64, String)>,
+    device_id: &str,
+) -> (Vec<u8>, u8) {
+    let (code, task_ids) = match res {
+        Ok(ids) => (0i64, ids.clone()),
+        Err((code, _)) => (*code, Vec::new()),
+    };
+    let body = json!({
+        "cmd": verb,
+        "code": code,
+        "result": {
+            "bmt_id": device_id,
+            "task_ids": task_ids,
+        },
+    });
+    (serde_json::to_vec(&body).unwrap_or_default(), 1)
+}
+
+/// Pure publish decision for a handled vendor schedule push (unit-testable
+/// without a broker): list of `(topic, payload_bytes, qos)` to publish, empty
+/// for verbs outside the vendor schedule set.
+///
+/// Topic choice: stock passes `msg.GetResponseTopic()` (MQTT v5 Response Topic
+/// property) when non-empty, else `fallbackAckTopic` = `"iot/<id>/up/resp"`
+/// (`CmdDomain.Register` `0x84473c`, format `"iot/%s/up/resp"` len 14, and
+/// `types.Helper.Publish` at `0x83f4d0` passes that string straight to client
+/// `Publish` with no `/<verb>` suffix appended). Our `mqtt::Client` speaks MQTT
+/// 3.1.1 (protocol level 4), so an EMQX broker strips v5 Response Topic
+/// properties on delivery — we cannot see the v5 Response Topic today. We
+/// therefore publish to the stock fallback `iot/<id>/up/resp` AND also to
+/// per-verb `iot/<id>/up/resp/<verb>` (for wildcard/legacy per-verb listeners).
+fn vendor_publish_for(
+    device_id: &str,
+    verb: &str,
+    decision: &Decision,
+    dispatched: Option<Result<TaskOutcome, String>>,
+) -> Vec<(String, Vec<u8>, u8)> {
+    if !FCR_MFRR_VERBS.contains(&verb) {
+        return Vec::new();
+    }
+    let res: Result<Vec<String>, (i64, String)> = match decision {
+        Decision::Dispatch => match dispatched {
+            Some(Ok(out)) => Ok(out.task_ids),
+            Some(Err(e)) => Err((vendor_error_code(&e), e)),
+            None => Err((VENDOR_ACK_UNMAPPED_CODE, "not dispatched".into())),
+        },
+        // `control` off: non-zero code so the cloud knows it was NOT executed.
+        Decision::Ignore(reason) => Err((VENDOR_ACK_UNMAPPED_CODE, reason.to_string())),
+        _ => return Vec::new(),
+    };
+    let (bytes, qos) = vendor_mqtt_ack(verb, &res, device_id);
+    vec![
+        (format!("iot/{device_id}/up/resp"), bytes.clone(), qos),
+        (format!("iot/{device_id}/up/resp/{verb}"), bytes, qos),
+    ]
 }
 
 /// Testable core of the down/cmd handling: what a payload does.
@@ -621,5 +782,105 @@ mod tests {
         );
         assert!(logged && !recorded && routed);
         let _ = std::fs::remove_dir_all(temp_dir("verbs"));
+    }
+
+    #[test]
+    fn fcr_mfrr_verb_list_covers_stock_four_plus_extensions() {
+        for stock_verb in [
+            "set_fcr_schedule",
+            "set_complex_fcr_schedule",
+            "set_mfrr_schedule",
+            "set_mfrr_eam_schedule",
+        ] {
+            assert!(FCR_MFRR_VERBS.contains(&stock_verb), "missing {stock_verb}");
+        }
+        assert!(FCR_MFRR_VERBS.contains(&"set_fcr_complex_schedule"));
+        assert!(FCR_MFRR_VERBS.contains(&"del_fcr_tasks"));
+    }
+
+    #[test]
+    fn vendor_ack_topic_qos_and_json_shape_on_success_and_control_off() {
+        let pubs = vendor_publish_for(
+            "BMT_TEST_001",
+            "set_mfrr_eam_schedule",
+            &Decision::Dispatch,
+            Some(Ok(TaskOutcome {
+                message: "scheduled eam-1".into(),
+                task_ids: vec!["eam-1".into()],
+            })),
+        );
+        assert_eq!(pubs.len(), 2);
+        assert_eq!(pubs[0].0, "iot/BMT_TEST_001/up/resp");
+        assert_eq!(pubs[1].0, "iot/BMT_TEST_001/up/resp/set_mfrr_eam_schedule");
+        assert_eq!(pubs[0].2, 1);
+        assert_eq!(pubs[0].1, pubs[1].1);
+        let v: serde_json::Value = serde_json::from_slice(&pubs[0].1).unwrap();
+        assert_eq!(v["cmd"], "set_mfrr_eam_schedule");
+        assert_eq!(v["code"], 0);
+        assert_eq!(v["result"]["bmt_id"], "BMT_TEST_001");
+        assert_eq!(v["result"]["task_ids"], json!(["eam-1"]));
+
+        // control off -> non-zero code, keys still present, nothing claimed.
+        let pubs = vendor_publish_for(
+            "BMT_TEST_001",
+            "set_mfrr_eam_schedule",
+            &Decision::Ignore("control disabled"),
+            None,
+        );
+        assert_eq!(pubs.len(), 2);
+        assert_eq!(pubs[0].0, "iot/BMT_TEST_001/up/resp");
+        assert_eq!(pubs[1].0, "iot/BMT_TEST_001/up/resp/set_mfrr_eam_schedule");
+        assert_eq!(pubs[0].2, 1);
+        let v: serde_json::Value = serde_json::from_slice(&pubs[0].1).unwrap();
+        assert_eq!(v["cmd"], "set_mfrr_eam_schedule");
+        assert_ne!(v["code"].as_i64().unwrap(), 0);
+        assert_eq!(v["code"].as_i64().unwrap(), VENDOR_ACK_UNMAPPED_CODE);
+        assert_eq!(v["result"]["bmt_id"], "BMT_TEST_001");
+        assert!(v["result"]["task_ids"].is_array());
+
+        // Non-schedule verbs are never answered by this path.
+        assert!(vendor_publish_for("BMT_TEST_001", "ping", &Decision::Dispatch, None).is_empty());
+    }
+
+    #[test]
+    fn vendor_ack_on_bad_payload_and_testcase_rejection_is_nonzero() {
+        let store = temp_store("ackbad");
+        let payload = json!({"cmd": "set_fcr_schedule", "payload": {"id": "bad-1", "kind": 1}});
+        let res = crate::gridrewards::commands::dispatch_vendor(
+            "set_fcr_schedule",
+            &payload,
+            store.gridrewards(),
+        );
+        assert!(res.is_err());
+        let pubs = vendor_publish_for(
+            "BMT_TEST_001",
+            "set_fcr_schedule",
+            &Decision::Dispatch,
+            Some(res),
+        );
+        assert_eq!(pubs.len(), 2);
+        let qos = pubs[0].2;
+        assert_eq!(qos, 1);
+        let v: serde_json::Value = serde_json::from_slice(&pubs[0].1).unwrap();
+        assert_eq!(v["cmd"], "set_fcr_schedule");
+        assert_ne!(v["code"].as_i64().unwrap(), 0);
+        assert_eq!(v["result"]["bmt_id"], "BMT_TEST_001");
+        assert!(v["result"]["task_ids"].is_array());
+
+        // Stock category mappings verified from GetCodeByError globals.
+        assert_eq!(vendor_error_code("overlaps existing task \"x\""), 2);
+        assert_eq!(vendor_error_code("task id \"x\" already exists"), 3);
+        assert_eq!(
+            vendor_error_code("unknown balancing kind 99 (0,1,2,3,11,12,100)"),
+            4
+        );
+        assert_eq!(vendor_error_code("unsupported vendor testCase 3: ..."), 6);
+        assert_eq!(
+            vendor_error_code("mFRR activation_time must fall on a 15-minute boundary"),
+            7
+        );
+        assert_eq!(vendor_error_code("missing task id for kind=0 stop"), 18);
+        assert_eq!(vendor_error_code("some lce-only failure"), 65_535);
+        let _ = std::fs::remove_dir_all(temp_dir("ackbad"));
     }
 }

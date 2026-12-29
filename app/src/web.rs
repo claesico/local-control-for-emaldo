@@ -1669,6 +1669,11 @@ impl WebServer {
             }
             cfg.vendor_cloud.enabled = true;
             cfg.vendor_cloud.metrics = true;
+            // Open the module's MQTT `down/cmd` session too. Plan capture stays
+            // passive and vendor schedule execution stays gated by
+            // `commands.control` (and `gridrewards.allow_fast_fcr` for fast FCR);
+            // neither of those actuation flags is enabled here.
+            cfg.vendor_cloud.mqtt_watch = true;
             cfg.vendor_cloud.plan_fetch = has_uac;
             plan_fetch = cfg.vendor_cloud.plan_fetch;
         } else {

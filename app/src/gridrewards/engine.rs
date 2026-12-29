@@ -86,7 +86,11 @@ pub fn evaluate(
             t.metering.last_ts = 0.0;
             if !t.settled {
                 t.settled = true;
-                settled_tasks.push(t.clone());
+                // Dry-run rehearsals never delivered battery energy: do not
+                // write fictional revenue to the settlement log or uplink.
+                if !t.dry_run {
+                    settled_tasks.push(t.clone());
+                }
             }
         } else if t.stop {
             t.metering.last_ts = 0.0;
@@ -211,6 +215,14 @@ pub fn evaluate(
             if clamped_w != raw_w {
                 note.push_str(&format!(" (LER clamp {raw_w} -> {clamped_w} W)"));
             }
+            // `Task.dry_run` computes and journals the setpoint for Status but
+            // must never emit a policy directive (mFRR otherwise actuates even
+            // when `allow_fast_fcr` is false). Vendor `dry_run` / `dryRun`
+            // schedule fields rely on this.
+            if task.dry_run {
+                actuate = false;
+                note.push_str(" (dry-run: not actuating)");
+            }
             let sign_dir = if clamped_w > 0 {
                 "charging"
             } else if clamped_w < 0 {
@@ -293,16 +305,20 @@ pub fn evaluate(
                         &cfg.ler,
                     ) {
                         Some((w, why)) => {
-                            reason = why;
                             status.setpoint_w = Some(w);
-                            directive = Some(Directive {
-                                watts: w,
-                                reason: reason.clone(),
-                                inhibit_sleep: true,
-                                preempt_ev: false,
-                                updated_unix: now.max(0) as u64,
-                                fast: false,
-                            });
+                            if t.dry_run {
+                                reason = format!("{why} (dry-run: not actuating)");
+                            } else {
+                                reason = why;
+                                directive = Some(Directive {
+                                    watts: w,
+                                    reason: reason.clone(),
+                                    inhibit_sleep: true,
+                                    preempt_ev: false,
+                                    updated_unix: now.max(0) as u64,
+                                    fast: false,
+                                });
+                            }
                         }
                         None => {
                             // No SOC conditioning requested, but keep the
@@ -693,6 +709,80 @@ mod tests {
         );
         assert!((tasks[0].metering.measured_wh + 3000.0 / 3600.0).abs() < 1e-6);
         assert_eq!(tasks[0].metering.activated_secs, 2.0);
+    }
+
+    #[test]
+    fn task_dry_run_computes_status_but_never_actuates_or_settles() {
+        let mut t = task("dry-mfrr", FcrKind::MfrrUp, 100, 1000, 2000);
+        t.dry_run = true;
+        let mut tasks = vec![t];
+        let out = evaluate(
+            200,
+            200.0,
+            &base_cfg(true),
+            &policy(),
+            &ControlConfig::default(),
+            &healthy_state(50.0, 50.0),
+            &mut tasks,
+        );
+        assert!(
+            out.directive.is_none(),
+            "dry_run task must not emit a directive"
+        );
+        assert!(!out.status.fast_active);
+        assert_eq!(out.status.setpoint_w, Some(-2000));
+        assert!(
+            out.status
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("dry-run"),
+            "{:?}",
+            out.status.reason
+        );
+
+        // After the window ends, a dry-run task is marked settled internally
+        // without producing a settlement record for the payout log/uplink.
+        let out_end = evaluate(
+            1001,
+            1001.0,
+            &base_cfg(true),
+            &policy(),
+            &ControlConfig::default(),
+            &healthy_state(50.0, 50.0),
+            &mut tasks,
+        );
+        assert!(out_end.settled_tasks.is_empty());
+        assert!(tasks[0].settled);
+
+        // Also never actuate SOC preparation ahead of a dry-run window.
+        let mut prep_dry = task("dry-prep", FcrKind::MfrrUp, 1000, 1900, 2000);
+        prep_dry.dry_run = true;
+        prep_dry.preparation = Preparation {
+            enabled: true,
+            upper_percent: 95.0,
+            lower_percent: 40.0,
+        };
+        let mut prep_tasks = vec![prep_dry];
+        let cfg = Config {
+            enabled: true,
+            prepare_lead_secs: 600,
+            ..Default::default()
+        };
+        let prep_out = evaluate(
+            700,
+            700.0,
+            &cfg,
+            &policy(),
+            &ControlConfig::default(),
+            &healthy_state(50.0, 50.0),
+            &mut prep_tasks,
+        );
+        assert_eq!(prep_out.status.state.as_deref(), Some("preparing"));
+        assert!(
+            prep_out.directive.is_none(),
+            "dry-run task must not drive preparation power either"
+        );
     }
 
     #[test]

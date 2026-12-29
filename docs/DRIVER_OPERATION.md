@@ -217,8 +217,13 @@ are all idle and send nothing to Emaldo).
 
 - Press **Enable** (`POST /api/v1/emaldo/enable`). The driver reads `cloud_token`
   and `home_id` from the gateway's `/root/config.toml` (or the `vendor_cloud`
-  config overrides) and sets `vendor_cloud.enabled` and `metrics` on; `plan_fetch`
-  is set to whether a UAC account is linked (off when none is). Daily planning
+  config overrides) and sets `vendor_cloud.enabled`, `metrics` and
+  **`vendor_cloud.mqtt_watch`** (the MQTT command watch on `iot/<id>/down/cmd`)
+  on; `plan_fetch` is set to whether a UAC account is linked (off when none is).
+  Plan and override capture on that watch stay passive: executing vendor
+  schedule commands still requires `vendor_cloud.commands.control = true`
+  (default off), plus `gridrewards.allow_fast_fcr = true` (default off) for fast
+  FCR actuation. Daily planning
   stays on the configured planner (e.g. Pendulum), which uses `lce`'s own price
   data. Enabling without device identity and without a linked account is refused
   (400). Enabling through the config API is likewise accepted once a device
@@ -287,10 +292,18 @@ are all idle and send nothing to Emaldo).
     now" boost window (`boost.rs`): charging while active, with the
     previous planner/mode restored automatically when it turns off or
     expires. It never changes the selected planner setting;
-  - the vendor FCR/mFRR schedule verbs (`set_fcr_schedule` family — the
-    same verbs the vendor's MQTT channel uses, which the driver's Grid
-    rewards engine natively implements) are dispatched into the driver's
-    Grid rewards engine.
+  - the vendor FCR/mFRR schedule verbs (`set_fcr_schedule`,
+    `set_complex_fcr_schedule`, `set_mfrr_schedule`, `set_mfrr_eam_schedule`,
+    plus the `set_fcr_complex_schedule` alias and `del_fcr_tasks` for existing
+    controllers — handled by the driver's Grid rewards engine) are dispatched
+    from E2E `cloudr` or from MQTT `iot/<id>/down/cmd` (when `mqtt_watch` is on)
+    into the Grid rewards engine. On MQTT `down/cmd` each of those verbs gets a
+    stock-shaped QoS 1 ACK on `iot/<id>/up/resp/<verb>`
+    (`{cmd, code, result: {bmt_id, task_ids}}`); when `commands.control` is off
+    `lce` executes nothing and ACKs with non-zero `code: 65535`. Non-zero
+    `testCase` / `test_case` waveforms are rejected explicitly rather than run
+    as constant power, and `kind: 0` cancels only the given `id` (see
+    `docs/GRID_REWARDS.md` §3.1).
   All of these go through the driver's own command funnel and safety gates
   (reserve/absolute-minimum, fuse guard, derate, hard limits, write-enable).
   A grid-rewards directive still overrides **every** planner and boost while

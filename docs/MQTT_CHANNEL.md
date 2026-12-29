@@ -99,16 +99,51 @@ Broker ACL notes:
 
 ## 4. What arrives on `iot/<id>/down/cmd`
 
-Per-device commands as JSON/msgpack payloads. In the firmware, this topic is
-consumed by the FCR/mFRR schedule handlers — i.e. **grid-rewards dispatch**
-(`fcrScheduleCmdHandler`, `mfrrScheduleCmdHandler`,
-`fcrComplexScheduleCmdHandler`; related log strings "mqtt: fcr
-set-complex-schedule err=…", "mqtt: mfrr set-schedule err=…"). Schedule and
-plan pushes are event-driven: nothing arrives until the cloud has something to
-deliver.
+Verified on 2.36.8 `internal/mqtt/handler.CmdDomain.Register` (`0x84468c`):
+stock subscribes on `iot/%s/down/cmd` and registers **exactly four schedule
+verbs** — no other command domain is registered on MQTT in 2.36.8:
 
-The module acknowledges QoS 1 deliveries and publishes responses on
-`iot/<id>/up/resp/…` (e.g. `iot/<id>/up/resp/get_role_info`).
+- `set_fcr_schedule` (`fcrScheduleCmdHandler`, envelope `model.FcrScheduleCmd`,
+  payload `model.FcrTaskParams` — `maxPower` in W, `start`, `minutes`, `testCase`,
+  `dryRun`, `soc_preparation`, …)
+- `set_complex_fcr_schedule` (`fcrComplexScheduleCmdHandler`, envelope
+  `model.FcrComplexScheduleCmd`, payload `model.FcrComplexScheduleTask` —
+  `start`, `minutes`, `dryRun`, `force`, `tasks: [FcrTaskParams…]`)
+- `set_mfrr_schedule` (`mfrrScheduleCmdHandler`, envelope
+  `model.MfrrScheduleCmd`, payload `model.MfrrScheduleTask` — `max_power` in W,
+  `start_time`, `activation_time`, `end_time`, `minutes`, `bidding_capacity`,
+  `activation_type`, `test_case`, `dry_run` is not in this struct)
+- `set_mfrr_eam_schedule` (`mfrrEamScheduleCmdHandler` @ `0x843178`, envelope
+  `model.MfrrEamScheduleCmd`, payload `model.MfrrEamScheduleTask` — `id`, `kind`
+  (`11` up / `12` down), `activation_type`, `start_time`, `end_time`,
+  `max_power`, `force`, `dry_run` (snake_case), `remote_log_dir`, `log_format`,
+  `postHighFreqDataCounter`, `log_extend_duration_sec`, `ramp_up_duration_sec`,
+  `ramp_down_duration_sec`; **no** `minutes` or `soc_preparation`)
+
+Envelope format: **plain unencrypted JSON** (unmarshaled by
+`types.Helper.Unmarshal` via `encoding/json/v2`) shaped
+`{"cmd": "<verb>", "trace_id": "…", "ver": "…", "bmt_id": "…", "payload": {…}}`.
+
+`del_fcr_tasks` is **not** registered on MQTT `down/cmd` in stock 2.36.8 (it is
+an E2E `cloudr` / local route). Stops over stock MQTT use `kind: 0` with `id` in
+the schedule payload — verified in `fcrctrl.SetSchedule` (`0x7dba84` → `abort`
+at `0x7dbb38`), `SetMfrrSchedule` (`0x7dc660`) and `SetMfrrEamSchedule`
+(`0x7dd300`), which abort the task with that id.
+
+Stock responses are published at **QoS 1** (`types.Helper.Publish` @ `0x83f4d0`
+hardcodes QoS 1) with body type `model.CmdAck` (`0x1d25b98`):
+`{"cmd": "<verb>", "code": <int>, "result": {"bmt_id": "<id>", "task_ids": ["<id>"]}}`
+(`code` = `0` on success, `base/error.GetCodeByError` codes `1..19` on known
+errors, `65535` for unmapped errors). Stock's topic argument to `Publish` is
+`msg.GetResponseTopic()` (MQTT v5 Response Topic property from the incoming
+message) when non-empty, otherwise `fallbackAckTopic` =
+`iot/<id>/up/resp` (`CmdDomain.Register` `0x84473c`, format string
+`iot/%s/up/resp` @ `0xefcc30` length 14 — no `<verb>` suffix in the fallback
+format itself). Other `iot/<id>/up/resp/…` paths exist for non-`down/cmd` domain
+topics (e.g. `get_role_info` under its own topic/response handling).
+
+Schedule pushes are event-driven: nothing arrives on `down/cmd` until the cloud
+has a schedule to deliver.
 
 The E2E relay separately carries "magic directives" (JSON/msgpack datagrams
 such as `get_prices_setting`, override-table writes and peak-shaving schedules)
@@ -179,7 +214,8 @@ timezone: "Europe/Stockholm", delivery_area: "SE4", flag: 1}`.
   diffed). `bhsdk` has the identical 74 `(*bh)` methods and 57 endpoint paths
   in both; `cloudr` `CommandString` routes are unchanged except one addition
   `sync_telemetry_config`. Phone APK used for decompiled sources is
-  `3.0.0` (versionCode 86, Nov 2026).
+  `3.0.0` (versionCode 86, Nov 2026). The MQTT `down/cmd` command domain below was
+re-verified on 2.36.8 disassembly (`CmdDomain.Register` @ `0x84468c`).
 
 Note for implementers: the device JWT is **accepted** on the module plane
 (`/bmt/*` above) and **rejected** on the app-plane plan/stats endpoints. Price
@@ -190,19 +226,52 @@ why the driver fetches it through the UAC sign-in
 
 ## 6. Driver support
 
-The optional vendor_cloud seam (off by default) ships a passive observer
-(`driver.vendor_cloud.mqtt_watch = true`): it fetches the broker URL and access
-token with the module's own identity, holds the `iot/<id>/down/cmd` session,
-refreshes the token ahead of expiry, and writes every received frame into
-`vendor_cloud_directives.jsonl` (JSON and msgpack payloads are parsed;
-plan-shaped payloads are recorded as the selectable "Emaldo cloud" planner's
-plan, and `get_prices_setting` is answered on `iot/<id>/up/resp/…`).
+The vendor_cloud seam (`driver.vendor_cloud.enabled` off by default) has an
+MQTT `down/cmd` watcher controlled by `driver.vendor_cloud.mqtt_watch` (default
+`false` in config; now set to `true` by **Enable** on the **Emaldo servers** tab /
+`POST /api/v1/emaldo/enable`). It fetches the broker URL and access token with
+the module's own device identity, holds the `iot/<id>/down/cmd` session (MQTT
+3.1.1), refreshes the token ahead of expiry, and writes every received frame
+into `vendor_cloud_directives.jsonl`:
+
+- **Passive by default (no `control` needed):** JSON/msgpack directives are
+  logged and plan-shaped payloads are recorded for the selectable "Emaldo
+  cloud" planner. `get_prices_setting` requests are answered on
+  `iot/<id>/up/resp/get_prices_setting` from the device-plane price template
+  (kept for compatibility; stock registers `get_prices_setting` on E2E `cloudr`,
+  not MQTT `down/cmd`).
+- **Vendor schedule execution — gated by `vendor_cloud.commands.control`
+  (default `false`):** when a JSON object arrives with `cmd` in `lce`'s handled
+  schedule set (`set_fcr_schedule`, `set_complex_fcr_schedule`,
+  `set_mfrr_schedule`, `set_mfrr_eam_schedule`, plus `del_fcr_tasks` and the
+  `set_fcr_complex_schedule` alias), `lce` executes it through the Grid rewards
+  command funnel **only if `commands.control` is `true`**. Either way (for any
+  such `cmd` envelope) it publishes a QoS 1 ACK on both stock's fallback
+  **`iot/<id>/up/resp`** and **`iot/<id>/up/resp/<verb>`** (dual-published
+  because stock normally answers an MQTT v5 `Response Topic` property which a
+  3.1.1 session cannot see, and stock's fallback is bare `up/resp`) with body
+  `{"cmd": "<verb>", "code": <int>, "result": {"bmt_id": "<id>", "task_ids": […]}}`:
+  - `code: 0` and affected task IDs on success;
+  - non-zero `code` on rejection (mapped to stock `GetCodeByError` codes where
+    the category is clear, else `65535`) and **`code: 65535` when `control` is
+    off** (so the cloud is never told an unexecuted command succeeded).
+- **Further gates and safety inside Grid rewards:**
+  `gridrewards.allow_fast_fcr` (default `false`) must also be `true` for fast FCR
+  droop actuation; `Task.dry_run` (`dryRun` / `dry_run`) computes status without
+  emitting a bus directive or settlement record; `kind: 0` stops only the
+  non-empty `id` given; `force: true` replaces same-id / aborts overlapping
+  unfinished tasks; non-zero `testCase` / `test_case` waveforms are rejected
+  explicitly (`code: 6`, "not supported") instead of running wrong power.
+  Even an accepted task is subject to `control.writes_enabled`, `paused`, fuse,
+  LER/SOC, hard-limit and derate gates in the driver's policy engine.
 
 The E2E leg handles CloudConn magic directives too: `A0="SERVER"` frames with
 string `METHOD` names (e.g. `get_prices_setting`, `set_reserve_setting`) are
-decrypted (JSON or msgpack), logged to `vendor_cloud_server.jsonl`, run through
-the same plan recorders and status-ACKed. On E2E `get_prices_setting` the
-driver replies with a single JSON `GetPricesSettingRsp` + `update_at` frame
-and triggers a rate-limited (5 min) background read of the device-plane price
-and config endpoints above, logged in full to `vendor_cloud_price_data.jsonl`.
-Control writes still go through the same safety funnel as every other command.
+decrypted (JSON or msgpack), logged to `vendor_cloud_server.jsonl`, and run
+through the same plan recorders. On E2E `get_prices_setting` the driver replies
+with a single JSON `GetPricesSettingRsp` + `update_at` frame and triggers a
+rate-limited (5 min) background read of the device-plane price and config
+endpoints above, logged in full to `vendor_cloud_price_data.jsonl`. E2E
+`cloudr` schedule verbs (including `set_mfrr_eam_schedule`) go through
+`server_decision` and execute only when `commands.control` is `true`; their E2E
+reply framing is unchanged.

@@ -336,6 +336,13 @@ fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     assert!(cfg.vendor_cloud.enabled);
     assert!(!cfg.vendor_cloud.plan_fetch);
     assert!(cfg.vendor_cloud.metrics);
+    assert!(
+        cfg.vendor_cloud.mqtt_watch,
+        "Emaldo switch opens MQTT down/cmd watch"
+    );
+    // Actuation stays strictly opt-in even with mqtt_watch on.
+    assert!(!cfg.vendor_cloud.commands.control);
+    assert!(!cfg.gridrewards.allow_fast_fcr);
     let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
     assert_eq!(status["device_ready"], json!(true));
     assert_eq!(status["connected"], json!(false));
@@ -353,6 +360,9 @@ fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     assert!(cfg.vendor_cloud.enabled);
     assert!(cfg.vendor_cloud.plan_fetch);
     assert!(cfg.vendor_cloud.metrics);
+    assert!(cfg.vendor_cloud.mqtt_watch);
+    assert!(!cfg.vendor_cloud.commands.control);
+    assert!(!cfg.gridrewards.allow_fast_fcr);
     let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
     assert_eq!(status["connected"], json!(true));
     assert_eq!(status["email"], json!("person@example.test"));

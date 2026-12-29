@@ -267,12 +267,15 @@ pub struct VendorCloudConfig {
     pub plan_fetch: bool,
     /// Plan polling cadence (clamped 300..86400 s; default 1 h).
     pub plan_refresh_secs: u64,
-    /// Passive MQTT observer: hold the module's `iot/<id>/down/cmd` session
-    /// (EMQX access token from `/bmt/access/auth`, broker URL from the
-    /// middle layer) and log every cloud push into the directives log,
-    /// recording plan-shaped payloads for the "Emaldo cloud" planner. This
-    /// is where grid-rewards schedule dispatch (FCR/mFRR) arrives. It never
-    /// actuates anything. See docs/MQTT_CHANNEL.md.
+    /// MQTT `down/cmd` watch: hold the module's `iot/<id>/down/cmd` session
+    /// (EMQX access token from `/bmt/access/auth`, broker URL from the middle
+    /// layer). Plan/directive capture and `get_prices_setting` replies are
+    /// passive; vendor FCR/mFRR/complex/EAM schedule verbs are dispatched into
+    /// the driver's gridrewards funnel only when `commands.control` is true
+    /// (default false), with stock-shaped `CmdAck` replies on
+    /// `iot/<id>/up/resp/<verb>` at QoS 1 (non-zero `code` when ignored or
+    /// rejected). `gridrewards.allow_fast_fcr` (default false) still gates fast
+    /// FCR actuation, and `dry_run` tasks never actuate. See docs/MQTT_CHANNEL.md.
     #[serde(default)]
     pub mqtt_watch: bool,
     /// Vendor command policy (see vendor_cloud/commands.rs).

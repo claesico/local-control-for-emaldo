@@ -830,7 +830,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <section id="gridrewards" hidden>
   <div class="card" data-pane="driver">
     <h2>Emaldo servers and Grid rewards</h2>
-    <p class="muted small">One switch for both features: the connection that keeps the official Emaldo app online on Emaldo's servers, and Grid rewards. Both are off by default. No account login is needed: enabling uses the battery's own device token (already in <code>/root/config.toml</code>) for the E2E relay, MQTT watch and metrics uplink, and enables Grid rewards with it. Daily planning stays on your selected planner (for example Pendulum); Emaldo server pushes are captured passively.</p>
+    <p class="muted small">One switch for both features: the connection that keeps the official Emaldo app online on Emaldo's servers, and Grid rewards. Both are off by default. No account login is needed: enabling uses the battery's own device token (already in <code>/root/config.toml</code>) for the E2E relay, opens the MQTT command watch (<code>iot/&lt;id&gt;/down/cmd</code>), and starts metrics uplink and Grid rewards. Daily planning stays on your selected planner (for example Pendulum); plan and override capture is passive. Executing vendor commands / grid-rewards schedules requires <code>vendor_cloud.commands.control = true</code> (plus <code>gridrewards.allow_fast_fcr = true</code> for fast FCR) — both stay off by default.</p>
     <div class="sgrid">
       <div class="srow"><label>Status</label><div class="f"><span id="emaldo_status" class="small">…</span></div>
         <div class="help">Shows whether the Emaldo servers connection and Grid rewards are on, and whether an optional Emaldo account is linked.</div></div>

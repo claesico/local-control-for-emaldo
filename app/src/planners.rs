@@ -80,12 +80,13 @@ pub fn registry() -> Vec<Entry> {
                 })
             },
         },
-        // [vendor_cloud] seam: recorded Emaldo cloud plan as a selectable planner.
+        // Local price-only emulation of the phone app's default plan. Replaces
+        // the old cloud-fetched "Emaldo cloud" planner (no login needed).
         Entry {
-            id: crate::vendor_cloud::plan::PLANNER_ID,
-            label: "Emaldo cloud",
+            id: crate::phone_planner::PLANNER_ID,
+            label: "Phone",
             order: 4,
-            make: || Arc::new(crate::vendor_cloud::plan::EmaldoCloudPlanner),
+            make: || Arc::new(crate::phone_planner::PhonePlanner),
         },
     ];
     // --- third-party models (feature-gated) -------------------------------
@@ -129,9 +130,21 @@ pub fn registry() -> Vec<Entry> {
     v
 }
 
+/// Legacy planner id alias: configurations that still name the retired
+/// `"emaldo"` cloud-table planner are mapped to the local `"phone"` planner.
+/// `"emaldo"` is intentionally NOT in `registry()`, so the UI only lists Phone.
+fn canonical_id(id: &str) -> &str {
+    if id == "emaldo" {
+        "phone"
+    } else {
+        id
+    }
+}
+
 /// Look up a planner by id. Returns `None` for unknown ids (the caller then
 /// falls back to greedy).
 pub fn make_planner(id: &str) -> Option<Arc<dyn api::Planner>> {
+    let id = canonical_id(id);
     registry()
         .into_iter()
         .find(|e| e.id == id)
@@ -145,6 +158,7 @@ pub fn settings_for(id: &str) -> Vec<api::SettingSpec> {
 
 /// True when `id` names a registered planner.
 pub fn is_registered(id: &str) -> bool {
+    let id = canonical_id(id);
     registry().iter().any(|e| e.id == id)
 }
 
@@ -497,6 +511,7 @@ fn run_locked(
     planner_id: &str,
     input: &api::PlannerInput,
 ) -> (crate::optimizer::Plan, &'static str) {
+    let planner_id = canonical_id(planner_id);
     let chosen: Option<Arc<dyn api::Planner>> = if is_sidecar(planner_id) {
         Some(Arc::new(SidecarPlanner::new(planner_id)))
     } else {

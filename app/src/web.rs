@@ -454,12 +454,6 @@ impl WebServer {
                 }
                 let _ = respond_json(stream, 200, &self.emaldo_status_json());
             }
-            ("POST", "/api/v1/emaldo/connect") => {
-                if !self.check_auth(stream, &headers) {
-                    return;
-                }
-                self.emaldo_connect(stream, &body);
-            }
             ("POST", "/api/v1/emaldo/enable") => {
                 if !self.check_auth(stream, &headers) {
                     return;
@@ -1636,14 +1630,9 @@ impl WebServer {
 
     fn emaldo_status_json(&self) -> serde_json::Value {
         let cfg = self.cfg.get();
-        let st = crate::vendor_cloud::uac::status(&self.cfg.dir());
         let device_ready = crate::vendor_cloud::load_identity(&cfg.vendor_cloud).is_ok();
         serde_json::json!({
             "enabled": cfg.vendor_cloud.enabled,
-            "connected": st.connected,
-            "email": st.email,
-            "expires_at": st.expires_at,
-            "plan_fetch": cfg.vendor_cloud.plan_fetch,
             "metrics": cfg.vendor_cloud.metrics,
             "device_ready": device_ready,
         })
@@ -1651,16 +1640,12 @@ impl WebServer {
 
     fn apply_emaldo_switch(&self, on: bool) -> Result<serde_json::Value, (u16, String)> {
         let mut cfg = self.cfg.get();
-        let mut plan_fetch = false;
         if on {
             // The E2E relay, MQTT watch, metrics uplink and telemetry snapshot
             // all authenticate with the module's own cloud_token from
             // /root/config.toml (load_identity) — no user account needed.
-            // Only plan_fetch (the app's plan table on dp.emaldo.com) uses
-            // UAC user OAuth, so it is enabled only when an account is linked.
-            let has_uac = crate::vendor_cloud::uac::has_credentials(&self.cfg.dir());
             let device_ok = crate::vendor_cloud::load_identity(&cfg.vendor_cloud).is_ok();
-            if !device_ok && !has_uac {
+            if !device_ok {
                 return Err((
                     400,
                     "No device cloud token found in /root/config.toml (or vendor_cloud identity overrides)."
@@ -1672,10 +1657,10 @@ impl WebServer {
             // Open the module's MQTT `down/cmd` session too. Plan capture stays
             // passive and vendor schedule execution stays gated by
             // `commands.control` (and `gridrewards.allow_fast_fcr` for fast FCR);
-            // neither of those actuation flags is enabled here.
+            // neither of those actuation flags is enabled here. App plan-table
+            // fetching via user login was retired (Phone planner is local).
             cfg.vendor_cloud.mqtt_watch = true;
-            cfg.vendor_cloud.plan_fetch = has_uac;
-            plan_fetch = cfg.vendor_cloud.plan_fetch;
+            cfg.vendor_cloud.plan_fetch = false;
         } else {
             cfg.vendor_cloud.enabled = false;
         }
@@ -1689,61 +1674,12 @@ impl WebServer {
             "info",
             "vendor_cloud",
             if on {
-                if plan_fetch {
-                    "Emaldo cloud and Grid rewards enabled (device token + linked account)"
-                } else {
-                    "Emaldo cloud and Grid rewards enabled (device token)"
-                }
+                "Emaldo cloud and Grid rewards enabled (device token)"
             } else {
                 "Emaldo cloud and Grid rewards disabled"
             },
         );
         Ok(self.emaldo_status_json())
-    }
-
-    fn emaldo_connect(&self, stream: &mut impl Write, body: &[u8]) {
-        let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let email = req["email"].as_str().unwrap_or("");
-        let password = req["password"].as_str().unwrap_or("");
-        if email.trim().is_empty() || password.is_empty() {
-            let _ = respond_json(
-                stream,
-                400,
-                &serde_json::json!({"ok": false, "error": "Emaldo email and password are required"}),
-            );
-            return;
-        }
-        let now = crate::telemetry::now_unix();
-        match crate::vendor_cloud::uac::login(&self.cfg.dir(), email, password, now) {
-            Ok(()) => {
-                self.telem.add_event(
-                    "info",
-                    "vendor_cloud",
-                    format!("Emaldo account connected ({})", email.trim()),
-                );
-                match self.apply_emaldo_switch(true) {
-                    Ok(v) => {
-                        let _ = respond_json(
-                            stream,
-                            200,
-                            &serde_json::json!({"ok": true, "status": v}),
-                        );
-                    }
-                    Err((status, error)) => {
-                        let _ = respond_json(
-                            stream,
-                            status,
-                            &serde_json::json!({"ok": false, "error": error}),
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                self.telem
-                    .add_event("warn", "vendor_cloud", "Emaldo account sign-in failed");
-                let _ = respond_json(stream, 400, &serde_json::json!({"ok": false, "error": e}));
-            }
-        }
     }
 
     /// The whole config document (secrets masked) for the settings pane, and
@@ -1988,17 +1924,15 @@ impl WebServer {
         };
         self.cfg.merge_secrets(&mut in_cfg);
         // Enabling the single Emaldo cloud / Grid rewards switch works on the
-        // battery's own device token (/root/config.toml) or with a linked UAC
-        // account; only the optional app plan-table pull needs UAC.
+        // battery's own device token (/root/config.toml), never user login.
         if in_cfg.vendor_cloud.enabled && !self.cfg.get().vendor_cloud.enabled {
             let device_ok = crate::vendor_cloud::load_identity(&in_cfg.vendor_cloud).is_ok();
-            let has_uac = crate::vendor_cloud::uac::has_credentials(&self.cfg.dir());
-            if !device_ok && !has_uac {
+            if !device_ok {
                 let _ = respond_json(
                     stream,
                     400,
                     &serde_json::json!({
-                        "error": "No device cloud token in /root/config.toml and no Emaldo account connected."
+                        "error": "No device cloud token in /root/config.toml."
                     }),
                 );
                 return;

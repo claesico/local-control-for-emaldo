@@ -284,21 +284,30 @@ fn grid_rewards_tab_follows_the_single_emaldo_switch() {
 }
 
 #[test]
-fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
+fn emaldo_enable_uses_device_token_and_user_login_is_removed() {
     let server = server("emaldo");
     let admin = login(&server, "admin", ADMIN_PW);
     let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
     assert_eq!(status["enabled"], json!(false));
-    assert_eq!(status["connected"], json!(false));
 
     // Without device identity (no /root/config.toml on a test host and no
-    // overrides) and without UAC credentials, enabling is refused cleanly.
+    // overrides) enabling is refused cleanly.
     let (code, reply) = send(&server, "POST", "/api/v1/emaldo/enable", &admin, json!({}));
     assert_eq!(code, 400, "{reply}");
     assert!(!server.cfg.get().vendor_cloud.enabled);
 
+    // User-login endpoint is retired and no longer routes.
+    let (code, _) = send(
+        &server,
+        "POST",
+        "/api/v1/emaldo/connect",
+        &admin,
+        json!({"email": "person@example.test", "password": "pw"}),
+    );
+    assert_eq!(code, 404);
+
     // With the battery's device identity (normally read from /root/config.toml),
-    // enabling works with no user login: cloud leg + metrics on, UAC plan_fetch off.
+    // enabling works with no user login: cloud leg + metrics on, plan_fetch off.
     {
         let mut c = server.cfg.get();
         c.vendor_cloud.cloud_token = "device-tok".into();
@@ -345,10 +354,8 @@ fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     assert!(!cfg.gridrewards.allow_fast_fcr);
     let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
     assert_eq!(status["device_ready"], json!(true));
-    assert_eq!(status["connected"], json!(false));
 
-    // Linking an account (stored refresh token) turns on the UAC app-plan pull
-    // together with the cloud leg and metrics.
+    // Even a leftover UAC token file on disk no longer turns on plan_fetch or login.
     std::fs::write(
         server.cfg.dir().join("vendor_cloud_uac.json"),
         r#"{"refresh_token":"rt","access_token":"","expires_at":0,"email":"person@example.test"}"#,
@@ -358,22 +365,16 @@ fn emaldo_enable_uses_device_token_and_account_login_is_optional() {
     assert_eq!(code, 200, "{reply}");
     let cfg = server.cfg.get();
     assert!(cfg.vendor_cloud.enabled);
-    assert!(cfg.vendor_cloud.plan_fetch);
+    assert!(!cfg.vendor_cloud.plan_fetch);
     assert!(cfg.vendor_cloud.metrics);
     assert!(cfg.vendor_cloud.mqtt_watch);
     assert!(!cfg.vendor_cloud.commands.control);
     assert!(!cfg.gridrewards.allow_fast_fcr);
-    let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
-    assert_eq!(status["connected"], json!(true));
-    assert_eq!(status["email"], json!("person@example.test"));
 
     let (code, reply) = send(&server, "POST", "/api/v1/emaldo/disable", &admin, json!({}));
     assert_eq!(code, 200, "{reply}");
     let cfg = server.cfg.get();
     assert!(!cfg.vendor_cloud.enabled);
-    // The refresh token is kept, so enabling again does not ask for the
-    // password a second time ("at least once").
-    assert!(std::path::Path::new(&server.cfg.dir().join("vendor_cloud_uac.json")).exists());
 }
 
 #[test]

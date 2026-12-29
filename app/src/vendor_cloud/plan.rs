@@ -1,29 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Johannes Wilm
 //
-// Recorded Emaldo cloud plan + the selectable "Emaldo cloud" planner.
+// Passive vendor plan/directive recording and directive/server logs.
 //
-// `[vendor_cloud] seam` — part of the removable vendor-cloud folder. The
-// vendor cloud's charge/discharge plan is captured passively (never executed
-// directly) into a small JSON file under `planners/emaldo/`. The planner below
-// turns that recorded plan into the driver's normal `PlanSlot`/`Plan` shape;
-// the policy engine still applies reserve, absolute-minimum, fuse guard,
-// derate and hard limits on top, and grid-rewards directives still beat every
-// planner. When no fresh plan is recorded the planner fails cleanly and the
-// host falls back to greedy (as with any other external planner).
+// `[vendor_cloud] seam` — part of the removable vendor-cloud folder. Incoming
+// vendor plan payloads (E2E 0x1A overrides, AI reserve settings, stats replies)
+// are captured passively (never executed directly by this software) into a
+// small JSON file under `planners/emaldo/` for inspection and diagnostics.
+// The old selectable "Emaldo cloud" planner was retired and replaced by the
+// local, login-free `Phone` planner (`crate::phone_planner`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use lce_planner_api as api;
-use lce_planner_api::{
-    Intent, Plan, PlanSlot, Planner, PlannerError, SettingKind, SettingSpec, SettingValue,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const PLANNER_ID: &str = "emaldo";
-const PLANNER_LABEL: &str = "Emaldo cloud";
+const STORAGE_SUBDIR: &str = "emaldo";
 const PLAN_FILE: &str = "vendor_cloud_plan.json";
 /// Optional operator/CLI drop file: raw `get-charging-discharging-plans`
 /// payload copied into the config directory (the device cloud token cannot
@@ -34,14 +27,11 @@ const SERVER_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Passive capture of E2E directives (unknown opcodes, undecryptable frames).
 const DIRECTIVE_LOG: &str = "vendor_cloud_directives.jsonl";
 const DIRECTIVE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// A recorded plan older than this is treated as stale and falls back.
-const MAX_PLAN_AGE_SECS: u64 = 48 * 3600;
 const SLOT_SECS: i64 = 900;
 
-/// The planner's private state directory, matching `policy::planner_state_dir`
-/// for `PLANNER_ID` (`<config dir>/planners/emaldo/`).
+/// Passive recording directory (`<config dir>/planners/emaldo/`).
 pub fn state_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("planners").join(PLANNER_ID)
+    config_dir.join("planners").join(STORAGE_SUBDIR)
 }
 
 pub fn plan_path(config_dir: &Path) -> PathBuf {
@@ -659,198 +649,9 @@ fn mp_map(b: &[u8], pos: &mut usize, n: usize, depth: usize) -> Option<Value> {
     Some(Value::Object(map))
 }
 
-fn price_at(input: &api::PlannerInput, start: i64) -> f64 {
-    input
-        .prices
-        .iter()
-        .find(|(s, _, _)| *s == start)
-        .map(|(_, import, _)| *import)
-        .unwrap_or(0.0)
-}
-
-fn pv_at(input: &api::PlannerInput, start: i64) -> f64 {
-    input
-        .pv
-        .iter()
-        .find(|(s, _)| *s == start)
-        .map(|(_, w)| *w)
-        .unwrap_or(0.0)
-}
-
-/// The selectable "Emaldo cloud" planner. Reads the recorded plan from its
-/// planner state directory and turns charge-to/discharge-to slot targets into
-/// ordinary driver plan intents.
-pub struct EmaldoCloudPlanner;
-
-impl Planner for EmaldoCloudPlanner {
-    fn id(&self) -> &'static str {
-        PLANNER_ID
-    }
-
-    fn label(&self) -> &'static str {
-        PLANNER_LABEL
-    }
-
-    fn description(&self) -> &'static str {
-        "Follows the charge/discharge plan recorded from Emaldo's cloud. The driver's reserve, fuse guard, derate and hard limits still apply; grid-rewards directives still win. Falls back to Quick when no fresh plan has been recorded."
-    }
-
-    fn settings(&self) -> Vec<SettingSpec> {
-        vec![SettingSpec {
-            key: "sleep".into(),
-            label: "Sleep inverters in quiet slots".into(),
-            help: "Switch the inverters off during long idle, PV-free runs in the Emaldo plan, using the sleep minimum run length from Settings.".into(),
-            kind: SettingKind::Bool,
-            default: SettingValue::Bool(false),
-            unit: String::new(),
-            min: None,
-            max: None,
-            step: None,
-            options: Vec::new(),
-            advanced: false,
-        }]
-    }
-
-    fn plan(&self, input: &api::PlannerInput) -> Result<Plan, PlannerError> {
-        let dir = input
-            .state_dir
-            .as_deref()
-            .ok_or_else(|| PlannerError("emaldo cloud: no planner state directory".into()))?;
-        let path = Path::new(dir).join(PLAN_FILE);
-        let vp = load_plan(&path)
-            .ok_or_else(|| PlannerError("emaldo cloud: no recorded plan yet".into()))?;
-        let now = input.now;
-        if vp.recorded_at > now.saturating_add(300) as u64
-            || now.max(0) as u64 > vp.recorded_at.saturating_add(MAX_PLAN_AGE_SECS)
-        {
-            return Err(PlannerError("emaldo cloud: recorded plan is stale".into()));
-        }
-        if vp.gap_secs <= 0 || vp.gap_secs % SLOT_SECS != 0 || vp.slots.is_empty() {
-            return Err(PlannerError("emaldo cloud: unsupported plan shape".into()));
-        }
-        let chunks_per_slot = (vp.gap_secs / SLOT_SECS) as usize;
-        let plan_end = vp.start_time + vp.slots.len() as i64 * vp.gap_secs;
-        if now >= plan_end {
-            return Err(PlannerError("emaldo cloud: recorded plan has ended".into()));
-        }
-        if input.capacity_wh <= 0.0 {
-            return Err(PlannerError(
-                "emaldo cloud: battery capacity unknown".into(),
-            ));
-        }
-
-        let sleep_overlay = matches!(input.settings.get("sleep"), Some(SettingValue::Bool(true)));
-        let slot_h = SLOT_SECS as f64 / 3600.0;
-        let eta = input.round_trip_eff.clamp(0.5, 1.0);
-        let one_way = eta.sqrt();
-        let floor = crate::optimizer::planner_floor_percent(
-            input.reserve_percent,
-            input.reserve_margin_percent,
-        );
-        let cap = input.max_soc_percent.clamp(floor, 100.0);
-        let floor_wh = input.capacity_wh * floor / 100.0;
-        let mut stored = (input.capacity_wh * input.soc / 100.0).max(0.0);
-
-        let mut slots: Vec<PlanSlot> = Vec::new();
-        'entries: for (i, code) in vp.slots.iter().enumerate() {
-            let entry_start = vp.start_time + i as i64 * vp.gap_secs;
-            for k in 0..chunks_per_slot {
-                let start = entry_start + k as i64 * SLOT_SECS;
-                let end = start + SLOT_SECS;
-                if end <= now {
-                    continue;
-                }
-                if start > plan_end {
-                    break 'entries;
-                }
-                let price = price_at(input, start);
-                let pv = pv_at(input, start);
-                let mut intent = Intent::Idle;
-                let mut power = 0.0f64;
-                let ev_block = input.ev_slots.contains(&start);
-                if *code > 0 && input.charge_limit_w > 0.0 {
-                    let target_pct = (*code as f64).clamp(0.0, cap);
-                    let target_wh = input.capacity_wh * target_pct / 100.0;
-                    let room_wh = target_wh - stored;
-                    if room_wh > 1.0 {
-                        let w = (room_wh / one_way / slot_h).min(input.charge_limit_w);
-                        if w >= 1.0 {
-                            intent = Intent::Charge;
-                            power = w;
-                            stored = (stored + w * slot_h * one_way).min(target_wh);
-                        }
-                    }
-                } else if *code < 0 && !ev_block && input.discharge_limit_w > 0.0 {
-                    let target_pct = ((-*code) as f64).clamp(floor, 100.0);
-                    let target_wh = input.capacity_wh * target_pct / 100.0;
-                    let spare_wh = stored - target_wh.max(floor_wh);
-                    if spare_wh > 1.0 {
-                        let w = (spare_wh * one_way / slot_h).min(input.discharge_limit_w);
-                        if w >= 1.0 {
-                            intent = Intent::Discharge;
-                            power = -w;
-                            stored = (stored - w * slot_h / one_way).max(target_wh);
-                        }
-                    }
-                }
-                slots.push(PlanSlot {
-                    start,
-                    price,
-                    pv_w: pv,
-                    intent,
-                    power_w: power.trunc(),
-                    estimated: input.estimated_from.is_some_and(|from| start >= from),
-                    reserved_up_w: None,
-                    reserved_down_w: None,
-                    balancing_revenue_eur: 0.0,
-                });
-            }
-        }
-        if slots.is_empty() {
-            return Err(PlannerError(
-                "emaldo cloud: plan has no future slots".into(),
-            ));
-        }
-
-        // Explicit planner setting: optionally overlay the driver's sleep mode
-        // on long idle, PV-free runs of the recorded plan.
-        if sleep_overlay && input.sleep_min_slots > 0 {
-            let min = input.sleep_min_slots as usize;
-            let quiet = |s: &PlanSlot| s.intent == Intent::Idle && s.pv_w < 50.0;
-            for run in slots.chunk_by_mut(|a, b| quiet(a) == quiet(b)) {
-                if run.len() >= min && quiet(&run[0]) {
-                    run.iter_mut().for_each(|s| s.intent = Intent::Sleep);
-                }
-            }
-        }
-
-        let current = slots
-            .iter()
-            .find(|s| s.start <= now && s.start + SLOT_SECS > now)
-            .ok_or_else(|| PlannerError("emaldo cloud: plan does not cover now".into()))?;
-        let age = now.max(0) as u64 - vp.recorded_at;
-        let reason = format!(
-            "Emaldo cloud plan ({} recorded {}s ago, {} slots, sleep overlay {})",
-            vp.source,
-            age,
-            slots.len(),
-            if sleep_overlay { "on" } else { "off" }
-        );
-        Ok(Plan {
-            now_power_w: current.power_w as i32,
-            now_intent: current.intent,
-            reason,
-            slots,
-            est_saving_eur: 0.0,
-            balancing_revenue_eur: 0.0,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lce-vc-plan-{name}-{}", std::process::id()));
@@ -1102,52 +903,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
-    fn input(now: i64, dir: &Path, sleep: bool) -> api::PlannerInput {
-        let start = now - now.rem_euclid(900) - 1800;
-        let mut prices = Vec::new();
-        let mut pv = Vec::new();
-        for i in 0..8 {
-            let t = start + i * 900;
-            prices.push((t, 0.1 + i as f64 * 0.05, 0.05));
-            pv.push((t, 0.0));
-        }
-        let mut settings = BTreeMap::new();
-        settings.insert("sleep".into(), SettingValue::Bool(sleep));
-        api::PlannerInput {
-            prices,
-            pv,
-            load: vec![],
-            load_now_w: 500.0,
-            soc: 30.0,
-            capacity_wh: 10_000.0,
-            reserve_percent: 20.0,
-            reserve_margin_percent: 0.0,
-            max_soc_percent: 95.0,
-            charge_limit_w: 2000.0,
-            discharge_limit_w: 2000.0,
-            round_trip_eff: 0.9,
-            min_spread: 0.03,
-            wear_eur_per_kwh: 0.0,
-            self_consumption_w: 0.0,
-            sell_from_battery: false,
-            pv_routing: false,
-            forced_idle: vec![],
-            forced: vec![],
-            ev_slots: vec![],
-            balancing: vec![],
-            now,
-            slot_secs: 900,
-            sleep_min_slots: 2,
-            idle_cost_w: 0.0,
-            history: vec![],
-            estimated_from: None,
-            pv_raw: vec![],
-            site: None,
-            state_dir: Some(dir.to_string_lossy().into_owned()),
-            settings,
-        }
-    }
-
     #[test]
     fn parses_vendor_plan_and_normalizes_slots() {
         let now = 1_800_000_000u64;
@@ -1180,68 +935,6 @@ mod tests {
         assert!(!record_plan_payload(&cfg, &v, "cloud", now + 5));
         // The same plan refreshes recorded_at (freshness).
         assert_eq!(load_plan(&path).unwrap().recorded_at, now + 5);
-        let _ = std::fs::remove_dir_all(&cfg);
-    }
-
-    #[test]
-    fn planner_follows_targets_with_reserve_and_cap() {
-        let cfg = temp_dir("targets");
-        let now = 1_800_000_000i64;
-        let start = now - now.rem_euclid(900) - 1800;
-        // At start: code 0 -> idle; current is second slot = 100 -> charge.
-        record_plan_payload(&cfg, &sample_plan(start), "test", (start + 1800) as u64);
-        let mut inp = input(now, &state_dir(&cfg), false);
-        inp.now = start + 1900;
-        let p = EmaldoCloudPlanner.plan(&inp).unwrap();
-        let cur = p
-            .slots
-            .iter()
-            .find(|s| s.start <= inp.now && s.start + 900 > inp.now)
-            .unwrap();
-        assert_eq!(cur.intent, Intent::Charge);
-        assert!(cur.power_w > 0.0 && cur.power_w <= inp.charge_limit_w);
-        // All powers stay within limits.
-        assert!(p.slots.iter().all(|s| s.power_w <= inp.charge_limit_w));
-        assert!(p.slots.iter().all(|s| -s.power_w <= inp.discharge_limit_w));
-        // No discharge target drops the simulated plan below the floor.
-        let wall = &p;
-        assert!(!wall
-            .slots
-            .iter()
-            .any(|s| s.intent == Intent::Discharge && s.power_w > 0.0));
-        let _ = std::fs::remove_dir_all(&cfg);
-    }
-
-    #[test]
-    fn planner_sleep_overlay_is_opt_in() {
-        let cfg = temp_dir("sleep");
-        let now = 1_800_000_000i64;
-        let start = now - now.rem_euclid(900);
-        // Slots: current idle, then three idle slots.
-        let mut v = sample_plan(start);
-        v["hope_charge_discharges"] = serde_json::json!([0, 0, 0, 0, 0, 0, 0]);
-        record_plan_payload(&cfg, &v, "test", now as u64);
-        let mut off = input(now + 900, &state_dir(&cfg), false);
-        off.now = now + 900;
-        let p_off = EmaldoCloudPlanner.plan(&off).unwrap();
-        assert!(p_off.slots.iter().all(|s| s.intent == Intent::Idle));
-        let mut on = off.clone();
-        on.settings.insert("sleep".into(), SettingValue::Bool(true));
-        let p_on = EmaldoCloudPlanner.plan(&on).unwrap();
-        assert!(p_on.slots.iter().any(|s| s.intent == Intent::Sleep));
-        let _ = std::fs::remove_dir_all(&cfg);
-    }
-
-    #[test]
-    fn planner_falls_back_when_plan_missing_or_ended() {
-        let cfg = temp_dir("missing");
-        let now = 1_800_000_000i64;
-        let start = now - now.rem_euclid(900);
-        let mut inp = input(now, &state_dir(&cfg), false);
-        assert!(EmaldoCloudPlanner.plan(&inp).is_err());
-        record_plan_payload(&cfg, &sample_plan(start), "test", now as u64);
-        inp.now = start + 7 * 900;
-        assert!(EmaldoCloudPlanner.plan(&inp).is_err());
         let _ = std::fs::remove_dir_all(&cfg);
     }
 

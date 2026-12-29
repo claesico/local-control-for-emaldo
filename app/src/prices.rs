@@ -155,6 +155,60 @@ fn store_cached(path: &Path, p: &Prices) {
     }
 }
 
+/// Local spot-cache context (cache dir, Nordpool area, currency) registered from
+/// the price feed setup so local planners can read the cached Nordpool spot
+/// files without doing network requests or touching vendor services.
+static LOCAL_CACHE_CTX: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, String, String)>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_local_cache_context(dir: PathBuf, area: String, currency: String) {
+    let cell = LOCAL_CACHE_CTX.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some((dir, area, currency));
+    }
+}
+
+/// Read cached day-ahead spot slots in `[from_ts, to_ts)` from the local
+/// `prices-<area>-<date>.json` files only. Never performs network fetches.
+/// Values are in the cached `currency` unit (`eur_mwh` field = price/MWh in that
+/// currency); ratios between them are currency-independent.
+pub fn local_cached_spot_range(from_ts: i64, to_ts: i64) -> Vec<(i64, f64)> {
+    let cell = LOCAL_CACHE_CTX.get_or_init(|| std::sync::Mutex::new(None));
+    let ctx = cell.lock().ok().and_then(|g| g.clone());
+    let Some((dir, area, currency)) = ctx else {
+        return Vec::new();
+    };
+    if from_ts >= to_ts {
+        return Vec::new();
+    }
+    // Collect every local delivery date touched by [from_ts, to_ts).
+    let mut dates: Vec<String> = Vec::new();
+    let mut t = from_ts;
+    while t < to_ts {
+        let d = timectl::date_string(t, timectl::local_offset_secs(t));
+        if dates.last() != Some(&d) {
+            dates.push(d);
+        }
+        t += 3600;
+    }
+    let last_t = to_ts - 1;
+    let d = timectl::date_string(last_t, timectl::local_offset_secs(last_t));
+    if dates.last() != Some(&d) {
+        dates.push(d);
+    }
+    let mut out: Vec<Slot> = Vec::new();
+    for date in dates {
+        let path = cache_path(&dir, &area, &date);
+        if let Some(p) = matching_day(&path, &area, &currency, &date) {
+            out.extend(p.slots);
+        }
+    }
+    out.retain(|s| s.start >= from_ts && s.start < to_ts);
+    out.sort_by_key(|s| s.start);
+    out.dedup_by_key(|s| s.start);
+    out.into_iter().map(|s| (s.start, s.eur_mwh)).collect()
+}
+
 /// Fetch one local delivery day. Tries the cache first; on a miss fetches the
 /// API. `fetcher` is injected so the bench can run without network.
 pub fn day(
@@ -523,6 +577,7 @@ pub fn start(
     r: Refresher,
     telem: std::sync::Arc<crate::telemetry::Store>,
 ) {
+    set_local_cache_context(dir.clone(), r.area.clone(), r.currency.clone());
     let profile_days = r.profile_days;
     std::thread::Builder::new()
         .name("prices".into())

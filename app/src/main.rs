@@ -69,6 +69,7 @@ mod optimizer;
 mod outtemp;
 mod panel;
 mod phasebal;
+mod phone_planner;
 mod planners;
 mod policy;
 mod poll;
@@ -2174,6 +2175,11 @@ fn main() {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
+        prices::set_local_cache_context(
+            dump_dir.clone(),
+            c.prices.area.clone(),
+            c.prices.currency.clone(),
+        );
         if c.prices.enabled {
             prices::start(
                 dump_dir.clone(),

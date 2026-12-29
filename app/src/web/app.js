@@ -3867,10 +3867,8 @@ async function loadConfig() {
   if (snap && snap.ev) renderEv(snap.ev);
 }
 
-// Emaldo cloud + Grid rewards: one switch. Enabling works on the battery's
-// own device token (/root/config.toml cloud_token) with no account login;
-// linking an Emaldo account via UAC is optional and only adds plan_fetch
-// (the phone app's plan table). The password is sent once and never kept.
+// Vendor servers + Grid rewards: one switch. Enabling works on the battery's
+// own device token (/root/config.toml cloud_token) with no account login.
 let EMALDO_STATUS = null;
 function renderEmaldoStatus(s) {
   EMALDO_STATUS = s || null;
@@ -3880,13 +3878,9 @@ function renderEmaldoStatus(s) {
     if (!s) {
       status.textContent = "…";
     } else if (s.enabled) {
-      status.innerHTML = "Enabled · device token" + (s.connected
-        ? " · account linked" + (s.email ? " as " + esc(s.email) : "") + (s.plan_fetch ? " (app plan pull on)" : "")
-        : " (no account needed)");
+      status.textContent = "Enabled · device token";
     } else {
-      status.innerHTML = "Disabled" + (s.connected
-        ? " · account linked" + (s.email ? " as " + esc(s.email) : "")
-        : (s.device_ready ? " · ready on battery device token" : " · no device token found"));
+      status.textContent = "Disabled" + (s.device_ready ? " · ready on battery device token" : " · no device token found");
     }
   }
   if ($("emaldo_enable")) {
@@ -3914,30 +3908,6 @@ async function emaldoEnable() {
     loadGridRewards();
   } else {
     msg("emaldo_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
-  }
-}
-
-async function emaldoConnectAccount() {
-  const email = ($("emaldo_email") && $("emaldo_email").value || "").trim();
-  const password = ($("emaldo_password") && $("emaldo_password").value) || "";
-  if (!email || !password) {
-    msg("emaldo_connect_msg", "Enter an Emaldo email and password to link an account (optional).", "warn");
-    return;
-  }
-  msg("emaldo_connect_msg", "signing in…");
-  const r = await call("/api/v1/emaldo/connect", { email, password });
-  const j = r.j || {};
-  if (r.ok && j.ok !== false) {
-    if ($("emaldo_password")) $("emaldo_password").value = "";
-    msg("emaldo_connect_msg", "account linked — app plan pull enabled", "");
-    msg("emaldo_msg", "", "");
-    renderEmaldoStatus(j.status);
-    await loadConfig();
-    loadStatus();
-    loadGridRewards();
-  } else {
-    msg("emaldo_connect_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
-    $("emaldo_password") && ($("emaldo_password").value = "");
   }
 }
 
@@ -4887,7 +4857,7 @@ function collectPlannerBox(box) {
   if (!box) return vals;
   box.querySelectorAll("[data-key]").forEach((el) => {
     if (el.type === "checkbox") vals[el.dataset.key] = el.checked;
-    else if (el.type === "number") { const v = parseFloat(el.value); if (!isNaN(v)) vals[el.dataset.key] = v; }
+    else if (el.type === "number" || el.type === "range") { const v = parseFloat(el.value); if (!isNaN(v)) vals[el.dataset.key] = v; }
     else vals[el.dataset.key] = el.value;
   });
   return vals;
@@ -4911,6 +4881,7 @@ function fillPlannerBox(box, id, stored, onChange) {
     const f = document.createElement("div");
     f.className = "f";
     let input;
+    let readout = null;
     if (s.kind === "bool") {
       input = document.createElement("input");
       input.type = "checkbox";
@@ -4919,6 +4890,22 @@ function fillPlannerBox(box, id, stored, onChange) {
       input = document.createElement("select");
       for (const o of s.options || []) input.add(new Option(o.label, o.value));
       input.value = v;
+    } else if (s.min != null && s.max != null) {
+      // Bounded numeric setting: show a slider with live value readout.
+      input = document.createElement("input");
+      input.type = "range";
+      input.min = s.min;
+      input.max = s.max;
+      input.step = s.step != null ? s.step : 1;
+      input.value = v;
+      input.style.width = "180px";
+      input.style.verticalAlign = "middle";
+      readout = document.createElement("span");
+      readout.className = "small";
+      readout.style.marginLeft = "8px";
+      const fmtVal = (x) => String(Math.round(x * 100) / 100) + (s.unit ? " " + s.unit : "");
+      readout.textContent = fmtVal(Number(input.value));
+      input._syncReadout = () => { readout.textContent = fmtVal(Number(input.value)); };
     } else {
       input = document.createElement("input");
       input.type = "number";
@@ -4931,9 +4918,14 @@ function fillPlannerBox(box, id, stored, onChange) {
     if (onChange) {
       const fire = () => onChange(id, collectPlannerBox(box));
       input.addEventListener("change", fire);
-      if (input.type === "number") input.addEventListener("input", fire);
+      if (input.type === "number" || input.type === "range") input.addEventListener("input", fire);
     }
-    f.append(input);
+    if (readout) {
+      input.addEventListener("input", input._syncReadout);
+      f.append(input, readout);
+    } else {
+      f.append(input);
+    }
     row.append(lab, f);
     if (s.help) {
       const help = document.createElement("div");
@@ -5260,9 +5252,7 @@ function wireDriverSettings() {
     msg("evcfg_msg", ok ? "saved ✓" : "not all settings saved — see the error messages", ok ? "" : "warn");
   });
   if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnable);
-  if ($("emaldo_connect_account")) $("emaldo_connect_account").addEventListener("click", emaldoConnectAccount);
   if ($("emaldo_disable")) $("emaldo_disable").addEventListener("click", emaldoDisable);
-  if ($("emaldo_password")) $("emaldo_password").addEventListener("keydown", (e) => { if (e.key === "Enter") emaldoConnectAccount(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_prices_display")) $("cfg_prices_display").addEventListener("change", resetRate);

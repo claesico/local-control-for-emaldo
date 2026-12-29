@@ -37,11 +37,8 @@
 //     on (`/bmt/access/auth/` on dp, `/auth/broker_url` on ems.emaldo.com,
 //     `/bmt/get-default-price-percent/`, `/bmt/get-electricity-price-percents/`
 //     and `/bmt/get-elec-prices/` on api.emaldo.com — price reads run off the
-//     E2E socket thread on a `get_prices_setting` probe) and, only when
-//     `plan_fetch` is on with a seeded UAC refresh token, the UAC headless
-//     refresh `https://uac.emaldo.com/api/v1/auth/refresh` and the read-only
-//     plan endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
-//     dp.emaldo.com (gm=6 + JWE, issue #62; `uac.rs`). No OTA manifest
+//     E2E socket thread on a `get_prices_setting` probe). No user-OAuth login,
+//     no app plan-table polling, no OTA manifest
 //     (`get-latest-ver-url`), no upgrade logs, no other dp-plane polling and
 //     no control endpoints — those paths do not exist in this module.
 //     `/home/e2e-login/` and `/bmt/e2e-user-login/` are never called.
@@ -101,7 +98,9 @@ pub mod metrics;
 pub mod mqtt_watch;
 pub mod plan;
 pub mod telemetry;
-pub mod uac;
+// User-OAuth account login (`uac`) was removed: planning uses the local "Phone"
+// planner on Nordpool spot prices, and the vendor connection runs on the
+// battery's device token.
 
 const SOURCE: &str = "vendor_cloud";
 
@@ -257,15 +256,13 @@ pub struct VendorCloudConfig {
     /// Metrics uplink cadence; the cloud buckets samples into 5-minute
     /// averages, so 300 s is the natural cadence (clamped 60..3600 s).
     pub metrics_secs: u64,
-    /// Auto-fetch the vendor's charge/discharge plan through the app's
-    /// user-auth UAC OAuth2 path (gm=6 + JWE; issue #62) and record it for
-    /// the selectable "Emaldo cloud" planner. Optional: needs a linked UAC
-    /// account (connected from the web UI); the OAuth refresh token lives
-    /// only in the 0600 `<state_dir>/vendor_cloud_uac.json` state file.
-    /// Without it the leg runs on the device `cloud_token` alone and daily
-    /// planning stays on the configured planner (e.g. pendulum).
+    /// Legacy no-op config field retained for backward-compatible config
+    /// deserialization. User-OAuth app plan fetching and the cloud-table
+    /// planner were removed in favour of the local `Phone` planner; the leg
+    /// never performs UAC login or plan fetches. Kept `false` by switches.
     pub plan_fetch: bool,
-    /// Plan polling cadence (clamped 300..86400 s; default 1 h).
+    /// Legacy no-op cadence field retained only so older config files parse
+    /// (still range-clamped by `sanitized` for compatibility).
     pub plan_refresh_secs: u64,
     /// MQTT `down/cmd` watch: hold the module's `iot/<id>/down/cmd` session
     /// (EMQX access token from `/bmt/access/auth`, broker URL from the middle
@@ -2143,10 +2140,6 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut last_metrics = Instant::now() - Duration::from_secs(3600);
     let mut metrics_ok_logged = false;
     let mut metrics_err_logged = false;
-    // Vendor plan auto-fetch (UAC/OAuth2 gm=6, opt-in).
-    let mut last_plan = Instant::now() - Duration::from_secs(24 * 3600);
-    let mut plan_ok_logged = false;
-    let mut plan_err_logged = false;
     let mut ident: Option<Identity> = None;
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
@@ -2366,49 +2359,6 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                     if !metrics_err_logged {
                         metrics_err_logged = true;
                         telem.add_event("warn", SOURCE, format!("metrics uplink failed: {e}"));
-                    }
-                }
-            }
-        }
-        // Emaldo cloud plan auto-fetch through the app's user-auth UAC path.
-        // Independent of the device-plane login above; uses the seeded UAC
-        // refresh token and records the normalised plan for the selectable
-        // "Emaldo cloud" planner.
-        if cfg.plan_fetch
-            && uac::has_credentials(&state_dir)
-            && last_plan.elapsed() >= Duration::from_secs(cfg.plan_refresh_secs)
-        {
-            last_plan = Instant::now();
-            let mut dev = ident.clone();
-            if dev.device_id.is_empty() {
-                if let Some(s) = &session {
-                    dev.device_id = s.dev_id.clone();
-                }
-            }
-            match uac::refresh_plan(&state_dir, &dev, unix_s()) {
-                Ok(changed) => {
-                    plan_err_logged = false;
-                    if changed || !plan_ok_logged {
-                        telem.add_event(
-                            "info",
-                            SOURCE,
-                            if changed {
-                                "Emaldo cloud plan refreshed via UAC and updated"
-                            } else {
-                                "Emaldo cloud plan refreshed via UAC (unchanged)"
-                            },
-                        );
-                    }
-                    plan_ok_logged = true;
-                }
-                Err(e) => {
-                    if !plan_err_logged {
-                        plan_err_logged = true;
-                        telem.add_event(
-                            "warn",
-                            SOURCE,
-                            format!("Emaldo cloud plan refresh failed: {e}"),
-                        );
                     }
                 }
             }

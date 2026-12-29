@@ -87,6 +87,7 @@ actually choose between:
   | **Quick** | Charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings. This is the default. |
   | **Optimal** | Plans the whole ~48-hour horizon at once for the lowest total bill, taking buy/sell prices, solar and your usage into account. Uses a little more CPU, usually saves a bit more. |
   | **Pendulum (DP + sleep)** | An added dynamic-programming planner that also decides when to switch the inverters off itself. Included in release binaries; choose it explicitly on the Plan tab and press **Apply policy**. |
+  | **Phone** | Emulates the default plan shown in the original phone app with quite high accuracy using only local Nordpool spot prices — no account login and no cloud plan data. The original phone app cycles about **25 kWh/day**; **Daily throughput (kWh/day)** slider (3–25, default **25**) lets you lower that. Local emulation, not an official vendor plan; see `docs/VENDOR_PLANS.md`. |
 
   Switching the selector only *previews* a model on the Plan tab — you see
   what that model would do over the next 48 hours before committing.
@@ -200,8 +201,9 @@ so you can compare Quick and Optimal side by side on your own prices before
 committing. A short note under the chart says which model you are previewing
 and that it is not applied yet. **Auto** has no price-driven plan, so its
 space says *"This model doesn't allow for predicted outcomes"* instead of a
-chart. If the chosen planner declares its own options (for example **Emaldo
-cloud** has *Sleep inverters in quiet slots*), they appear right under the
+chart. If the chosen planner declares its own options (for example **Phone**
+has the *Daily throughput* slider and an opt-in *Sleep inverters in quiet slots*
+checkbox, which also needs the driver's global sleep switch), they appear right under the
 Mode selector; changing them redraws the preview at once without applying
 anything. When you have found the model and options you want, press **Apply
 policy** (both are saved together).
@@ -453,18 +455,12 @@ The settings you are likely to touch:
   tab. Off by default: you can also tick/untick the plain **Connect to Emaldo's
   servers** checkbox under **Base information → Integrations → Emaldo cloud**
   (unticked means zero data is sent to Emaldo's servers). Press **Enable** to
-  turn both on using the battery's
-  own device token (from `/root/config.toml`) — no Emaldo account login is
-  needed. Daily planning stays on your chosen planner (such as Pendulum).
-  Linking an Emaldo account is **optional** and only needed to pull the phone
-  app's plan table (`plan_fetch` for the "Emaldo cloud" planner): expand
-  *Optional: link an Emaldo account*, enter a **separate Emaldo account** from
-  the one in your phone app (invite it to the same home in the app — Emaldo
-  allows one active app session per account, so the phone account would be
-  logged out) and press **Sign in and link account**. The driver keeps only
-  the revocable OAuth refresh token on the device (never the password).
-  **Disable** turns both off without deleting the token. The Grid rewards
-  status and settings cards appear on the same tab while enabled.
+  turn both on using the battery's own device token (from `/root/config.toml`)
+  — no account login is needed or offered. Daily planning stays on your chosen
+  planner (for example Pendulum, or **Phone** which emulates the phone app's
+  default plan locally from Nordpool spot prices without any account login).
+  **Disable** turns both off. The Grid rewards status and settings cards
+  appear on the same tab while enabled.
 - **Password** — change the admin password.
 
 ## 8. Updates & Logs tab (advanced)

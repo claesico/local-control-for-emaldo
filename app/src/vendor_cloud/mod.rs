@@ -29,18 +29,22 @@
 //
 // Hard rails, enforced by construction:
 //
-//   * REST calls are limited to a compile-time allowlist: the device plane's
-//     four endpoints — `/bmt/e2e-bmt-login/` (session identity),
-//     `/bmt/iot-online/` (presence beacon), `/bmt/submit-sync-24h/`
-//     (telemetry snapshot `telemetry.rs`) and `/bmt/metrics/auth/submit-v2/`
-//     on dp.emaldo.com (`metrics.rs`) — plus, only when `plan_fetch` is on
-//     with a seeded UAC refresh token, the UAC headless refresh
-//     `https://uac.emaldo.com/api/v1/auth/refresh` and the read-only plan
-//     endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
+//   * REST calls are limited to a compile-time allowlist: `/bmt/e2e-bmt-login/`
+//     (session identity), `/bmt/iot-online/` (presence beacon),
+//     `/bmt/submit-sync-24h/` (telemetry snapshot `telemetry.rs`) and
+//     `/bmt/metrics/auth/submit-v2/` on dp.emaldo.com (`metrics.rs`), plus the
+//     read-only device-plane price/broker endpoints used when `mqtt_watch` is
+//     on (`/bmt/access/auth/` on dp, `/auth/broker_url` on ems.emaldo.com,
+//     `/bmt/get-default-price-percent/`, `/bmt/get-electricity-price-percents/`
+//     and `/bmt/get-elec-prices/` on api.emaldo.com — price reads run off the
+//     E2E socket thread on a `get_prices_setting` probe) and, only when
+//     `plan_fetch` is on with a seeded UAC refresh token, the UAC headless
+//     refresh `https://uac.emaldo.com/api/v1/auth/refresh` and the read-only
+//     plan endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
 //     dp.emaldo.com (gm=6 + JWE, issue #62; `uac.rs`). No OTA manifest
-//     (`get-latest-ver-url`), no upgrade logs, no MQTT, no other dp-plane
-//     polling and no control endpoints — those paths do not exist in this
-//     module. `/home/e2e-login/` and `/bmt/e2e-user-login/` are never called.
+//     (`get-latest-ver-url`), no upgrade logs, no other dp-plane polling and
+//     no control endpoints — those paths do not exist in this module.
+//     `/home/e2e-login/` and `/bmt/e2e-user-login/` are never called.
 //   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake` on its own
 //     initiative, plus replies/pushes built by `commands.rs` under policy.
 //   * Destructive vendor commands (reboot/reset family) and the vendor
@@ -82,7 +86,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use lce_proto::codec::{aes_cbc_decrypt, aes_cbc_encrypt, rand_alnum, unix_ms, unix_s};
+use lce_proto::codec::{
+    aes_cbc_decrypt, aes_cbc_decrypt_raw, aes_cbc_encrypt, rand_alnum, unix_ms, unix_s,
+};
 use lce_proto::envelope::{encode_field, gm2_result};
 use lce_proto::msct::{self, Creds, Frame, Opt};
 use lce_proto::params;
@@ -114,6 +120,20 @@ pub const EP_BROKER_URL: &str = "/auth/broker_url";
 pub const EMS_ORIGIN: &str = "https://ems.emaldo.com";
 /// The device-plane price template the `get_prices_setting` reply mirrors.
 pub const EP_DEFAULT_PRICE_PERCENT: &str = "/bmt/get-default-price-percent/";
+/// Device-plane price-tracking thresholds and user prices (`get-electricity-price-percents`),
+/// pulled read-only on a CloudConn `get_prices_setting` probe like the module's
+/// price-settings fetch flow.
+pub const EP_ELEC_PRICE_PERCENTS: &str = "/bmt/get-electricity-price-percents/";
+/// Device-plane electricity prices (`get-elec-prices`), probed read-only on a
+/// `get_prices_setting` push.
+pub const EP_ELEC_PRICES: &str = "/bmt/get-elec-prices/";
+/// Device-plane global config items with per-device `bmt_value` overrides.
+pub const EP_GLOBAL_CONFIG: &str = "/bmt/get-global-config/";
+/// Device-plane price-tracking support probe (`CheckPriceTrack`).
+pub const EP_IS_SUPPORT_PRICE_TRACKING: &str = "/bmt/is-support-price-tracking/";
+const API_ORIGIN: &str = "https://api.emaldo.com";
+const PRICE_DATA_LOG: &str = "vendor_cloud_price_data.jsonl";
+const PRICE_DATA_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Metrics uplink on dp.emaldo.com; the vendor path carries the APP_ID
 /// suffix exactly like the api endpoints (`gm2_post` appends it).
 const EP_METRICS: &str = "/bmt/metrics/auth/submit-v2/";
@@ -613,6 +633,10 @@ pub fn gm2_post_on(
         && endpoint != EP_ACCESS_AUTH
         && endpoint != EP_BROKER_URL
         && endpoint != EP_DEFAULT_PRICE_PERCENT
+        && endpoint != EP_ELEC_PRICE_PERCENTS
+        && endpoint != EP_ELEC_PRICES
+        && endpoint != EP_GLOBAL_CONFIG
+        && endpoint != EP_IS_SUPPORT_PRICE_TRACKING
     {
         return Err(format!("vendor_cloud endpoint not allowed: {endpoint}"));
     }
@@ -847,6 +871,32 @@ fn notice_ack(req: &Frame, session: &Session) -> Vec<u8> {
         ],
         &[],
     )
+}
+
+/// Bare status-0 response (no application body) for CloudConn magic
+/// directives — stops relay/server retransmissions just like `notice_ack`,
+/// echoing the request's own METHOD and MSGID.
+fn server_status_ack(req: &Frame, session: &Session) -> Vec<u8> {
+    let mid = req
+        .msgid()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_else(|| format!("hs_{}", unix_ms() % 100_000));
+    let group = req
+        .group()
+        .map(|g| g.to_vec())
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| session.group_id.as_bytes().to_vec());
+    let mut opts = vec![
+        Opt::new(msct::OPT_STATUS, [0u8, 0u8]),
+        Opt::ascii(msct::OPT_MSGID, &mid),
+    ];
+    if let Some(m) = req.method() {
+        opts.push(Opt::new(msct::OPT_METHOD, m.to_vec()));
+    }
+    opts.push(Opt::ascii(msct::OPT_END_ID, &session.end_id));
+    opts.push(Opt::new(msct::OPT_GROUP, group));
+    opts.push(Opt::ascii(msct::OPT_IV, &msct::nonce()));
+    msct::build(msct::HEAD_RESPONSE, &opts, &[])
 }
 
 /// Decrypt an incoming frame body under the current (or previous) chat
@@ -1173,30 +1223,355 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
     }
 }
 
-/// CloudConn (`A0="SERVER"`) commands: the vendor cloudr router's JSON
-/// verbs. Destructive verbs and dc_act never get past `server_decision`.
-fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
-    let body = decrypt_body(f, chats)
-        .filter(|pt| serde_json::from_slice::<serde_json::Value>(pt).is_ok())
-        .or_else(|| {
-            // Some cloud verbs travel as plaintext JSON.
-            let s = String::from_utf8_lossy(&f.body);
-            serde_json::from_str::<serde_json::Value>(s.trim())
-                .ok()
-                .map(|v| serde_json::to_vec(&v).unwrap_or_default())
+/// Decrypt a server directive body and parse it as JSON or msgpack (object or
+/// array root). Falls back to unpadded AES-CBC (accepted only if it parses)
+/// and to a plaintext body.
+fn directive_value(f: &Frame, chats: &[String]) -> Option<serde_json::Value> {
+    if let Some(pt) = decrypt_body(f, chats) {
+        if let Some(v) = plan::parse_directive_value(&pt) {
+            return Some(v);
+        }
+    }
+    if let Some(iv) = f.iv() {
+        let mut ct = f.body.clone();
+        ct.truncate(ct.len() / 16 * 16);
+        if !ct.is_empty() {
+            for c in chats {
+                let raw = aes_cbc_decrypt_raw(c.as_bytes(), iv, &ct);
+                if let Some(v) = plan::parse_directive_value(&raw) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    plan::parse_directive_value(&f.body)
+}
+
+/// Non-clustering `get_prices_setting` (`NewRouter.func41` in `bmt-go`)
+/// returns the 13-field `GetPricesSettingRsp` plus `update_at` (int64,
+/// last-modified timestamp of the price template in unix seconds). We report
+/// `0` (never updated / unknown) rather than `now` so a backend comparing
+/// update timestamps does not treat our settings as newer than its own. Uses
+/// the in-memory cached price template only (no network I/O on the E2E thread).
+fn e2e_prices_setting_reply(tpl: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut v = mqtt_watch::prices_setting_reply_for(tpl);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("update_at".into(), json!(0));
+    }
+    v
+}
+
+fn local_ymd(now: u64) -> (i32, i32, i32) {
+    unsafe {
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (
+            (tm.tm_year + 1900) as i32,
+            (tm.tm_mon + 1) as i32,
+            tm.tm_mday as i32,
+        )
+    }
+}
+
+fn append_price_data_log(store: &crate::config::Store, line: &serde_json::Value) {
+    use std::io::Write;
+    let path = store.dir().join(PRICE_DATA_LOG);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > PRICE_DATA_LOG_MAX_BYTES {
+            let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+fn short_err(e: &str, max: usize) -> String {
+    if e.len() <= max {
+        e.to_string()
+    } else {
+        e.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+/// On a `get_prices_setting` probe, do the module-side price-data fetch in a
+/// detached worker (never block the E2E socket thread on HTTPS). Rate-limited
+/// to at most one run per 5 min and at most one worker at a time; results land
+/// in `vendor_cloud_price_data.jsonl` and the eventlog. Read-only REST only.
+fn trigger_price_data_fetch(store: Arc<crate::config::Store>, telem: Telem) {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static LAST_START: AtomicU64 = AtomicU64::new(0);
+
+    let now = unix_s();
+    let last = LAST_START.load(Ordering::Relaxed);
+    if now < last.saturating_add(300) {
+        return;
+    }
+    if RUNNING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    LAST_START.store(now, Ordering::Relaxed);
+
+    let spawned = std::thread::Builder::new()
+        .name("vc-price-fetch".into())
+        .spawn(move || {
+            let summary = run_price_data_fetch(&store);
+            telem.add_event("info", SOURCE, summary);
+            RUNNING.store(false, Ordering::Relaxed);
         });
-    let Some(body) = body else {
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Relaxed);
+    }
+}
+
+fn run_price_data_fetch(store: &Arc<crate::config::Store>) -> String {
+    let now = unix_s();
+    let cfg = store.get().vendor_cloud.sanitized();
+    let ident = match load_identity(&cfg) {
+        Ok(i) => i,
+        Err(e) => return format!("price data fetch skipped: identity error {e}"),
+    };
+    let tz = std::fs::read_to_string("/etc/timezone")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Europe/Stockholm".into());
+    let (year, month, day) = local_ymd(now);
+
+    // Refresh the shared price template cache for future get_prices_setting replies.
+    let tpl = mqtt_watch::fetch_and_cache_price_template(&ident);
+    let tpl_note = match &tpl {
+        Some(t) => {
+            let sr = t.get("smart_reserve").and_then(|v| v.as_i64());
+            format!("template cached (smart_reserve={sr:?})")
+        }
+        None => "template fetch failed".to_string(),
+    };
+
+    let perc_req = json!({
+        "day": day,
+        "home_id": ident.home_id,
+        "id": ident.device_id,
+        "model": ident.model,
+        "month": month,
+        "timezone": tz,
+        "year": year,
+        "is_tx": false,
+    })
+    .to_string();
+    let perc_note = match gm2_post_on(
+        API_ORIGIN,
+        EP_ELEC_PRICE_PERCENTS,
+        &perc_req,
+        &ident.cloud_token,
+        true,
+    ) {
+        Ok(v) => {
+            let np = v.get("percent").and_then(|x| x.as_array()).map(|a| a.len());
+            let nu = v
+                .get("userPrices")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len());
+            let recorded = plan::record_plan_payload(&store.dir(), &v, "rest:price_percents", now);
+            if recorded {
+                append_price_data_log(
+                    store,
+                    &json!({"ts": now, "kind": "price_percents_plan", "data": v}),
+                );
+            }
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "price_percents", "ok": true, "data": v}),
+            );
+            format!("percents ok (percent={np:?}, userPrices={nu:?})")
+        }
+        Err(e) => {
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "price_percents", "ok": false, "error": e}),
+            );
+            format!("percents err: {}", short_err(&e, 90))
+        }
+    };
+
+    let ep_req = json!({
+        "day": day,
+        "home_id": ident.home_id,
+        "id": ident.device_id,
+        "model": ident.model,
+        "month": month,
+        "timezone": tz,
+        "year": year,
+    })
+    .to_string();
+    let ep_note = match gm2_post_on(
+        API_ORIGIN,
+        EP_ELEC_PRICES,
+        &ep_req,
+        &ident.cloud_token,
+        true,
+    ) {
+        Ok(v) => {
+            let n = v
+                .get("prices")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "elec_prices", "ok": true, "data": v}),
+            );
+            let recorded = plan::record_plan_payload(&store.dir(), &v, "rest:elec_prices", now);
+            if recorded {
+                append_price_data_log(
+                    store,
+                    &json!({"ts": now, "kind": "elec_prices_plan", "data": v}),
+                );
+            }
+            format!("elec_prices ok (prices len={n})")
+        }
+        Err(e) => {
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "elec_prices", "ok": false, "error": e}),
+            );
+            format!("elec_prices err: {}", short_err(&e, 90))
+        }
+    };
+
+    let gcfg_req = json!({
+        "id": ident.device_id,
+        "model": ident.model,
+        "home_id": ident.home_id,
+    })
+    .to_string();
+    let gcfg_note = match gm2_post_on(
+        API_ORIGIN,
+        EP_GLOBAL_CONFIG,
+        &gcfg_req,
+        &ident.cloud_token,
+        true,
+    ) {
+        Ok(v) => {
+            let n = v.as_array().map(|a| a.len());
+            let overrides = v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|it| {
+                            it.get("bmt_value")
+                                .and_then(|b| b.as_str())
+                                .map(|s| !s.is_empty())
+                                .unwrap_or(false)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "global_config", "ok": true, "data": v}),
+            );
+            format!("global_config ok (items={n:?}, device_overrides={overrides})")
+        }
+        Err(e) => {
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "global_config", "ok": false, "error": e}),
+            );
+            format!("global_config err: {}", short_err(&e, 90))
+        }
+    };
+
+    let area = store.get().prices.area.clone();
+    let country_code = area
+        .get(..2)
+        .filter(|s| s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "SE".to_string());
+    let sup_req = json!({
+        "country_code": country_code,
+        "region": area,
+    })
+    .to_string();
+    let sup_note = match gm2_post_on(
+        API_ORIGIN,
+        EP_IS_SUPPORT_PRICE_TRACKING,
+        &sup_req,
+        &ident.cloud_token,
+        true,
+    ) {
+        Ok(v) => {
+            let s = v.get("support").and_then(|x| x.as_bool());
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "price_tracking_support", "ok": true, "data": v}),
+            );
+            format!("price_track_support ok (support={s:?})")
+        }
+        Err(e) => {
+            append_price_data_log(
+                store,
+                &json!({"ts": now, "kind": "price_tracking_support", "ok": false, "error": e}),
+            );
+            format!("price_track_support err: {}", short_err(&e, 80))
+        }
+    };
+
+    format!(
+        "price data fetch after get_prices_setting: {perc_note}; {ep_note}; {gcfg_note}; {sup_note}; {tpl_note}"
+    )
+}
+
+/// CloudConn (`A0="SERVER"`) commands and ASCII magic directives: the vendor
+/// cloudr router's JSON/msgpack verbs (`get_prices_setting`, `set_reserve_setting`,
+/// …) as well as 2-byte opcodes. Destructive verbs and dc_act never get past
+/// `server_decision` and never receive any reply or ACK.
+fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
+    // ASCII method name carried in the MSCT METHOD option (magic directive
+    // route name); 2-byte [type, mode] methods are left to the JSON body.
+    let method_name = f
+        .method()
+        .filter(|m| m.len() != 2 && !m.is_empty() && m.iter().all(|b| (0x20..=0x7e).contains(b)))
+        .map(|m| String::from_utf8_lossy(m).into_owned());
+
+    let Some(v) = directive_value(f, chats) else {
+        let label = method_name.unwrap_or_default();
+        // Ack benign unparseable pushes so the relay stops retransmitting them
+        // (observed 3x, 1 s apart for unacknowledged SERVER pushes), and log
+        // their bytes for inspection. Redacted/destructive names are neither
+        // logged nor answered.
+        if !plan::server_command_redacted(&label) {
+            plan::log_directive(
+                &env.store.dir(),
+                "server",
+                &label,
+                &plan::hex_str(&f.body),
+                env.now,
+            );
+            env.send(&server_status_ack(f, env.session));
+        }
         env.answered.ignored += 1;
         return;
     };
-    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let name = v
+    let body_cmd = v
         .get("cmd")
         .or_else(|| v.get("name"))
         .or_else(|| v.get("method"))
         .and_then(|n| n.as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let name = method_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| body_cmd.to_string());
+    let is_prices_probe = name.eq_ignore_ascii_case("get_prices_setting")
+        || body_cmd.eq_ignore_ascii_case("get_prices_setting");
     // Passive capture: record (safe) server commands and, if the body carries
     // a vendor charge/discharge plan, normalise it for the selectable
     // "Emaldo cloud" planner. Recording never actuates anything; control
@@ -1216,6 +1591,22 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
             SOURCE,
             format!("recorded Emaldo cloud AI plan from {name:?} push (SchedulesData)"),
         );
+    }
+    if is_prices_probe {
+        let tpl = mqtt_watch::peek_price_template();
+        let reply = e2e_prices_setting_reply(tpl.as_ref());
+        let payload = serde_json::to_vec(&reply).unwrap_or_default();
+        // Single stock-shaped response frame: STATUS=0 + JSON body + echoed
+        // msgid/method (tower Ctx.Respond). Sending an extra bare status ack
+        // with the same msgid first risks the peer consuming the empty one.
+        env.send(&data_reply(f, env.session, &payload, true));
+        env.telem.add_event(
+            "info",
+            SOURCE,
+            "answered get_prices_setting on E2E (GetPricesSettingRsp + price fetch)",
+        );
+        trigger_price_data_fetch(env.store.clone(), env.telem.clone());
+        return;
     }
     match commands::server_decision(&name, &env.policy) {
         commands::Decision::Ack => {
@@ -1250,6 +1641,17 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
         }
         commands::Decision::Ignore(reason) => {
             env.answered.ignored += 1;
+            if matches!(
+                reason,
+                "unknown server verb"
+                    | "server frame without a cmd name"
+                    | "control disabled"
+                    | "ack_ota disabled"
+            ) {
+                // Bare transport status ACK only — never claims execution,
+                // and never sent for dc_act/destructive verbs.
+                env.send(&server_status_ack(f, env.session));
+            }
             env.telem.add_event(
                 "info",
                 SOURCE,
@@ -1275,6 +1677,10 @@ pub enum Rx {
     Notice,
     /// An app/cloud command frame (method carries `[type, mode]`).
     Command([u8; 2]),
+    /// A CloudConn frame (`A0="SERVER"`) whose method is not a 2-byte opcode
+    /// — an ASCII cloudr magic directive (`get_prices_setting`,
+    /// `set_reserve_setting`, …).
+    ServerPush,
     /// Anything else (relay control/status frames, undecryptable).
     Other,
 }
@@ -1292,6 +1698,7 @@ pub fn classify_rx(d: &[u8]) -> Rx {
     }
     match f.cmd() {
         Some(c) => Rx::Command(c),
+        None if is_server_frame(&f) => Rx::ServerPush,
         None => Rx::Other,
     }
 }
@@ -1603,6 +2010,30 @@ fn run_e2e(
                                 now: unix_s(),
                             };
                             handle_command(&mut env, &f, c);
+                        }
+                        Rx::ServerPush => {
+                            counters.commands += 1;
+                            let f = Frame::parse(&buf[..n]);
+                            let mut chats = vec![session.chat_secret.clone()];
+                            if !session.prev_chat_secret.is_empty() {
+                                chats.push(session.prev_chat_secret.clone());
+                            }
+                            let mut env = CmdEnv {
+                                sock,
+                                from,
+                                session,
+                                store: &store,
+                                telem: &telem,
+                                ctrl: &ctrl,
+                                policy,
+                                answered: &mut answered,
+                                vpp_on: &mut vpp_on,
+                                selling: &mut selling,
+                                reserve_mode: &mut reserve_mode,
+                                seen_unknown: &mut seen_unknown,
+                                now: unix_s(),
+                            };
+                            handle_server_command(&mut env, &f, &chats);
                         }
                         Rx::Other => {
                             counters.other += 1;
@@ -2192,7 +2623,16 @@ mod tests {
             let err = gm2_post("https://x", bad, "{}", "t").unwrap_err();
             assert!(err.contains("not allowed"), "{err}");
         }
-        for ok in [EP_LOGIN, EP_BEACON, EP_SYNC24H, EP_METRICS] {
+        for ok in [
+            EP_LOGIN,
+            EP_BEACON,
+            EP_SYNC24H,
+            EP_METRICS,
+            EP_ELEC_PRICE_PERCENTS,
+            EP_ELEC_PRICES,
+            EP_GLOBAL_CONFIG,
+            EP_IS_SUPPORT_PRICE_TRACKING,
+        ] {
             assert!(!gm2_post("https://invalid.invalid", ok, "{}", "t")
                 .unwrap_err()
                 .contains("not allowed"));
@@ -2490,6 +2930,103 @@ mod tests {
         // And a frame with neither method nor cmd is "other".
         let other = msct::build(0xD9, &[], &[1, 2, 3]);
         assert_eq!(classify_rx(&other), Rx::Other);
+    }
+
+    #[test]
+    fn cloudconn_ascii_magic_directives_classify_and_decrypt() {
+        let session = Session {
+            dev_id: "d".into(),
+            end_id: "E".repeat(32),
+            group_id: "G".repeat(30) + "@0",
+            end_secret: "endsecret_endsecret_32chars!!".into(),
+            chat_secret: "chatsecret_chatsecret_32chars!".into(),
+            prev_chat_secret: String::new(),
+            relay_host: "relay.example.test:1050".into(),
+            util_host: String::new(),
+            last_login: 1,
+        };
+        let iv = msct::nonce();
+        let plain = br#"{"__time":1800000000}"#;
+        let ct = aes_cbc_encrypt(session.chat_secret.as_bytes(), iv.as_bytes(), plain);
+        let wire = msct::build(
+            msct::HEAD_SERVER_PUSH,
+            &[
+                Opt::new(msct::OPT_METHOD, b"get_prices_setting".to_vec()),
+                Opt::ascii(msct::OPT_MSGID, "srv_12345678"),
+                Opt::ascii(msct::OPT_END_ID, "SERVER"),
+                Opt::new(msct::OPT_GROUP, session.group_id.as_bytes().to_vec()),
+                Opt::ascii(msct::OPT_IV, &iv),
+                Opt::new(msct::OPT_RECEIVER, session.end_id.as_bytes().to_vec()),
+            ],
+            &ct,
+        );
+        assert_eq!(classify_rx(&wire), Rx::ServerPush);
+        let f = Frame::parse(&wire);
+        assert!(is_server_frame(&f));
+        assert_eq!(
+            f.sender(),
+            Some(&b"SERVER"[..]),
+            "METHOD push sender option is SERVER"
+        );
+        assert_eq!(
+            directive_value(&f, std::slice::from_ref(&session.chat_secret)),
+            Some(serde_json::from_slice(plain).unwrap())
+        );
+
+        // Bare status ACK echoes method/msgid and carries no body.
+        let ack = server_status_ack(&f, &session);
+        let af = Frame::parse(&ack);
+        assert_eq!(af.head, msct::HEAD_RESPONSE);
+        assert_eq!(af.get(msct::OPT_STATUS), Some(&[0u8, 0u8][..]));
+        assert_eq!(af.method(), Some(&b"get_prices_setting"[..]));
+        assert_eq!(af.msgid(), Some(&b"srv_12345678"[..]));
+        assert_eq!(af.sender(), Some(session.end_id.as_bytes()));
+        assert!(af.body.is_empty());
+
+        // Stock GetPricesSettingRsp reply via data_reply: JSON ctype, 13 fields.
+        let tpl = serde_json::json!({
+            "smart_reserve": 76, "emergency_reserve": 15, "plenty_reserve": 98,
+            "c1": -30, "c2": -30, "c3": 0, "s1": -25, "s2": -25, "name": "Sweden SE4"
+        });
+        let rsp = mqtt_watch::prices_setting_reply_for(Some(&tpl));
+        let reply = data_reply(&f, &session, rsp.to_string().as_bytes(), true);
+        let rf = Frame::parse(&reply);
+        assert_eq!(rf.get(msct::OPT_STATUS), Some(&[0u8, 0u8][..]));
+        assert_eq!(rf.ctype(), Some(&b"application/json"[..]));
+        assert_eq!(rf.msgid(), Some(&b"srv_12345678"[..]));
+        assert_eq!(rf.method(), Some(&b"get_prices_setting"[..]));
+        let chats = vec![session.chat_secret.clone()];
+        let pt = decrypt_body(&rf, &chats).unwrap();
+        let rv: serde_json::Value = serde_json::from_slice(&pt).unwrap();
+        let obj = rv.as_object().unwrap();
+        assert_eq!(obj.len(), 13);
+        assert_eq!(rv.get("c1").and_then(|v| v.as_i64()), Some(-30));
+        assert_eq!(rv.get("s1").and_then(|v| v.as_i64()), Some(-25));
+        assert_eq!(rv.get("smart").and_then(|v| v.as_i64()), Some(76));
+        assert_eq!(rv.get("name").and_then(|v| v.as_str()), Some("Sweden SE4"));
+
+        // E2E non-clustering reply adds update_at and falls back to sub_template type.
+        let tpl_sub = serde_json::json!({
+            "smart_reserve": 76, "emergency_reserve": 15, "plenty_reserve": 98,
+            "c1": -30, "c2": -30, "c3": 0, "s1": -25, "s2": -25, "name": "Sweden SE4",
+            "sub_template": [{"type": "Non-PV"}]
+        });
+        let e2e_rsp = e2e_prices_setting_reply(Some(&tpl_sub));
+        let eobj = e2e_rsp.as_object().unwrap();
+        assert_eq!(eobj.len(), 14);
+        assert_eq!(e2e_rsp.get("update_at").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(e2e_rsp.get("type").and_then(|v| v.as_str()), Some("Non-PV"));
+
+        // Non-SERVER frame with ASCII method stays Other (raw capture).
+        let non_server = msct::build(
+            msct::HEAD_REQUEST,
+            &[
+                Opt::new(msct::OPT_METHOD, b"custom_magic".to_vec()),
+                Opt::ascii(msct::OPT_END_ID, &"B".repeat(32)),
+            ],
+            &[],
+        );
+        assert_eq!(classify_rx(&non_server), Rx::Other);
     }
 
     #[test]

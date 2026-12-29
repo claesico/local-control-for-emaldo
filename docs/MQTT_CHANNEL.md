@@ -121,8 +121,50 @@ covered by the driver's passive capture (`vendor_cloud_directives.jsonl`).
 |---|---|
 | `/bmt/get-global-config` | per-product config list (AES-encrypted Result, `IV = ciphertext[:16]`): `mqtt_broker_router_url`, `access_security_level`, `rc_enabled_by_default`, `rootfs_mirrors_url`, `server_env`, each with a per-device `bmt_value` override field |
 | `/bmt/get-elec-prices` | the module's own price source (device plane) |
-| `/bmt/get-electricity-price-percents-v2` | price-tracking thresholds |
+| `/bmt/get-electricity-price-percents` | price-tracking thresholds (`percent`, `userPrices`) |
 | `/bmt/get-prices-timeunit` | price time-unit configuration |
+
+Live probe on 2026-12-29 (SE4 unit, `gm=2`, trailing slash before `<APP_ID>`):
+`/bmt/get-electricity-price-percents/` answered `Status: 1` with `{percent:
+[24 floats], userPrices: [24 floats], gmtime}` and
+`/bmt/is-support-price-tracking/` with `{country_code: "SE", region: "SE4"}`
+answered `Status: 1 {"support": true}`; `/bmt/get-global-config/` answered
+`Status: 1` (5 config items, all `bmt_value` empty); `/bmt/get_master_config_area/`
+with `{bmt_id}` answered `{country_code: "SE", country_name: "Sweden",
+timezone: "Europe/Stockholm", delivery_area: "SE4", flag: 1}`.
+
+`get-elec-price-info` / `get-elec-prices` notes:
+
+* `/bmt/get-elec-prices/` (module `bhsdk.GetElecPrices`, body `{day, home_id,
+  id, model, month, timezone, year}`) returns `Status: 0
+  "INVALID_COUNTRY_CODE: SE"` for this unit. Server looks up the BMT document
+  in Mongo by `(id, model)` (`GetBmt: mongo: no documents in result` on wrong
+  `model`; `-54` on missing required fields) and then fails on the BMT doc's
+  own stored `country_code: "SE"`. Exhaustively tested on 2026-12-29: 220 body
+  combinations across `country_code`/`country`/`countryCode`/`region`/`area`/
+  `delivery_area`/`timezone`/`country_name` (`SE`, `se`, `SWE`, `swe`, `S`,
+  `Sweden`, `sweden`, `Sverige`, `sverige`, `SVE`, `SWEDEN`, `SEK`, `SE4`, plus
+  DK/DNK variants and paired `region`/`area` values) — all 220 returned the
+  identical `INVALID_COUNTRY_CODE: SE`, as did `gm=1` (APK RC4 envelope),
+  `gm=2` (device JWT) and `gm=6` (user OAuth JWE) envelopes and requests from
+  both Swedish and German IPs. `/bmt/list-region-countries/` (authoritative
+  server list) gives Sweden `country_code: "SE"` with `elec_support: true`, so
+  body codes are simply ignored — failure is downstream of `GetBmt` on the
+  BMT's stored `"SE"` (`get-elec-prices` is broken/legacy for this record).
+* The official APK never calls `get-elec-prices`. It fetches hourly spot
+  prices from **`/bmt/get-elec-price-info/`** on `api.emaldo.com` (`gm=6` JWE +
+  user `Bearer`) with APK body `{home_id, bmt_id: <device id>, model, offset}`
+  (`offset` = day offset `0` today, `-1` yesterday, `1` tomorrow). Returns
+  `Status: 1` `{start_time, timezone, unit: "SEK/kWh", data: [[price, norm, 0]…]}`
+  (`data` 24 hourly rows; `null` before tomorrow's prices publish).
+  `data[i][0]` equals `userPrices[i]` from device-plane
+  `/bmt/get-electricity-price-percents/`, so hourly prices are available on
+  the device plane without a user session via `userPrices`.
+* `/bmt/stats/get-charging-discharging-plans-v3/` on `dp.emaldo.com` (`gm=6`
+  user token, `{home_id, id, model}`) returns an **hourly** 24-slot plan
+  (`hope_charge_discharges`) plus `market_prices`, `forecast_solars`, etc.
+  `get-electricity-price-percents-v2` and `get-prices-timeunit` returned 404 on
+  `api.emaldo.com` and `dp.emaldo.com`.
 
 Note for implementers: the device JWT is **accepted** on the module plane
 (`/bmt/*` above) and **rejected** on the app-plane plan/stats endpoints. Price
@@ -137,6 +179,15 @@ The optional vendor_cloud seam (off by default) ships a passive observer
 (`driver.vendor_cloud.mqtt_watch = true`): it fetches the broker URL and access
 token with the module's own identity, holds the `iot/<id>/down/cmd` session,
 refreshes the token ahead of expiry, and writes every received frame into
-`vendor_cloud_directives.jsonl` (plan-shaped payloads are recorded as the
-selectable "Emaldo cloud" planner's plan). It never actuates anything; control
-writes still go through the same safety funnel as every other command.
+`vendor_cloud_directives.jsonl` (JSON and msgpack payloads are parsed;
+plan-shaped payloads are recorded as the selectable "Emaldo cloud" planner's
+plan, and `get_prices_setting` is answered on `iot/<id>/up/resp/…`).
+
+The E2E leg handles CloudConn magic directives too: `A0="SERVER"` frames with
+string `METHOD` names (e.g. `get_prices_setting`, `set_reserve_setting`) are
+decrypted (JSON or msgpack), logged to `vendor_cloud_server.jsonl`, run through
+the same plan recorders and status-ACKed. On E2E `get_prices_setting` the
+driver replies with a single JSON `GetPricesSettingRsp` + `update_at` frame
+and triggers a rate-limited (5 min) background read of the device-plane price
+and config endpoints above, logged in full to `vendor_cloud_price_data.jsonl`.
+Control writes still go through the same safety funnel as every other command.

@@ -1,3 +1,32 @@
+## Unreleased
+
+- **Emaldo cloud: handle and answer CloudConn ASCII magic directives on E2E**
+  (`app/src/vendor_cloud/`). Frames from `A0="SERVER"` whose `METHOD` is a
+  string (`get_prices_setting`, `set_reserve_setting`, …) instead of a 2-byte
+  `[type, mode]` opcode previously fell into `Rx::Other`: only hex-logged to
+  `vendor_cloud_directives.jsonl`, never ACKed (so the backend/relay sent each
+  one 3 times, 1 s apart), never run through plan capture and never answered.
+  They now classify as `Rx::ServerPush` and are decrypted and parsed as JSON
+  (or msgpack), logged to `vendor_cloud_server.jsonl`, checked by the plan
+  recorders (`record_plan_payload` / `record_reserve_settings`, which also
+  looks for `sd` inside wrappers) and transport-ACKed. `get_prices_setting`
+  gets one stock-shaped response frame (`STATUS=0`, echoed msgid/method, JSON
+  body) carrying the 13 price-template fields plus `update_at` (reported `0`
+  rather than `now` so a timestamp-comparing backend does not skip updates).
+- **Price-data fetch on `get_prices_setting`** (opt-in `vendor_cloud`, off the
+  E2E thread, at most once per 5 min): pulls read-only device-plane endpoints
+  with the module `cloud_token` (`get-electricity-price-percents`,
+  `get-elec-prices`, `get-global-config`, `is-support-price-tracking` and the
+  price template) and writes full responses/errors to
+  `vendor_cloud_price_data.jsonl`. MQTT `down/cmd` handling also parses msgpack
+  payloads (previously UTF-8 JSON only). REST allowlist extended accordingly
+  with read-only price/config endpoints only.
+- **Passive `0x1A` plan capture**: `record_override_plan` no longer drops
+  tables solely because byte 2 (`range_override`) is `0`. The app sends byte 2
+  `= 0` ("AI range") on real 96/192-slot tables with non-`0x80` slots, which
+  `override_write_args` already applied while the plan recorder skipped them.
+  All-`0x80` tables, non-96/192 counts and truncated tables are still skipped.
+
 ## v0.39.0 — 2026-12-28
 
 - **DP counts inverter standby draw once** (PR #73 by @martinlykkeolesen).

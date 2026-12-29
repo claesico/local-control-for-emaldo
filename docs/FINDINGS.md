@@ -328,12 +328,29 @@ Driver implications:
   slot indexing is `24 × SlicePerHour` (`PricesTimeUnit`) from an anchor hour
   that is not yet pinned — **verify alignment against a live push before
   executing captured `sd` tables**.
-* The passive capture already logs these pushes (server-command log +
-  directives log); recording them as executable plans is pending that
-  alignment check.
-* Answering the backend's `get_prices_setting` probe stock-style requires the
-  13-field reply `{type, fully, plenty, smart, emergency, warn, protect,
-  c1..c3, s1..s2, name}` (`cloudr.GetPricesSettingRsp`); the exact tower
-  reply envelope is live-observable only.
+* The passive capture logs safe CloudConn bodies to
+  `vendor_cloud_server.jsonl` and plan candidates to
+  `planners/emaldo/vendor_cloud_plan.json` (`sd` tables via
+  `record_reserve_settings` and `0x1A`/`0x91` tables with non-`0x80` slots).
+  Active planner selection decides whether a recorded candidate is ever
+  executed (default planner is `pendulum`/`dp`, not `emaldo`).
+* Static check in `iot-v2.36.8` route registration (`cloudr.init` +
+  `NewRouter` + `RegisterRouters`): non-clustering `get_prices_setting`
+  (`CommandString` global `0x1e7cb38`) routes to `cloudr.NewRouter.func41`
+  (`0xd34634`), whose response struct has 14 JSON tags: `{type, update_at,
+  fully, plenty, smart, emergency, warn, protect, c1..c3, s1..s2, name}`
+  (`update_at` is an int64 settings last-modified timestamp). The clustering
+  `get_clustering_prices_setting` route uses
+  `(*clusterHandler).GetPricesSettingHandler` returning the 13-field
+  `GetPricesSettingRsp` (no `update_at`). CloudConn bodies and `Ctx.Respond`
+  replies are JSON (`CloudRecvIntcp` / `JsonCodec` use `encoding/json`);
+  `towerToMsct` responses carry `STATUS [0,0]`, echoed msgid/method, and the
+  JSON body in one frame. `set_reserve_setting` (`NewRouter.func140`) binds
+  `m` (4, 5 or 15 accepted) and calls `ctx.Respond(nil)` after handling.
+* Other module routes seen in `cloudr.NewRouter`: `request_fetch_price`
+  (`func125`, publishes internal `"FetchPrices"` on the event bus ->
+  `pricesSubscriber.fetchPriceHandler` updates prices and publishes
+  `"PricesUpdated"`), `request_update_prices_setting` (`func40`, spawns a
+  goroutine publishing `"FetchSegments"`) — both `ctx.Respond(nil)`.
 * Grid-rewards dispatch (FCR/mFRR) rides MQTT instead — see
   `docs/MQTT_CHANNEL.md`.

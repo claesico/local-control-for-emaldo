@@ -20,7 +20,7 @@ use lce_planner_api::{
     Intent, Plan, PlanSlot, Planner, PlannerError, SettingKind, SettingSpec, SettingValue,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub const PLANNER_ID: &str = "emaldo";
 const PLANNER_LABEL: &str = "Emaldo cloud";
@@ -122,7 +122,8 @@ fn find_plan_object(v: &Value) -> Option<&Value> {
     match v {
         Value::Object(o) => {
             for key in [
-                "Result", "result", "data", "Data", "payload", "plan", "schedule", "body",
+                "Result", "result", "data", "Data", "payload", "plan", "schedule", "body", "args",
+                "params", "a",
             ] {
                 if let Some(found) = o.get(key).and_then(find_plan_object) {
                     return Some(found);
@@ -292,19 +293,21 @@ fn store_plan(config_dir: &Path, plan: VendorPlan, now: u64) -> bool {
 /// The table covers the local day in quarter-hour slots: `0x80` = follow
 /// smart (no plan content), 0..=100 charge-to %, 129..=255 discharge-to %
 /// (`normalize_slot`). Payload layout: `[high, low, range_override,
-/// slot_count, slots...]`. A clear write (`range_override == 0`, hands off
-/// to AI) and a table without a single actionable slot carry no plan and are
-/// not recorded. Returns true when a changed plan was stored.
+/// slot_count, slots...]`. Byte 2 is `0x00` on app "AI range" tables that
+/// still carry real slot targets (same rule as `override_write_args`), so
+/// tables with non-`0x80` slots are recorded regardless of byte 2. Only
+/// non-96/192 tables, truncated tables and all-`0x80` tables (hands off to
+/// AI) carry no plan and are skipped. Returns true when a changed plan was
+/// stored.
 pub fn record_override_plan(config_dir: &Path, payload: &[u8], now: u64) -> bool {
     let high = payload.first().copied().unwrap_or(0);
     let low = payload.get(1).copied().unwrap_or(0);
-    let range_override = payload.get(2).copied().unwrap_or(0);
     let slot_count = *payload.get(3).unwrap_or(&0) as usize;
     let slots_raw = payload.get(4..).unwrap_or(&[]);
-    if slot_count == 0 || slots_raw.len() < slot_count {
+    if !matches!(slot_count, 96 | 192) || slots_raw.len() < slot_count {
         return false;
     }
-    if range_override == 0 || slots_raw[..slot_count].iter().all(|&s| s == 0x80) {
+    if slots_raw[..slot_count].iter().all(|&s| s == 0x80) {
         return false;
     }
     let slots: Vec<i32> = slots_raw[..slot_count]
@@ -352,18 +355,8 @@ pub fn record_reserve_settings(config_dir: &Path, value: &Value, now: u64) -> bo
         .iter()
         .map(|v| normalize_slot_i64(v.as_i64().unwrap_or(0)))
         .collect();
-    let smart = value
-        .pointer("/a/srt")
-        .or_else(|| value.get("srt"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0)
-        .clamp(0, 100) as i32;
-    let emergency = value
-        .pointer("/a/ert")
-        .or_else(|| value.get("ert"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0)
-        .clamp(0, 100) as i32;
+    let smart = deep_i64_field(value, "srt", 0).unwrap_or(0).clamp(0, 100) as i32;
+    let emergency = deep_i64_field(value, "ert", 0).unwrap_or(0).clamp(0, 100) as i32;
     let plan = VendorPlan {
         recorded_at: now,
         source: "e2e:reserve_settings".to_string(),
@@ -378,18 +371,36 @@ pub fn record_reserve_settings(config_dir: &Path, value: &Value, now: u64) -> bo
     store_plan(config_dir, plan, now)
 }
 
-/// SchedulesData array: `sd` at the top level, or nested in `a`
-/// (`ReserveAiScheduledSetting` inside `ReserveSettings`).
+/// SchedulesData array: `sd` at the top level, inside `a`
+/// (`ReserveAiScheduledSetting` inside `ReserveSettings`), or wrapped in a
+/// magic-directive envelope (`payload`, `data`, `body`, …).
 fn schedules_data(value: &Value) -> Option<&Vec<Value>> {
-    if let Some(direct) = value.get("sd").and_then(|v| v.as_array()) {
-        if !direct.is_empty() {
-            return Some(direct);
+    fn find(v: &Value, depth: usize) -> Option<&Vec<Value>> {
+        if depth > 6 {
+            return None;
         }
+        if let Some(arr) = v.get("sd").and_then(|x| x.as_array()) {
+            if !arr.is_empty() && arr.iter().all(|x| x.is_number()) {
+                return Some(arr);
+            }
+        }
+        v.as_object()?
+            .values()
+            .find_map(|child| find(child, depth + 1))
     }
-    value
-        .pointer("/a/sd")
-        .and_then(|v| v.as_array())
-        .filter(|a| !a.is_empty())
+    find(value, 0)
+}
+
+fn deep_i64_field(v: &Value, key: &str, depth: usize) -> Option<i64> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(n) = v.get(key).and_then(|x| x.as_i64()) {
+        return Some(n);
+    }
+    v.as_object()?
+        .values()
+        .find_map(|child| deep_i64_field(child, key, depth + 1))
 }
 
 fn is_sentinel(v: i64) -> bool {
@@ -408,9 +419,11 @@ fn normalize_slot_i64(v: i64) -> i32 {
 /// This is how we learn what the vendor actually pushes before mapping it;
 /// remote-support, reboot/reset and OTA commands are omitted so their payloads
 /// (e.g. SSH keys) never touch disk.
-pub fn log_server_command(config_dir: &Path, name: &str, value: &Value, now: u64) {
+/// True when a server command name must never have its body written to disk
+/// (remote-support keys, reset/reboot and OTA payloads).
+pub fn server_command_redacted(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("dc_act")
+    lower.contains("dc_act")
         || lower.contains("diag")
         || lower.contains("reboot")
         || lower.contains("reset")
@@ -418,7 +431,10 @@ pub fn log_server_command(config_dir: &Path, name: &str, value: &Value, now: u64
         || lower.contains("upgrade")
         || lower.contains("ota")
         || lower.contains("firmware")
-    {
+}
+
+pub fn log_server_command(config_dir: &Path, name: &str, value: &Value, now: u64) {
+    if server_command_redacted(name) {
         return;
     }
     let mut body = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
@@ -437,6 +453,186 @@ pub fn log_server_command(config_dir: &Path, name: &str, value: &Value, now: u64
     {
         let _ = writeln!(f, "{}", line);
     }
+}
+
+/// Parse a cloud directive body into a JSON-shaped `Value`: UTF-8 JSON first
+/// (E2E CloudConn bodies are JSON), then MessagePack (some magic directives /
+/// MQTT deliveries use msgpack). Only object or array roots are accepted so
+/// random binary cannot parse as a bare scalar.
+pub fn parse_directive_value(bytes: &[u8]) -> Option<Value> {
+    let b = trim_ascii(bytes);
+    if b.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(b) {
+        if v.is_object() || v.is_array() {
+            return Some(v);
+        }
+    }
+    let mut pos = 0usize;
+    let v = msgpack_value(b, &mut pos, 0)?;
+    (pos == b.len() && (v.is_object() || v.is_array())).then_some(v)
+}
+
+fn trim_ascii(mut b: &[u8]) -> &[u8] {
+    while matches!(b.first(), Some(c) if c.is_ascii_whitespace()) {
+        b = &b[1..];
+    }
+    while matches!(b.last(), Some(c) if c.is_ascii_whitespace()) {
+        b = &b[..b.len() - 1];
+    }
+    b
+}
+
+fn mp_take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(n)?;
+    if end > b.len() {
+        return None;
+    }
+    let s = &b[*pos..end];
+    *pos = end;
+    Some(s)
+}
+
+fn mp_u16(b: &[u8], pos: &mut usize) -> Option<u16> {
+    let s = mp_take(b, pos, 2)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn mp_u32(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let s = mp_take(b, pos, 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn mp_u64(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let s = mp_take(b, pos, 8)?;
+    Some(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn mp_str(b: &[u8], pos: &mut usize, n: usize) -> Option<String> {
+    let s = mp_take(b, pos, n)?;
+    std::str::from_utf8(s).ok().map(|s| s.to_string())
+}
+
+fn mp_key(v: Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn msgpack_value(b: &[u8], pos: &mut usize, depth: usize) -> Option<Value> {
+    if depth > 32 {
+        return None;
+    }
+    let lead = *mp_take(b, pos, 1)?.first()?;
+    // Positive fixint / negative fixint
+    if lead <= 0x7f {
+        return Some(json!(lead as i64));
+    }
+    if lead >= 0xe0 {
+        return Some(json!(lead as i8 as i64));
+    }
+    // fixmap (0x80..=0x8f)
+    if lead & 0xf0 == 0x80 {
+        return mp_map(b, pos, (lead & 0x0f) as usize, depth);
+    }
+    // fixarray (0x90..=0x9f)
+    if lead & 0xf0 == 0x90 {
+        return mp_array(b, pos, (lead & 0x0f) as usize, depth);
+    }
+    // fixstr (0xa0..=0xbf)
+    if lead & 0xe0 == 0xa0 {
+        return mp_str(b, pos, (lead & 0x1f) as usize).map(Value::String);
+    }
+    match lead {
+        0xc0 => Some(Value::Null),
+        0xc2 => Some(Value::Bool(false)),
+        0xc3 => Some(Value::Bool(true)),
+        0xc4..=0xc6 => {
+            let n = match lead {
+                0xc4 => *mp_take(b, pos, 1)?.first()? as usize,
+                0xc5 => mp_u16(b, pos)? as usize,
+                _ => mp_u32(b, pos)? as usize,
+            };
+            let raw = mp_take(b, pos, n)?;
+            Some(Value::Array(raw.iter().map(|x| json!(*x as u64)).collect()))
+        }
+        0xca => {
+            let bits = mp_u32(b, pos)?;
+            serde_json::Number::from_f64(f32::from_bits(bits) as f64).map(Value::Number)
+        }
+        0xcb => {
+            let bits = mp_u64(b, pos)?;
+            serde_json::Number::from_f64(f64::from_bits(bits)).map(Value::Number)
+        }
+        0xcc => Some(json!(*mp_take(b, pos, 1)?.first()? as u64)),
+        0xcd => Some(json!(mp_u16(b, pos)? as u64)),
+        0xce => Some(json!(mp_u32(b, pos)? as u64)),
+        0xcf => Some(json!(mp_u64(b, pos)?)),
+        0xd0 => Some(json!(*mp_take(b, pos, 1)?.first()? as i8 as i64)),
+        0xd1 => {
+            let s = mp_take(b, pos, 2)?;
+            Some(json!(i16::from_be_bytes([s[0], s[1]]) as i64))
+        }
+        0xd2 => Some(json!(mp_u32(b, pos)? as i32 as i64)),
+        0xd3 => Some(json!(mp_u64(b, pos)? as i64)),
+        0xd9..=0xdb => {
+            let n = match lead {
+                0xd9 => *mp_take(b, pos, 1)?.first()? as usize,
+                0xda => mp_u16(b, pos)? as usize,
+                _ => mp_u32(b, pos)? as usize,
+            };
+            mp_str(b, pos, n).map(Value::String)
+        }
+        0xdc => {
+            let n = mp_u16(b, pos)? as usize;
+            mp_array(b, pos, n, depth)
+        }
+        0xdd => {
+            let n = mp_u32(b, pos)? as usize;
+            mp_array(b, pos, n, depth)
+        }
+        0xde => {
+            let n = mp_u16(b, pos)? as usize;
+            mp_map(b, pos, n, depth)
+        }
+        0xdf => {
+            let n = mp_u32(b, pos)? as usize;
+            mp_map(b, pos, n, depth)
+        }
+        _ => None, // ext types and reserved 0xc1 are not JSON directives
+    }
+}
+
+fn mp_array(b: &[u8], pos: &mut usize, n: usize, depth: usize) -> Option<Value> {
+    // Every element takes at least 1 byte; never pre-allocate past input size.
+    if n > b.len().saturating_sub(*pos) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        out.push(msgpack_value(b, pos, depth + 1)?);
+    }
+    Some(Value::Array(out))
+}
+
+fn mp_map(b: &[u8], pos: &mut usize, n: usize, depth: usize) -> Option<Value> {
+    // Every pair takes at least 2 bytes (key byte + value byte).
+    if n > b.len().saturating_sub(*pos) / 2 {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for _ in 0..n {
+        let k = msgpack_value(b, pos, depth + 1)?;
+        let k = mp_key(k)?;
+        let v = msgpack_value(b, pos, depth + 1)?;
+        map.insert(k, v);
+    }
+    Some(Value::Object(map))
 }
 
 fn price_at(input: &api::PlannerInput, start: i64) -> f64 {
@@ -653,9 +849,11 @@ mod tests {
         })
     }
 
-    fn override_payload(slots: &[u8]) -> Vec<u8> {
-        let mut p = vec![15u8, 15, 1, slots.len() as u8];
-        p.extend_from_slice(slots);
+    fn override_payload(head_slots: &[u8]) -> Vec<u8> {
+        let mut slots = [0x80u8; 96];
+        slots[..head_slots.len()].copy_from_slice(head_slots);
+        let mut p = vec![15u8, 15, 1, 96];
+        p.extend_from_slice(&slots);
         p
     }
 
@@ -669,7 +867,9 @@ mod tests {
         let stored = load_plan(&plan_path(&cfg)).unwrap();
         assert_eq!(stored.source, "e2e:0x1a");
         assert_eq!(stored.gap_secs, SLOT_SECS);
-        assert_eq!(stored.slots, vec![0, 60, 0, -56]);
+        assert_eq!(stored.slots.len(), 96);
+        assert_eq!(&stored.slots[..4], &[0, 60, 0, -56]);
+        assert!(stored.slots[4..].iter().all(|s| *s == 0));
         assert_eq!(stored.smart, 15);
         assert_eq!(stored.emergency, 15);
         // start_time is a local midnight of the recording instant
@@ -692,13 +892,108 @@ mod tests {
             &override_payload(&[0x80; 96]),
             now
         ));
-        // clear write (range_override = 0): hands off to AI
-        let mut clear = override_payload(&[60, 60]);
-        clear[2] = 0;
+        // byte 2 = 0 (AI range) on an all-0x80 table: hands off to AI
+        let mut clear = vec![15u8, 15, 0, 96];
+        clear.extend_from_slice(&[0x80u8; 96]);
         assert!(!record_override_plan(&cfg, &clear, now));
-        // truncated table
+        // non-standard slot count (2) is not a day table
+        let short = vec![15u8, 15, 0, 2, 60, 60];
+        assert!(!record_override_plan(&cfg, &short, now));
+        // range=1 non-standard count (4) is also not a day table
+        let short2 = vec![15u8, 15, 1, 4, 60, 60, 60, 60];
+        assert!(!record_override_plan(&cfg, &short2, now));
+        // truncated 96-slot table (count=96, fewer slot bytes)
+        let mut trunc = vec![15u8, 15, 0, 96];
+        trunc.extend_from_slice(&[60u8; 20]);
+        assert!(!record_override_plan(&cfg, &trunc, now));
         assert!(!record_override_plan(&cfg, &[15, 15, 1, 4, 60], now));
         assert!(load_plan(&plan_path(&cfg)).is_none());
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn record_override_plan_records_ai_range_byte_zero_with_slots() {
+        let cfg = temp_dir("ovr_ai0");
+        let now = 1_800_000_000u64;
+        // App sends byte 2 = 0 ("AI range") with 96 real slots (non-0x80).
+        let mut payload = vec![76u8, 18, 0, 96];
+        let mut slots = [0x80u8; 96];
+        slots[10] = 90;
+        slots[20] = 200; // discharge-to 56% (256-200)
+        payload.extend_from_slice(&slots);
+        assert!(record_override_plan(&cfg, &payload, now));
+        let stored = load_plan(&plan_path(&cfg)).unwrap();
+        assert_eq!(stored.source, "e2e:0x1a");
+        assert_eq!(stored.slots.len(), 96);
+        assert_eq!(stored.slots[10], 90);
+        assert_eq!(stored.slots[20], -56);
+        assert_eq!(stored.smart, 76);
+        assert_eq!(stored.emergency, 18);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    fn mp_put_str(out: &mut Vec<u8>, s: &str) {
+        assert!(s.len() < 32);
+        out.push(0xa0 | s.len() as u8);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn parse_directive_value_handles_json_msgpack_and_rejects_garbage() {
+        let j = parse_directive_value(b"{\"a\":{\"sd\":[1,-2]}}").unwrap();
+        assert_eq!(j.pointer("/a/sd/0").and_then(|v| v.as_i64()), Some(1));
+        assert!(parse_directive_value(b"123").is_none());
+        assert!(parse_directive_value(&[0xff, 0x00, 0x01, 0x99]).is_none());
+
+        // msgpack: {"cmd":"set_reserve_setting","payload":{"m":2,"a":{"srt":76,"ert":15,"sd":[...]}}}
+        let mut mp: Vec<u8> = vec![0x82]; // map(2)
+        mp_put_str(&mut mp, "cmd");
+        mp_put_str(&mut mp, "set_reserve_setting");
+        mp_put_str(&mut mp, "payload");
+        mp.push(0x82); // map(2)
+        mp_put_str(&mut mp, "m");
+        mp.push(0x02);
+        mp_put_str(&mut mp, "a");
+        mp.push(0x83); // map(3)
+        mp_put_str(&mut mp, "srt");
+        mp.push(76);
+        mp_put_str(&mut mp, "ert");
+        mp.push(15);
+        mp_put_str(&mut mp, "sd");
+        mp.push(0xdc); // array16(24)
+        mp.extend_from_slice(&24u16.to_be_bytes());
+        for i in 0..24 {
+            if i == 20 {
+                mp.push(90); // positive fixint 90
+            } else if i == 22 {
+                mp.push(0xd0); // int8
+                mp.push((-40i8) as u8);
+            } else {
+                mp.push(0xd0); // int8 -128 (follow-smart sentinel)
+                mp.push(0x80);
+            }
+        }
+
+        let v = parse_directive_value(&mp).expect("msgpack directive parses");
+        assert_eq!(
+            v.get("cmd").and_then(|c| c.as_str()),
+            Some("set_reserve_setting")
+        );
+
+        // Trailing garbage is rejected
+        let mut mp_bad = mp.clone();
+        mp_bad.push(0x00);
+        assert!(parse_directive_value(&mp_bad).is_none());
+
+        // Wrapped ReserveSettings `sd` records into a plan
+        let cfg = temp_dir("mp_sd");
+        assert!(record_reserve_settings(&cfg, &v, 1_800_000_000));
+        let stored = load_plan(&plan_path(&cfg)).unwrap();
+        assert_eq!(stored.slots.len(), 24);
+        assert_eq!(stored.slots[20], 90);
+        assert_eq!(stored.slots[22], -40);
+        assert_eq!(stored.smart, 76);
+        assert_eq!(stored.emergency, 15);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 

@@ -410,6 +410,21 @@ Host: api.emaldo.com
 }
 ```
 
+### Region Countries (APK `getCountryList`)
+
+```
+POST /bmt/list-region-countries/{APP_ID}
+Host: api.emaldo.com
+```
+
+User session (`gm=6` JWE + `Bearer` OAuth access token on `api.emaldo.com`; body
+`{}`). Verified 2026-12-29: `Status:1` returns `{"list": [...44 countries…],
+"gmtime": …}`. Entries carry `country_code` (ISO-2, e.g. `"SE"`, `"DK"`, `"DE"`),
+`country_name`, `country_name_display`, `delivery_areas` (array, e.g. Sweden
+`["SE1","SE2","SE3","SE4"]`, Denmark `["DK1","DK2"]`, Germany `["GER"]`),
+`timezone`, `elec_support` (`true` for SE), `grid_conn_support`,
+`grid_to_battery`, `balance_contract_support`.
+
 ### Device Feature Flags
 
 ```
@@ -439,6 +454,16 @@ POST /bmt/get-region/{APP_ID}           — Get region settings
 POST /bmt/update-region/{APP_ID}        — Update region
 POST /bmt/save-location/{APP_ID}        — Save GPS location
 POST /bmt/get-elec-price-info/{APP_ID}  — Electricity pricing
+```
+
+`get-elec-price-info` (on `https://api.emaldo.com`, user session `gm=6` JWE +
+`Bearer`; device `cloud_token` gets `Status:-12`) takes `{home_id, bmt_id:
+<device id>, model, offset}` (`offset` = day offset: `0` today, `-1` yesterday,
+`1` tomorrow). Verified live 2026-12-29: returns `{start_time, timezone,
+unit: "SEK/kWh", data: [[price_sek, norm, 0], …]}` (24 hourly rows; `data: null`
+before tomorrow's day-ahead prices publish). Note `bmt_id`, not `id`.
+
+```
 POST /bmt/get-locally-switch/{APP_ID}   — Local control toggle
 POST /bmt/set-locally-switch/{APP_ID}   — Set local control
 ```

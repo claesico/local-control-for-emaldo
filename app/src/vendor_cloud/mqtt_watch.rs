@@ -130,7 +130,7 @@ fn session(store: &Arc<Store>, telem: &Telem, ctrl: &super::Ctrl) -> Result<(), 
     );
     // Fetch the price template once per session (the reply to
     // `get_prices_setting` mirrors it).
-    if let Ok(tpl) = fetch_price_template(&ident) {
+    if let Some(tpl) = price_template_cached(&ident) {
         *template.lock().unwrap() = Some(tpl);
     }
     telem.add_event(
@@ -225,7 +225,7 @@ fn fetch_broker_url(
 
 /// The device-plane price template (`get-default-price-percent`), the state
 /// the stock `get_prices_setting` reply mirrors.
-fn fetch_price_template(ident: &super::Identity) -> Result<serde_json::Value, String> {
+pub(super) fn fetch_price_template(ident: &super::Identity) -> Result<serde_json::Value, String> {
     let payload = json!({ "id": ident.device_id, "model": ident.model }).to_string();
     super::gm2_post_on(
         API_ORIGIN,
@@ -234,6 +234,52 @@ fn fetch_price_template(ident: &super::Identity) -> Result<serde_json::Value, St
         &ident.cloud_token,
         true,
     )
+}
+
+static SHARED_TEMPLATE: std::sync::OnceLock<std::sync::Mutex<Option<(u64, serde_json::Value)>>> =
+    std::sync::OnceLock::new();
+
+/// Cached device-plane price template (1 h TTL), shared by the MQTT and E2E
+/// `get_prices_setting` replies so both mirror the same settings. On a fetch
+/// error returns a previously cached copy if one exists.
+pub(super) fn price_template_cached(ident: &super::Identity) -> Option<serde_json::Value> {
+    let slot = SHARED_TEMPLATE.get_or_init(|| std::sync::Mutex::new(None));
+    let now = unix_s();
+    if let Some((ts, tpl)) = slot.lock().unwrap().as_ref() {
+        if now < ts.saturating_add(3600) {
+            return Some(tpl.clone());
+        }
+    }
+    fetch_and_cache_price_template(ident)
+}
+
+/// Non-blocking view of the cached price template (never does network I/O).
+/// Safe to call on the E2E socket thread.
+pub(super) fn peek_price_template() -> Option<serde_json::Value> {
+    SHARED_TEMPLATE.get().and_then(|m| {
+        m.lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, t)| t.clone()))
+    })
+}
+
+/// Fetch the price template from the device plane and store it in the shared
+/// cache. Call off the E2E socket thread (network I/O). Falls back to a stale
+/// cached copy on error.
+pub(super) fn fetch_and_cache_price_template(ident: &super::Identity) -> Option<serde_json::Value> {
+    let slot = SHARED_TEMPLATE.get_or_init(|| std::sync::Mutex::new(None));
+    match fetch_price_template(ident) {
+        Ok(tpl) => {
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((unix_s(), tpl.clone()));
+            }
+            Some(tpl)
+        }
+        Err(_) => slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, t)| t.clone())),
+    }
 }
 
 /// The middle layer answers `tls://host:port` (the firmware's v5 client
@@ -262,18 +308,17 @@ struct MqttHandler {
 impl MqttHandler {
     fn call(&self, client: &mqtt::Client, m: &mqtt::Message) {
         let now = unix_s();
-        let Ok(text) = std::str::from_utf8(&m.payload) else {
-            plan::log_directive(
+        match std::str::from_utf8(&m.payload) {
+            Ok(text) => plan::log_directive(&self.store.dir(), "mqtt", &m.topic, text, now),
+            Err(_) => plan::log_directive(
                 &self.store.dir(),
                 "mqtt",
                 &m.topic,
                 &plan::hex_str(&m.payload),
                 now,
-            );
-            return;
-        };
-        plan::log_directive(&self.store.dir(), "mqtt", &m.topic, text, now);
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            ),
+        }
+        let Some(v) = plan::parse_directive_value(&m.payload) else {
             if self.first.swap(false, Ordering::Relaxed) {
                 self.telem.add_event(
                     "info",
@@ -361,39 +406,55 @@ impl MqttHandler {
         }
     }
 
-    /// The stock reply to `get_prices_setting` (`cloudr.GetPricesSettingRsp`):
-    /// mirrors the device-plane price template, with the driver's own reserve
-    /// thresholds as fallbacks for fields the template does not carry.
+    /// The stock reply to `get_prices_setting` (`cloudr.GetPricesSettingRsp`).
     fn prices_setting_reply(&self) -> serde_json::Value {
         let tpl = self.template.lock().unwrap().clone();
-        let get = |key: &str, default: i64| -> i64 {
-            tpl.as_ref()
-                .and_then(|t| t.get(key))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(default)
-        };
-        let name = tpl
-            .as_ref()
-            .and_then(|t| t.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        json!({
-            "type": "default",
-            "fully": get("fully_reserve", 100),
-            "plenty": get("plenty_reserve", 98),
-            "smart": get("smart_reserve", 100),
-            "emergency": get("emergency_reserve", 15),
-            "warn": get("warn", 20),
-            "protect": get("protect", 10),
-            "c1": get("c1", 0),
-            "c2": get("c2", 0),
-            "c3": get("c3", 0),
-            "s1": get("s1", 5),
-            "s2": get("s2", 5),
-            "name": name,
-        })
+        prices_setting_reply_for(tpl.as_ref())
     }
+}
+
+/// The stock reply to `get_prices_setting` (`cloudr.GetPricesSettingRsp`, JSON
+/// tags verified in `iot-v2.36.8` struct metadata): mirrors the device-plane
+/// price template, with reserve fallbacks for fields it does not carry. Shared
+/// by the MQTT down/cmd handler and the E2E CloudConn handler.
+pub(super) fn prices_setting_reply_for(tpl: Option<&serde_json::Value>) -> serde_json::Value {
+    let get = |key: &str, default: i64| -> i64 {
+        tpl.and_then(|t| t.get(key))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(default)
+    };
+    let name = tpl
+        .and_then(|t| t.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ty = tpl
+        .and_then(|t| {
+            t.get("type").and_then(|v| v.as_str()).or_else(|| {
+                t.get("sub_template")
+                    .and_then(|s| s.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("type"))
+                    .and_then(|v| v.as_str())
+            })
+        })
+        .unwrap_or("default")
+        .to_string();
+    json!({
+        "type": ty,
+        "fully": get("fully_reserve", 100),
+        "plenty": get("plenty_reserve", 98),
+        "smart": get("smart_reserve", 100),
+        "emergency": get("emergency_reserve", 15),
+        "warn": get("warn", 20),
+        "protect": get("protect", 10),
+        "c1": get("c1", 0),
+        "c2": get("c2", 0),
+        "c3": get("c3", 0),
+        "s1": get("s1", 5),
+        "s2": get("s2", 5),
+        "name": name,
+    })
 }
 
 /// Testable core of the down/cmd handling: what a payload does.
@@ -405,12 +466,11 @@ fn process_payload(
     payload: &[u8],
     now: u64,
 ) -> (bool, bool, bool) {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        plan::log_directive(&store.dir(), "mqtt", topic, &plan::hex_str(payload), now);
-        return (true, false, false);
-    };
-    plan::log_directive(&store.dir(), "mqtt", topic, text, now);
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+    match std::str::from_utf8(payload) {
+        Ok(text) => plan::log_directive(&store.dir(), "mqtt", topic, text, now),
+        Err(_) => plan::log_directive(&store.dir(), "mqtt", topic, &plan::hex_str(payload), now),
+    }
+    let Some(v) = plan::parse_directive_value(payload) else {
         return (true, false, false);
     };
     let recorded = plan::record_reserve_settings(&store.dir(), &v, now)
@@ -513,6 +573,40 @@ mod tests {
         let (l2, r2, _) = process_payload(&store, "t", ping.to_string().as_bytes(), 1_800_000_001);
         assert!(l2 && !r2);
         let _ = std::fs::remove_dir_all(temp_dir("sdskip"));
+    }
+
+    #[test]
+    fn msgpack_downlink_plan_is_parsed_and_recorded() {
+        let store = temp_store("mp");
+        // msgpack {"a": {"srt": 76, "sd": [-128 x 20, 90, -128, -40, -128]}}
+        let mut mp: Vec<u8> = vec![0x81, 0xa1, b'a', 0x82];
+        mp.push(0xa3);
+        mp.extend_from_slice(b"srt");
+        mp.push(76);
+        mp.push(0xa2);
+        mp.extend_from_slice(b"sd");
+        mp.push(0xdc);
+        mp.extend_from_slice(&24u16.to_be_bytes());
+        for i in 0..24 {
+            if i == 20 {
+                mp.push(90);
+            } else if i == 22 {
+                mp.push(0xd0);
+                mp.push((-40i8) as u8);
+            } else {
+                mp.push(0xd0);
+                mp.push(0x80);
+            }
+        }
+        let (logged, recorded, routed) =
+            process_payload(&store, "iot/d/down/cmd", &mp, 1_800_000_000);
+        assert!(logged && recorded && !routed);
+        let stored = plan::load_plan(&plan::plan_path(&store.dir())).unwrap();
+        assert_eq!(stored.slots.len(), 24);
+        assert_eq!(stored.slots[20], 90);
+        assert_eq!(stored.slots[22], -40);
+        assert_eq!(stored.smart, 76);
+        let _ = std::fs::remove_dir_all(temp_dir("mp"));
     }
 
     #[test]

@@ -55,6 +55,27 @@ solar in planning, and broader vendor MQTT schedule parity.
   serialized with state cleanup so default parallel `cargo test` and
   `--no-default-features` suites pass deterministically in any timezone. Added end-to-end
   CLI Python tests (including `dataItems: null` gap handling and refusing overwrite).
+- **On-battery planner documentation corrections and real-data golden tests (no
+  runtime behavior change):**
+  Corrected E2E `0x1A`/`0x1B` and cluster `0x91`/`0x92` payload layouts and field
+  names (`ReserveAiScheduledReq` / `ReadReserveAiScheduledRsp` via `bmtp/encoding`,
+  4-byte header + `sdl` slot bytes), showing that `0x1A` writes the same
+  `st_reserve_scheduled_ai_v2` AI schedule table as `themis` `"reserve"` (`a`) and
+  `0x91` pushes rather than a separate override store; documented slot semantics
+  (`0` = valid target hold, `-128` = fall through to `linpricetrack`, clock-indexed
+  from local midnight, 24 h per-hour freshness with zero `UpdateAt` not rejected),
+  `SettingStatus` template-overwrite gating, and `st_price_track` `Template` vs
+  `Original` vs `Filtered` (`GetPeakShavingC` = `Original.Emergency` when peak
+  shaving is off). Fixed a cross-DB LevelDB key-name collision in earlier snapshot
+  notes. Added self-contained golden unit tests from an independent correspondent's
+  real stock LevelDB and app log (`third-party inverter, SE4, firmware 2.35.7`
+  plus older pre-2.34.15 log variants) verifying 192-slot `TimeBlockers::update`
+  blocks, all 40 energy-duration budget variants (4,429 log lines) and rule scores /
+  winners / tie-break counts (16,352 score rows) in `allowance.rs` and `linrules.rs`,
+  plus a `vendor_prices.rs` golden test pinning Dec 5 `Relative` to the `14:45` (`k = 59`)
+  `M1`/`M2` split,
+  and documented that `Relative` reference-mean split can fall at 14:45 (`k = 59`)
+  rather than fixed 13:30.
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

@@ -289,51 +289,151 @@ firmware blobs (`emaldo-capture/danish/`). Compared against our Swedish unit
    (QoS 1, wildcards denied) for grid-rewards dispatch. The arbitrage plan
    does **not** ride MQTT — it is pushed over E2E (finding 6).
 
-## AI plan delivery to the module (2026-12-27)
+## AI plan delivery to the module (2026-12-27; corrected/expanded 2026-12-30)
 
 Exhaustive static enumeration (pclntab symbol map + gotypes struct recovery
 over 166 `bhsdk.*` types, 92 slash-named "magic directives", ~205 tower
 commands; artifacts `cloudr_cmds.json`, `cloudr_routes.json`, `bhsdk_types.txt`
 in the 2026-12-27 analysis session): the module has **no REST endpoint that
 fetches plan content** — zero plan structures across all 166 `bhsdk` types.
-The AI charge/discharge plan arrives **by push**, on two channels:
+Schedule/reserve targets arrive **by push/write**, not by a device-plane plan
+GET.
 
-1. **Cloud backend → module (E2E tower, CloudConn)**: command
-   `set_reserve_setting` (clustering variant `set_clustering_reserve_setting`)
-   carrying `transmitter.ReserveSettings{m, t, a}` where `a` =
-   `ReserveAiScheduledSetting{srt, ert, ass, sdl, sd}` — `sd` (SchedulesData)
-   is the **plan table: `24 × SlicePerHour` int8 slots**; positive =
-   charge-to-%, negative = discharge-to-%, `0x80` = follow-smart sentinel.
-   Handler `cloudr.NewRouter.func127` (VA 0xd1719c) applies it behind the
-   `is ai mode supported` gate.
-2. **App → module (E2E user channel, cloud-proxied)**: tower command `0xA01A`
-   (`usersr.NewRouter.func31`, VA 0xd60b28, log "reserve setting req: %+v") —
-   the APK fetches the plan from app-plane REST with the user session and
-   **pushes it to the module here**. Guarded against mode changes during
-   active FCR contracts.
+> **2026-12-30 corrections (ELF 2.35.7 + 2.36.8 disassembly and real LevelDB cross-check):**
+> The 2026-12-27 version of this section conflated three different paths:
+> `cloudr` `set_reserve_setting` (`func140`, a reserve-mode switch with an FCR
+> guard — not an `sd` slot-table push), the `themis` settings field `"reserve"`
+> (`{m, t, a}` JSON), and `usersr` binary tower methods `[0x1A, 0xA0]` and
+> `[0x91, 0xA0]` (which **do** carry `sd` slot tables). It also treated `0x1A`
+> as a separate table from AI schedules and left `sd` hour anchoring open.
+> Verified facts below; cross-references `docs/PROTOCOL.md` §4.7/§7.2 and
+> `docs/VENDOR_PLANS.md` §2.3.1/§2.8.
 
-The module is a **plan executor, not a price planner**, in AI-scheduled mode:
-`linscheduled.(*handler).calc` (VA 0xc1fbd0) reads the current slot and
-dispatches it straight to the inverter over LIN (slot > 0 = charge-to-%,
-slot < 0 = discharge-to-%, `0x80` = follow-smart → fallback). REST on the
-module plane carries prices/thresholds only (`get-elec-prices`,
+**One shared schedule store (`st_reserve_scheduled_ai_v2`).** Cloud/`themis` AI
+schedule pushes, cluster AI schedule writes and E2E `0x1A` writes all write the
+same `ReserveScheduledAi` `HoursData[24]` table (`st_reserve_scheduled_ai_v2`)
+and `0x1B` reads that same table via `ReserveScheduledAi.Export()`. They are
+**different wire formats/transports into one store**, not separate schedule
+tables — a later writer **overwrites all 24 hours** (so finding `0x1A` bytes in
+the table proves what was in it at the last import, not whether the cloud also
+pushed an AI schedule earlier that day).
+
+Entry points that import `sd` AI schedule bytes:
+
+1. **`themis` settings field `"reserve"` (JSON settings sync):**
+   `settingsfields.init` registers field name **`"reserve"`** with spec struct
+   `{Mode transmitter.ReserveMode `json:"m,omitempty"`, Traditional
+   transmitter.ReserveTraditionalPlan `json:"t,omitempty"`, Ai
+   transmitter.ReserveAiScheduledSetting `json:"a,omitempty"`}`:
+   - `m`: `{rm, ct}` (`ReserveMode` + `ChangeTimestamp`)
+   - `t`: `{srt, ert, wd, we, iwd, ct}` (`ReserveTraditionalPlan`)
+   - `a`: `{srt, ert, ass, sdl, sd, ct}` (`transmitter.ReserveAiScheduledSetting`,
+     with `ct` = `ChangeTimestamp` int64 used by `themis` bookkeeping).
+   Application on cluster master goes through
+   `applicator.ApplyReserveAiScheduledSetting` (`0xceb1fc` in 2.36.8):
+   `ds.Settinger()` → `ReserveMode()` + `SetMode(2)` (`itab+0x20`) →
+   `ReserveScheduledAi()` + `Import` (`itab+0x18`) → `refreshReserve`
+   (`Segments.UpdateReserveByMode` + cloud sync on cluster slaves). The usecase
+   wrapper `ReserveAiScheduledUseCase.UpdateReserveAiScheduledSetting`
+   (`0xcf4844`) calls `ApplyReserveAiScheduledSetting` and records the domain
+   entry (`themissettings.(*ReserveSettings).RecordAiScheduledSetting`).
+2. **Cluster/user binary tower write `METHOD [0x91, 0xA0]`** (`0x91A0` as LE
+   u16): `usersr.(*clusterHandler).ReserveAiScheduledSettingHandler`
+   (`0xd564f4` in 2.36.8), Debug log
+   `"cluster reserve ai scheduled setting req: %+v"`. Binds **binary `bmtp`**
+   `ClusterReserveAiScheduledReq` — same 4 packed wire header bytes
+   `srt, ert, ass, sdl` + `sdl` `int8` slot bytes as `0x1A` — calls
+   `ReserveAiScheduledUseCase.UpdateReserveAiScheduledSetting`, spawns async
+   cluster fan-out and responds. Cluster read counterpart is
+   **`METHOD [0x92, 0xA0]`** (`ReadReserveAiScheduledSettingHandler`,
+   `0xd56740`). These are the `[0x91,0xA0]`/`[0x92,0xA0]` methods our driver
+   already observes (`docs/DRIVER_OPERATION.md`).
+3. **App / Home Assistant → module E2E user channel `METHOD [0x1A, 0xA0]`**
+   (`0xA01A` read as little-endian u16 — one command, two notations):
+   `usersr.NewRouter.func31` (**VA `0xd7682c` in 2.35.7, `0xd65f44` in 2.36.8**;
+   the earlier `0xd60b28` VA and log quote `"reserve setting req: %+v"` were
+   wrong). Log string is **`"reserve ai scheduled setting req: %+v"`** at
+   **Debug level (`-1`)** — invisible at default Info log level. Binds binary
+   `bmtp.ReserveAiScheduledReq` (`srt, ert, ass, sdl` + `sd []int8`), then:
+   `ReserveMode.SetMode(2)` → `ReserveScheduledAi.Import(req)` →
+   `Segments.UpdateReserveByMode()` → `IsScheduledMode()` (result passed to
+   async `Sync.UpdateReserveMode` goroutine) → `ctx.Respond` with empty
+   `bmtp.ReserveAiScheduledRsp` (0-byte body). **No FCR guard in `func31`** —
+   and `SetMode(2)` runs **before** `Import`, so even an invalid `sdl` length
+   leaves `Mode = 2`. Readback is **`METHOD [0x1B, 0xA0]`**
+   (`usersr.NewRouter.func32`, `0xd65e60` in 2.36.8) returning
+   `bmtp.ReadReserveAiScheduledRsp` (see `docs/PROTOCOL.md` §7.2).
+   The phone app / external HA client can push its own computed target table
+   here (SE4 User confirmed his `0x1A` push on 2026-12-05 at 16:15 local came
+   from his Home Assistant logic, not from the vendor cloud).
+4. **`cloudr` `set_reserve_setting` is a reserve-mode switch, not the `sd`
+   importer:** `cloudr` `set_reserve_setting` routes to
+   `cloudr.NewRouter.func140` (`0xd269d0` in 2.36.8; `0xd2b050` in 2.35.7 — the
+   2026-12-27 text cited `func127` / `0xd1719c`, which in 2.35.7 is an offset
+   inside `cloudr.init`, not a handler). It contains the strings
+   `"now is in fcr aigrid/grid reward, could not change to schedule..."` and
+   `"invalid reserve mode"`, binds a mode parameter (`m` values `4`, `5` or
+   `15` accepted — see below) and calls `ctx.Respond(nil)` on success. Cluster
+   `set_clustering_reserve_setting` routes to
+   `(*clusterHandler).SetReserveModeHandler` (`0xd13974` in 2.36.8), which
+   calls `ReserveModeUseCase.ToggleReserveMode`. Neither handler binds
+   `transmitter.ReserveAiScheduledSetting` `sd` arrays.
+
+**Slot semantics and time anchoring (now pinned):**
+- `sd` is `24 × SlicePerHour` int8 slot codes indexed from **local wall-clock
+  midnight today** (`HoursData[h]` = local hour `h`, slice position =
+  `floor(minute / (60/SlicePerHour))`). It is **not** anchored at push time and
+  not "96 today + 96 tomorrow": `sdl` must equal `24*SlicePerHour` (`96` at
+  15-minute resolution) and `HoursData` always has 24 hourly entries.
+- Per slot code `b`: `b = -128` (`0x80`) = no target (`GetByTime` returns
+  `invalid = true` → `linscheduled` does not validate that quarter → falls
+  through to `linpricetrack`); **`b = 0` is a valid target `0` (`Mode = 4`
+  hold, not fallback)**; non-zero `b` on IoT v2 converts via
+  `UnDecorateSOC(b)` (`calcOriginalSocInt8`, capped at 100) — e.g. `b = -10` →
+  raw target `-12` (≈10 displayed), `b = 25` → raw target `27` — rather than
+  being literal percent numbers. Freshness is 24 h per hour from its
+  `UpdateAt` (`time.Now()` at import for hours containing any byte `!= 0x80`;
+  `UpdateAt > 24 h` ago is stale, zero `UpdateAt` alone is not rejected).
+- In `linscheduled` (index 23) with `st_reserve_mode` `{Mode: 2, Flag: 1}`
+  (`IsAiModeSupported = true`, `IsAiMode = true`, `IsScheduledMode = false`),
+  the AI branch validates **per current quarter slot** via `GetByTime` on
+  every ~2 s `lin` tick: non-`-128` fresh quarters run `linscheduled` SoC
+  hysteresis and preempt `linpricetrack`, while `-128` or stale quarters fall
+  through to `linpricetrack` (index 25). Only during validated AI quarters is
+  the module a pure **plan executor rather than a price planner**:
+  `linscheduled.(*handler).calc` reads `target` and applies SoC hysteresis
+  (ignoring `buyadditioncond` `Allowance`). Stock log trap:
+  `linpricetrack.priceTracking.Name()` logs `"ai mode"` even on the local
+  price-tracking fallback path.
+
+REST on the module plane carries prices/thresholds only (`get-elec-prices`,
 `get-electricity-price-percents-v2`, `get-default-price-percent`,
 `get-prices-timeunit`, `is-support-price-tracking` — all device-JWT
 authenticated; `get-default-price-percent` verified live to return this
-unit's "Sweden SE4" template).
+unit's "Sweden SE4" template). Note `get-electricity-price-percents-v2`
+(`GetElecPricePercentsOfFlexTimeUnit`) returns parallel `Relative` and
+`Absolute` float64 arrays that the battery stores **verbatim** into
+`prices_data_v6` (`PriceValues{Relative, Absolute}`, no local `tanh` — no Go
+`math.Tanh` exists in `bmt-go`); see `docs/VENDOR_PLANS.md` §2.12.
 
 Driver implications:
 
-* Slot semantics match `app/src/vendor_cloud/plan.rs` normalization exactly;
-  slot indexing is `24 × SlicePerHour` (`PricesTimeUnit`) from an anchor hour
-  that is not yet pinned — **verify alignment against a live push before
-  executing captured `sd` tables**.
+* Slot indexing is now pinned: local wall-clock `sd[4*h + k]` = local hour
+  `h`, quarter `k` (`0` = 00:00 local). Because `Import` re-anchors nothing
+  and `0` is a valid hold while `-128` is fallback, captured `sd` tables
+  should be evaluated **per quarter with `0` treated as hold and only
+  `0x80` (`-128`) as "no target"** (subject to 24 h `UpdateAt` freshness).
+  `app/src/vendor_cloud/plan.rs` normalization semantics should be compared
+  with these exact rules before executing any captured candidate.
 * The passive capture logs safe CloudConn bodies to
   `vendor_cloud_server.jsonl` and plan candidates to
   `planners/emaldo/vendor_cloud_plan.json` (`sd` tables via
-  `record_reserve_settings` and `0x1A`/`0x91` tables with non-`0x80` slots).
+  `record_reserve_settings` and `0x1A`/`0x91` tables with non-`0x80` slots —
+  note that filter admits `0` hold slots, which are real schedule holds, and
+  excludes `-128` fallback holes; both are intentional slot bytes).
   Active planner selection decides whether a recorded candidate is ever
-  executed (default planner is `pendulum`/`dp`, not `emaldo`).
+  executed (default planner is `greedy`; legacy `emaldo` aliases to `phone`
+  and never executes cloud schedules).
 * Static check in `iot-v2.36.8` route registration (`cloudr.init` +
   `NewRouter` + `RegisterRouters`): non-clustering `get_prices_setting`
   (`CommandString` global `0x1e7cb38`) routes to `cloudr.NewRouter.func41`
@@ -343,7 +443,9 @@ Driver implications:
   `get_clustering_prices_setting` route uses
   `(*clusterHandler).GetPricesSettingHandler` returning the 13-field
   `GetPricesSettingRsp` (no `update_at`). CloudConn bodies and `Ctx.Respond`
-  replies are JSON (`CloudRecvIntcp` / `JsonCodec` use `encoding/json`);
+  replies are JSON (`CloudRecvIntcp` / `JsonCodec` use `encoding/json` on
+  `cloudr` CloudConn; `usersr` `0x1A`/`0x1B` and `[0x91,0xA0]` use binary `bmtp`
+  via `bmtp/encoding` instead);
   `towerToMsct` responses carry `STATUS [0,0]`, echoed msgid/method, and the
   JSON body in one frame. `set_reserve_setting` (`NewRouter.func140`) binds
   `m` (4, 5 or 15 accepted) and calls `ctx.Respond(nil)` after handling.

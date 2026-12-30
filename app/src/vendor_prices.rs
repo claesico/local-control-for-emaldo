@@ -217,4 +217,50 @@ mod tests {
         // Non-divisor slot length 7m, SlicePerHour=3: hour*3 + minute/7 (B1 cross-check 01:13 -> 4):
         assert_eq!(time_unit_offset(1, 13, 3, 7 * 60), 4);
     }
+
+    // Real cloud `prices_data_v6` Relative check on Dec 5 2026
+    // (`third-party inverter, SE4, firmware 2.35.7`). The segment boundary is
+    // slot k = 59 (14:45 local), not 13:30 (slot 54): M2 is exact mean(A[59:192])
+    // and M1 is midpoint of the rounding-consistent interval from slots 0..58.
+    // Raw prices DB is not committed; only selected derived (index, Absolute,
+    // Relative) samples are embedded here.
+    #[test]
+    fn real_dec5_relative_uses_tanh_with_1445_split_not_1330() {
+        const M1: f64 = 3.901223672273;
+        const M2: f64 = 2.967478947368;
+        let samples: &[(usize, f64, f64)] = &[
+            (0usize, 2.8458f64, -26.4124f64),
+            (1usize, 2.7904f64, -27.7284f64),
+            (12usize, 2.6239f64, -31.6197f64),
+            (27usize, 2.6854f64, -30.1939f64),
+            (54usize, 2.8432f64, -26.4744f64),
+            (57usize, 3.0181f64, -22.2582f64),
+            (58usize, 3.13f64, -19.5152f64),
+            (59usize, 3.2211f64, 8.5259f64),
+            (60usize, 3.2054f64, 8.0005f64),
+            (65usize, 3.3986f64, 14.4268f64),
+            (66usize, 3.3928f64, 14.2354f64),
+            (95usize, 2.4715f64, -16.5599f64),
+            (96usize, 2.2928f64, -22.3519f64),
+            (120usize, 2.4718f64, -16.5501f64),
+            (150usize, 2.919f64, -1.6335f64),
+            (180usize, 3.3771f64, 13.7167f64),
+            (190usize, 2.8296f64, -4.643f64),
+            (191usize, 2.7742f64, -6.504f64),
+        ];
+        for &(i, abs_price, expected_rel) in samples {
+            let m = if i < 59 { M1 } else { M2 };
+            let got = relative_percent(abs_price, m);
+            assert!(
+                (got - expected_rel).abs() < 0.00005,
+                "slot {i}: got {got}, expected {expected_rel}"
+            );
+        }
+        // Adjacent slots around the 14:45 split: using 13:30 boundary M1 for slot 59
+        // or M2 for slot 58 moves Relative by tens of percentage points.
+        let a58 = samples.iter().find(|s| s.0 == 58).unwrap().1;
+        let a59 = samples.iter().find(|s| s.0 == 59).unwrap().1;
+        assert!((relative_percent(a58, M1) - relative_percent(a58, M2)).abs() > 10.0);
+        assert!((relative_percent(a59, M1) - relative_percent(a59, M2)).abs() > 10.0);
+    }
 }

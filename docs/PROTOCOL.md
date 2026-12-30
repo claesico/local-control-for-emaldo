@@ -123,17 +123,123 @@ Uses `chat_secret`.
 
 ### 4.7 Override Packet (special)
 
-Type `0x1A`. Has a slightly different structure: uses `0x84 0xF1 0x00 0x00 0x00 0x01`
+Type `0x1A` (`METHOD [0x1A, 0xA0]`, i.e. `0xA01A` read as a little-endian u16).
+Has a slightly different structure: uses `0x84 0xF1 0x00 0x00 0x00 0x01`
 (4-byte PROXY) and the MSGID tag uses a different prefix (`0xA0 0x9B 0xF6` instead of
-`0x9B 0xF6`). APP_ID **is** present. Payload format:
+`0x9B 0xF6`). APP_ID **is** present.
+
+Stock `bmt-go` handles `METHOD [0x1A, 0xA0]` in `usersr.NewRouter.func31` (`0xd7682c`
+in 2.35.7, `0xd65f44` in 2.36.8). It is the **AI scheduled reserve setting write**
+(`bmtp.ReserveAiScheduledReq`), **not** a separate phone-override table: it writes
+the same `st_reserve_scheduled_ai_v2` AI schedule store that cloud/cluster AI
+schedule pushes write and that `0x1B` reads back (verified both in ELF and on an
+independent real unit's LevelDB — see `docs/VENDOR_PLANS.md` §2.3.1 and §2.8).
+
+Body encoding is `bmtp/encoding` (struct tags `len:"n"` and `span:"n"`, fields packed
+sequentially without Go alignment padding — **not** JSON). In Go memory
+`ReserveAiScheduledReq` is 16 bytes because `SchedulesData` is a 12-byte slice header
+at offset 4; on the wire the header is **4 bytes** followed by `sdl` slot bytes
+(total body `4 + sdl` bytes = **100 bytes** when `sdl = 96`):
 
 ```
-byte 0:   high_marker     (battery % charge cutoff, default 72)
-byte 1:   low_marker      (battery % discharge cutoff, default 20)
-byte 2:   battery_range_override    (0x00 = AI range, 0x01 = override mode)
-byte 3:   slot_count      (0x60=96 slots today, 0xC0=192 slots today+tomorrow)
-bytes 4+: slot_values     (96 or 192 bytes)
+byte 0:   srt     (SmartReserveThreshold, u8 -> stored raw as UserSmartReserveThreshold)
+byte 1:   ert     (EmergencyReserveThreshold, u8 -> stored raw as UserEmergencyReserveThreshold)
+byte 2:   ass     (AiSettingStatus, u8 -> stored as SettingStatus, 4-byte int at struct offset 0x310)
+byte 3:   sdl     (SchedulesDataLength, u8; must equal 24*SlicePerHour, i.e. 0x60 = 96 for 15-min units)
+bytes 4+: sd      (SchedulesData, sdl x int8 slot bytes; sdl bytes read via span:"n")
 ```
+
+(Older field names `high_marker`, `low_marker`, `battery_range_override`, `slot_count`
+in this section were descriptive labels for those same bytes 0, 1, 2, 3.)
+
+**Length check (`parseScheduledBmtpData`):** compares `sdl` against
+`24 * SlicePerHour` (`SlicePerHour` from `PricesTimeUnit`; `4` → `sdl` must be `96`).
+`sdl = 0xC0` (192) **fails** `Import` on 15-minute units with
+`"invalid data length: %d, should be: %d"` (logged by `Import` as
+`"failed to import reserve ai scheduled setting, error: %s"`). Because `func31`
+calls `ReserveMode.SetMode(2)` **before** `Import` and does not branch on `Import`'s
+error return, a bad-length `0x1A` **still sets `st_reserve_mode` `Mode = 2`** while
+leaving `HoursData`, `SettingStatus` and user thresholds unchanged.
+
+**Slot indexing — local clock quarters from midnight, not "today then tomorrow":**
+`Import` replaces **all 24** `HoursData` entries (`HoursData[h].Slice =
+sd[h*SlicePerHour : (h+1)*SlicePerHour]`). `GetByTime(now)` indexes
+`HoursData[local_hour]` and slice position `floor(local_minute / (60/SlicePerHour))`
+(local hour computed from `time.Time.absSec()` including zone offset). So slot byte
+`sd[4*h + k]` is local time `h:k*15` (`h` in `0..23`, `k` in `0..3` for 15-minute
+units) and **repeats at the same local clock times each day while fresh** — `sd` is
+**not** 96 today-slots followed by 96 tomorrow-slots.
+
+Empirical confirmation on a second unit's stock LevelDB (`third-party inverter, SE4,
+firmware 2.35.7`, snapshot from a read-only 2026-12-10 eMMC image, `.log` WAL applied
+by highest sequence number in `/root/db/db` only): its Home Assistant `0x1A` push
+wrote `UserSmartReserveThreshold: 25, UserEmergencyReserveThreshold: 10`,
+`SettingStatus: 1`, all 24 `UpdateAt` within `2026-12-05T15:15:13.268155Z`–
+`...13.268410Z` (`16:15:13.268` local, UTC+1, ~255 µs total span from per-hour
+`time.Now()` calls), and `HoursData[16].Slice = [0, -10, -10, 0]` with all other
+hours `[0, 0, 0, 0]` — slots **65 and 66** = local **16:15 and 16:30**, proving
+index 0 = 00:00 local. Reconstructed wire body: `srt=25, ert=10, ass=1, sdl=96`,
+`sd[65] = sd[66] = 0xF6` (`-10`), all other `sd` bytes `0x00`.
+
+**Slot byte values and execution (`linscheduled`, index 23):**
+- `0x80` (`-128`, signed `-128`) is the **only** no-target sentinel: `GetByTime`
+  returns `invalid = true` for a quarter whose byte is `-128`, `linscheduled` does
+  not validate on that tick, and `lin` falls through to `linpricetrack` (which logs
+  its name as `"ai mode"`).
+- `0x00` (`0`) is a **valid target `0`** (`calcOriginalSocInt8(0) = 0`): `GetByTime`
+  returns `invalid = false`, `linscheduled` **validates and holds (`Mode = 4`)** — it
+  does **not** fall through to `linpricetrack`.
+- Non-zero `b` on IoT v2 → `calcOriginalSocInt8(b) = min(100, UnDecorateSOC(b))`:
+  e.g. `b = -10` → raw target **`-12`** (`UnDecorateSOC(-10) = -12`, corresponding to
+  ~10 on the decorated/display SoC scale via `DecorateSOC(12) = 10`), discharge with
+  margin-3 hysteresis (`Mode = 3` above band, `Mode = 4` once inside/below); `b = 25`
+  → raw target `27` (`Mode = 2` charge below band, `Mode = 4` inside/above).
+- Freshness: an hour is stale only when `UpdateAt` is non-zero **and**
+  `time.Since(UpdateAt) > 24 h` (strict `>`; `UpdateAt` zero is not rejected).
+  Hours with all `-128` bytes get zero `UpdateAt` from `Import`; any hour with at
+  least one byte `!= 0x80` gets `UpdateAt = time.Now()` at import. Stale hours have
+  their in-memory slices reset to `-128` by `GetByTime` (not written back to LevelDB),
+  so after 24 h slots interleave/fall through to `linpricetrack` quarter by quarter.
+
+**Other effects of `0x1A` in `func31` (all before `Respond`, except the goroutine):**
+1. `ReserveMode.SetMode(2)` — persists `st_reserve_mode` `Mode = 2` (`Flag` unchanged;
+   only `SetMode(0)` is ignored when `Flag&1 != 0`). **No FCR-contract gate exists in
+   `func31`** — the FCR guard (`"now is in fcr aigrid/grid reward, could not change
+   to schedule..."`) belongs to `cloudr` `set_reserve_setting` (`func140`), a
+   different route.
+2. `ReserveScheduledAi.Import(req)` — persists `st_reserve_scheduled_ai_v2` and calls
+   `UpdateThresholds(srt, ert)` (`0x5698ac`):
+   - Clamps `srt` and `ert` into **`[7, 100]`** (`srt=3, ert=120` → stored `7, 100`)
+     and stores them in `UserSmartReserveThreshold` / `UserEmergencyReserveThreshold`.
+   - Also **re-aligns slots matching old thresholds**: scans all 24 `HoursData`
+     slices (explicitly skipping `-128`/`0x80` bytes) and rewrites any byte equal
+     to old `-UserSmart` → new `-UserSmart`, old `-UserEmergency` → new
+     `-UserEmergency`, old `UserSmart` → new `UserSmart`, old `UserEmergency` →
+     new `UserEmergency` (compared as unsigned bytes). Other slot bytes (`0`,
+     `-10`, etc., whenever old user thresholds are not `0`/`∓10` themselves)
+     pass through **unchanged** — verified in Unicorn on real 2.36.8 `Import` +
+     `UpdateThresholds` machine code, including reproduction of the SE4 User
+     `HoursData` state byte-for-byte from a prior `User` `56/56` state and his
+     reconstructed `0x1A` `sd`.
+3. `Segments.UpdateReserveByMode()` — updates and persists `st_price_track`
+   `ReserveThresholds` (`Original`/`Filtered`). Observed result for `srt=25, ert=10`
+   in `Mode=2`: `Original.Smart = 27`, `Original.Emergency = 12`
+   (`UnDecorateSOC(25)`/`UnDecorateSOC(10)`), `Filtered.Smart = 25`,
+   `Filtered.Emergency = 10`.
+4. Evaluates `IsScheduledMode()` (`false` for `Mode=2, Flag=1`; see `VENDOR_PLANS.md`
+   §2.3.1 for the exact formula) and spawns an async goroutine calling
+   `Sync.UpdateReserveMode(...)`, then replies via `ctx.Respond` with
+   `*bmtp.ReserveAiScheduledRsp` — an **empty struct (`size 0`, 0 fields)**, so the
+   encoded response body is empty (the "ACK 161B" figure in earlier tables was the
+   full framed packet size, not a 161-byte body payload).
+
+**`ass` (`SettingStatus`) and cloud price-template updates:** `ImportPricesTemplate`
+(`0x7d3698`) always refreshes `st_price_track` `Template` fields from cloud
+`PricesTemplate`, but only calls `ReserveScheduledAi.UpdateThresholds(...)` when
+`GetSettingStatus() == 0`. With `ass = 1` (`SettingStatus = 1`), later cloud template
+refreshes leave HA/user `srt`/`ert` intact — observed on the unit above where
+`Template.Smart/Emergency` stayed `76/15` while `User` stayed `25/10` and runtime
+`Original` was `27/12`.
 
 ---
 
@@ -381,8 +487,13 @@ endpoint the app itself carried.
 | `0x06` | `0xA0` | Subscribe | (empty) | get_virtualpowerplant – sell-back state 1B |
 | `0x0D` | `0x10` | Read | `[cabinet_idx u8]` 1B | CabinetState ≥5B (§7.12) |
 | `0x0E` | `0x10` | Read | (empty) | CabinetAllInfo — first byte NOT a reliable count; never drives discovery |
-| `0x1A` | `0xA0` | Write | Override payload (see §4.7) | ACK 161B |
-| `0x1B` | `0xA0` | Subscribe | (empty) | Override state (see §7.2) |
+| `0x1A` | `0xA0` | Write | AI scheduled reserve setting `srt/ert/ass/sdl` + `sdl` slot bytes (see §4.7; writes `st_reserve_scheduled_ai_v2`) | Empty `ReserveAiScheduledRsp` body ACK (~161B full frame) |
+| `0x1B` | `0xA0` | Subscribe | (empty) | AI schedule export readback (see §7.2; reads `st_reserve_scheduled_ai_v2`) |
+
+Cluster/multi-device counterparts on the same user tower router:
+`0x91`/`0xA0` writes `ClusterReserveAiScheduledReq` (same 4-byte header + `sdl`
+slot layout as §4.7, via `ReserveAiScheduledUseCase.UpdateReserveAiScheduledSetting`
+plus cluster fan-out) and `0x92`/`0xA0` reads AI schedule state.
 | `0x20` | `0xA0` | Subscribe | (empty) | EV charging mode 6B |
 | `0x22` | `0xA0` | Write | EV smart mode 9B | ACK |
 | `0x29` | `0xA0` | Write | `[instant_on u8]` 1B | ACK |
@@ -427,15 +538,54 @@ All payloads are little-endian unless noted.
 
 ### 7.2 Override State (`0x1B`, ≥105 bytes)
 
-| Offset | Type | Field | Notes |
-|--------|------|-------|-------|
-| 0 | `u8` | `high_marker` | Charge cutoff % (default 72) |
-| 1 | `u8` | `low_marker` | Discharge cutoff % (default 20) |
-| 2 | `u8` | `battery_range_override` | 0 = AI-chosen range, ≠0 = override mode active |
-| 3 | `u8` | — | (subscription tag) |
-| 4–7 | — | — | Extended header |
-| 8 | `u8` | `slot_count` | `0x60`=96 (today only), `0xC0`=192 (today+tomorrow) |
-| 9+ | `u8[]` | `slots` | Per-slot override values (see §8) |
+`METHOD [0x1B, 0xA0]` is handled by `usersr.NewRouter.func32` (`0xd65e60` in 2.36.8).
+It calls `ReserveScheduledAi.Export()` (`0x569dc0`) and returns
+`bmtp.ReadReserveAiScheduledRsp` encoded with `bmtp/encoding` (packed sequentially
+in field declaration order, **no Go struct alignment padding**; integers
+little-endian). `Export()` reads the stored `st_reserve_scheduled_ai_v2` state:
+
+- `srt`/`ert` = `UserSmartReserveThreshold` / `UserEmergencyReserveThreshold`;
+  `ass` = low byte of `SettingStatus` (`+0x310`).
+- `PricesTimeUnit` byte = `int(PricesTimeUnit.TimeUnit / time.Minute)` — `15`
+  (`0x0f`) for 15-minute units (`60` for 1 h).
+- `SchedulesData` = **raw concatenation of all 24 `HoursData[h].Slice` slices** in
+  hour order `h = 0..23` — `Export()` does **not** call `GetByTime`, so it performs
+  **no freshness filtering and no `-128` rewriting** (stale or unwritten hours come
+  back with whatever bytes are currently in memory).
+- `sdl` (`SchedulesDataLength`) = total appended byte count (sum of
+  `len(HoursData[h].Slice)` — `0x60` = 96 when every hour slice has 4 bytes).
+
+Wire payload layout (total `9 + sdl` bytes = **105 bytes when `sdl = 96`**):
+
+| Offset | Type | Go field / JSON-abbrev name | Notes |
+|--------|------|------------------------------|-------|
+| 0 | `u8` | `SmartReserveThreshold` (`srt`) | `UserSmartReserveThreshold` (25 on the HA unit above) |
+| 1 | `u8` | `EmergencyReserveThreshold` (`ert`) | `UserEmergencyReserveThreshold` (10 there) |
+| 2 | `u8` | `AiSettingStatus` (`ass`) | `SettingStatus` (`1` there; see §4.7 for template-overwrite gating) |
+| 3–6 | `u32` LE | `FullEnergy` | `state.FullEnergy - FcrRewardsMode.GetBalanceEnergy()` when `Puller.ShouldGetState()` returns true, else `0` (`Export` leaves it 0) |
+| 7 | `u8` | `PricesTimeUnit` | Slot duration in minutes (`0x0f` = 15 for 15-min slots, `0x3c` = 60 for 1 h) |
+| 8 | `u8` | `SchedulesDataLength` (`sdl`) | Total slot byte count (`0x60` = 96 normally; `0xC0` = 192 if hour slices sum to 192 bytes) |
+| 9+ | `int8[]` | `SchedulesData` (`sd`) | `sdl` slot bytes (`sd[4*h+k]` = local hour `h` quarter `k` for 15-min units; see §4.7) |
+
+In Go memory `ReadReserveAiScheduledRsp` is 24 bytes with `FullEnergy` at offset 4,
+`PricesTimeUnit` at 8, `SchedulesDataLength` at 9 and `SchedulesData` slice header at
+12 (`0x0c`); the packed wire format above omits Go's padding bytes. **Machine-verified
+in Unicorn on real 2.36.8 `Export()` (`0x569dc0`) machine code:** running `Export` on
+`HoursData` matching the SE4 User DB above returned `srt=25, ert=10, ass=1`,
+`FullEnergy=0` (filled later by `func32`), struct byte 8 = `15` (`0x0f`, and `60`
+(`0x3c`) when `TimeUnit = 1 h`), struct byte 9 = `96` (`0x60`), and 96 `SchedulesData`
+bytes identical to the input `sd` (`-10` at indices 65 and 66). Serialized with
+`bmtp/encoding` packing (and `FullEnergy = 15808` as an example `func32` fill), the
+wire body is `105` bytes starting `19 0a 01 c0 3d 00 00 0f 60 ...` (`FullEnergy`
+15808 = `0x3DC0` LE at bytes 3–6) with `0xF6` at wire byte offsets `9 + 65 = 74` and
+`9 + 66 = 75`. This explains
+every offset seen in real captures (`0x60`/`0xC0` at byte 8, slots starting at byte
+9, minimum 105-byte body): earlier notes read byte 3 (the low byte of `FullEnergy`,
+often `0x00` for round Wh capacities) as a "subscription tag", bytes 4–7 as an
+"extended header", and mislabeled `srt`/`ert`/`ass` as `high_marker`/`low_marker`/
+`battery_range_override`. Slot byte semantics (`0x80` = invalid/fallback, `0` = valid
+hold, non-zero converted via `calcOriginalSocInt8`) are identical to §4.7 because
+this is the same schedule store.
 
 ### 7.3 Battery Info (`0x06`, ≥80 bytes, request mode `0x10`)
 

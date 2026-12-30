@@ -43,19 +43,30 @@ charge/discharge plans exist**:
   ~2 seconds (IoT v2) using local schedules, price-track rules and local inputs;
   `PricesUpdated` / `SegmentsUpdated` refresh `buyadditioncond` price blocks used
   as one input to price tracking. This is why the phone table and stock battery
-  execution diverge in both timing and daily energy volume. (Distinct vendor
-  `ReserveAiScheduled` schedule pushes and `0x1A` override tables, when sent, are
-  separate formats covered in item 2 below and Section 2.)
+  execution diverge in both timing and daily energy volume. (`themis` AI schedule
+  pushes, cluster `[0x91,0xA0]` writes and E2E `0x1A` slot-table writes, when sent,
+  all converge on one local AI schedule store covered in item 2 below and
+  Section 2 — they are not the phone `v2-minute` display table.)
 - **Important nuance — do not confuse three separate vendor channels:**
   1. The **phone default plan table** (`get-charging-discharging-plans-v2-minute`
      with `is_master` omitted or `false`): phone display only, never sent to the
      battery for execution.
-  2. **Vendor override / AI schedule pushes that *are* sent to the battery** when
-     cloud connection and schedule control are active — e.g. E2E `0x1A` 96/192-slot
-     `set_override` tables (`0x80` = follow smart) and `set_reserve_setting`
-     (`ReserveAiScheduledSetting`, `sd` array) schedules. Those are separate
-     mechanisms with their own payload format and time anchoring (not the phone
-     `v2-minute` table). Our driver **passively records** some of these for
+  2. **AI schedule / SoC-target slot writes that *are* stored on the battery:**
+     `themis` settings field `"reserve"` sub-field `a` (`ReserveAiScheduledSetting`
+     `{srt, ert, ass, sdl, sd, ct}` JSON), cluster E2E `METHOD [0x91, 0xA0]`
+     (`ClusterReserveAiScheduledReq`, binary) and user E2E `METHOD [0x1A, 0xA0]`
+     (`ReserveAiScheduledReq`, binary — also called "override" tables when our
+     driver or the phone app writes them). Despite the different transports and
+     encodings, **all of these write the same `st_reserve_scheduled_ai_v2`
+     `HoursData[24]` store** (read back by `0x1B` and cluster `[0x92,0xA0]`), set
+     `st_reserve_mode` `Mode = 2`, and refresh `st_price_track` reserve
+     thresholds. Each import **replaces all 24 local hours** (clock-indexed from
+     local midnight: `sd[4*h+k]` = local hour `h` quarter `k` for 15-min units;
+     `sdl` must be `96`, not 192). Slot byte `0x80` (`-128`) = no target / fall
+     through to `linpricetrack`; **`0x00` (`0`) is a valid target `0` that holds
+     (`Mode = 4`) in `linscheduled`**, not follow-smart. Note also that `cloudr`
+     `set_reserve_setting` is a reserve-mode switch (FCR-guarded), **not** an `sd`
+     schedule-table push. Our driver **passively records** some of these for
      inspection when connected, without executing them unless explicitly enabled.
   3. **Local stock planning on the battery** (`buyadditioncond` + local scheduler):
      what stock firmware actually computes on the machine from pushed prices and
@@ -586,12 +597,16 @@ Also verified roles of related packages (avoiding common misconceptions):
   `DecorateSOC`, `UnDecorateSOC`, and `(*socRegulator).Regulate` (the last has zero
   BL callers — dead leaf). `athena` is purely **SoC scale encoding/decoding**
   (exact formulas in §2.6).
-- **AI optimization itself runs in the vendor cloud.** When the vendor cloud wants
+- **AI optimization itself runs in the vendor cloud (or in an external HA
+  controller pushing `0x1A`).** When the vendor cloud or an HA integration wants
   SoC-target schedule behavior on the machine, it pushes a
   `ReserveAiScheduledSetting` payload (`SchedulesData` of length `24*SlicePerHour`
-  bytes with `-128` sentinel for "no target"); firmware stores it locally and
-  executes it via **`linscheduled` SoC hysteresis**. When no fresh valid AI
-  schedule exists, `lin` falls back to **`linpricetrack`** local price tracking.
+  bytes, with `-128`/`0x80` sentinel for "no target in this quarter" and `0` as a
+  valid target `0` hold); firmware stores it in `st_reserve_scheduled_ai_v2` and
+  executes valid fresh quarters via **`linscheduled` SoC hysteresis**. Only when
+  the current quarter's byte is `-128` or its hour is stale (> 24 h from
+  `UpdateAt`) does `lin` fall back to **`linpricetrack`** local price tracking on
+  that tick.
 - **`psyche` and `lin/policy`:** `lin/policy.SelectPolicy` (`0xc06fb8`) has
   zero BL callers, but the `ensure*` helpers are **not** dead: `linscheduled.calc`'s
   `deferwrap1` (`0xc08f00`) invokes them through global funcvals in order
@@ -674,30 +689,131 @@ schedule applies) or index 25 (`priceTracking`).
 **Schedule storage, freshness, and SoC target decoding:**
 
 - **AI schedule (`ReserveScheduledAiData`, DB `st_reserve_scheduled_ai_v2`):**
-  - Imported via cloud route chain `ReserveAiScheduledSettingHandler` →
-    `ReserveAiScheduledUseCase.UpdateReserveAiScheduledSetting` →
-    `applicator.ApplyReserveAiScheduledSetting` (`0xceb1fc`): builds
-    `bmtp.ReserveAiScheduledReq` (16-byte header: `SmartReserveThreshold`,
-    `EmergencyReserveThreshold`, `AiSettingStatus`, `SchedulesDataLength`, plus
-    `SchedulesData []int8`), calls `ReserveMode.SetMode(2)` (AI mode, persisted
-    `st_reserve_mode`), imports AI schedule, persists `st_reserve_scheduled_ai_v2`,
-    and calls `refreshReserve` (`Segments.UpdateReserveByMode()` + cloud sync on
-    cluster slaves).
-  - `parseScheduledBmtpData` (`0x56a8a4`) requires exact byte length
-    `24 * SlicePerHour` (`SlicePerHour` from `PricesTimeUnit` at struct offset
-    `+0x30c`; typically 4 → 96 bytes). Splits into 24 hourly `Slice []int8` arrays
-    (`HoursData[24]` at struct offset `+4`, each entry `{Slice []int8 @0, UpdateAt
-    time.Time @0xc}`); sets `UpdateAt = time.Now()` for each hour that contains at
-    least one non-`-128` byte.
-  - `GetByTime(t)` (`0x569fd4`) returns `(int8, bool)` where **`bool = true` means
-    `invalid`**:
-    - indexes `HoursData[hourOfDay]`, computes sub-slot from `PricesTimeUnit` and
-      minutes;
-    - returns `(-128, true)` (invalid) if byte is `-128` (`0x80`) **or** if
-      `time.Since(UpdateAt) > 24 h` (`86,400,000,000,000` ns) / `UpdateAt` zero
-      (stale entries get reset to `-128`);
-    - otherwise converts byte through `calcOriginalSocInt8` (§2.6) and returns
-      `(convertedTarget, false)` (valid).
+  One store shared by cloud/`themis` pushes, cluster `[0x91,0xA0]` writes and user
+  `0x1A` writes (addresses below are 2.36.8 unless noted):
+  - **Three verified import entry points (all converge on the same table):**
+    1. `themis` settings field `"reserve"` (`a` sub-field, JSON
+       `transmitter.ReserveAiScheduledSetting{srt, ert, ass, sdl, sd, ct}`) →
+       `ReserveAiScheduledUseCase.UpdateReserveAiScheduledSetting` (`0xcf4844`)
+       / `applicator.ApplyReserveAiScheduledSetting` (`0xceb1fc`):
+       `ds.Settinger()` → `ReserveMode()` + `ReserveMode.SetMode(2)` (`itab+0x20`)
+       → `ReserveScheduledAi()` + `Import` (`itab+0x18`) → `refreshReserve`
+       (`Segments.UpdateReserveByMode()` + cloud sync on cluster slaves). The
+       usecase also calls `themissettings.RecordAiScheduledSetting` (domain
+       bookkeeping with `ct` `ChangeTimestamp`).
+    2. Cluster/user tower **`METHOD [0x91, 0xA0]`** →
+       `usersr.(*clusterHandler).ReserveAiScheduledSettingHandler` (`0xd564f4`):
+       binds binary `bmtp.ClusterReserveAiScheduledReq` (same 4-byte wire header
+       + `sdl` slot bytes), logs Debug `"cluster reserve ai scheduled setting
+       req: %+v"`, calls `UpdateReserveAiScheduledSetting` (errors returned
+       without applying), then async cluster fan-out and `ctx.Respond`. Read
+       counterpart `[0x92, 0xA0]` (`ReadReserveAiScheduledSettingHandler`
+       `0xd56740`).
+    3. User E2E **`METHOD [0x1A, 0xA0]`** → `usersr.NewRouter.func31` (`0xd65f44`
+       in 2.36.8, `0xd7682c` in 2.35.7), logs Debug (`level = -1`)
+       `"reserve ai scheduled setting req: %+v"`: binds binary `bmtp.ReserveAiScheduledReq`,
+       then synchronously calls `ReserveMode.SetMode(2)` →
+       `ReserveScheduledAi.Import(req)` (via `reserveScheduledAiWithDB.Import`
+       `0x56aac8` → `ReserveScheduledAiData.Import` `0x5696dc` → DB `SetVal`
+       `st_reserve_scheduled_ai_v2`) → `Segments.UpdateReserveByMode()`
+       (`itab+0x9c`, which persists `st_price_track` via
+       `segmentsWithDB.UpdateReserveByMode` `0x7d4d58`), then evaluates
+       `IsScheduledMode()` and spawns an async `Sync.UpdateReserveMode` goroutine
+       and responds with empty `bmtp.ReserveAiScheduledRsp`. **No FCR guard in
+       `func31`** (the FCR guard belongs to `cloudr` `set_reserve_setting`
+       `func140`, a mode-switch route). Readback `[0x1B, 0xA0]` (`func32`
+       `0xd65e60` → `Export()` `0x569dc0`) reads this **same** store without
+       freshness filtering (`PROTOCOL.md` §7.2).
+  - **Wire format (`bmtp.ReserveAiScheduledReq`):** Go struct is 16 bytes in
+    memory (`SmartReserveThreshold uint8 @0`, `EmergencyReserveThreshold uint8
+    @1`, `AiSettingStatus uint8 @2`, `SchedulesDataLength uint8 @3` with tag
+    `len:"n"`, `SchedulesData []int8 @4` with tag `span:"n"`), encoded by
+    `bmtp/encoding` as **4 packed header bytes + `sdl` slot bytes** (not a
+    16-byte header and not JSON). JSON equivalents for `themis` use tags `srt`,
+    `ert`, `ass`, `sdl`, `sd` (`ct` only on `transmitter` wrapper).
+  - **`Import` and `parseScheduledBmtpData` (`0x56a8a4`):**
+    - Length check compares the **`SchedulesDataLength` header byte (`sdl`)**
+      against `24 * SlicePerHour` (`SlicePerHour` from `PricesTimeUnit` at struct
+      offset `+0x30c`; `TimeUnit` int64 ns at `+0x304`; typically `SlicePerHour`
+      4 → `sdl` must be **96**). Mismatch returns `fmt.Errorf("invalid data
+      length: %d, should be: %d", ...)`; `Import` logs `"failed to import reserve
+      ai scheduled setting, error: %s"` and returns early **without** touching
+      `HoursData`, `SettingStatus` or user thresholds. On `0x1A`, `SetMode(2)`
+      has already run and `func31` ignores the error, so `Mode = 2` still
+      persists on bad-length imports.
+    - Splits `sd` into 24 hourly `Slice []int8` arrays
+      (`HoursData[24]` at struct offset `+4`, each 32-byte entry
+      `{Slice []int8 @0, UpdateAt time.Time @0xc}`), and on success **replaces
+      all 24** `HoursData` entries of the receiver (wiping any prior cloud AI
+      schedule in that table).
+    - Sets `HoursData[h].UpdateAt = time.Now()` **only** for hours containing at
+      least one byte `!= 0x80`; hours where every byte is `-128` keep zero
+      `UpdateAt` (`0001-01-01T00:00:00Z`) on the freshly allocated array.
+    - Sets `SettingStatus` (4-byte integer field at struct offset `+0x310`,
+      accessed by 32-bit `str`/`ldr`) = `ass` (`req.AiSettingStatus`) and calls
+      `UpdateThresholds(srt, ert)` (`0x5698ac` — **Unicorn-verified on real 2.36.8
+      machine code**):
+      - Clamps `srt` and `ert` into **`[7, 100]`** before storing into
+        `UserSmartReserveThreshold` (`+0`) and `UserEmergencyReserveThreshold`
+        (`+1`) — not unclamped raw bytes (`srt=3, ert=120` stored as `7, 100`).
+        (For Snapshot B `25`/`10` both are inside `[7,100]` → stored `25`/`10`.)
+      - Also **re-aligns slice bytes that match old user thresholds**: before
+        overwriting `UserSmart`/`UserEmergency`, it saves `oldUserSmart`/`oldUserEmergency`
+        and scans every hour's `Slice` (skipping `-128`/`0x80` explicitly), replacing
+        `byte == u8(-oldUserSmart)` → `-newUserSmart`, `byte == u8(-oldUserEmergency)`
+        → `-newUserEmergency`, `byte == oldUserSmart` → `newUserSmart`,
+        `byte == oldUserEmergency` → `newUserEmergency` (unsigned-byte compares).
+        Verified in Unicorn: old `70/30` with slice `[70, -70, 30, -30]` and new
+        clamped `7/100` becomes `[7, -7, 100, -100]`, while `[56,-56,0,-128]` and
+        `[-10,5,0,-128]` stay unchanged. Consequently `Slice` after `Import` is
+        `sd` **except** for slots that happened to equal old `±User` thresholds.
+        On SE4 User's push, old `User` thresholds were non-zero and neither `0` nor
+        `-10` matched them, so all his `0` and `-10` slot bytes stored verbatim —
+        reproduced byte-for-byte on all 24 hours by running real ELF `Import` in
+        Unicorn from a prior `User` `56/56` state with his reconstructed `sd` (all
+        24 resulting `HoursData` slices matched his persisted DB exactly, and all
+        24 `UpdateAt` values were set non-zero). Also verified in Unicorn: `Import`
+        with `sdl = 192` (`len(sd) = 192`) returns without changing `User`,
+        `SettingStatus`, any `Slice` or any `UpdateAt`.
+    - Persisted JSON keys (`encoding/json` on exported fields): `UserSmartReserveThreshold`,
+      `UserEmergencyReserveThreshold`, `HoursData` (`Slice`, `UpdateAt`),
+      `PricesTimeUnit` (`TimeUnit` ns integer, `SlicePerHour`), `SettingStatus`
+      (integer, e.g. `1`). (`iotVer` at `+0x314` and `logger` at `+0x318` are
+      unexported and not serialized.)
+  - **`GetByTime(t)` (`0x569fd4`)** returns `(int8, bool)` where **`bool = true`
+    means `invalid`**:
+    - indexes `HoursData[local_hour_of_day]` (hour from `time.Time.absSec()` with
+      zone offset — local wall-clock hour), sub-slot from `PricesTimeUnit` and
+      local minutes (`floor(minute / (60/SlicePerHour))`, e.g. 0/15/30/45 min →
+      index 0/1/2/3); if `PricesTimeUnit` is desynchronized it logs `"seems
+      timeunit is not synchronized, reset by %+v"` and returns `(-128, true)`.
+    - Freshness check (Unicorn-verified): if `UpdateAt.IsZero()` it is treated as
+      **fresh** (goes straight to slice lookup — zero `UpdateAt` is **not**
+      rejected). Only non-zero `UpdateAt` with `time.Since(UpdateAt) > 24 h`
+      (strict `>`: `86,400,000,000,000` ns is still fresh, `+1` ns is stale;
+      negative `Since` is not stale) takes the stale path, which resets hour
+      slice bytes to `-128` **in memory only** (`reserveScheduledAiWithDB.GetByTime`
+      performs no `SetVal` DB write).
+    - Returns `(-128, true)` (invalid) if the selected current-quarter byte is
+      `-128` (`0x80`); otherwise converts via `calcOriginalSocInt8` (§2.6:
+      `0 → 0`, non-zero on IoT v2 `min(100, UnDecorateSOC(s))`) and returns
+      `(convertedTarget, false)` (valid). `0` is therefore a **valid target `0`**
+      (`Mode = 4` hold) and does **not** fall through to `linpricetrack`; only
+      `-128` or stale hours make `linscheduled` fail `Validate()` for that
+      quarter (§2.3.1 `CheckScheduledType` tests `invalid`, and `lin` re-runs
+      `SelectReserveMode` on every ~2 s `IO` tick).
+  - **Interaction with cloud `PricesTemplate` (`ImportPricesTemplate`
+    `0x7d3698`, `st_price_track`):** template import copies cloud template
+    `C1/C2/S1/S2` (`+0x98/+0x99/+0x9b/+0x9c`) and `Template.Plenty/Smart/Emergency`
+    into `SegmentsData` and sets `PriceName` and `TemplateUpdateAt`, and **only**
+    calls `ReserveScheduledAi.UpdateThresholds(calcFilteredSoc(Template.Smart),
+    calcFilteredSoc(Template.Emergency))` (overwriting `UserSmart`/`UserEmergency`
+    and running the same `[7,100]` clamp and old-threshold slice realignment via
+    `UpdateThresholds` above) when
+    **`ReserveScheduledAi.GetSettingStatus() == 0`**. With `ass = 1`
+    (`SettingStatus = 1`), user/HA `srt`/`ert` survive periodic `FetchSegments`
+    template refreshes; `UpdateReserveByMode` then computes runtime `Original`
+    from user thresholds (`UnDecorateSOC`) while `Template` retains cloud values.
 - **Traditional schedule (`ReserveScheduledTraditionalData`, DB `st_reserve_scheduled`):**
   - Imported from `bmtp.ReserveSettingReq` (`ReserveMode`, `IgnoreSetting`,
     `SmartReserveThreshold`, `EmergencyReserveThreshold`, `Weekdays [24]int8`,
@@ -1314,21 +1430,79 @@ Two verified hardware actuation paths (both fan out from `lin.calcLimp`):
 
 ### 2.8 Cross-check against real stock LevelDB values
 
-Exact values read offline from the stock DB copy on `/root/db/db` (stock snapshot
-dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay):
+Exact values read offline from two independent stock LevelDB copies, both
+restricted strictly to **`/root/db/db`** (the main settings DB — sibling
+subdirectories `master`, `themis`, `slave`, `balancing`, `buf`, etc. are separate
+LevelDB instances with colliding key names and must never be mixed):
 
-1. **Reserve mode and AI schedule state → `lin` path selection:**
-   - `st_reserve_mode`:
-     `{"Mode": 2, "Flag": 1}` → `IsAiModeSupported() = true`, `IsAiMode() = true`
-     (`Mode != 1`), `IsScheduledMode() = false` (`Mode != 1`).
-   - `st_reserve_scheduled_ai_v2`: all 24 `HoursData` entries have
-     `Slice: [-128, -128, -128, -128]` and `UpdateAt: "0001-01-01T00:00:00Z"`.
-     → `ReserveScheduledAi.GetByTime(now)` returns `invalid = true` (`-128` and
-     zero/stale `UpdateAt`) → `CheckScheduledType` returns `false` →
-     `linscheduled` (index 23) **does not validate**.
-   - Therefore (assuming indices 0–22 do not validate in normal grid-connected
-     operation) `lin` falls through to **index 25 `linpricetrack`** — the path
-     where `buyadditioncond` `Allowance` feeds `Rule2`/`Rule3`.
+- **Snapshot A (our own SE4 unit, offline/frozen snapshot around Dec 8, prices
+  last updated Nov 25):** re-parsed 2026-12-30 from `db/db/011650.ldb` plus
+  `db/db/011648.log` WAL only, using 8-byte internal-key trailers
+  (`tag = (seq << 8) | kind`, `kind = 1` value / `0` tombstone) and highest
+  sequence number per key, applying WAL batches with per-entry sequence numbers.
+  Items 2 and 3 below were re-verified directly against this directory and are
+  unchanged; item 1's `st_reserve_scheduled_ai_v2` claim **had a cross-DB parsing
+  mixup** and is corrected below.
+- **Snapshot B (correspondent's unit, `"third-party inverter, SE4, firmware
+  2.35.7"`, firmware at last DB write Dec 5):** full eMMC image taken read-only
+  from a copy on **2026-12-10** with battery off since **2026-12-05 16:17 local**;
+  `/root/db/db` only (`009694.ldb` + `009692.log` WAL applied over it by highest
+  sequence number per key, tombstones respected); values verbatim after removing
+  the 4 leading `00` bytes before JSON; identifier/secret/serial keys omitted by
+  the correspondent. Raw exports are intentionally **not** committed to git
+  (attribution string above used per correspondent's request).
+
+1. **Reserve mode and AI schedule state → `lin` path selection (Snapshot A,
+   corrected):**
+   - `st_reserve_mode` (seq `31696409` in `db/db/011650.ldb`):
+     `{"Mode": 2, "Flag": 1}` → `IsAiModeSupported() = true` (`Flag&1 != 0`),
+     `IsAiMode() = true` (`Flag&1 != 0 && Mode != 1`), `IsScheduledMode() = false`
+     (`Flag&1 != 0` so `IsScheduledMode` returns `Mode == 1`, which is false for
+     `Mode = 2`; if `Flag&1 == 0` it returns `true` unconditionally).
+   - `st_reserve_scheduled_ai_v2` in real `/root/db/db` (seq `31696410` in
+     `011650.ldb`) is **not** all `-128`:
+     - `UserSmartReserveThreshold: 56, UserEmergencyReserveThreshold: 56`,
+       `SettingStatus: 1`,
+       `PricesTimeUnit: {"TimeUnit": 900000000000, "SlicePerHour": 4}`.
+     - Hours `0..14` have `Slice: [-128, -128, -128, -128]` and zero `UpdateAt`
+       (`"0001-01-01T00:00:00Z"`). Hours **15..23** have populated slices
+       `h15: [-66,-65,-65,-64]`, `h16: [-64,-63,-63,-63]`,
+       `h17: [-62,-62,-61,-61]`, `h18: [-61,-60,-60,-59]`,
+       `h19: [-59,-58,-58,-58]`, `h20: [-57,-57,-56,0]`,
+       `h21: [-56,0,0,0]`, `h22: [0,0,0,0]`, `h23: [56,0,0,0]` and all carry
+       `UpdateAt` between `2026-12-08T15:03:30.665803Z` and
+       `...15:03:30.665849Z` (`16:03:30` local UTC+1 — a cloud/template AI schedule
+       import with `srt/ert = 56/56`).
+     - Because `Flag&1 != 0` and `Mode != 1`, `CheckScheduledType` takes the **AI
+       branch** and calls `ReserveScheduledAi.GetByTime(loc.Now())` each tick.
+       Every quarter in local hours **15–23** has a non-`-128` byte (`0` bytes in
+       `h20[3]`/`h21`/`h22`/`h23` are **valid target `0` holds**, not invalid) and
+       `UpdateAt` age `< 24 h` (fresh until `2026-12-09T15:03:30Z`), so
+       `GetByTime` returns `invalid = false` → `CheckScheduledType` returns
+       `scheduledType = 0x10` (16) and `linscheduled` (index 23) **validates and
+       preempts `linpricetrack` for local hours 15–23 while fresh** (negative
+       targets discharge with `Mode = 3` / hold `Mode = 4` hysteresis, `0` slots
+       hold `Mode = 4`). In local hours `0..14` (all `-128` bytes) `GetByTime`
+       returns `invalid = true` → `linscheduled` fails `Validate()` and `lin`
+       falls through to **index 25 `linpricetrack`** (where `buyadditioncond`
+       `Allowance` feeds `Rule2`/`Rule3`). After `2026-12-09T15:03:30Z` the stale
+       hours also fall through quarter by quarter.
+     - File mtimes in the DB archive (`011650.ldb` = `2026-12-08 16:59:30 UTC`,
+       `011648.log` = `2026-12-08 17:31:33 UTC` → local `17:59` and `18:31`, i.e.
+       local hours 17 and 18) mean that **at archive time stock was in the
+       `linscheduled` AI window**, not `linpricetrack`. What stock actually logged
+       then was not separately captured, so the execution path here is derived
+       from verified DB values + ELF `lin` logic.
+   - **Provenance correction for earlier §2.8:** the previous claim of "all 24
+     hours `-128`, zero `UpdateAt`" came from an offline parser that keyed values
+     by short key name across all subdirectories of the DB tarball — it matched
+     `/root/db/master` (`master/000002.ldb`, seq 3, user `srt/ert` 70/30) instead
+     of `/root/db/db`. Zero `UpdateAt` alone would not even make `GetByTime`
+     invalid (§2.3.1); `-128` slice bytes are what makes those `master` hours
+     invalid. When our local `Vendor` planner uses `linpricetrack` by default, the
+     real reason is that `Vendor` models `linpricetrack` only (it has no local AI
+     schedule input — see §2.10), **not** that stock `linscheduled` was inactive
+     on Snapshot A.
 
 2. **`buy_addi_cond_timeblocks_v2` real JSON structure and values:**
    - Outer object `{"arr":[...]}` with **9 blocks**, alternating `type: 1` and
@@ -1375,9 +1549,12 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
      Emergency:0, LowBatteryNote:15, LowBatteryWarn:10, LowBatteryProt:5}`,
      `Original` (`Emergency:56`), `Filtered` (`Smart:56, Emergency:56`,
      `LowBatteryNote:13, LowBatteryWarn:7, LowBatteryProt:2`);
-     `PeakShavingThresholds.Original C: 56` (so `GetPeakShavingC` threshold `C`
-     family was around 56 rather than 15 — discharge budget floor `thresholdC`
-     comes from `GetPeakShavingC`, **not** `-code` from the phone table!).
+     `PeakShavingThresholds.Original C: 56` and `Original.Emergency: 56` (both
+     were 56 here; `GetPeakShavingC` returns selected `PS.C` only when peak
+     shaving `IsEnabled()` is true and otherwise returns `Original.Emergency`
+     — `Balancing` variants when balancing). So discharge budget floor
+     `thresholdC` comes from `GetPeakShavingC`, **not** `-code` from the phone
+     table and not `PS.Original.C` when peak shaving is off!).
    - `power_forecast` in snapshot: `{"DiscountCoefficient": 0, "ExpiredAt":
      "2026-12-09T00:00:00+01:00", "DisChargePower": [0,...,0]}` (24 zeros).
      Consequence via verified `powerDataSource.DisChargePower` formula when all
@@ -1399,7 +1576,317 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
      the leading `100` entries at indices 0–2 are labeled caveat — `Import` on
      IoT v2 would convert `100` to `97`, so those three entries were likely
      persisted by an earlier/different-scaled writer before this version's path;
-     exact DB bytes are as quoted).
+     exact DB bytes are as quoted). **Independently corroborated on Snapshot B:**
+      the correspondent's `st_reserve_scheduled` parsed JSON is **identical** to
+      Snapshot A (same `70/30 → 69/31`, same `UserWeekdays`/`Weekdays` including
+      the `100` entries at indices 0–2 and same `Weekends` arrays, `IotVer: 2`) —
+      proving those `100` bytes are genuine persisted stock data on two separate
+      units, not a LevelDB parser artifact.
+
+4. **Independent second unit (Snapshot B — `"third-party inverter, SE4, firmware
+   2.35.7"` at snapshot time; OTA to 2.36.8 on `2026-12-11 15:47 UTC`):**
+
+   Data provenance: `/root/db/db` latest values (`.log` WAL applied over `.ldb` by
+   highest sequence number, tombstones respected) plus the unit's `/var/log/app.log`
+   text extract supplied verbatim by the correspondent. Raw exports are not
+   committed; expected vectors from this cross-check are embedded as
+   self-contained golden unit tests in `app/src/allowance.rs` and
+   `app/src/linrules.rs` (derived expected arrays/counts only, with attribution,
+   no identifiers or log dumps).
+
+   **(a) `0x1A` → `HoursData` and expected `linscheduled` behavior on Dec 5:**
+   - `st_reserve_mode` = `{"Mode": 2, "Flag": 1}` → `IsAiModeSupported() = true`,
+     `IsAiMode() = true`, `IsScheduledMode() = false` (AI branch of
+     `CheckScheduledType`).
+   - `st_reserve_scheduled_ai_v2` = `UserSmartReserveThreshold: 25`,
+     `UserEmergencyReserveThreshold: 10`, `SettingStatus: 1`,
+     `PricesTimeUnit {TimeUnit: 900000000000, SlicePerHour: 4}`; **all 24**
+     `HoursData` `UpdateAt` values lie in
+     `2026-12-05T15:15:13.268155296Z`–`2026-12-05T15:15:13.268410589Z`
+     (`16:15:13.268` local UTC+1; ~255 µs spread from per-hour `time.Now()` in one
+     import loop). `HoursData[16].Slice = [0, -10, -10, 0]`; **all other 23**
+     hours have `Slice = [0, 0, 0, 0]`.
+   - This matches Home Assistant's `0x1A` push (`METHOD [0x1A, 0xA0]`,
+     `usersr.NewRouter.func31`), confirmed by the correspondent as HA-origin (not
+     a cloud push): header `srt = 25, ert = 10, ass = 1, sdl = 96` (`0x60`) and 96
+     `sd` bytes with `0xF6` (`-10`) at indices **65** and **66** and `0x00`
+     elsewhere. Slot indices `16*4+1 = 65` and `16*4+2 = 66` are local **16:15**
+     and **16:30**, empirically pinning `sd[0]` to local **00:00**. `ass = 1`
+     persisted as `SettingStatus = 1`.
+   - Expected execution from verified DB state + ELF (labeled as derived, since
+     no Dec 5 log exists): indices 0–22 (`offgrid`, FCR, peak shaving, manual
+     selling, emergency charge, etc. — DB toggles for peak shaving, manual
+     selling, emergency charge and FCR mode are all off: `st_peakshaving.enable
+     = false`, `st_fcrrewardsmode.FcrRewardsMode = 0`,
+     `st_manual_selling.enabled = false`, `st_emergency_charge.toggle = false`)
+     are assumed inactive as in ordinary grid-connected operation. Then
+     `linscheduled` (index 23, AI branch `scheduledType = 0x10`) **validates on
+     every quarter for the next 24 h** (no `-128` anywhere and all 24 hours
+     fresh until **`2026-12-06T15:15:13Z` = Dec 6 `16:15:13` local**):
+     - Quarters **16:15 and 16:30** (`sd = -10`): `GetByTime` →
+       `calcOriginalSocInt8(-10) = UnDecorateSOC(-10) = -12` → `target = -12`
+       (raw SoC; `DecorateSOC(12) = 10` on the display scale). `linscheduled`
+       discharges (`Mode = 3`) while raw SoC is above the margin-3 band and holds
+       (`Mode = 4`) inside/below it.
+     - **All other quarters** (`sd = 0`): `calcOriginalSocInt8(0) = 0` →
+       `target = 0` → **`linscheduled` `Mode = 4` hold**, **not** fall-through to
+       `linpricetrack`. `0x00` is a valid target `0`; only `0x80` (`-128`) or
+       stale hours fall through (to `linpricetrack`, which logs name `"ai mode"`).
+   - Caveat — no Dec 5 execution log exists on that image: battery shut down at
+     `16:17` local (~2 min after the import), and `/var/log/app.log` contains no
+     `2026-12-05` entries and no `lin/`, `linpricetrack/` or `buyadditioncond/`
+     lines for Dec 5 (`app.log` only holds `2026-03-24` `01:58–04:14` UTC entries
+     plus startup lines). So Dec 5 `linscheduled` selection is derived from DB +
+     ELF, not directly read from a Dec 5 log. Also because `Import` overwrites
+     all 24 hours, the table cannot show whether the cloud had also pushed an AI
+     schedule earlier on Dec 5.
+
+   **(b) `st_price_track` — `Template` vs `Original` vs `Filtered` and `RelativePrice`:**
+   - `PriceName: "Sweden SE4"` (top-level) and `TemplateType: "Default"` (inside
+     `ReserveThresholds`). Fields ordered `{Fully, Plenty, Smart, Emergency,
+     LowBatteryNote, LowBatteryWarn, LowBatteryProt}`:
+     - `Template`: `{100, 98, 76, 15, 15, 10, 5}` — cloud `PricesTemplate` values
+       for `"Sweden SE4"` (`Template.Smart = 76` is a real cloud template reserve
+       imported by `ImportPricesTemplate`).
+     - `Original`: `{100, 98, 27, 12, 15, 10, 5}` — matches `UpdateReserveByMode`
+       (`0x7d2e98`) exactly: `Original.Plenty = Template.Plenty` (`98`), AI branch
+       (`cache.reserveMode = 2` from `IsScheduledMode() == false`) exports raw
+       `User` `25`/`10` via `ReserveScheduledAi.Export()` and sets
+       `Original.Smart = calcOriginalSoc(25) = 27` (`UnDecorateSOC(25)`),
+       `Original.Emergency = calcOriginalSoc(10) = 12` (`UnDecorateSOC(10)`).
+     - `Filtered`: `{100, 100, 25, 10, 13, 7, 2}` — also exact `UpdateReserveByMode`
+       output: `Filtered.Smart/Emergency` = raw `25`/`10`, `Filtered.Plenty =
+       calcFilteredSoc(98) = 100`, and `Filtered` low fields come from hardcoded
+       globals `15/10/5` via `calcFilteredSoc` → `13/7/2` (while `Original` low
+       fields remain `15/10/5`).
+   - `SettingStatus = 1` explains why `Template` stayed `76/15` while `User`
+     stayed `25/10`: `ImportPricesTemplate` only overwrites AI user thresholds
+     from template when `GetSettingStatus() == 0` (§2.3.1).
+   - Runtime getters read **`Original`** (non-balancing): `GetSmart()` = **27**
+     (not `76` and not raw `25`), and with peak shaving **off**
+     (`st_peakshaving.enable = false`, with `PS.Original.C = 23` also in DB)
+     `GetPeakShavingC()` returns `Original.Emergency` = **12** — **not**
+     `PS.Original.C` (`23`) and not raw `10`. `GetPeakShavingC` itself has no
+     separate clamp (verified in 2.35.7 `0x72bca0` and 2.36.8 `0x7d2d2c`); the
+     `>= 10` floor on `Original.Emergency` comes from `UpdateReserveByMode`
+     (`if Original.Emergency < 10: = 10`).
+   - `RelativePrice` = `{"C1": -18, "C2": -18, "C3": 0, "S1": -16, "S2": -16}`
+     (`C1 == C2` and `S1 == S2` here). `buyPriceKind.String` (`0x7cf904`) format
+     string is verbatim `"%0.2f in %d,%d,%d,%d,%d (%s)"` where arg 0 is a boxed
+     `pricetypes.PriceValues` struct (`Relative float64 @0, Absolute float64 @8`,
+     `0x1d0258c`; Go `fmt` applies `%0.2f` elementwise to structs, printing
+     `{Relative Absolute}`) and the five `%d` args are returned in call order by
+     interface slots `+0x10` (`GetC1`), `+0x14` (`GetC2`), `+0x18` (`GetC3`),
+     `+0x20` (`GetS1`), `+0x24` (`GetS2`) with the `%s` from `+0x1c`
+     (`GetPriceTemplateType`) — so `"{-2.01 0.82} in -8,-8,0,-3,10 (Default)"`
+     in the pre-2.34.15 log means **`Relative = -2.01`, `Absolute = 0.82`,
+     `C1 = -8, C2 = -8, C3 = 0, S1 = -3, S2 = 10`** (`S1`/`S2` are `-3` and `10`,
+     not `10` and `-3`), `TemplateType` `"Default"` (a separate field from
+     top-level `PriceName` `"Sweden SE4"`, so `(Default)` coexists with
+     `PriceName: "Sweden SE4"`). Bonus cross-check: all 10 log variants satisfy
+     `round2_half_away(M * (1 + atanh(Relative/100)), 2) == Absolute` for one
+     shared `M` anywhere in the non-empty interval **`[0.833312, 0.833949]`
+     SEK/kWh** — equivalent to `Relative = round(100*tanh(Absolute/M - 1), 2)`
+     accounting for the log's 2-decimal `Absolute` rounding — independently
+     confirming the `tanh` relation and `{Relative, Absolute}` field order on
+     **pre-2.34.15** firmware too (all 10 points sit at `01:58–04:00` UTC, before
+     any afternoon split). On-battery `RelativePrice` is dynamic over time/state
+     and is **not** the phone settings `0,0,0,5,5` constant.
+
+   **(c) `buy_addi_cond_timeblocks_v2` vs `allowance.rs` — exact match on all 8 blocks:**
+   - Fed `TimeBlockers::update` (from `app/src/allowance.rs`, compiled standalone
+     via `rustc --edition=2021 -O`) the 192 `Relative` values from
+     `prices_data_v6` (`Curr` 96 + `Next` 96) with **`C2 = -18`, `S1 = -16`**
+     (`Update(AllValues(), GetC2(), GetS1())` arguments). Output matched **all 8
+     persisted blocks' `type`, full `allow_times` arrays (including all
+     price-sort ties) and full `allow_times_serial` arrays** — 100% exact.
+     Proves `TimeBlockers.Update` behavior is unchanged between 2.35.7 and
+     2.36.8 despite binary size churn between those builds.
+   - Real-world block properties confirmed here:
+     - `Update` builds blocks over all `len(AllValues())` offsets — **192 slots
+       `0..191`** when `Next` is populated (Snapshot A had 96 because `Next`
+       was empty). Middle-band offsets (`c2 <= p <= s1`) are **skipped without
+       flushing the current block**, so a single `TimeBlocker` spans middle-band
+       gaps whenever charge/discharge `kind` does not flip across the gap.
+     - Block layout (`type` = `Allowance` `-1` discharge / `1` charge):
+       block 0 `type=1` n=59 serial `0..58` (`00:00`–`14:44:59` local;
+       `allow_times` begins `[25,24,23,16,14,21]` = cheapest morning charge
+       quarters); block 1 `type=-1` n=36 serial `59..94` (`14:45`–`23:29:59`
+       local; `allow_times` begins `[67,65,66,71,63,70]` = highest-price
+       evening quarters); block 2 `type=1` n=2 (`96..97`); block 3 `type=-1`
+       n=3 (`98..100`); block 4 `type=1` n=3 (`101..103`); block 5 `type=-1`
+       n=1 (`104`); block 6 `type=1` n=8 **non-contiguous serial
+       `[107,108,109,110,111,112,113,122]`** (`allow_times` begins
+       `[110,109,108,113,112,122]` price-sorted over those 8 offsets); block 7
+       `type=-1` n=67 serial `125..191`. Sum of block slots = **179**.
+     - **13 offsets belong to no block** (`NO_BLOCK` → `Allowance = 0`):
+       `95, 105, 106, 114, 115, 116, 117, 118, 119, 120, 121, 123, 124`
+       (`179 + 13 = 192`). Every one has `Relative` strictly inside `(-18, -16)`
+       (e.g. `-16.5599`, `-16.3599`), confirming strict `< C2` charge and strict
+       `> S1` discharge comparisons and that middle-band slots are excluded
+       from every block while not breaking same-kind runs.
+     - Relation to runtime queries (§2.4.3): stock `GetAllowance()` computes
+       `x = now.Hour()*SlicePerHour + now.Minute()/int(tu.Minutes())` — an
+       offset from local midnight today in **`0..95`** for 15-minute units — and
+       looks up the first block containing `x` in `allow_times`. So at current
+       `now` on this snapshot `x ∈ 0..58` selects charge block 0, `x ∈ 59..94`
+       selects discharge block 1, and `x = 95` hits no block (`Allowance = 0`).
+       Offsets `>= 96` (blocks 2–7) are never selected by `GetAllowance` while
+       `now` is still today (they matter when `TimeBlocks` is rebuilt for a new
+       midnight or as higher clock-time `v` competitors inside a block).
+
+   **(d) Duration budgets and rule engine vs real app log — exact matches:**
+   - **`calc_energy_allow_times` (`allowance.rs`) vs all 40 unique budget log
+     variants (4,429 log lines):** exact match on **all 40** `allowTimesCounts`
+     (`A`) values and all `%.2f` `duration` strings, including charge
+     `max battery charging: 10800` W (`= 3 × 3600 W` `MaxBatteryCharging`) and
+     discharge `max battery discharging` powers `301.92, 351.65, 395.53,
+     1263.20, 1291.04` W. Covered by unit test
+     `real_budget_log_vectors_match_energy_duration_allow_times`.
+     - None of those discharge powers is `100 W`: `100 W` is only returned when
+       `avgPower <= 0`, so this **proves `power_forecast` was populated with
+       positive values when that log was produced**. Five discrete powers alone
+       do not pin a unique `DiscountCoefficient`.
+     - `FullEnergy` moved during that log (`15,808` / `16,112` / `16,416` Wh in
+       `304` Wh steps) and changes `A`: at identical discharge `delta soc = 34`
+       and `395.53 W`, `A` changes from **55** (`13.59` h at `15,808` Wh) to
+       **56** (`13.85` h at `16,112` Wh). Runtime `FullEnergy` is not constant.
+   - **`linrules.rs` vs `explain lin` and `ruleX scores Y` log lines — 4,088/4,088
+     winners and every score bucket exact:** 10 unique `explain lin` variants
+     (multiplicities summing to `4,088` ticks) parsed with exact
+     `buy_price_kind` field order above and `reserve_kind: "smart"` (`mrk` bit
+     `0x008`), `reserve_peakshaving_kind: "unknown"` (mapped to `mrk_ps = 0`),
+     `pv_efficiency: "weak"` (`eff = 1`), `buy_addition_cond` (`allow_discharge`
+     → `-1`, etc.) and JSON booleans (`is_sbtg_enabled: true`,
+     `is_sellingprotect_limited: false`, `is_third_party_pv: true`,
+     `is_soc_addition_cond: true`, `is_surplus_addition_cond: false`,
+     `is_ev_charging: false`, `is_pv_prefer_load: false`, `has_bsensor: true`,
+     `is_peakshaving_enabled: false`, `is_peakshaving_triggered: false`), plus
+     non-balancing `is_actual_soc_allow_charge/discharge = true` and
+     `pull = true` (not printed in `explain lin`, consistent with exact match):
+     - Both **2.36.8 `app/src/linrules.rs`** and our **2.35.7 `linrules.rs` port**
+       (`vendor-2357` branch) produce the exact `explain lin` winners —
+       `rule2`: **900**, `rule3`: **1,837**, `rule4`: **1,351**
+       (`900 + 1,837 + 1,351 = 4,088`) — and reproduce all **7** logged score
+       buckets with zero unlogged buckets:
+       `rule1 scores 0`: 4,088; `rule2 scores 0`: 3,188; `rule2 scores 3`: 900;
+       `rule3 scores 0`: 2,251; `rule3 scores 3`: 1,837; `rule4 scores 0`: 1,837;
+       `rule4 scores 3`: 2,251 (7 buckets summing to `4 × 4,088 = 16,352` score rows).
+     - Tie-breaking proof on real data: `Rule4` scores 3 on `1,351 + 900 = 2,251`
+       ticks, but the 900 ties go to **`Rule2`** because slice order is
+       `[Rule3, Rule2, Rule1, Rule4]` with strict-greater replacement.
+     - Real-world proof that `AllowDischarge` does not force discharge: 1,351
+       ticks had `buy_addition_cond: "allow_discharge"` yet `Rule4` hold won
+       (`rel <= S2 = 10` where `Rule3`'s discharge branch required `rel > S2`).
+     - Scope/version caveats (explicit): all 10 variants sit in `mrk = 5`
+       (`smart`), `eff = 1`, `soc_cond = true`, `surplus_cond = false` — outside
+       branches that differ between 2.35.7 and 2.36.8 (`0x10`/`0x20` reserve
+       kinds, `!soc_cond`, peak-shaving branches, balancing gates), so both rule
+       versions matching is expected and does not version-date the log. The
+       correspondent labels this log section firmware **pre-2.34.15** (`2.34.15`
+       OTA on `2026-10-13` is the earliest upgrade in startup lines); its entry
+       timestamps read `2026-03-24` `01:58–04:14` UTC in `/var/log/app.log`
+       alongside Oct–Dec startup lines. Shared-branch math matching on
+       pre-2.34.15 output is still strong evidence of rule/budget stability.
+     - Covered by unit test
+       `real_explain_lin_variants_match_scores_winners_and_counts` in
+       `app/src/linrules.rs`.
+
+   **(e) Settings flags on Dec 5 (contrasting with the pre-2.34.15 log):**
+   - `st_pv` = `{"Type": 1, "IsSaved": true, "DistPreferences": {"ai": 2},
+     "Status": 2, ...}`: `Settings.Pv.GetType() == 1` is **`IsThirdPartyPv`** →
+     `is_third_party_pv = true` (matches `is_third_party_pv: true` in the other
+     log too). `DistPreferences["ai"] = 2` → `PvDistPreferences.GetAiMode()`
+     returns mode `2` (`v == 2` → mode 2, `v == 3` → mode 3, else mode 1) →
+     `isPvDistPreferLoad` returns **`true` immediately** for mode 2 (Unicorn-
+     verified branch `0x8126c0`) → `is_pv_prefer_load = true` on Dec 5 (the
+     other log had `is_pv_prefer_load: false`, so prefs/branch conditions
+     differed then). `IsPvDistPreferLoad` affects `Policy` labels, not
+     `Rule1..4` scores.
+   - `st_virtual_power_plant.toggle = false` → `IsSellBackToGridEnabled =
+     VPP.IsEnabled() && !SellingProtect.IsLimit()` = **`false`** for
+     `is_sbtg_enabled` on Dec 5 (unlike `true` in the pre-2.34.15 log — do not
+     mix settings across the two dates).
+   - `st_sellingprotection` `{"IsEnabled": false, "Threshold": 205, ...}` →
+     `SellingProtect.IsLimit() = false` → `is_sellingprotect_limited = false`.
+   - `st_manual_selling.enabled = false`; `st_peakshaving` `enable = false` →
+     `is_peakshaving_enabled = false`.
+
+   **(f) `power_forecast`, `solar_forecast` and what `Allowance` budgets do with them:**
+   - `power_forecast` = `{"DiscountCoefficient": 0.85, "ExpiredAt":
+     "2026-12-06T00:00:00+01:00", "DisChargePower": [...24 hourly values...]}` —
+     all 24 `DisChargePower` values **nonzero** (`uint64` hourly values: min
+     `482`, max `2567`, mean `1,206.83` ≈ `28.96 kWh/day` sum; hourly Wh treated
+     as W power over each 1 h bin), coefficient **`0.85`** and expiry tomorrow
+     midnight local (valid on Dec 5 — unlike Snapshot A's all-zero array with
+     coefficient `0`). Stock `load24` for conditions is
+     `DisChargePower[(H + j) % 24]` (modulo-24 wrap).
+   - `solar_forecast` = `StartTime: "2026-12-05T00:00:00+01:00"`, `Items` = **49**
+     hourly Wh entries (`[49]uint32` flat array, **not** `(index, value)` pairs)
+     with only four nonzeros: `Items[13] = 632`, `Items[14] = 294`,
+     `Items[37] = 537` (`24 + 13`, tomorrow hour 13), `Items[38] = 265`
+     (tomorrow hour 14). Today sum `Items[0:24]` = **926 Wh**; tomorrow window
+     `Items[24:48]` sum = **802 Wh**. Confirms midnight-normalized `StartTime`,
+     `[49]` hourly layout and day-2 indexing `24 + h` (`solar24[j] = Items[H+j]`,
+     no modulo-24 wrap on `solar24`).
+   - `ProvideNetEnergySurplusEnergy()` (`sum_j max(0, solar24[j] - load24[j])`)
+     is **identically `0` for every local current hour `H`** on this snapshot:
+     the only solar-bearing hour-of-day indices are 13 and 14, where `solar` is
+     `632`/`537` Wh vs `load` `DisChargePower[13] = 674` Wh (negative by `-42`
+     and `-137` Wh) and `solar` is `294`/`265` Wh vs `load`
+     `DisChargePower[14] = 1017` Wh (`-723` and `-752` Wh); all other `Items`
+     are `0`. Per verified `socAdditionalCondition` logic, `surplus == 0` makes
+     `soc_cond` independent of SoC, `thresholdC` and load (`ok && endOffset >
+     startOffset` form of the `rel > S1` price-window existence test — §2.4.5).
+   - Discharge `Allowance` budget selectivity — computed by running real
+     `allowance.rs` (`discharge_power_for_block` with exact
+     `targetHour = (Bod(now) + tu*off).Hour()` = `(off/4) % 24`,
+     `calc_energy_allow_times` and `get_allowance`) on the 8 persisted blocks
+     with `tu = 15 min`, `thresholdC = GetPeakShavingC = 12`, `MaxSoc = 100`
+     (`NeedFullCharge = true`) and `FullEnergy` **illustratively** `15,808 Wh`
+     (Dec 5 `FullEnergy` was not read out; `15,808` comes from his other log and
+     is labeled illustrative). Of `192` offsets, **107** are discharge-block
+     slots (`36` today `<96` in block 1 + `71` tomorrow `>=96` in blocks 3, 5, 7):
+
+     | Evaluated SoC (%) | `allow_discharge` w/ real `power_forecast` × 0.85: today / tomorrow (total) | w/ `100 W` fallback: today / tomorrow (total) |
+     |---:|---:|---:|
+     | 20 | 29 / 32 (61) | 36 / 60 (96) |
+     | 30 | 34 / 34 (68) | 36 / 71 (107) |
+     | 50 | 36 / 37 (73) | 36 / 71 (107) |
+     | 70 | 36 / 41 (77) | 36 / 71 (107) |
+     | 85 | 36 / 56 (92) | 36 / 71 (107) |
+
+     (Each row evaluates `get_allowance(x)` at a fixed `soc` across all 107
+     discharge-block `x` values as a sensitivity sweep; stock runtime queries
+     only the single current `now` offset `x ∈ 0..95` per tick, where on this
+     snapshot only block 1's 36 slots `59..94` are discharge slots.)
+     With a populated `power_forecast`, `AllowDischarge` is genuinely selective
+     when energy above `thresholdC` is limited or blocks are long (at SoC 20%
+     today's 36 discharge-block slots drop to 29 allowed; tomorrow's 71
+     discharge-block offsets drop from 71 allowed under 100 W to 37 allowed at
+     SoC 50%), whereas the 100 W fallback allows all 36 today slots at every
+     listed SoC. Also recall `calcAllowance` (§2.4.3) iterates `allow_times` in
+     price-priority order, skips offsets `v` with `x > v` (past slots), and
+     allows `x` iff reached before `count` reaches `A` — i.e. `x` must rank
+     within the **top `A` best-price offsets among those with `v >= x`** in that
+     block. And on Dec 5 itself `linscheduled` (not `linpricetrack`) was expected
+     active and ignores `Allowance` entirely.
+
+   **(g) What this shows for recreating the stock planner (`Vendor`):**
+   - On real third-party-inverter SE4 setups, `linscheduled` AI schedule execution
+     (`0x1A`/cloud AI `HoursData` SoC hysteresis) is an active path that `Vendor`
+     does not currently model (`Vendor` runs `linpricetrack` only).
+   - When `linpricetrack` *is* the active path, stock inputs differ materially
+     from `Vendor`'s fixed local constants: `RelativePrice` (`-18,-18,0,-16,-16`
+     here vs `0,0,0,5,5` in `Vendor`), `Original.Smart`/`Original.Emergency`
+     (`27`/`12` from `srt/ert` here vs `smart = 76` and host `reserve_percent`
+     in `Vendor`) with stateful `SegmentBuffer` `ReserveKind` vs `Vendor`'s
+     stateless tier function, populated `power_forecast` × `DiscountCoefficient`
+     (`0.85`) vs `100 W` discharge fallback, `is_third_party_pv = true` and
+     `is_sbtg_enabled = false` (from real `st_pv`/`st_virtual_power_plant`) vs
+     `Vendor`'s `is_third_party_pv = false` and `input.sell_from_battery`, runtime
+     `FullEnergy` (`15,808–16,416` Wh drift) vs fixed host capacity, and server
+     `Relative` reference windows (`M` split at `14:45` here — §2.10 `M` bullet).
 
 ### 2.9 Explicit limits and items intentionally not overclaimed
 
@@ -1493,29 +1980,144 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
 
 | Module | Role | Verification |
 |---|---|---|
-| `app/src/linrules.rs` | Exact `Rule1..Rule4.Match`, `[3,2,1,4]` winner/tie/fallback, `PolicyOption`/`ensureM2PV`/`M3P3`/`P1`/`P5`/`P6`/`P7`, `Limp` | Offline ELF golden vectors (not checked in; optional env hooks) + self-contained unit tests |
-| `app/src/allowance.rs` | Exact `TimeBlockers.Update` (price-ranked blocks), `calcAllowance` budget/rank loop, `calc_energy_allow_times`, `discharge_power_for_block`, `ForecastDisChargePower` fallback | Offline ELF golden vectors (4,000 energy vectors; 27,120 block ops; not checked in; optional env hooks) + self-contained unit tests |
-| `app/src/vendor_prices.rs` | Exact `Relative = 100 * tanh(price/M - 1)` functional form, local M reference window, stock time-unit offset | Offline check against the local persisted `prices_data_v6` snapshot (RMSE ≈ 0.11 pp with local M; raw snapshot not checked in) and unit tests for the formula/local 13:30→midnight window |
+| `app/src/linrules.rs` | Exact `Rule1..Rule4.Match`, `[3,2,1,4]` winner/tie/fallback, `PolicyOption`/`ensureM2PV`/`M3P3`/`P1`/`P5`/`P6`/`P7`, `Limp` | Offline ELF golden vectors (not checked in; optional env hooks) + self-contained unit tests, incl. real-app-log golden vectors (10 variants / 4,088 ticks: exact scores, winners, tie-breaks and all 7 `ruleX scores` log counts — §2.8 item 4(d)) |
+| `app/src/allowance.rs` | Exact `TimeBlockers.Update` (price-ranked blocks), `calcAllowance` budget/rank loop, `calc_energy_allow_times`, `discharge_power_for_block`, `ForecastDisChargePower` fallback | Offline ELF golden vectors (4,000 energy vectors; 27,120 block ops; not checked in; optional env hooks) + self-contained unit tests, incl. real LevelDB/log golden vectors (192-slot 8-block table exact and 40 budget variants / 4,429 log lines exact — §2.8 item 4(c)/(d)) |
+| `app/src/vendor_prices.rs` | Exact `Relative = 100 * tanh(price/M - 1)` functional form, local M reference window, stock time-unit offset | Offline check against persisted `prices_data_v6` snapshots (Snapshot A Nov 25 single `M` 96/96 exact to `round4`; Snapshot B Dec 5 two-segment `k = 59` split 192/192 exact to half-away-from-zero `round4`; local-M `13:30` estimator RMSE ≈ 0.11 pp on Snapshot A — raw snapshots not checked in) + unit tests for formula/window |
 | `app/src/vendor_hysteresis.rs` | Exact `HysteresisCtrl[int8]` state machine for `linscheduled` target-SoC hysteresis | Offline Unicorn ELF golden vectors (3,000 sequences, 45,539 updates, 97,620 queries, 0 mismatches; not checked in, optional `LCE_VENDOR_HYSTERESIS_FIXTURE` env hook) and self-contained unit tests |
 | `app/src/vendor_planner.rs` | Local substitutions + slot execution: relative series, block allowance query, reserve-kind classification, additional conditions, `price_track_calc` → `Limp` → `PlanSlot` | Unit tests (trademark, build/validate, subcondition helpers, schedule hysteresis helper, registration); held-out FI validation in §2.11 |
 
 **Local substitutions (honestly approximate, not claimed as stock cloud data):**
 
-- **Reference mean `M` for `Relative`:** `M1` = mean of local spot over
-  `[yesterday 13:30 local, today 24:00 local)`, `M2` = mean over
-  `[today 13:30 local, tomorrow 24:00 local)` (the phone planner's two-segment
-  windows, computed by `vendor_prices::local_reference_mean` with full-window
-  fallback to the day mean). Slots before today 13:30 use `M1`; all slots from
-  13:30 onward use `M2`, matching the phone/cloud two-segment table. The exact
-  cloud server reference is not available locally; on the SE4 snapshot this
-  local M reproduces cloud `Relative` to ~0.11 pp RMSE. On the FI held-out trace
-  alternative references (single M1/M2, rolling/day/2-day/3-day/5-day means)
-  all scored materially worse, so the phone two-segment estimator is retained.
-- **Threshold template:** captured stock cloud template values
-  `C1=0, C2=0, C3=0, S1=5, S2=5` (from `vendor_cloud_plan_input.json`), not
-  the un-imported `NewSegments` defaults `[-40,-10,0,20,40]` and not the
-  frozen snapshot's all-zero `RelativePrice` (documented in §2.8). These are
-  fixed defaults; the planner has no cloud template input at runtime.
+- **Reference mean `M` for `Relative` (local estimator in `Vendor`, compared
+  with newly verified server behavior):**
+  - **Current `Vendor` code (unchanged):** `M1` = mean of local spot over
+    `[yesterday 13:30 local, today 24:00 local)`, `M2` = mean over
+    `[today 13:30 local, tomorrow 24:00 local)` (`vendor_prices::local_reference_mean`
+    with full-window fallback to the 24 h day mean — for `m1` the call passes
+    `m_today` so fallback is today's 24 h mean). `Vendor` builds `combined`
+    from local spot cache starting at `m_today - 3*86_400` (plus host price
+    fallback) and uses `reference = M1` for slots before `t_1330` (`13:30` local,
+    slot index `54` on non-DST 15-min days) and `M2` at/after `t_1330`. On
+    Snapshot A's Nov 25 prices this local `M` estimator reproduces `Relative`
+    to ~0.11 pp RMSE. On the FI held-out trace alternative references (single
+    `M1`/`M2`, rolling/day/2-day/3-day/5-day means) all scored materially worse,
+    so the two-segment estimator was retained.
+  - **Proven server provenance of `prices_data_v6` (`Relative` and `Absolute`):**
+    in 2.36.8 ELF the battery fetches `/bmt/get-electricity-price-percents-v2`
+    via `bhsdk.(*bh).GetElecPricePercentsOfFlexTimeUnit` (`0x5c52c8`; HTTP POST
+    path string `/bmt/get-electricity-price-percents-v2`, request
+    `GetElecPricePercentsV2Req` `{Day, DeviceID, Model, Month, Year, Page,
+    PageSize}` — `PageSize` `0x8c` = 140 in `updater/fetcher.NewPricesFetchFunc.func1`
+    `0x7ba6ac`, paginated `math.Ceil(Total/PageSize)` pages). The response struct
+    `GetElecPricePercentsV2Rsp` (`0x1d3d4f8`, 32 B) is `{Total int, PriceGap int,
+    Relative []float64 @8, Absolute []float64 @20}`. The fetcher concatenates
+    the two parallel `[]float64` slices across pages and `updater.fetchAndSetTodayData`
+    (`0x7b4c84`) / `fetchAndSetTomorrowData` pair them verbatim into
+    `pricetypes.PriceValues{Relative: rel[i], Absolute: abs[i]}` (16-byte struct
+    `0x1d0258c` — pure `vldr`/`vstr` copies at the same index `i`, **no
+    arithmetic**) → `PricesData.SetTodayData` (`0x7b716c`, `Daily{Prices,
+    Size, Time}`) → LevelDB `prices_data_v6` (`Curr`, `Next`). There is **no
+    Go `math.Tanh` in the `bmt-go` symbol table** (only `modernc.org/libc.Xtanh`
+    from SQLite's C library). **Conclusion: `Relative`, its `M1`/`M2` reference
+    means and its segment split slot `k` are computed server-side and stored
+    verbatim on the gateway** — `k` is not computed on the battery from a fixed
+    13:30 clock rule.
+  - **Snapshot B (`prices_data_v6`, Dec 5, 192 slots — exact fit):**
+    - `Relative[i]` equals **`round4_half_away_from_zero(100 * tanh(Absolute[i] /
+      M_seg - 1))`** for **192/192 slots exactly** (`M_seg` piecewise constant).
+    - Split slot is **`k = 59` (`14:45` local today)** — slots `i < 59` use `M1`,
+      slots `i >= 59` (through tomorrow 23:45, end of the 192-slot `Curr`+`Next`
+      array) use `M2` — **not** `k = 54` (`13:30`). Verified in self-contained
+      unit test `real_dec5_relative_uses_tanh_with_1445_split_not_1330` in
+      `app/src/vendor_prices.rs`.
+    - **Vivid real-world impact of the `k` boundary on slot sign:** slot 58
+      (`14:30` local) has `Absolute = 3.13` SEK/kWh and true `Relative =
+      -19.5152` (`< C2 = -18` → last slot of charge block 0); slot 59 (`14:45`
+      local) has `Absolute = 3.2211` SEK/kWh — only 2.9% higher price — yet true
+      `Relative = +8.5259` (`> S1 = -16` → discharge block 1). That 28.04 pp jump
+      in `Relative` across a nearly flat price boundary is caused by `M`
+      dropping from `M1 = 3.9012` to `M2 = 2.9675` at `k = 59`. Conversely,
+      evaluating slot 58 with `M2` would give `Relative = +5.4713` (above
+      `S1 = -16`, discharge side instead of charge `< C2`) and evaluating slot
+      59 with `M1` would give `Relative = -17.2591` (inside the `[-18, -16]`
+      skipped middle band → `NO_BLOCK` `Allowance = 0` instead of discharge) —
+      so applying the wrong segment mean changes slot classifications
+      completely.
+    - `M2` = **`mean(Absolute[59:192])`** = `mean(A[k:])` over `[today 14:45,
+      tomorrow 24:00 local)` = **`2.967478947368` SEK/kWh**, inside its
+      rounding-consistent interval `[2.967478944320, 2.967479049033]` — exact
+      match to the phone `rpn` closed form `M2 = mean(p[k:])`. (Not
+      tomorrow-only mean `mean(A[96:192]) = 2.901580`.)
+    - `M1` consistent interval from slots `0..58` is
+      **`[3.901223595353, 3.901223749193]` SEK/kWh** (midpoint `3.901223672`);
+      `M1` midpoint together with `M2 = mean(A[59:])` gives **192/192** exact
+      `round4` values. `M1`'s exact window start cannot be computed from
+      `prices_data_v6` alone because `Curr` starts at today 00:00 (yesterday's
+      prices are absent); a phone-style 24 h-shifted window
+      `[today k − 24h, today 24:00 local)` of `192 - k = 133` slots (matching
+      the phone `rpn` `M1` exact rational denominator `133` observed at `k = 59`
+      on Dec 26) would imply yesterday `14:45`–`24:00` mean `Absolute` ≈ `6.396`
+      SEK/kWh — **plausible but unproven** without yesterday's prices.
+    - By analogy with phone `rpn` (where `k` tracked cached-plan generation
+      boundary and varied across days: `k = 54` on Dec 29, `k = 59` on Dec 26),
+      `k = 59` on Dec 5 and `k = 59` on phone Dec 26 suggest server generation /
+      segment timing varies by day rather than being fixed at 13:30. Caveat:
+      `prices_data_v6` `Daily` has only `{Prices, Size, Time}` (no generation
+      timestamp field), so linking `prices_data_v6`'s `k` directly to generation
+      time is **inferred by analogy**, not proven from a timestamp field.
+  - **Snapshot A (`prices_data_v6`, Nov 25 `Curr` only, `Next` empty):** all 96
+    `Curr` slots (`0..95`) share **one single constant `M`** (interval
+    `[3.052732331206, 3.052732407264]` SEK/kWh, midpoint `3.052732369`; ~1.06%
+    above `mean(A[0:96]) = 3.02082` — not today's mean, so not `M2 = mean(A[k:])`
+    over a suffix starting within `Curr` where `M` equaled today's mean).
+    Consistent with all slots receiving `M1` when only one day's prices were
+    present (`Next` empty) or a single-segment server response for that partial
+    window; exact server branch cannot be proven from client ELF because `M` is
+    computed server-side. Even there `tanh` with constant `M` matches 96/96 to
+    `round4` (interval width `7.6e-8` SEK).
+  - **Offline error decomposition of `Vendor`'s fixed-`13:30` local `M` on Dec 5
+    prices** (computed on the 192 `Absolute` values — `tanh(A/M-1)` is invariant
+    to multiplying both `A` and `M` by the same constant, while Nordpool spot vs
+    tariff-inclusive `Absolute` also differs by additive markup/fees):
+    - With **exact true `M1`** (interval midpoint) but fixed `13:30` split
+      `k = 54` and `m2 = mean(A[54:192]) = 2.966996`: **RMSE 3.77 pp** and
+      **5/192** mismatches on `Relative` threshold flags (`< C1`, `< C2`,
+      `> S1`, `> S2`) — all 5 in slots `54..58` (`13:30`–`14:45`), **0** in
+      slots `0..53`.
+    - With `Vendor`'s **fixed `k = 54` + `m1` fallback** to today's 24 h mean
+      (`2.939511` when yesterday prices are missing from `combined`, vs true
+      `M1 ≈ 3.901224` — a ~25% underestimate of `M1`): **RMSE 12.67 pp** and
+      **59/192 slots flip at least one `C1/C2/S1/S2` threshold comparison**
+      (54 in slots `0..53` from `m1` fallback, 5 in slots `54..58` from the
+      wrong split). (`C1=C2=-18`, `S1=S2=-16` here, so all four flags flip on
+      the same 59 slots.)
+    - Practical interpretation: in normal live runs `Vendor`'s 3-day `combined`
+      spot cache includes yesterday so `m1` usually avoids the today-mean
+      fallback; residual risks are then fixed `13:30` vs true server `k` (on
+      Dec 5: 5 slots differ, 3.77 pp RMSE, 5 threshold flips) and `M1` window
+      start `yesterday 13:30` vs server's apparent `yesterday k` (unquantified
+      here without yesterday prices). If local spot cache lacks yesterday
+      (fresh install, small `price_cache_days`, cache gaps), `m1` fallback is a
+      large error source on narrow-band templates. Narrow bands like Snapshot
+      B's `[-18, -16]` (2 pp span) make block membership and `Rule` thresholds
+      far more sensitive to multi-pp `Relative` shifts than wide `0/5` bands.
+- **Threshold template (`C1/C2/C3/S1/S2`):** `Vendor` hardcodes `STOCK_C1 = 0`,
+  `STOCK_C2 = 0`, `STOCK_C3 = 0`, `STOCK_S1 = 5`, `STOCK_S2 = 5` (originally from
+  phone/cloud settings input `vendor_cloud_plan_input.json`), used for both
+  `TimeBlockers.update` (`C2`, `S1`) and `FactorInputs.buy_price` flags — not
+  the un-imported `NewSegments` defaults `[-40,-10,0,20,40]`. Real on-battery
+  `st_price_track.RelativePrice` values observed in stock snapshots/logs differ
+  from these and from each other: Snapshot A had all-zero `0,0,0,0,0`
+  (`PriceName: ""`, §2.8 item 3), Snapshot B had `-18,-18,0,-16,-16`
+  (`PriceName: "Sweden SE4"`, `TemplateType: "Default"`, §2.8 item 4(b)), and the
+  pre-2.34.15 `explain lin` log had `-8,-8,0,-3,10` (`Default`). `TimeBlockers.update`
+  puts `p < c2` into charge blocks and `p > s1` into discharge blocks, skipping
+  the inclusive band `c2 <= p <= s1` (`allowance.rs` — strict `<` and `>` at
+  boundaries, though Snapshot B's 13 skipped values all happened to lie
+  strictly inside `(-18, -16)`). Under `Vendor`'s `C2=0, S1=5` the skipped band
+  is `[0, 5]` (5 pp wide) and splits sit at `0`/`5` instead of `-18`/`-16`
+  (2 pp band `[-18, -16]`), producing different block partitions. `Vendor` has
+  no on-battery `st_price_track` input at runtime.
 - **No-PV MPPT / reserve classification:** `MpptEfficiency = 1` (exact
   `CalcEfficiency` no-PV branch), `ReservePeakShavingKind = 0`, non-balancing
   `GetActualSocConditions = (true,true)`. Effective local reserve thresholds:
@@ -1526,31 +2128,64 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   may use a filtered/displayed SoC scale; 2/7 remains an FI-calibrated local
   approximation selected on all 12 leave-one-day-out folds, not direct stock
   `Original` equivalence); emergency = host reserve floor (`input.reserve_percent`,
-  clamped 5..95, host safety); smart = 76 from the captured cloud setting (at
-  least emergency+1); fully=100/plenty=98. `GetPeakShavingC` effective
-  discharge-budget/soc-cond floor = `max(emergency, 10)` (stock fallback to
-  reserve `Emergency` when peak shaving disabled, clamped >=10).
+  clamped 5..95, host safety); `smart` = `max(STOCK_SMART_DEFAULT=76, emergency + 1)`;
+  local `plenty` cut point `98`. Local `reserve_kind` (`vendor_planner.rs`) is a
+  **stateless** pure function of `(soc.round(), emergency, smart)` returning
+  `0x800`/`0x001`/`0x002`/`0x004`/`0x008`/`0x010`/`0x020` tiers. Stock instead
+  computes `ReserveKind` from **`Original` (or `Balancing`) `ReserveThresholds`**
+  via **stateful `SegmentBuffer` comparer buffers** (`initReserveBuffers`,
+  `SegmentBuffer` upper/lower threshold history across ticks) where `GetSmart`/
+  `GetEmergency` read `Original.Smart`/`Original.Emergency`. On Snapshot B
+  `Original.Smart/Emergency` = `27`/`12` (`srt`/`ert` `25`/`10` via
+  `UnDecorateSOC`/`calcOriginalSoc`, with `UpdateReserveByMode` clamps
+  `Original.Emergency >= 10` and `Original.Smart <= Original.Plenty`), whereas
+  `Template.Smart = 76` is only the un-overridden cloud template reserve — so
+  `Vendor`'s `smart = 76` keeps SoC values in `(12, 76]` in tier `0x008` (`smart`)
+  that stock classifies against `Original.Smart = 27`. `GetPeakShavingC`
+  discharge-budget/soc-cond floor in `Vendor` is `max(emergency,
+  STOCK_PEAK_SHAVING_C=10)` on host `reserve_percent`; stock `GetPeakShavingC`
+  with peak shaving disabled returns `Original.Emergency` itself (`12` on
+  Snapshot B, not raw user `ert` `10` and not `PS.C` `23`).
 - **Block allowance budgets:** `MaxSoc` = host `max_soc_percent` clamped to the
   planning floor; charge power = host `charge_limit_w`; discharge power =
   `discharge_power_for_block` with the stock empty `power_forecast` behavior
-  (all hourly values 0 → exact `100 W` fallback, discount 0 → 1.0). So charge
-  allowance is ranked/budgeted by SoC/charge power, while discharge allowance
-  is effectively block membership in the common no-forecast case.
-- **Additional conditions:** `socAdditionalCondition` and
-  `surplusAdditionalCondition` use the exact formulas from §2.4.5. Follow-up
-  ELF/Unicorn audit confirmed both Rust formulas match the real ELF on
-  1,105/1,105 FI slots; with zero load/solar the surplus condition is false and
-  soc condition reduces to "exists slot `t` in
-  `[floor(now,tu), floor(now,1h)+24h)` with `Relative(t) > S1`". Note stock
-  `ProvideLoadForecastNext24HoursItem` is **not household load** — it returns
-  the rotated `PowerForecastData.DisChargePower[(now.Hour()+h)%24]` array
-  (zero when absent); local code therefore uses zeros for `load24` and host
-  `pv` for the solar 24-hour array, aligned to the current hour floor. Stock
-  `IsEvCharging` is only true on HP5000 (`GetAdvanceStatus==2`), so local
-  `FactorInputs.is_ev_charging` is false while `ev_slots` still suppresses
-  plan output. Stock `IsSellBackToGridEnabled` is VPP enable && !selling-limit
-  (default false), not host `sell_from_battery`; with no-PV `MpptEfficiency=1`
-  that flag only affects policy labels, not mode.
+  (all hourly values 0 → exact `100 W` fallback, discount 0 → 1.0). So in `Vendor`
+  discharge `A` is large and discharge allowance is often block membership
+  (subject to rank exclusions when `A` is smaller than remaining slot count).
+  Snapshot B shows a populated stock `power_forecast` (`DisChargePower` mean
+  `1,206.83`, `DiscountCoefficient = 0.85`) makes `A` small enough to ration
+  discharge slots by price rank (§2.8 item 4(f) table: 29/36 today slots allowed
+  at SoC 20% vs 36/36 under 100 W). Also note a structural evaluation difference:
+  stock `GetAllowance()` queries only the **current** `now` offset `x ∈ 0..95`
+  on each tick, whereas `Vendor` builds a 48 h `PlanSlot` table and calls
+  `calc_allowance_with_budgets` for **each future slot `i`** with `offset = i`
+  (`0..191`) and simulated SoC — inherent to turning a reactive per-tick gate
+  into a forward plan, but distinct from stock's tick-by-tick behavior.
+- **Additional conditions and PV/VPP factor flags:** `socAdditionalCondition`
+  and `surplusAdditionalCondition` use the exact formulas from §2.4.5 (both
+  boolean-exact vs ELF on 1,105/1,105 FI slots for the given inputs). Stock
+  `load24` is `PowerForecastData.DisChargePower[(H+h)%24]` (rotated with modulo
+  24) and stock `solar24` is `solar_forecast.Items[H+j]` (no modulo wrap on
+  `Items`); `Vendor` passes **`load24 = []` (all zeros)** together with **host
+  `input.pv`** as `solar24` — mixing zero load with nonzero PV can overstate
+  `ProvideNetEnergySurplusEnergy` and `surplusAdditionalCondition` compared
+  with stock where `power_forecast.DisChargePower` (household load proxy, e.g.
+  `674`/`1,017 Wh` at hours 13/14 on Snapshot B) offsets solar. On Snapshot B
+  specifically, stock `ProvideNetEnergySurplusEnergy() == 0` for all hours,
+  which reduces `socAdditionalCondition` to its `rel > S1` price-window form.
+  Other factor flags in `Vendor` are fixed or host-derived rather than stock
+  settings: `is_third_party_pv: false` hardcoded (stock `IsThirdPartyPv` =
+  `Pv.GetType() == 1` — **true** on Snapshot B and in the correspondent's log,
+  and third-party PV gates `Rule` branches and `M2PVConditions`),
+  `m2pv_conditions: false`, `is_pv_prefer_load: false` (stock true when
+  `DistPreferences["ai"] == 2`, as on Snapshot B), `is_selling_protect_limited:
+  false`, and `is_sell_back_to_grid_enabled: input.sell_from_battery` (stock is
+  `VirtualPowerPlant.IsEnabled() && !SellingProtect.IsLimit()` — false on
+  Snapshot B where VPP `toggle` is false; with `MpptEfficiency=1` its main
+  `Vendor` effect is limited, while on third-party PV / strong-MPPT machines
+  stock `is_third_party_pv`/`is_sbtg_enabled` also steer rule/policy branches).
+  `IsEvCharging` is false in `FactorInputs` (stock HP5000-only
+  `GetAdvanceStatus == 2`) while `ev_slots` still suppresses output locally.
 - **`Limp` mode → `PlanSlot`:** `M2` → `Charge` limited by host
   `charge_limit_w`, host `max_soc` room, and calibrated SoC-band caps at stock
   reserve cut points (`<=7%`: 1.5 kW, `<=76%`: 8.5 kW, `<=98%`: 6.0 kW,
@@ -1567,13 +2202,26 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   slots are 48 h from local midnight and unavailable future prices error rather
   than inventing data. Stock `State.Soc` is an integer uint16; local SoC is
   rounded to integer percent before threshold/band checks.
-- **Scheduled path note:** the stock `linscheduled` path (index 23) runs only
-  with a fresh AI/traditional schedule; `PlannerInput` has no local AI schedule
-  payload and the frozen stock DB had an invalid/expired AI schedule, so the
-  default `Vendor` planner uses `linpricetrack`. The exact hysteresis helper
-  (`scheduled_limp`) is retained/tested in `vendor_planner.rs` using
-  `vendor_hysteresis` so a local schedule source can drive it later without
-  changing the stock rule semantics.
+- **Scheduled path note (why `Vendor` runs `linpricetrack` even when stock runs
+  `linscheduled`):** stock `linscheduled` (index 23) preempts `linpricetrack` on
+  every tick where the active schedule (`Traditional` when `IsScheduledMode()`,
+  else AI `ReserveScheduledAi.GetByTime`) validates (`scheduledType` 4 or 16).
+  Both real DB snapshots examined here actually had valid AI schedules active
+  in part of the day: Snapshot A's real `/root/db/db` had fresh non-`-128` AI
+  hours 15–23 covering archive time (~`17:59`–`18:31` local, §2.8 item 1), and
+  Snapshot B had a fresh 24 h AI schedule imported by `0x1A` at 16:15 local
+  covering 100% of quarters until next-day 16:15 (`0` hold quarters and `-10`
+  discharge quarters, §2.8 item 4(a)). `Vendor` nevertheless plans only with
+  `linpricetrack` because `PlannerInput` carries no local AI/traditional schedule
+  table or `st_reserve_mode` and `Vendor` is scoped to emulating `linpricetrack`
+  — a documented scope boundary, **not** because stock `linscheduled` was invalid
+  in those snapshots. The exact hysteresis helper (`scheduled_limp`) is
+  retained and unit-tested in `vendor_planner.rs` using `vendor_hysteresis` so a
+  local schedule source can drive `linscheduled` SoC hysteresis later without
+  changing stock rule semantics. (Any such future integration must also model
+  `CheckScheduledType` mode gating, per-quarter `-128` vs `0` distinction, 24 h
+  `UpdateAt` freshness and quarter-by-quarter interleaving with `linpricetrack`
+  on `-128`/stale slots, and `linscheduled` ignoring `Allowance`.)
 
 ### 2.11 Held-out validation of `Vendor` on FI stock trace (2026-11-29..12-10)
 

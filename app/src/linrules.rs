@@ -700,4 +700,242 @@ mod tests {
         let f_nopull = FactorInputs::default();
         assert_eq!(price_track_calc(&f_nopull).rule, None);
     }
+
+    // Derived real-data golden vectors from the correspondent's stock app log
+    // (`tredjepartsväxelriktare, SE4`, older firmware pre-2.34.15; timestamps in
+    // that log read 2026-03-24 alongside Oct–Dec startup lines). Verifies exact
+    // Rule1..4 scores, price_track_calc winners and multiplicity-weighted
+    // `ruleX scores Y` log counts. These 10 variants cover a branch subset
+    // common to 2.35.7 and 2.36.8 (mrk=5 smart, eff=1 weak, soc_cond=true,
+    // surplus_cond=false, non-balancing actual-SoC gates true).
+
+    #[test]
+    fn real_explain_lin_variants_match_scores_winners_and_counts() {
+        use std::collections::BTreeMap;
+        type VariantRow = (
+            usize,
+            &'static str,
+            f64,
+            f64,
+            f64,
+            f64,
+            f64,
+            f64,
+            i8,
+            [u8; 4],
+            u8,
+        );
+        let variants: &[VariantRow] = &[
+            (
+                451usize,
+                "rule4",
+                -2.01f64,
+                0.82f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 0, 3],
+                3u8,
+            ),
+            (
+                451usize,
+                "rule3",
+                17.61f64,
+                0.98f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 3, 0],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule3",
+                35.66f64,
+                1.14f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 3, 0],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule4",
+                2.17f64,
+                0.85f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 0, 3],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule4",
+                1.85f64,
+                0.85f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 0, 3],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule2",
+                -12.32f64,
+                0.73f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                1i8,
+                [0u8, 3, 0, 3],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule2",
+                -11.01f64,
+                0.74f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                1i8,
+                [0u8, 3, 0, 3],
+                3u8,
+            ),
+            (
+                450usize,
+                "rule3",
+                23.76f64,
+                1.04f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 3, 0],
+                3u8,
+            ),
+            (
+                428usize,
+                "rule3",
+                14.5f64,
+                0.96f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 3, 0],
+                3u8,
+            ),
+            (
+                58usize,
+                "rule3",
+                30.78f64,
+                1.1f64,
+                -8.0f64,
+                -8.0f64,
+                -3.0f64,
+                10.0f64,
+                -1i8,
+                [0u8, 0, 3, 0],
+                3u8,
+            ),
+        ];
+        let mut score_counts: BTreeMap<(u8, u8), usize> = BTreeMap::new();
+        let mut winner_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for &(n, expected_rule, rel, abs, c1, c2, s1, s2, allowance, scores, win_score) in variants
+        {
+            let f = FactorInputs {
+                buy_price: BuyPriceFlags {
+                    is_negative: abs < 0.0,
+                    greater_than_s1: rel > s1,
+                    greater_than_s2: rel > s2,
+                    less_than_c1: rel < c1,
+                    less_than_c2: rel < c2,
+                    less_than_equal_s1: rel <= s1,
+                    less_than_equal_s2: rel <= s2,
+                },
+                mppt_efficiency: 1,
+                reserve_kind: 0x008,
+                reserve_peak_shaving_kind: 0,
+                buy_addition_cond: allowance,
+                is_sell_back_to_grid_enabled: true,
+                is_selling_protect_limited: false,
+                is_third_party_pv: true,
+                is_soc_additional_condition_satisfied: true,
+                is_surplus_additional_condition_satisfied: false,
+                is_ev_charging: false,
+                is_pv_dist_prefer_load: false,
+                is_peak_shaving_enabled: false,
+                is_peak_shaving_triggered: false,
+                is_actual_soc_allow_charge: true,
+                is_actual_soc_allow_discharge: true,
+                has_bsensor: true,
+                support_3: true,
+                pull: true,
+                has_built_in_pv: false,
+                neg_price_additional_supported: false,
+                pv_supply_custom_supported: false,
+                ..Default::default()
+            };
+            let got_scores = [
+                rule1_match(&f).score,
+                rule2_match(&f).score,
+                rule3_match(&f).score,
+                rule4_match(&f).score,
+            ];
+            assert_eq!(
+                got_scores, scores,
+                "rule scores for variant {:?}",
+                expected_rule
+            );
+            let pt = price_track_calc(&f);
+            assert_eq!(pt.rule, Some(expected_rule));
+            assert_eq!(pt.winner_score, win_score);
+            for (i, sc) in got_scores.iter().enumerate() {
+                *score_counts.entry((i as u8 + 1, *sc)).or_insert(0) += n;
+            }
+            *winner_counts.entry(expected_rule).or_insert(0) += n;
+        }
+        let expected_score_counts: &[(u8, u8, usize)] = &[
+            (1, 0, 4088),
+            (2, 0, 3188),
+            (2, 3, 900),
+            (3, 0, 2251),
+            (3, 3, 1837),
+            (4, 0, 1837),
+            (4, 3, 2251),
+        ];
+        assert_eq!(score_counts.len(), expected_score_counts.len());
+        for &(r, sc, count) in expected_score_counts {
+            assert_eq!(
+                score_counts.get(&(r, sc)).copied().unwrap_or(0),
+                count,
+                "rule {} score {}",
+                r,
+                sc
+            );
+        }
+        assert_eq!(winner_counts.get("rule2").copied().unwrap_or(0), 900);
+        assert_eq!(winner_counts.get("rule3").copied().unwrap_or(0), 1837);
+        assert_eq!(winner_counts.get("rule4").copied().unwrap_or(0), 1351);
+        // Rule4 scored 3 on 2,251 ticks (1,351 wins + 900 ties lost to Rule2).
+        assert_eq!(*score_counts.get(&(4, 3)).unwrap(), 2_251);
+    }
 }

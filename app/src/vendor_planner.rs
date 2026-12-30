@@ -19,18 +19,27 @@
 // docs/VENDOR_PLANS.md section 2.
 
 use lce_planner_api as api;
-use lce_planner_api::{Intent, Plan, PlanSlot, Planner, PlannerError};
+use lce_planner_api::{
+    Intent, Plan, PlanSlot, Planner, PlannerError, SettingKind, SettingSpec, SettingValue,
+};
 
 pub const PLANNER_ID: &str = "vendor";
 const PLANNER_LABEL: &str = "Vendor";
 
 const SLOT_SECS: i64 = 900;
 
-// Captured stock price-template thresholds (`vendor_cloud_plan_input.json`:
+const SETTING_C1: &str = "c1";
+const SETTING_C2: &str = "c2";
+const SETTING_S1: &str = "s1";
+const SETTING_S2: &str = "s2";
+const SETTING_SMART_RESERVE: &str = "smart_reserve";
+
+// Default stock price-template thresholds (`vendor_cloud_plan_input.json`:
 // smart=76, s1=s2=5, c1=c2=c3=0). NewSegments defaults are
 // [-40,-10,0,20,40] and the frozen snapshot had all-zero RelativePrice; these
-// are the local default threshold template used when no vendor template is
-// available at runtime.
+// are the local default threshold template used when the user has not set
+// planner threshold overrides. Other observed unit templates (e.g.
+// -18/-18/-16/-16 or -8/-8/-3/10) can be entered as advanced settings.
 const STOCK_C1: f64 = 0.0;
 const STOCK_C2: f64 = 0.0;
 const STOCK_C3: f64 = 0.0;
@@ -102,7 +111,62 @@ impl Planner for VendorPlanner {
     }
 
     fn description(&self) -> &'static str {
-        "Emulates the stock on-battery local price-tracking behavior (rule scoring and ranked charge/discharge allowances) using only local spot prices, clock, battery state and host load/PV forecasts. This is a local approximation of firmware behavior, not an official vendor plan."
+        "Emulates the stock on-battery AI price-tracking behavior (rule scoring and ranked charge/discharge allowances) for units running in AI mode without phone-app schedule blocks, using only local spot prices, clock, battery state and host load/PV forecasts. This is a local approximation of firmware behavior, not an official vendor plan."
+    }
+
+    fn settings(&self) -> Vec<SettingSpec> {
+        let threshold = |key: &str, label: &str, help: &str, default: f64| SettingSpec {
+            key: key.into(),
+            label: label.into(),
+            help: help.into(),
+            kind: SettingKind::Number,
+            default: SettingValue::Number(default),
+            unit: "%".into(),
+            min: Some(-100.0),
+            max: Some(100.0),
+            step: Some(1.0),
+            options: Vec::new(),
+            advanced: true,
+        };
+        vec![
+            threshold(
+                SETTING_C1,
+                "C1 relative-price threshold",
+                "Relative-price scale is 100*tanh(price/reference - 1) in percent. C1 sets the cheap C1 flag in rule scoring (slots strictly below C1). Default 0; observed unit templates include -18 and -8.",
+                STOCK_C1,
+            ),
+            threshold(
+                SETTING_C2,
+                "C2 relative-price threshold",
+                "Slots strictly below C2 form charge blocks for the ranked discharge/charge allowance budget and set the cheap C2 flag in rule scoring. Default 0; observed unit templates include -18 and -8.",
+                STOCK_C2,
+            ),
+            threshold(
+                SETTING_S1,
+                "S1 relative-price threshold",
+                "Slots strictly above S1 form discharge blocks for the ranked allowance budget, set the S1 rule flags and bound the 24 h peak window in the SoC additional condition. Default 5; observed unit templates include -16 and -3. Narrow bands (e.g. C2=-18, S1=-16) differ strongly from the 0/5 default.",
+                STOCK_S1,
+            ),
+            threshold(
+                SETTING_S2,
+                "S2 relative-price threshold",
+                "S2 sets the greater-than-S2 / at-most-S2 flags in rule scoring (relative-price scale). Default 5; observed unit templates include -16 and 10.",
+                STOCK_S2,
+            ),
+            SettingSpec {
+                key: SETTING_SMART_RESERVE.into(),
+                label: "Smart reserve SoC threshold".into(),
+                help: "SoC percent boundary of the smart reserve band in local reserve-kind classification and the surplus additional condition (stock Original Smart reserve level). Default 76; observed around 27-76 depending on unit reserve settings. Also keep the driver reserve floor near the unit's emergency reserve (e.g. 12%), since it sets local emergency and peak-shaving-C floors.".into(),
+                kind: SettingKind::Number,
+                default: SettingValue::Number(STOCK_SMART_DEFAULT),
+                unit: "%".into(),
+                min: Some(5.0),
+                max: Some(99.0),
+                step: Some(1.0),
+                options: Vec::new(),
+                advanced: true,
+            },
+        ]
     }
 
     fn plan(&self, input: &api::PlannerInput) -> Result<Plan, PlannerError> {
@@ -110,6 +174,18 @@ impl Planner for VendorPlanner {
             crate::prices::local_cached_spot_range(input.now - 2 * 86_400, input.now + 3 * 86_400);
         build_vendor_plan(input, &spot)
     }
+}
+
+fn number_setting(input: &api::PlannerInput, key: &str, default: f64, min: f64, max: f64) -> f64 {
+    input
+        .settings
+        .get(key)
+        .and_then(|v| match v {
+            SettingValue::Number(x) if x.is_finite() => Some(*x),
+            _ => None,
+        })
+        .unwrap_or(default)
+        .clamp(min, max)
 }
 
 fn local_offset(ts: i64) -> i64 {
@@ -308,8 +384,8 @@ fn first_peak_window(rel_series: &[(i64, f64)], now: i64, tu: i64, s1: f64) -> O
 }
 
 /// Exact `socAdditionalCondition.IsSocAdditionalConditionSatisfied`
-/// (`0x805f0c`) with local forecasts. Returns `false` when no peak window is
-/// found (no future price > S1 in the next 24 h).
+/// (`0x805f0c`) with local forecasts and S1 threshold `s1`. Returns `false`
+/// when no peak window is found (no future price > S1 in the next 24 h).
 #[allow(clippy::too_many_arguments)]
 fn soc_additional_condition(
     now: i64,
@@ -320,8 +396,9 @@ fn soc_additional_condition(
     load_series: &[(i64, f64)],
     solar_series: &[(i64, f64)],
     tu: i64,
+    s1: f64,
 ) -> bool {
-    let Some((start, end)) = first_peak_window(rel_series, now, tu, STOCK_S1) else {
+    let Some((start, end)) = first_peak_window(rel_series, now, tu, s1) else {
         return false;
     };
     if end <= start {
@@ -405,8 +482,10 @@ fn reserve_kind(soc: f64, emergency: f64, smart: f64) -> u16 {
 /// Exact `scheduled.handler.calc` core (see docs §2.3.1): SoC-target
 /// hysteresis using the verified `HysteresisCtrl[int8]` port. Stock uses this
 /// only when a fresh AI/traditional schedule is present; local PlannerInput
-/// carries no AI schedule payload, so the default vendor planner drives the
-/// price-tracking path. Kept here so schedule support can be enabled locally.
+/// carries no AI schedule payload, and `Vendor` intentionally emulates only
+/// the AI price-tracking path (phone-app / `0x1A` schedule blocks are out of
+/// scope — the host drives AI-mode units directly over MQTT/HA). Helper kept
+/// as unit-tested coverage of the verified `HysteresisCtrl` wrapper.
 #[allow(dead_code)]
 fn scheduled_limp(
     target: i8,
@@ -501,14 +580,25 @@ pub fn build_vendor_plan(
         SLOT_SECS
     };
     let slot_h = slot_secs as f64 / 3600.0;
-    let mut host_series: Vec<(i64, f64)> =
-        input.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+    // PlannerInput prices are import EUR/kWh while local cached spot slots are
+    // price per MWh (`eur_mwh`): convert host prices to per-MWh scale so host
+    // fallback slots never mix per-kWh numbers into per-MWh spot series (a
+    // 1000x jump would otherwise pin tanh Relative at -100 / +100).
+    let mut host_series: Vec<(i64, f64)> = input
+        .prices
+        .iter()
+        .map(|(s, imp, _)| (*s, *imp * 1000.0))
+        .filter(|(_, p)| p.is_finite())
+        .collect();
     host_series.sort_by_key(|s| s.0);
+    host_series.dedup_by_key(|s| s.0);
 
+    // Zero and negative spot prices are real published prices and feed both
+    // tanh Relative and the is_negative flag; only non-finite entries dropped.
     let mut spot_sorted: Vec<(i64, f64)> = spot
         .iter()
         .copied()
-        .filter(|(_, p)| p.is_finite() && *p > 0.0)
+        .filter(|(_, p)| p.is_finite())
         .collect();
     spot_sorted.sort_by_key(|s| s.0);
     spot_sorted.dedup_by_key(|s| s.0);
@@ -530,13 +620,9 @@ pub fn build_vendor_plan(
         find_price(&host_sorted, ts).map(|p| (p, false))
     };
 
-    // Combined series for local reference mean (spot values preferred, host
-    // fallback fills gaps). `local_reference_mean` matches the phone M1/M2
-    // reference window; we call it for today's M1 and the next-day reference
-    // used after 13:30.
-    // Build on the m_today slot lattice: local_reference_mean looks up exact
-    // quarter timestamps (t1330 / local midnight), so stepping from an
-    // unaligned input.now would put every entry off-grid and find n == 0.
+    // Fallback combined series for reference means when pure spot does not
+    // cover the full reference window: spot values preferred, unit-normalized
+    // host prices filling gaps on the m_today quarter lattice.
     let mut combined: Vec<(i64, f64)> = Vec::new();
     let mut t = m_today - 3 * 86_400;
     let end = m_today + 6 * 86_400;
@@ -544,27 +630,43 @@ pub fn build_vendor_plan(
         if let Some((p, _)) = price_for_ts(t) {
             combined.push((t, p));
         }
-        t += slot_secs;
+        t = t.saturating_add(slot_secs);
     }
     combined.sort_by_key(|s| s.0);
     combined.dedup_by_key(|s| s.0);
 
-    let m1 = crate::vendor_prices::local_reference_mean(
-        &combined,
-        m_today,
+    // Prefer complete-window pure-spot means for M1 and M2 so tariff-inclusive
+    // host import prices are never averaged into spot reference levels. Only
+    // when spot lacks part of the window do we fall back to `combined` (and
+    // ultimately today's/tomorrow's mean via local_reference_mean).
+    let t1330_yesterday = local_clock_of_day(day_num - 1, 13 * 3600 + 30 * 60);
+    let m1 = crate::vendor_prices::complete_window_mean(
+        &spot_sorted,
+        t1330_yesterday,
         m_tomorrow,
         slot_secs,
-        local_offset,
     )
+    .or_else(|| {
+        crate::vendor_prices::local_reference_mean(
+            &combined,
+            m_today,
+            m_tomorrow,
+            slot_secs,
+            local_offset,
+        )
+    })
     .ok_or_else(|| PlannerError("Vendor: no prices available for reference mean".into()))?;
-    let m2 = crate::vendor_prices::local_reference_mean(
-        &combined,
-        m_tomorrow,
-        m_day2,
-        slot_secs,
-        local_offset,
-    )
-    .unwrap_or(m1);
+    let m2 = crate::vendor_prices::complete_window_mean(&spot_sorted, t_1330, m_day2, slot_secs)
+        .or_else(|| {
+            crate::vendor_prices::local_reference_mean(
+                &combined,
+                m_tomorrow,
+                m_day2,
+                slot_secs,
+                local_offset,
+            )
+        })
+        .unwrap_or(m1);
 
     let n_slots = ((m_day2 - m_today) / slot_secs).max(0) as usize;
     if n_slots < 24 {
@@ -591,9 +693,16 @@ pub fn build_vendor_plan(
     // `TimeBlockers.Update(AllValues(), C2, S1)` with indices starting at local
     // midnight today. Days shorter/longer than 96 slots are still handled by
     // the same slot-index offsets.
+    let c1 = number_setting(input, SETTING_C1, STOCK_C1, -100.0, 100.0);
+    let c2 = number_setting(input, SETTING_C2, STOCK_C2, -100.0, 100.0);
+    let s1 = number_setting(input, SETTING_S1, STOCK_S1, -100.0, 100.0);
+    let s2 = number_setting(input, SETTING_S2, STOCK_S2, -100.0, 100.0);
+    let smart_setting =
+        number_setting(input, SETTING_SMART_RESERVE, STOCK_SMART_DEFAULT, 5.0, 99.0);
+
     let mut tb = crate::allowance::TimeBlockers::default();
     let rel_values: Vec<f64> = rels.iter().map(|(_, r)| *r).collect();
-    tb.update(&rel_values, STOCK_C2, STOCK_S1);
+    tb.update(&rel_values, c2, s1);
 
     let slice_per_hour = (3600 / slot_secs).max(1);
     let offset_now = crate::vendor_prices::time_unit_offset(
@@ -604,7 +713,7 @@ pub fn build_vendor_plan(
     ) as i32;
 
     let emergency = input.reserve_percent.clamp(5.0, 95.0);
-    let smart = STOCK_SMART_DEFAULT.max(emergency + 1.0);
+    let smart = smart_setting.max(emergency + 1.0);
     // Peak shaving is disabled in the local baseline; stock GetPeakShavingC
     // then returns the reserve Emergency threshold (and UpdateReserveByMode
     // clamps Original.Emergency >= 10). Keep that effective lower bound.
@@ -664,6 +773,7 @@ pub fn build_vendor_plan(
             &[],
             &input.pv,
             slot_secs,
+            s1,
         );
         let surplus_cond =
             surplus_additional_condition(start, soc, input.capacity_wh, smart, &[], &input.pv);
@@ -672,12 +782,12 @@ pub fn build_vendor_plan(
         let factors = crate::linrules::FactorInputs {
             buy_price: crate::linrules::BuyPriceFlags {
                 is_negative: abs_price < 0.0,
-                greater_than_s1: rel > STOCK_S1,
-                greater_than_s2: rel > STOCK_S2,
-                less_than_c1: rel < STOCK_C1,
-                less_than_c2: rel < STOCK_C2,
-                less_than_equal_s1: rel <= STOCK_S1,
-                less_than_equal_s2: rel <= STOCK_S2,
+                greater_than_s1: rel > s1,
+                greater_than_s2: rel > s2,
+                less_than_c1: rel < c1,
+                less_than_c2: rel < c2,
+                less_than_equal_s1: rel <= s1,
+                less_than_equal_s2: rel <= s2,
             },
             mppt_efficiency: STOCK_MPPT_NO_PV,
             reserve_kind: rk,
@@ -788,12 +898,12 @@ pub fn build_vendor_plan(
     let now_power_w = current.power_w.round() as i32;
     let now_intent = current.intent;
     let reason = format!(
-        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={}/{}/{}/{}/{}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, local spot cache on {} of {} slots, host prices on {}",
-        STOCK_C1 as i32,
-        STOCK_C2 as i32,
-        STOCK_C3 as i32,
-        STOCK_S1 as i32,
-        STOCK_S2 as i32,
+        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, local spot cache on {} of {} slots, host prices on {}",
+        c1,
+        c2,
+        STOCK_C3,
+        s1,
+        s2,
         STOCK_PEAK_SHAVING_C,
         smart,
         emergency,
@@ -876,13 +986,30 @@ mod tests {
         }
     }
 
+    /// Cached spot is per-MWh (`eur_mwh`) while fixture `input.prices` is
+    /// EUR/kWh; scale by 1000 to build a realistic local spot cache series.
+    fn spot_mwh_of(inp: &api::PlannerInput) -> Vec<(i64, f64)> {
+        inp.prices
+            .iter()
+            .map(|(s, imp, _)| (*s, *imp * 1000.0))
+            .collect()
+    }
+
     #[test]
     fn vendor_planner_has_no_vendor_brand_in_ui_strings_and_registers() {
         let p = VendorPlanner;
         assert_eq!(p.id(), "vendor");
         assert_eq!(p.label(), "Vendor");
         assert!(!p.description().to_lowercase().contains("emaldo"));
-        assert!(p.settings().is_empty());
+        let specs = p.settings();
+        assert_eq!(specs.len(), 5);
+        for s in &specs {
+            assert_eq!(s.kind, SettingKind::Number);
+            assert!(s.advanced);
+            assert!(!s.label.to_lowercase().contains("emaldo"));
+            assert!(!s.help.to_lowercase().contains("emaldo"));
+            assert!(!s.key.to_lowercase().contains("emaldo"));
+        }
         assert!(crate::planners::is_registered("vendor"));
         let reg = crate::planners::make_planner("vendor").unwrap();
         assert_eq!(reg.id(), "vendor");
@@ -891,7 +1018,7 @@ mod tests {
     #[test]
     fn vendor_plan_builds_and_validates() {
         let inp = fixture_input(test_local_midnight() + 12 * 3600);
-        let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+        let spot = spot_mwh_of(&inp);
         let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
         assert!(api::validate(&plan, &inp).is_ok());
         assert!(plan.slots.iter().any(|s| s.intent == Intent::Charge));
@@ -922,7 +1049,7 @@ mod tests {
     #[test]
     fn stock_rule_reference_matches_expected_signs_and_limits() {
         let inp = fixture_input(test_local_midnight() + 6 * 3600);
-        let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+        let spot = spot_mwh_of(&inp);
         let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
         for s in &plan.slots {
             assert!(s.power_w <= inp.charge_limit_w + 1.0);
@@ -988,8 +1115,214 @@ mod tests {
             &rel_t,
             &[],
             &[],
-            900
+            900,
+            STOCK_S1
         ));
+        // Higher S1 above the 10.0 peak values leaves no peak window.
+        assert!(!soc_additional_condition(
+            REF_MIDNIGHT,
+            50.0,
+            15_000.0,
+            10.0,
+            &rel_t,
+            &[],
+            &[],
+            900,
+            20.0
+        ));
+    }
+
+    #[test]
+    fn negative_spot_prices_are_used_not_filtered_to_host() {
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        let base_inp = fixture_input(now);
+        let mut spot = spot_mwh_of(&base_inp);
+        let neg_ts: Vec<i64> = (0..4).map(|k| now + k * 900).collect();
+        let neg_vals = [-40.0, -80.0, -20.0, -60.0];
+        for (ts, v) in neg_ts.iter().zip(neg_vals) {
+            let e = spot.iter_mut().find(|(s, _)| s == ts).unwrap();
+            e.1 = v;
+        }
+
+        let mut inp_a = base_inp.clone();
+        let mut inp_b = base_inp.clone();
+        for (s, imp, _) in &mut inp_a.prices {
+            if neg_ts.contains(s) {
+                *imp = 0.5;
+            }
+        }
+        for (s, imp, _) in &mut inp_b.prices {
+            if neg_ts.contains(s) {
+                *imp = 50.0;
+            }
+        }
+        let pa = build_vendor_plan(&inp_a, &spot).expect("negative spot plan builds");
+        let pb = build_vendor_plan(&inp_b, &spot).expect("negative spot plan builds");
+        // Host import prices at negative-spot slots must not influence decisions.
+        let ia: Vec<(Intent, i64)> = pa
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        let ib: Vec<(Intent, i64)> = pb
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        assert_eq!(ia, ib);
+        assert_eq!(pa.now_intent, pb.now_intent);
+        assert_eq!(pa.now_power_w, pb.now_power_w);
+        // Negative published spot slots count as local spot cache (not estimated/missing).
+        for s in &pa.slots {
+            if neg_ts.contains(&s.start) {
+                assert!(!s.estimated, "negative spot slot wrongly marked estimated");
+            }
+        }
+        assert!(pa.reason.contains("host prices on 0"), "{}", pa.reason);
+    }
+
+    #[test]
+    fn host_fallback_uses_mwh_scale_matching_spot() {
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        // Exact binary-fraction prices so EUR/kWh * 1000 round-trips exactly.
+        let mut spot = spot_mwh_of(&fixture_input(now));
+        for (i, (_, p)) in spot.iter_mut().enumerate() {
+            *p = match i % 4 {
+                0 => 31.25,
+                1 => 62.5,
+                2 => 125.0,
+                _ => 250.0,
+            };
+        }
+        let inp_full = fixture_input(now);
+        // Omit six consecutive quarters around 14:00 local from spot cache
+        // (span > 1 h so find_price does not bridge from neighbors) and
+        // provide their exact EUR/kWh equivalents in host prices.
+        let omit_ts: Vec<i64> = (0..6).map(|k| m_today + 14 * 3600 + k * 900).collect();
+        let mut spot_gap = spot.clone();
+        spot_gap.retain(|(s, _)| !omit_ts.contains(s));
+        let mut inp_gap = inp_full.clone();
+        for (s, imp, _) in &mut inp_gap.prices {
+            if omit_ts.contains(s) {
+                let p_mwh = spot.iter().find(|(x, _)| x == s).unwrap().1;
+                *imp = p_mwh / 1000.0;
+            }
+        }
+        let p_full = build_vendor_plan(&inp_full, &spot).expect("full plan");
+        let p_gap = build_vendor_plan(&inp_gap, &spot_gap).expect("gap plan");
+        assert!(
+            p_gap.reason.contains("host prices on 6"),
+            "{}",
+            p_gap.reason
+        );
+        let ia: Vec<(Intent, i64)> = p_full
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        let ib: Vec<(Intent, i64)> = p_gap
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        assert_eq!(
+            ia, ib,
+            "unit-scaled host fallback should reproduce omitted spot slots"
+        );
+    }
+
+    #[test]
+    fn pure_spot_reference_mean_ignores_host_prices_on_covered_slots() {
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        let inp_a = fixture_input(now);
+        let spot = spot_mwh_of(&inp_a);
+        let mut inp_b = inp_a.clone();
+        // Distort host prices on past and near-future slots; every such slot is
+        // covered by local spot cache so neither p nor M1 may consult host.
+        for (s, imp, _) in &mut inp_b.prices {
+            if *s < m_today + 13 * 3600 + 1800 {
+                *imp = 500.0 + (*s as f64 % 97.0);
+            }
+        }
+        let pa = build_vendor_plan(&inp_a, &spot).expect("plan a");
+        let pb = build_vendor_plan(&inp_b, &spot).expect("plan b");
+        let ia: Vec<(Intent, i64)> = pa
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        let ib: Vec<(Intent, i64)> = pb
+            .slots
+            .iter()
+            .map(|s| (s.intent, s.power_w as i64))
+            .collect();
+        assert_eq!(ia, ib);
+    }
+
+    #[test]
+    fn vendor_settings_control_thresholds_and_smart_reserve() {
+        let specs = VendorPlanner.settings();
+        let defaults = api::resolve_settings(&specs, None);
+        let mut stored = BTreeMap::new();
+        stored.insert("c2".into(), SettingValue::Number(-250.0));
+        stored.insert("c1".into(), SettingValue::Text("bad".into()));
+        stored.insert("smart_reserve".into(), SettingValue::Number(150.0));
+        let clamped = api::resolve_settings(&specs, Some(&stored));
+        assert_eq!(clamped.get("c2"), Some(&SettingValue::Number(-100.0)));
+        assert_eq!(clamped.get("c1"), Some(&SettingValue::Number(0.0)));
+        assert_eq!(
+            clamped.get("smart_reserve"),
+            Some(&SettingValue::Number(99.0))
+        );
+
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        // Rich non-step price curve so relative values populate several bands.
+        let mut spot: Vec<(i64, f64)> = Vec::new();
+        let mut triples = Vec::new();
+        for i in -48i64..336 {
+            let t = m_today + i * 900;
+            let x = i as f64 * 0.13;
+            let p = (60.0 + 35.0 * x.sin() + 18.0 * (2.3 * x).cos()).max(5.0);
+            spot.push((t, p));
+            triples.push((t, p / 1000.0, p / 1000.0));
+        }
+        let mut inp_def = fixture_input(now);
+        inp_def.prices = triples;
+        inp_def.settings = defaults;
+
+        let mut narrow = BTreeMap::new();
+        narrow.insert("c1".into(), SettingValue::Number(-18.0));
+        narrow.insert("c2".into(), SettingValue::Number(-18.0));
+        narrow.insert("s1".into(), SettingValue::Number(-16.0));
+        narrow.insert("s2".into(), SettingValue::Number(-16.0));
+        narrow.insert("smart_reserve".into(), SettingValue::Number(27.0));
+        let mut inp_narrow = inp_def.clone();
+        inp_narrow.settings = api::resolve_settings(&specs, Some(&narrow));
+
+        let p_def = build_vendor_plan(&inp_def, &spot).expect("default template plan");
+        let p_narrow = build_vendor_plan(&inp_narrow, &spot).expect("narrow template plan");
+        assert!(p_def.reason.contains("C1/C2/C3/S1/S2=0/0/0/5/5"));
+        assert!(p_narrow.reason.contains("C1/C2/C3/S1/S2=-18/-18/0/-16/-16"));
+        assert!(p_narrow.reason.contains("reserve smart/emergency=27/10%"));
+        let ia: Vec<Intent> = p_def.slots.iter().map(|s| s.intent).collect();
+        let ib: Vec<Intent> = p_narrow.slots.iter().map(|s| s.intent).collect();
+        assert_ne!(
+            ia, ib,
+            "changing C1..S2 settings should change slot intents"
+        );
+
+        // Smart reserve alone is reflected in reserve parameters.
+        let mut sr_only = BTreeMap::new();
+        sr_only.insert("smart_reserve".into(), SettingValue::Number(30.0));
+        let mut inp_sr = inp_def.clone();
+        inp_sr.settings = api::resolve_settings(&specs, Some(&sr_only));
+        let p_sr = build_vendor_plan(&inp_sr, &spot).expect("smart reserve plan");
+        assert!(p_sr.reason.contains("reserve smart/emergency=30/10%"));
+        assert!(api::validate(&p_sr, &inp_sr).is_ok());
     }
 
     #[test]

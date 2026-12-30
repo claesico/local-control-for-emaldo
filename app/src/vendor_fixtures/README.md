@@ -122,8 +122,10 @@ binaries are intentionally **not** checked in:
   fixture test; the checked-in unit tests cover the state machine directly.
 
 `app/src/vendor_prices.rs` also contains the two-segment local reference-window
-helper (`local_reference_mean`) used by the local `Vendor` planner; its window
+helpers (`complete_window_mean`, preferred on complete pure-spot windows by
+the local `Vendor` planner, and `local_reference_mean` as fallback); its window
 is verified by a fixed-offset unit test (`[yesterday 13:30 local, today 24:00
 local)`), and the offline persisted-day check (not checked in) anchors its exact `Relative` functional form. `app/src/vendor_planner.rs` unit tests cover the local
-planner's trademark-safe UI strings, registration, build/validate path,
-sub-condition helpers and schedule-hysteresis helper.
+planner's trademark-safe UI strings, settings, negative/zero spot handling,
+per-MWh host fallback scaling, pure-spot reference means, registration,
+build/validate path, sub-condition helpers and schedule-hysteresis helper.

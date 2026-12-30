@@ -2171,9 +2171,14 @@ LevelDB instances with colliding key names and must never be mixed):
 
 ### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
 
-The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5, no
-settings) is a local-only translation of the default stock on-battery
-price-tracking path (`linpricetrack`, index 25 of the `lin` arbiter). It uses
+The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5,
+five opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` defaulting to `0`,
+`0`, `5`, `5` and `smart_reserve` defaulting to `76`) is a local-only
+translation of the stock on-battery AI price-tracking path (`linpricetrack`,
+index 25 of the `lin` arbiter). **Intentional scope:** it models `linpricetrack`
+for units run in AI mode; it does **not** emulate `linscheduled` phone-app /
+`0x1A` schedule blocks (lce drives batteries over MQTT/HA in AI mode instead of
+scheduling stock blocks). It uses
 **only local runtime inputs**: the local Nordpool spot cache (with host
 `PlannerInput::prices` fallback for unavailable slots), local clock/timezone,
 raw SoC, capacity, host charge/discharge limits, reserve/max-SoC settings, host
@@ -2195,18 +2200,38 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
 
 - **Reference mean `M` for `Relative` (local estimator in `Vendor`, compared
   with newly verified server behavior):**
-  - **Current `Vendor` code (unchanged):** `M1` = mean of local spot over
-    `[yesterday 13:30 local, today 24:00 local)`, `M2` = mean over
-    `[today 13:30 local, tomorrow 24:00 local)` (`vendor_prices::local_reference_mean`
-    with full-window fallback to the 24 h day mean — for `m1` the call passes
-    `m_today` so fallback is today's 24 h mean). `Vendor` builds `combined`
-    from local spot cache starting at `m_today - 3*86_400` (plus host price
-    fallback) and uses `reference = M1` for slots before `t_1330` (`13:30` local,
-    slot index `54` on non-DST 15-min days) and `M2` at/after `t_1330`. On
-    Snapshot A's Nov 25 prices this local `M` estimator reproduces `Relative`
-    to ~0.11 pp RMSE. On the FI held-out trace alternative references (single
-    `M1`/`M2`, rolling/day/2-day/3-day/5-day means) all scored materially worse,
-    so the two-segment estimator was retained.
+  - **Current `Vendor` code (post-fix):** target windows `M1` = mean over
+    `[yesterday 13:30 local, today 24:00 local)` and `M2` = mean over
+    `[today 13:30 local, tomorrow 24:00 local)`, with `reference = M1` for slots
+    before `t_1330` (`13:30` local, slot index `54` on non-DST 15-min days) and
+    `M2` at/after `t_1330`. Each reference mean first uses
+    `vendor_prices::complete_window_mean(&spot_sorted, …)` (**pure local spot
+    only, requiring every quarter slot present** so tariff-inclusive host
+    prices are never averaged into `M`); only on an incomplete spot window does
+    it fall back to `local_reference_mean` on `combined` (spot-preferred with
+    host fallback on the `m_today` lattice, else 24 h day mean). Two related
+    fixes in the same code:
+    - `spot_sorted` now keeps **all finite spot prices including `<= 0`**
+      (previously `p > 0.0` dropped negative spot prices into host fallback).
+    - Host `input.prices` import prices (`EUR/kWh` per `PlannerInput` contract)
+      are scaled **×1000 to `EUR/MWh`** before use as host fallback alongside
+      cached `eur_mwh` spot — previously host fallback mixed per-kWh values
+      (~0.1) with per-MWh spot (~100), which pinned `tanh` `Relative` at ~`-100`
+      on any host-fallback slot. Per-slot host fallback is still used only when
+      local spot lacks a slot.
+    - `prices::refresh_keep` now also fetches **yesterday's delivery day once**
+      into the per-day cache when that day file is not already cached on disk
+      (steady state = zero extra HTTP requests; cached past days are never
+      re-fetched; failure is best-effort and never fails today's refresh).
+      This closes the fresh-install / cache-gap path that triggered the `m1`
+      today-mean fallback cliff (61.5% action flips on narrow bands below).
+    On Snapshot A's Nov 25 prices the two-segment local `M` estimator
+    reproduces `Relative` to ~0.11 pp RMSE. On the FI held-out trace alternative
+    references (single `M1`/`M2`, rolling/day/2-day/3-day/5-day means) all scored
+    materially worse, so the two-segment estimator was retained; the hardcoded
+    `13:30` local split vs server-varying `k` remains a residual approximation
+    (not changed because observed server `k` varied across days: `59` on Dec 5
+    and Dec 26, `54` on phone Dec 29).
   - **Proven server provenance of `prices_data_v6` (`Relative` and `Absolute`):**
     in 2.36.8 ELF the battery fetches `/bmt/get-electricity-price-percents-v2`
     via `bhsdk.(*bh).GetElecPricePercentsOfFlexTimeUnit` (`0x5c52c8`; HTTP POST
@@ -2314,10 +2339,13 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
       demand rather than relying on existing cache files) avoids the severe
       `m1`-fallback cliff; the remaining normal-cache `M` error is mainly the
       fixed `13:30` vs varying server `k` split.
-- **Threshold template (`C1/C2/C3/S1/S2`):** `Vendor` hardcodes `STOCK_C1 = 0`,
+- **Threshold template (`C1/C2/C3/S1/S2`):** defaults `STOCK_C1 = 0`,
   `STOCK_C2 = 0`, `STOCK_C3 = 0`, `STOCK_S1 = 5`, `STOCK_S2 = 5` (originally from
-  phone/cloud settings input `vendor_cloud_plan_input.json`), used for both
-  `TimeBlockers.update` (`C2`, `S1`) and `FactorInputs.buy_price` flags — not
+  phone/cloud settings input `vendor_cloud_plan_input.json`; defaults kept so
+  unconfigured plans and §2.11 FI calibration are unchanged), overridable via
+  the advanced `c1`/`c2`/`s1`/`s2` planner settings (`C3` is unused by
+  `price_track_calc` and stays `0`), used for both `TimeBlockers.update`
+  (`C2`, `S1`) and `FactorInputs.buy_price` flags — not
   the un-imported `NewSegments` defaults `[-40,-10,0,20,40]`. Real on-battery
   `st_price_track.RelativePrice` values observed in stock snapshots/logs differ
   from these and from each other: Snapshot A had all-zero `0,0,0,0,0`
@@ -2329,8 +2357,9 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   boundaries, though Snapshot B's 13 skipped values all happened to lie
   strictly inside `(-18, -16)`). Under `Vendor`'s `C2=0, S1=5` the skipped band
   is `[0, 5]` (5 pp wide) and splits sit at `0`/`5` instead of `-18`/`-16`
-  (2 pp band `[-18, -16]`), producing different block partitions. `Vendor` has
-  no on-battery `st_price_track` input at runtime.
+  (2 pp band `[-18, -16]`), producing different block partitions. `Vendor`
+  does not automatically read `st_price_track` at runtime; users matching a
+  specific unit enter its measured `RelativePrice` in the `c1..s2` settings.
 - **No-PV MPPT / reserve classification:** `MpptEfficiency = 1` (exact
   `CalcEfficiency` no-PV branch), `ReservePeakShavingKind = 0`, non-balancing
   `GetActualSocConditions = (true,true)`. Effective local reserve thresholds:
@@ -2341,7 +2370,8 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   may use a filtered/displayed SoC scale; 2/7 remains an FI-calibrated local
   approximation selected on all 12 leave-one-day-out folds, not direct stock
   `Original` equivalence); emergency = host reserve floor (`input.reserve_percent`,
-  clamped 5..95, host safety); `smart` = `max(STOCK_SMART_DEFAULT=76, emergency + 1)`;
+  clamped 5..95, host safety); `smart` = `max(smart_reserve setting (default
+  STOCK_SMART_DEFAULT=76), emergency + 1)`;
   local `plenty` cut point `98`. Local `reserve_kind` (`vendor_planner.rs`) is a
   **stateless** pure function of `(soc.round(), emergency, smart)` returning
   `0x800`/`0x001`/`0x002`/`0x004`/`0x008`/`0x010`/`0x020` tiers. Stock instead
@@ -2434,7 +2464,9 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   changing stock rule semantics. (Any such future integration must also model
   `CheckScheduledType` mode gating, per-quarter `-128` vs `0` distinction, 24 h
   `UpdateAt` freshness and quarter-by-quarter interleaving with `linpricetrack`
-  on `-128`/stale slots, and `linscheduled` ignoring `Allowance`.)
+  on `-128`/stale slots, and `linscheduled` ignoring `Allowance`). Per project
+  decision, `linscheduled` schedule-block emulation is intentionally **not**
+  planned for `Vendor` (lce steers AI-mode units via MQTT/HA directly).
 
 - **Measured offline ablation of shipped `Vendor` current actions (Dec 5 SE4 inputs
   and Window B rolling runs; scratch harness outside repo, no runtime change):**
@@ -2494,18 +2526,22 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
       `solar=[]`, `S1=5`) switched: **0.0% / 0.0%** current-action flips alone
       on this grid (they can still affect policy labels/powers or other branch
       combinations not present here).
-  - **New code defect surfaced in `build_vendor_plan` (`vendor_planner.rs` line ~509):**
-    `spot_sorted` filters spot prices with `p > 0.0`, so **negative published spot
-    prices are treated as missing from local spot cache**. On those slots
-    `price_for_ts` falls back to `input.prices` host `import` price (tariff-
-    inclusive price scale in live runs) or errors `"Vendor: missing price at slot"`
-    if host prices lack the slot. That mixes tariff-inclusive import prices with
-    bare spot prices inside `M1`/`M2` and `tanh` on exactly the most extreme
-    negative-price hours. In Window B B2, **69/658 quarters (10.5%)** have Nordpool
-    SEK spot `<= 0` (133/658 `< 0.05 SEK/kWh`); feeding `input.prices` with a
-    `0.4 SEK/kWh` host markup on fallback changed `Vendor` current `now_intent`
-    class counts (B2 at reserve 10%: `hold/charge/dis` from `256/211/184` to
-    `311/162/178`).
+  - **Code defects surfaced and subsequently fixed in `build_vendor_plan`:**
+    (1) `spot_sorted` filtered spot prices with `p > 0.0`, so negative published
+    spot prices were treated as missing and fell back to `input.prices` host
+    import or errored `"Vendor: missing price at slot"`. In Window B B2,
+    **69/658 quarters (10.5%)** have Nordpool SEK spot `<= 0` (133/658 `< 0.05`),
+    and feeding `input.prices` a `0.4 SEK/kWh` host markup on fallback changed
+    pre-fix `Vendor` B2 `now_intent` class counts (`256/211/184` → `311/162/178`).
+    **Fixed:** filter is now `p.is_finite()` (negative/zero spot kept).
+    (2) Found while fixing (1): host `input.prices` import prices are `EUR/kWh`
+    (`~0.1`) while cached `spot` slots are per-MWh (`~100`), and host fallback
+    previously used raw `imp` unscaled — a latent **1000× scale mismatch** on
+    partial-spot fallback. **Fixed:** host import scaled `×1000` to per-MWh.
+    (3) `m1`/`m2` could mix host tariff prices with spot in `combined`; now
+    complete-window **pure-spot** `complete_window_mean` is used first, and
+    `prices::refresh_keep` caches missing yesterday once to avoid `m1` today-mean
+    fallback. Unit tests cover each of these regressions.
   - **Rolling `Vendor` on Window B quarters (Nordpool SEK spot, real `soc_pct`,
     real `house_load_w` in `input.load`, `capacity_wh = 15,808` illustrative,
     `reserve_percent = 10` primary and `13` sensitivity, host spot markup `0` and
@@ -2534,20 +2570,59 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
       label, **not a proven `linpricetrack` label** — grid-charging at the 66th
       percentile spot price suggests traditional schedule or another internal
       mechanism rather than cheap-price `Rule2` `linpricetrack` charging.
-  - **Verdict supported by these measurements:** `Vendor`'s rule/allowance/
-    hysteresis **engines are exact** and its action errors are mostly conservative
-    (under-discharging rather than reverse-direction cycling), but **`Vendor` as
-    shipped is not yet a "pretty much correct" replica of stock behavior on SE4
-    machines with narrow `RelativePrice` bands or active AI schedules**:
-    `linscheduled` is out of scope, `C1..S2` are hardcoded `0/5`, `M` fallback on
-    missing yesterday is a sharp cliff, and negative spot prices are mishandled.
-    Candidate local improvements (not implemented here): fix `p > 0` spot filter
-    and never mix tariff `input.prices` with spot inside `M`; ensure/prefetch
-    yesterday's public Nordpool spot (or safer `M1` fallback than today's mean);
-    obtain on-battery `RelativePrice` / `Original` reserves locally from the
-    battery (no vendor cloud login — e.g. local read route for price settings,
-    or explicit planner settings with measured captures); and clearly scope
-    `Vendor` to `linpricetrack`-only operation vs adding a `linscheduled` mode.
+  - **Post-fix re-measurement on the same Dec 5 4,416-state grid** (identical
+    reference definition; `spot` passed in per-MWh units, `input.prices` per-kWh;
+    `Vendor` code with the negative-spot, MWh-scaling, pure-spot `M` and setting
+    changes applied):
+    - **Default settings (`c1..s2` = `0/0/5/5`, `smart_reserve` = `76`):**
+      unchanged agreement **81.75%** (`-18` template) and **87.34%** (`-8`
+      template) with identical confusion matrices — defaults were deliberately
+      preserved so existing behavior and §2.11 FI calibration do not shift.
+    - **Advanced settings set to the measured template `C1/C2/S1/S2`, default
+      `smart_reserve=76`, host `reserve_percent=10`:**
+      - `-18,-18,-16,-16` → agreement **90.51%** (from 81.75%); reference
+        discharge row becomes **`0 hold / 0 charge / 1,512 discharge`** —
+        **missed discharges (ref discharge → hold) drop from `504` (33.3%) to
+        `0` (0%)**! Residual is then charge-side (`ref hold → V charge = 124`,
+        `ref charge → V charge/dis = 712/215` confusions in rows hold/charge).
+      - `-8,-8,-3,10` with `smart_reserve=76` → **83.79%** (worse than `0/5`
+        default on this template because `smart=76` mismatches `rk` on wide
+        `-3`/`10` bands — showing `smart_reserve` must also be set when
+        thresholds come from a unit with `smart` ≠ 76). Adding
+        **`smart_reserve=27`** (`Original.Smart` scale) → **90.85%**, with
+        reference discharge row **`0 hold / 0 charge / 1,156 discharge`**
+        (missed discharges **`204` → `0`**).
+    - **Settings + host `reserve_percent` matched to unit `Original.Emergency`
+      (`12%` → `peak_shaving_c = 12`, matching `GetPeakShavingC`):**
+      - `-18` settings (`-18/-18/-16/-16`, `smart=27`, `reserve=12`): agreement
+        **91.98%** (`4,062/4,416`), reference discharge row **`0 / 0 / 1,512`**
+        (0 missed discharges), reference hold row `1,809 / 124 / 0` (**0 false
+        discharges from hold**).
+      - `-8` settings (`-8/-8/-3/10`, `smart=27`, `reserve=12`): agreement
+        **92.44%** (`4,082/4,416`), reference discharge row **`0 / 0 / 1,156`**
+        (0 missed discharges), reference hold row `2,089 / 124 / 0` (**0 false
+        discharges from hold**).
+      - The remaining ~7.6–8.0% divergence is almost entirely charge-side and
+        matches the local `M` single-input ablation (**8.0% / 7.6%** action
+        flips from hardcoded `13:30` vs server `k = 59` split on narrow
+        `Relative` bands) plus stateless `rk` low tiers (`LowProt/LowWarn` `2/7`
+        vs unit `Original` `5/10`). `k` varies server-side by day so cannot be
+        fixed by one constant, and stock's stateful `SegmentBuffer` `rk` and
+        `st_price_track` are not available in `PlannerInput` without reading
+        them from the battery.
+  - **Summary verdict after local fixes:** `Vendor`'s rule/allowance/hysteresis
+    engines are exact. For its intended scope (AI-mode `linpricetrack` operation
+    without stock schedule blocks, which remains intentionally out of scope per
+    project design), local code defects are fixed (negative spot dropped,
+    per-kWh/per-MWh host fallback scale mismatch, tariff host mixing in `M`,
+    missing-yesterday `m1` fallback via one-time prefetch) and measured-template
+    settings (`c1..s2`, `smart_reserve`, driver reserve floor near unit emergency
+    reserve) bring Dec 5 counterfactual current-action agreement to **~92%**
+    with **zero missed reference discharges and zero hold→discharge false
+    triggers** on both observed SE4 templates. Defaults stay `0/5` so units
+    without configured thresholds behave as before; remaining error is mainly
+    server-side `k` split timing and unavailable local `SegmentBuffer`/template
+    state.
 
 ### 2.11 Held-out validation of `Vendor` on FI stock trace (2026-11-29..12-10)
 

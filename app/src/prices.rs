@@ -269,6 +269,10 @@ pub fn day(
 }
 
 /// Refresh today (+ tomorrow when published) into one `Prices` object.
+/// Also fetches yesterday's day file once into the per-day cache when it is
+/// not already cached (local planners' M1 reference window spans yesterday
+/// 13:30 to today 24:00 local); yesterday's slots are not part of the
+/// returned `Prices`.
 /// `offset_secs` is the local UTC offset used to key delivery days.
 /// Delete per-day price cache files (`prices-<area>-YYYY-MM-DD.json`) whose
 /// date is older than `keep_days` relative to `today`. The `-latest.json`
@@ -320,6 +324,24 @@ pub fn refresh_keep(
 
     let (tv, mut slots) = day(dir, area, currency, &today, &mut fetcher)?;
     out.version_today = tv;
+
+    // Local planners compute M1 over [yesterday 13:30 local, today 24:00 local);
+    // on a fresh install (or after a cache gap) yesterday's day file is missing
+    // and M1 falls back to today's mean. Fetch yesterday once when missing on
+    // disk; already-cached past days are never re-fetched. Best-effort so an
+    // unavailable yesterday never fails the today/tomorrow refresh.
+    let today_days = timectl::ymd_to_unix_days_from_str(&today).unwrap_or(0);
+    let yesterday = timectl::date_string((today_days - 1) * 86_400, 0);
+    if matching_day(
+        &cache_path(dir, area, &yesterday),
+        area,
+        currency,
+        &yesterday,
+    )
+    .is_none()
+    {
+        let _ = day(dir, area, currency, &yesterday, &mut fetcher);
+    }
 
     // Tomorrow is optional: before ~13:00 the API 400s / returns no slots.
     if let Ok((dv, tslots)) = day(dir, area, currency, &tomorrow, &mut fetcher) {
@@ -1111,6 +1133,52 @@ mod tests {
         assert_eq!(p.slots.len(), 3);
         assert!(p.tomorrow.is_none());
         assert!(dir.join("prices-SE4-latest.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_keep_caches_missing_yesterday_once_and_never_refetches_it() {
+        let dir = std::env::temp_dir().join(format!("np-yday-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = timectl::now_unix();
+        let offset = 3600;
+        let today = timectl::date_string(now, offset);
+        let tomorrow = timectl::date_string(now + 86_400, offset);
+        let today_days = timectl::ymd_to_unix_days_from_str(&today).unwrap_or(0);
+        let yesterday = timectl::date_string((today_days - 1) * 86_400, 0);
+
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let fetcher = |url: &str| {
+            let date = url
+                .split("date=")
+                .nth(1)
+                .and_then(|s| s.split('&').next())
+                .unwrap_or("")
+                .to_string();
+            calls.borrow_mut().push(date.clone());
+            Ok(day_body(&format!("{date}T00:00:00Z")))
+        };
+
+        let p = refresh_keep(&dir, "SE4", "EUR", offset, 3, fetcher).unwrap();
+        {
+            let c = calls.borrow();
+            assert_eq!(c.len(), 3, "expected yesterday, today, tomorrow: {c:?}");
+            assert_eq!(c.iter().filter(|d| **d == yesterday).count(), 1);
+            assert_eq!(c.iter().filter(|d| **d == today).count(), 1);
+            assert_eq!(c.iter().filter(|d| **d == tomorrow).count(), 1);
+        }
+        assert!(dir.join(format!("prices-SE4-{yesterday}.json")).exists());
+        // Yesterday's slots are cached for planners but not merged into today's view.
+        assert_eq!(p.slots.len(), 2);
+
+        calls.borrow_mut().clear();
+        let p2 = refresh_keep(&dir, "SE4", "EUR", offset, 3, fetcher).unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[today.clone(), tomorrow.clone()]
+        );
+        assert_eq!(p2.slots.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

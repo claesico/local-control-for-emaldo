@@ -78,9 +78,35 @@ solar in planning, and broader vendor MQTT schedule parity.
   (firmware `2.36.8` and `2.37.3` respectively, no personal name) and standardizes
   correspondent attribution strings to `"tredjepartsväxelriktare, SE4"`. Also records
   offline current-action ablations of shipped `Vendor` vs stock-like `linpricetrack`
-  on SE4 inputs (engine inputs exact, local substitutions still change ~13–18% of
-  current action classes and miss ~18–33% of reference discharge slots) and notes
-  negative spot prices being filtered by `Vendor` cache handling.
+  on SE4 inputs (engine inputs exact; pre-fix local substitutions changed ~13–18% of
+  current action classes and missed ~18–33% of reference discharge slots) and notes
+  negative spot prices being filtered by `Vendor` cache handling (fixed below).
+- **`Vendor` planner local input fixes and advanced template settings:**
+  - `build_vendor_plan` now keeps zero and negative spot prices (previously
+    `p > 0.0` dropped them to host fallback), converts host `PlannerInput.prices`
+    import prices from `EUR/kWh` to the per-MWh scale of cached spot (`×1000`)
+    so partial-spot host fallback no longer mixes per-kWh values into per-MWh
+    `tanh`/`M` (a 1000× scale mismatch), and computes `M1`/`M2` from complete
+    pure-spot windows (`vendor_prices::complete_window_mean`) before falling
+    back to mixed `combined` so tariff-inclusive host prices do not skew `M`.
+  - `prices::refresh_keep` fetches yesterday's public Nordpool day once into
+    the per-day cache when not already cached (zero extra requests once cached;
+    best-effort failure handling), preventing fresh-install/cache-gap `M1`
+    fallback to today's mean (which alone flipped 61.5% of counterfactual
+    current actions on narrow `-18/-16` bands).
+  - Adds five advanced settings (`c1`, `c2`, `s1`, `s2` default `0/0/5/5`,
+    `smart_reserve` default `76`; all default values unchanged from previous
+    hardcoded constants): slots above/below `s1`/`c2` feed `TimeBlockers` and
+    rule flags, `s1` feeds `soc_additional_condition`'s peak window, and
+    `smart_reserve` feeds reserve-kind tiers and surplus conditions. Re-running
+    the Dec 5 4,416-state counterfactual grid with measured `C1/C2/S1/S2` and
+    matching `smart_reserve`/reserve floor raises current-action agreement with
+    the stock-input `linpricetrack` reference from 81.7% / 87.3% to **92.0% /
+    92.4%**, with missed reference discharges (discharge → hold) dropping from
+    33.3% / 17.6% to **0%** and zero hold → discharge false triggers. `Vendor`
+    remains scoped to AI-mode `linpricetrack` (`linscheduled` phone-app / `0x1A`
+    schedule blocks intentionally not implemented). Details and caveats in
+    `docs/VENDOR_PLANS.md` §2.10.
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

@@ -31,11 +31,46 @@ pub fn time_unit_offset(hour: i64, minute: i64, slice_per_hour: i64, slot_secs: 
     hour * slice_per_hour + minute / minutes_per_slot
 }
 
+/// Mean over `[start, end)` on the `slot_secs` lattice only when every slot
+/// is present and finite in `spot` (sorted by timestamp). Returns `None` on
+/// any gap instead of substituting a different window's mean. Zero and
+/// negative spot prices are valid observations.
+pub fn complete_window_mean(
+    spot: &[(i64, f64)],
+    start: i64,
+    end: i64,
+    slot_secs: i64,
+) -> Option<f64> {
+    if slot_secs <= 0 || end <= start {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    let mut t = start;
+    while t < end {
+        let i = spot.binary_search_by_key(&t, |s| s.0).ok()?;
+        let p = spot[i].1;
+        if !p.is_finite() {
+            return None;
+        }
+        sum += p;
+        n += 1;
+        t = t.saturating_add(slot_secs);
+    }
+    if n > 0 {
+        Some(sum / n as f64)
+    } else {
+        None
+    }
+}
+
 /// Mean local spot over `[yesterday 13:30 local, today 24:00 local)` — the phone
 /// planner's segment-1 reference window. On the persisted `2026-11-25` snapshot
 /// this local mean gives `Relative_local` with `RMSE ≈ 0.11` percentage points
 /// against cloud `percent` (and `corr ≈ 1.0`). Falls back to today's 24 h spot
 /// mean if the wider window has gaps; returns `None` if no prices at all.
+/// Callers wanting pure-spot means without fallback should call
+/// `complete_window_mean` first.
 pub fn local_reference_mean(
     spot: &[(i64, f64)],
     m_today: i64,
@@ -206,6 +241,25 @@ mod tests {
         }
         let got = local_reference_mean(&spot, m_today, m_tomorrow, 900, |_| off).unwrap();
         assert!((got - sum / n as f64).abs() < 1e-9);
+    }
+
+    #[test]
+    fn complete_window_mean_requires_every_slot_and_allows_negative_prices() {
+        let start = 1_700_000_000i64;
+        let end = start + 4 * 900;
+        let spot = vec![
+            (start, -20.0),
+            (start + 900, 0.0),
+            (start + 1800, 30.0),
+            (start + 2700, 40.0),
+        ];
+        let got = complete_window_mean(&spot, start, end, 900).unwrap();
+        assert!((got - 12.5).abs() < 1e-12);
+        // Any missing quarter returns None (no partial/today-mean substitution).
+        let gapped = vec![(start, -20.0), (start + 1800, 30.0), (start + 2700, 40.0)];
+        assert_eq!(complete_window_mean(&gapped, start, end, 900), None);
+        assert_eq!(complete_window_mean(&spot, start, end, 0), None);
+        assert_eq!(complete_window_mean(&spot, end, start, 900), None);
     }
 
     #[test]

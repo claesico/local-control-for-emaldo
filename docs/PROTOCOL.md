@@ -591,15 +591,15 @@ this is the same schedule store.
 
 | Offset | Type | Field | Notes |
 |--------|------|-------|-------|
-| 0–1 | `u16` | `state_flags` | bit0=discharging, bit1=charging, bits2+= faults |
+| 0–1 | `u16` | `state_flags` | bit0=discharge switch on, bit1=charge switch on (a healthy pack sends 3, whatever its current), bits2+= faults |
 | 2–3 | `u16` | `bms_temp` | deciKelvin (÷10 − 273.15 = °C) |
 | 4–5 | `u16` | `electrode_a_temp` | deciKelvin |
 | 6–7 | `u16` | `electrode_b_temp` | deciKelvin |
 | 8–9 | `u16` | `voltage_mv` | millivolts |
 | 10–13 | `s32` | `current_ma` | milliamps; negative = discharging |
 | 14–15 | `u16` | `soc` | State of charge % |
-| 16–17 | `u16` | `current_energy_wh` | Current stored energy Wh |
-| 18–19 | `u16` | `full_energy_wh` | Rated capacity Wh |
+| 16–17 | `u16` | `cur_charge` | Charge now, 0.01 Ah |
+| 18–19 | `u16` | `full_charge` | Full charge, 0.01 Ah |
 | 20–21 | `u16` | `cycle_count` | Charge cycle count |
 | 22–23 | `u16` | `soh` | State of health % |
 | 24+ | variable | `id_info`, `version`, `barcode` | Length-prefixed strings |

@@ -293,11 +293,33 @@ pub struct CanState {
     pub frames: u64,
     pub messages: u64,
     pub batteries: Vec<CanBattery>,
+    /// Last status answer of each cabinet (CAN type 9).
+    #[serde(default)]
+    pub cabinets: Vec<CabinetStatus>,
     /// Seats discovery enumerated (present on the bus) but which have reported
     /// no basic data for several consecutive cycles — the "addressable but
     /// stuck" state the vendor treats with a module reset (`battery-restart`).
     #[serde(default)]
     pub stuck: Vec<(u8, u8)>,
+}
+
+/// A cabinet's own status answer (CAN type 9).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CabinetStatus {
+    pub cabinet: u8,
+    /// Raw water sensor reading: about 720 when dry, falling when wet.
+    pub water_raw: u16,
+    pub last_seen: u64,
+}
+
+impl CabinetStatus {
+    /// Below this the vendor app raises error 0400, water in the cabinet
+    /// (`Cabinet.ProcessWaterSensorStatus`).
+    pub const WATER_BELOW: u16 = 620;
+
+    pub fn water(&self) -> bool {
+        self.water_raw < Self::WATER_BELOW
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -334,6 +356,9 @@ pub struct CanBattery {
     /// cycle until the vendor app / our poller re-asserts it closed.
     #[serde(default)]
     pub charge_mos_open: bool,
+    /// BAK state block 6: discharge MOS off, the pack gives no current.
+    #[serde(default)]
+    pub discharge_mos_open: bool,
     /// BAK state block 6: pack is currently taking charge current.
     #[serde(default)]
     pub charging: bool,
@@ -929,6 +954,19 @@ impl Store {
     /// Record a diagnostic on a silent CAN cycle without dating old samples as new.
     pub(crate) fn set_stuck_seats(&self, seats: Vec<(u8, u8)>) {
         self.inner.lock().unwrap().state.can.stuck = seats;
+    }
+
+    /// Store the cabinets' status answers; a silent cabinet keeps its last one,
+    /// with its age. Not a bank measurement, so `updated_at` stays as it is.
+    pub(crate) fn set_cabinets(&self, answers: Vec<CabinetStatus>) {
+        let mut g = self.inner.lock().unwrap();
+        let known = &mut g.state.can.cabinets;
+        for a in answers {
+            match known.iter_mut().find(|c| c.cabinet == a.cabinet) {
+                Some(old) => *old = a,
+                None => known.push(a),
+            }
+        }
     }
 
     // Discovery is not a measurement. Do not refresh updated_at here.

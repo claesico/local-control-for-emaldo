@@ -292,6 +292,8 @@ pub fn parse_battery_info(p: &[u8]) -> Option<BatteryInfo> {
         *i += n;
         s
     };
+    // Charge is in 0.01 Ah on the wire (the app divides by 100).
+    let wh = |raw: u32| (f64::from(raw) * f64::from(u16(p, 8)) / 100_000.0).round() as u32;
     let info = BatteryInfo {
         state_flags: flags,
         discharging: flags & 1 == 1,
@@ -303,8 +305,8 @@ pub fn parse_battery_info(p: &[u8]) -> Option<BatteryInfo> {
         voltage_mv: u16(p, 8),
         current_ma: s32(p, 10),
         soc: u16(p, 14),
-        current_energy_wh: u16(p, 16),
-        full_energy_wh: u16(p, 18),
+        current_energy_wh: wh(u16(p, 16)),
+        full_energy_wh: wh(u16(p, 18)),
         cycle_count: u16(p, 20),
         soh: u16(p, 22),
         id_info: rd_str(&mut i),
@@ -715,15 +717,16 @@ mod tests {
         // The live unit answers 0x06 with frames that are not pack records;
         // decoded at the pack offsets they claim SOC 10778 and SOH 4112.
         let mut ok = vec![0u8; 24];
-        ok[0..2].copy_from_slice(&3u16.to_le_bytes()); // charging + discharging flags
+        ok[0..2].copy_from_slice(&3u16.to_le_bytes()); // charge + discharge switches on
         for at in [2usize, 4, 6] {
             ok[at..at + 2].copy_from_slice(&2981u16.to_le_bytes()); // 24.95 degC
         }
+        ok[8..10].copy_from_slice(&52_000u16.to_le_bytes()); // mV
         ok[14..16].copy_from_slice(&72u16.to_le_bytes()); // soc
-        ok[18..20].copy_from_slice(&9855u16.to_le_bytes()); // full Wh
+        ok[18..20].copy_from_slice(&9855u16.to_le_bytes()); // full, 0.01 Ah
         ok[22..24].copy_from_slice(&98u16.to_le_bytes()); // soh
         let b = super::parse_battery_info(&ok).expect("plausible pack");
-        assert_eq!((b.soc, b.soh, b.full_energy_wh), (72, 98, 9855));
+        assert_eq!((b.soc, b.soh, b.full_energy_wh), (72, 98, 5125));
 
         let mut junk = ok.clone();
         junk[14..16].copy_from_slice(&10778u16.to_le_bytes());

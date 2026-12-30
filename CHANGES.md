@@ -1,3 +1,15 @@
+## Unreleased
+
+- **Vendor cloud: battery modules, water sensor and fans show real values.** The
+  per-module record (`0x06`) gave the direction of the current where the switch
+  states belong, sent energy in Wh instead of charge in 0.01 Ah, repeated one
+  average for all three temperatures, and left the module label empty, so the
+  ha-emaldo integration refused every module and kept showing old values. The
+  label is the seat ("1-2"); serial numbers are not sent. The cabinet record (`0x0D`) always said "dry": the driver now asks the
+  cabinets for their status every 10 seconds (the vendor app's own read-only
+  request) and passes on the water sensor, or "unknown" when there is no recent
+  reading. Inverter records (`0x04`) carry the fan state.
+
 ## v0.40.2 — 2026-12-31
 
 Patch release: persist server `C1..S2` price templates to disk and feed them

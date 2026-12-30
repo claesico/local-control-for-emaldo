@@ -10,6 +10,59 @@
 - **History records the running quarter's price.** Each sample's `price` was
   the next quarter's, so the savings figures were priced 15 minutes off.
   Samples already recorded are not changed.
+- **`Vendor` planner: `psyche`-verified `M3` policy dispatch, local 7-day
+  `power_forecast` allowance budget and stock-default policy flags** (prompted
+  by follow-up data and analysis from a Finnish correspondent; independently
+  re-verified in 2.36.8 ELF via disassembly and Unicorn execution):
+  - Stock `psyche` (`map[limp.Limp]psyche.HandlerLimp`, `HandlerLimp` functions
+    executed in Unicorn) shows that among `Mode=3` policies **only `M3P3`**
+    (`Limp.policy` raw byte `2`, `fullEffortLoadWithoutSell`) discharges the
+    battery to follow house load on a non-backup house (`ensureLoadPower == 0`);
+    `M3P1`/`M3P2` and other `M3` policies output `0 W` battery there (they cover
+    backup-port `ensureLoadPower`). `build_vendor_plan` now maps `M3` to
+    `Intent::Discharge` only when post-`ensure*` `pt.limp.policy == 2` and to
+    `Idle` otherwise (previously all `M3` discharged).
+  - Stock `product.Features.BuiltInPv()` (`0x54d5b0`) is `false` only for models
+    `PS1-BAK10-HS10` and `VB1-BAK5-HS10` (`true` on Power Core `PC1`/`PC3`), and
+    `Rule3`/`ensureM3P3` require `has_additional_load` for `M3P3`. `Vendor` now
+    passes `has_additional_load = true` and `has_built_in_pv = true` defaults
+    into `FactorInputs` (previously both hardcoded `false`, which prevented
+    `M3P3` from ever being emitted). `product.Features.BmtMcu()` (`0x54d3b4`)
+    is true only for model `HP5000` (false on `PC1`/`PC3`).
+  - Local `power_forecast` (`DisChargePower[24]`) for `Allowance` discharge
+    budgets is computed from `PlannerInput.history` as the mean house load per
+    local hour-of-day over the previous 7 complete local days (verified against
+    the FI correspondent's stored `power_forecast` with 13.18 W mean abs error
+    vs external meters; `DiscountCoefficient = 0.85`), used only when all 7
+    prior local days are present in every hour bucket and falling back to
+    stock's exact `100 W` fallback otherwise.
+  - Three new advanced planner settings (all `Bool`): `has_additional_load`
+    (default `true`), `has_built_in_pv` (default `true`), `local_power_forecast`
+    (default `true`) — nine advanced settings total. Setting
+    `has_built_in_pv=false` and `local_power_forecast=false` (with
+    `has_additional_load=true`) reproduces pre-change `M3` discharge behavior.
+  - Measured on the FI stock trace (1,105 slots): current defaults with causal
+    `input.history` raise overall accuracy `0.8109 → 0.8271` and κ `0.6103 →
+    0.6218` and cut false discharges `102 → 64` (firmware `2.36.8` segment acc
+    `0.7368 → 0.8026`, false discharges `39 → 8`), at the cost of lower discharge
+    recall (true-discharge hits `170 → 150` overall and lower on 2.36.8; full-7-day-`pf`
+    run gives `0.8489` / κ `0.6503` with discharge hits `170 → 137` and false
+    discharges `102 → 26`). On Dec 5
+    SE4 counterfactual grid vs a `psyche`-physical reference with true
+    `Relative` and matched settings, agreement improves `89.97% → 91.98%` and
+    reaches `100.00%` at identical local `M` and `pf`. Honest trade-offs and
+    provenance documented in `docs/VENDOR_PLANS.md` §2.10.1 and §2.11.
+- **Price template source documented + FI block golden test:**
+  - ELF `ImportPricesTemplate` and `bhsdk.GetPricesTemplate` show `C1..S2` come
+    from `/bmt/get-default-price-percent` (`{HomeID, DeviceID, IsMaster}` →
+    `PricesTemplate` + `SubTemplates[]`): `TemplateType` is `"Default"` from
+    main template when `mppt.IsActive()`, else a `SubTemplates` entry with
+    `Type == "Non-PV"`; `TemplateUpdateAt` is local battery import time.
+  - FI Dec 10 `prices_data_v6` verified `k = 52` (`13:00`) `tanh` split with
+    `M2 = mean(A[52:])` exact; FI `buy_addi_cond_timeblocks_v2` 15 blocks
+    (148 charge / 34 discharge / 10 skipped) match `TimeBlockers::update`
+    at `C2/S1 = 35/40` **15/15 exact** — added derived golden test
+    `real_fi_192_slot_blocks_match_timeblockers_update` in `allowance.rs`.
 
 ## v0.40.1 — 2026-12-30
 

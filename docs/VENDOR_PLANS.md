@@ -2172,9 +2172,11 @@ LevelDB instances with colliding key names and must never be mixed):
 ### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
 
 The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5,
-six opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` defaulting to `0`,
-`0`, `5`, `5`, `smart_reserve` defaulting to `76` and `reserve_hysteresis`
-(`Bool`, default `false`) for exact stock `SegmentBuffer` hysteresis bands) is a local-only
+nine opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` (`Number`, default
+`0/0/5/5`), `smart_reserve` (`Number`, default `76`), `reserve_hysteresis`
+(`Bool`, default `false`) for exact stock `SegmentBuffer` hysteresis bands,
+`has_additional_load` (`Bool`, default `true`), `has_built_in_pv` (`Bool`,
+default `true`) and `local_power_forecast` (`Bool`, default `true`)) is a local-only
 translation of the stock on-battery AI price-tracking path (`linpricetrack`,
 index 25 of the `lin` arbiter). **Intentional scope:** it models `linpricetrack`
 for units run in AI mode; it does **not** emulate `linscheduled` phone-app /
@@ -2394,10 +2396,19 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   Snapshot B, not raw user `ert` `10` and not `PS.C` `23`).
 - **Block allowance budgets:** `MaxSoc` = host `max_soc_percent` clamped to the
   planning floor; charge power = host `charge_limit_w`; discharge power =
-  `discharge_power_for_block` with the stock empty `power_forecast` behavior
-  (all hourly values 0 → exact `100 W` fallback, discount 0 → 1.0). So in `Vendor`
-  discharge `A` is large and discharge allowance is often block membership
-  (subject to rank exclusions when `A` is smaller than remaining slot count).
+  `discharge_power_for_block` over the remaining block offsets. When
+  `local_power_forecast` is on (default) and `input.history` covers all 7 prior
+  local days in every hour-of-day bucket, `Vendor` computes stock-like
+  `PowerForecastData.DisChargePower[24]` locally as the mean `Sample.load` per
+  local hour-of-day over `[today 00:00 − 7×86400, today 00:00)` and passes
+  `ForecastDisChargePower` hour indexing `(off / slice_per_hour) % 24` with
+  `DiscountCoefficient = 0.85` (observed `0.85` in both SE4 and FI persisted
+  `power_forecast` values). When history is incomplete or the setting is off,
+  it falls back to stock's exact `100 W` behavior (zero forecast values). With
+  the `100 W` fallback discharge `A` is large and discharge allowance is mostly
+  block membership; with populated `power_forecast` `A` is smaller and rations
+  discharge slots by price rank (and now gates which slots become `M3P3`
+  physical discharges under the `Limp` policy mapping below — §2.10.1, §2.11).
   Snapshot B shows a populated stock `power_forecast` (`DisChargePower` mean
   `1,206.83`, `DiscountCoefficient = 0.85`) makes `A` small enough to ration
   discharge slots by price rank (§2.8 item 4(f) table: 29/36 today slots allowed
@@ -2432,19 +2443,23 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   stock `is_third_party_pv`/`is_sbtg_enabled` also steer rule/policy branches).
   `IsEvCharging` is false in `FactorInputs` (stock HP5000-only
   `GetAdvanceStatus == 2`) while `ev_slots` still suppresses output locally.
-- **`Limp` mode → `PlanSlot`:** `M2` → `Charge` limited by host
-  `charge_limit_w`, host `max_soc` room, and calibrated SoC-band caps at stock
-  reserve cut points (`<=7%`: 1.5 kW, `<=76%`: 8.5 kW, `<=98%`: 6.0 kW,
-  `>98%`: 1.3 kW); `M3` → `Discharge` limited by host `load` forecast /
-  `load_now_w` (or a 1.5 kW calibrated prior when no load is available, since
-  live host `follow_house` uses measured house load for any negative Discharge)
-  and host discharge limit/SoC floor; `M1`/`M4`/`M5` → `Idle` in the no-PV
-  baseline (M4 is the stock hold/PV-only mode; M1 requires sell-back/strong-MPPT
-  and is normally unreachable with `MpptEfficiency=1`; M5 is peak-shaving).
-  Stock `PlanSlot.power_w` sign matches `0x0FD8` (positive=charge,
-  negative=discharge); the band caps/prior are calibrated local defaults from
-  the FI power trace (not exact stock wire constants — MCU firmware owns the
-  watt loop). Host `forced_idle` and `ev_slots` suppress charge/discharge;
+- **`Limp` `(mode, policy)` → `PlanSlot` (post-0.40.1 `psyche`-aware mapping):**
+  `M2` (`mode == 2`, `psyche` `chargeBattery...` handlers) → `Charge` limited by
+  host `charge_limit_w`, host `max_soc` room, and calibrated SoC-band caps at
+  stock reserve cut points (`<=7%`: 1.5 kW, `<=76%`: 8.5 kW, `<=98%`: 6.0 kW,
+  `>98%`: 1.3 kW); **`M3` (`mode == 3`) discharges only when post-`ensure*`
+  `Limp.policy == 2` (`M3P3` label)** (`psyche` `fullEffortLoadWithoutSell`
+  handler) and otherwise maps to `Idle` (battery `0 W` hold on non-backup houses,
+  where `ensureLoadPower` = 0); discharge watts are limited by host `load` /
+  `load_now_w` (or a 1.5 kW calibrated prior when no load is available) and host
+  discharge limit/SoC floor; `M1`/`M4`/`M5` → `Idle` in the no-PV baseline.
+  Pre-0.40.1 `Vendor` mapped every `M3` to `Discharge` regardless of `policy`,
+  which our independent Unicorn runs of 2.36.8 `psyche` handlers showed is
+  **wrong** for `M3P1`/`M3P2` on houses with `ensureLoadPower == 0` (§2.10.1).
+  `PlanSlot.power_w` sign is positive=charge, negative=discharge; the band caps
+  and discharge power mapping remain calibrated local approximations (stock
+  `LInControl` carries mode/policy while `psyche` or HP5000 MCU maps them to
+  power setpoints). Host `forced_idle` and `ev_slots` suppress charge/discharge;
   slots are 48 h from local midnight and unavailable future prices error rather
   than inventing data. Stock `State.Soc` is an integer uint16; local SoC is
   rounded to integer percent before threshold/band checks.
@@ -2702,18 +2717,235 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
       stateless `Vendor` differed on that 1 hysteresis-boundary tick. (The
       static 4,416-state grid above used a stateless `Original` reference `rk`
       because a single static `(slot, soc)` point has no trajectory history.)
-  - **Summary verdict after local fixes:** `Vendor`'s rule/allowance/hysteresis
-    engines are exact. For its intended scope (AI-mode `linpricetrack` operation
-    without stock schedule blocks, which remains intentionally out of scope per
-    project design), local code defects are fixed (negative spot dropped,
-    per-kWh/per-MWh host fallback scale mismatch, tariff host mixing in `M`,
-    missing-yesterday `m1` fallback via one-time prefetch), exact `SegmentBuffer`
-    reserve hysteresis is available as opt-in `reserve_hysteresis`, and
-    measured-template settings (`c1..s2`, `smart_reserve`, driver reserve floor)
-    bring Dec 5 counterfactual current-action agreement to **~92%** with zero
-    missed reference discharges and zero hold→discharge false triggers — and to
-    **100.00% (4,416/4,416 on both templates)** once the day's server split `k`
-    is known. Defaults stay unchanged so existing behavior is preserved.
+  - **Summary verdict after local fixes (pre-`psyche` mapping; superseded for
+    `M3` by §2.10.1):** the `~92%` and `100.00%` Dec 5 counterfactual numbers in
+    the preceding bullets were measured with `Vendor` still mapping all `M3`
+    to discharge and a `Limp.Mode`-class reference, on the `0/5` default or
+    measured `C1..S2` settings with legacy `has_additional_load=false` flags
+    (`has_built_in_pv=false` restores legacy mode-only discharge via
+    `ensureM3P3` as proven below). For the current `psyche`-aware `M3` mapping
+    and new defaults see §2.10.1 and §2.11: on Dec 5 counterfactual grid vs a
+    `psyche`-physical reference (`mode==3` counts as discharge only when
+    `Limp.policy == 2`) with true `Relative`, matched `C1..S2` settings and
+    real `pf` budget, legacy mode-only behavior scored `89.97%` and current
+    default behavior scores **`91.98%`** (and **100.00%** when reference is fed
+    identical local `M` and `pf`).
+
+### 2.10.1 Post-0.40.1 ELF and correspondent cross-checks (`psyche`, `BuiltInPv`, `power_forecast`, `ImportPricesTemplate`)
+
+Triggered by three emails and two attachments from the Finnish correspondent on
+2026-12-30 (LevelDB extract of `/root/db/db` copied 2026-12-10 17:13 UTC on
+firmware 2.36.8, highest sequence per key plus all retained `st_price_track`
+versions, and a 15-min external-meter house load / PV / grid / battery / SoC
+CSV for 2026-11-29..12-10). Raw extracts/CSV are **not committed**; derived
+metrics and derived block golden vectors only. All ELF facts below were
+independently re-checked in `iot-v2.36.8-unpacked.elf` via disassembly and
+Unicorn execution (not merely taken from correspondence).
+
+1. **`psyche` policy handlers and physical battery output (Unicorn-verified):**
+   - `psyche.LInControl` (`0x86ca74`) and `refreshCurrentModePolicy`
+     (`0x86d430`) look up `(Mode, Policy, Flag)` in global
+     `map[limp.Limp]psyche.HandlerLimp` at `0x1e7b270` (built by
+     `internal/psyche.map.init.0` at `0x84ac98`, 35 `mapassign` entries).
+     `limp.Limp` layout is `{Mode u8 @0, Policy u8 @1, Flag u8 @2, Duration
+     @4, expiredAt *time.Time @8}` (12 bytes); `Limp.String()` prints `P(Policy+1)`
+     (`policy_display = policy + 1`), matching `linrules.rs` raw `policy` field.
+     `HandlerLimp` signature is `func(limp.Limp, psyche.MPRunDat,
+     *zap.SugaredLogger) psyche.MPProcDat` (`MPRunDat` 152 B, `MPProcDat` 40 B;
+     final processed battery power per phase is `MPProcDat.procBat1..3Power`
+     `int16` at `+0x18/+0x1a/+0x1c`, negative = discharge).
+   - Executing the real ELF handler functions in Unicorn (bump-allocator
+     `mallocgc` ABI0 hook, `zap.log` and `DebugInfo` hooked) over meter-field
+     sweeps and `MPRunDat` sensitivities gave:
+     - `M3P3` (`Mode=3, Policy raw=2`, key `03 02 00`, handler
+       `fullEffortLoadWithoutSell` `0x8563b8`): battery discharge tracks
+       `dualPower` (+`ensureLoadPower` when nonzero). For `dualPower = +1000`
+       W/phase and `ensureLoad = 0` it outputs `procBat = -989 W` per phase
+       (exact number reported by the correspondent); `dualPower = 500/1500/3000`
+       gives `-494/-1483/-2968 W` (≈`0.989×`), and `dualPower <= 0` gives `0 W`.
+     - `M3P1` (`Policy raw=0`, handler `fullEffortEnsureLoadWithoutSell`
+       `0x855270`) and `M3P2` (`Policy raw=1`, handler `fullEffortLoad`
+       `0x855b34`) output `procBat` proportional to **`ensureLoadPower` only**
+       (`ensureLoad=0` → `0 W` even when `dualPower = 2000 W` and `bsensor =
+       2000 W`; `ensureLoad=1500` → `procBat = -1500 W` with `inv1 = -1500`).
+     - Every other `Mode=3` entry in the map (`Policy raw` `4, 5, 6` = labels
+       `M3P5/M3P6/M3P7`, and `Flag = 4` `PV` variants of all `M3` policies) also
+       outputs **`0 W` `procBat` at `ensureLoad = 0`** (both `dualPower =
+       ±1000 W`).
+   - Therefore on a non-backup house (`ensureLoadPower == 0`, `lce`'s modeled
+     case) **only `M3P3` physically discharges battery to house load** — and
+     `Vendor` now gates `M3` discharge on `pt.limp.policy == 2` (non-`M3P3` `M3`
+     → `Idle`).
+   - `M3` policy production in `linpricetrack` (`price_track_calc` `0xc98980`):
+     - `rule3_match` sets raw `policy = 2` (`M3P3`) on its score-3 branches iff
+       `has_bsensor && has_additional_load`, else leaves `policy = 1`
+       (returning score 3 with `M3P2` pre-ensure `Limp`).
+     - `ensure_m3p3` (`0xc07150`, mirrored in `linrules.rs`) upgrades non-`P3`
+       `M3` (`policy != 2`) to `policy = 2` only when `!is_scheduled_mode &&
+       is_actual_soc_allow_discharge && !has_built_in_pv && has_bsensor &&
+       has_additional_load`. Consequence: on `Rule3` winners (which already have
+       `policy = 2` when flags hold) `ensure_m3p3` never changes anything; its
+       real effect is on **fallback** (`"default"` `Limp{3,1,0}`, score 0), which
+       becomes `M3P3` (discharge) iff `!has_built_in_pv` and `has_bsensor` and
+       `has_additional_load`. Otherwise `ensure_p1` (`0xc071f0`) converts
+       `policy=1` → `policy=0` (`M3P2` → `M3P1`) unless
+       `is_sell_back_to_grid_enabled && !is_buy_price_negative &&
+       has_built_in_pv` (keeps `M3P2`) — both hold on non-backup house.
+     - Thus **`policy_aware` mapping is identical to legacy mode-only mapping
+       whenever `has_additional_load=true, has_built_in_pv=false`** (`ensureM3P3`
+       upgrades every `M3` to `policy=2`); settings `has_additional_load=true,
+       has_built_in_pv=false, local_power_forecast=false` on current code
+       reproduce pre-change `Vendor` exactly (verified `0.8109` / κ `0.6103`
+       on FI trace). Also none of the `ensure*` functions except `ensureM2PV`
+       modify `Limp.mode`, so `Limp.Mode` and rule scores/winners are unchanged
+       by `has_additional_load`/`has_built_in_pv` — they only affect `policy`
+       (which is why changing those flags alone changed 0 actions in our
+       earlier `Mode` ablations!).
+2. **Hardware/product flags in ELF (disassembly-verified):**
+   - `product.(*features).BuiltInPv` (`0x54d5b0`) compares model string length
+     and bytes: returns **`false` iff model is `"VB1-BAK5-HS10"` (len 13) or
+     `"PS1-BAK10-HS10"` (len 14)**, and **`true` for every other model string**
+     (`PC1-BAK15-HS10`, `PC3`, etc.) — a product model capability flag, not
+     current PV presence. `Vendor` `has_built_in_pv` setting default `true`
+     matches Power Core PC models.
+   - `product.(*features).BmtMcu` (`0x54d3b4`) compares 6 bytes `'H','P','5','0','0','0'`:
+     returns **`true` iff model string == `"HP5000"`**, `false` for all other
+     models (`PC1`/`PC3` Power Core have `BmtMcu == false`). This answers the
+     correspondent's open question whether PC1 uses `psyche` software handlers
+     vs MCU offload: Power Core PC1 is not the HP5000 MCU-offload model.
+     (`mcuAdapter.LInControl` `0xccf230` calls `bmtpsdk.Mcu.LInControl` at
+     `itab+0x30`; `hermesAdapter.LInControl` `0xccab08` calls `hermes.Hermes.LInControl`.)
+   - `linfactors` `HasAdditionalLoad` (`Result` `+0x1c` in `linfactors.Calc`
+     `0x81187c`): computed from `ds.Original().Dual` (`iostate.Powers` first
+     field `Dual int16` `+0`, fetched via `lin` datasource interface method
+     `Original` `itab+0x24`) with `HasAdditionalLoad = (Dual < 0)` — matching
+     `iostate.Powers.GetAdditionalLoad` (`0x55fa7c`, returns `min(Dual, 0)`).
+     `Phase.GetDualPower` (`0x55fa04`) computes `PowerLIn - PowerBSensor`
+     (`+0x16` minus `+0x1c`) when `HasBSensor` (`+0x1e`) is true, else `0` — so
+     negative `Dual` indicates additional non-inverter load measured via
+     BSensor. `PolicyOption.HasBSensor` is `datasource.HasBSensor()` and
+     `PolicyOption.HasBuiltInPv` is `product.Features.BuiltInPv()` (resolved via
+     `linpricetrack.handler` struct fields `+0x8`/`+0x0` and `PolicyOption` type
+     offsets in `linpricetrack.calc` `0xc98980`).
+   - `linfactors.isPvDistPreferLoad` (`0x8125ac`): reads
+     `PvDistPreferences["ai"]` byte; `2` → `true`, `3` → `false`, else consults
+     `SolarForecast`. FI Dec 10 `st_pv` has `DistPreferences {"ai": 2,
+     "scheduled": 3}` and `Type: 0` (`IsThirdPartyPv = (Pv.GetType() == 1)` →
+     `false` on FI `Type=0`). `Vendor` keeps `is_pv_dist_prefer_load: false` and
+     `is_third_party_pv: false`; setting `is_pv_dist_prefer_load=true` in the FI
+     replay changed **0** actions (`0.8380` both in ablation).
+3. **`PowerForecastData.DisChargePower` = 7-day hourly house-load mean
+   (DB + external meter verified):**
+   - FI Dec 10 stored `power_forecast` has `DiscountCoefficient = 0.85`,
+     `ExpiredAt = 2026-12-11T00:00:00+02:00`, `DisChargePower[24]` values
+     `[2871, 3162, 3636, ...]`. Computing the mean of the correspondent's
+     external-meter `house_load_w` per local hour-of-day over the **previous 7
+     complete local days** (`Dec 3..Dec 9`, 28 quarter values per hour) gives
+     **mean absolute difference 13.18 W** from stored `DisChargePower`
+     (independently reproducing his `~13 W` figure). This shows Emaldo's
+     `power_forecast` is local 7-day historical load usage per hour of day, not
+     an unavailable cloud AI forecast — and is computable locally in `lce`
+     from `PlannerInput.history` (`history.jsonl` raw retention default
+     `DEFAULT_RAW_DAYS = 30` days, `Sample.load` house net load + EV load).
+   - Why `power_forecast` appeared to have `0%` action effect in earlier
+     ablations: with legacy mode-only discharge mapping `Limp.Mode` was
+     unchanged by budget on those grids (and `allow` budget alone changed `0`
+     actions on FI — reproduced `0.8109` both ways in our harness). Once
+     `M3` discharge is gated on `M3P3` (`policy == 2`) and `Rule3` only emits
+     `M3P3` on slots passing `Allowance` (`allow_discharge`) while fallback
+     `M3` holds on `has_built_in_pv=true` units, **`power_forecast` budget
+     directly rations physical discharge slots**: `Rule3` matches → `M3P3`
+     discharge; `Allowance` denies → no rule scores → fallback `M3` stays
+     `M3P2`/`M3P1` → hold. That is why all three (`has_additional_load=true`,
+     `has_built_in_pv=true`, `policy`-aware mapping, plus populated
+     `power_forecast`) are needed together — each alone changes 0 or negative
+     amounts (ablation table in §2.11).
+4. **Price template `C1..S2` provenance and `Non-PV` selection (answers the
+   correspondent's `C1..S2` question):**
+   - Battery fetches **`POST /bmt/get-default-price-percent`**
+     (`bhsdk.(*bh).GetPricesTemplate` `0x5c538c` loads literal path
+     `"/bmt/get-default-price-percent"`, request struct
+     `GetPricesTemplateReq{HomeID string @0, DeviceID string @8, IsMaster bool
+     @0x10}` — **no day or area parameters in request**). Response struct
+     `GetPricesTemplateRsp{PricesTemplate PricesTemplate @0, SubTemplates
+     []PricesTemplate @0x18}`; `bhsdk.PricesTemplate` (24 B) is `{Type string @0,
+     C1, C2, C3, S1, S2, PlentyReserve, SmartReserve, EmergencyReserve int8
+     @+8..+15, Name string @16}`.
+   - `ImportPricesTemplate` (`0x7d3698`) selection (instruction-verified):
+     - Calls interface `IsActive()` at `this+0x24` (`itab+0x14`). If **true**
+       (`mppt` active): imports main `rsp.PricesTemplate` and writes
+       `TemplateType = "Default"` (length 7 literal) at `SegmentsData +0x5c/+0x60`.
+     - If **false**: iterates `rsp.SubTemplates` slice (`+0x18` ptr, `+0x1c` len,
+       stride `24` B via `3*i*8`) and compares `elem.Type` string to length 6
+       and bytes `'N','o','n','-','P','V'` (`0x4e, 0x6f, 0x6e, 0x2d, 0x50, 0x56`)
+       — selects first `SubTemplates[i]` with `Type == "Non-PV"` and sets
+       `TemplateType = "Non-PV"`.
+     - Copies `C1, C2, S1, S2` from selected template bytes `+8, +9, +11, +12`
+       into `RelativePrice` `+0x98, +0x99, +0x9b, +0x9c` (skipping `C3`
+       `+0x9a`), `Plenty/Smart/Emergency` into `Template` `+0x6d..+0x6f`,
+       `Name` into `PriceName` (`+0xa0`), sets `TemplateUpdateAt =
+       time.Now().Unix()` (**local battery time at import**, not a server
+       timestamp; on the FI correspondent's extract three retained `st_price_track`
+       versions all have `TemplateType "Non-PV"` and `RelativePrice`
+       `35/35/0/40/40` with `TemplateUpdateAt` local times Dec 10
+       `13:04:23`, `19:02:19`, `19:02:19` and `19:04:22` — three imports on
+       Dec 10), and updates `Original` reserves via `UpdateReserveByMode`
+       (`srt/ert` export `50/7` on FI → `Original` `Smart 50, Emergency 10`,
+       `Filtered` `50/7`, `Original` low `10/5` and `Filtered` low `7/2` — note
+       `calcFilteredSoc(5)=2`, `calcFilteredSoc(10)=7`, so `Vendor`'s `2/7`
+       low tiers are exactly `Filtered` scale `5/10`, explaining why `2/7` fits
+       the correspondent's displayed-SoC CSV; his measured `displayed ≈ 3 +
+       0.94 × raw` SoC scale also explains FI low-SoC offsets).
+   - So the **values** `C1..S2` are chosen **server-side** in the
+     `/bmt/get-default-price-percent` response (`PricesTemplate` and
+     `SubTemplates` entries for `PriceName` `"Finland"`), and the **choice of
+     template type on battery** (`Default` vs `Non-PV` `SubTemplates` entry)
+     depends on **`mppt.IsActive()`** at import time (not on day-of-week
+     computed locally). That explains why the FI correspondent's Dec 10 `TemplateType` is
+     `"Non-PV"` (`mppt.IsActive()` false on Dec 10 despite PV on built-in MPPT,
+     with `Template` reserves `81/15` and `Original` `50/10` — `ImportPricesTemplate`
+     only updates `Template` reserve fields and AI `User` thresholds when
+     `GetSettingStatus() == 0`; FI `SettingStatus` is `1`, so user `50/7`
+     thresholds are protected from template `81/15`). We cannot know server
+     daily `C1..S2` offline without reading `st_price_track` or querying vendor
+     servers — so defaults stay `0/5` and measured values can be set via the
+     `c1..s2` planner settings.
+5. **FI Dec 10 `prices_data_v6` and `TimeBlockers` cross-check:**
+   - `prices_data_v6` `Curr` starts `2026-12-10T00:00:00+02:00` (96 `Prices` +
+     `Next` 96): `Absolute` equals public Nordpool FI EUR day-ahead spot/1000
+     within `0.00005` EUR/kWh max (`mean ~1.7e-5`, consistent with 4-decimal
+     `Absolute` rounding). `Relative` fits `round4(100*tanh(A/M - 1))` at
+     **split `k = 52` (`13:00` local)** — only `k=52` gives non-empty consistent
+     `M` intervals (`M2` interval width `8.75e-10` EUR/kWh and
+     `mean(A[52:192]) = 0.094009286` inside `[0.094009285, 0.094009286]`). This
+     adds a third observed server `k` (`52` = `13:00` FI Dec 10 alongside `54` =
+     `13:30` phone Dec 29 and `59` = `14:45` Dec 5/Dec 26), reinforcing
+     generation-time-dependent `k`.
+   - `M1` consistent interval is `[0.075523569, 0.075523582]` EUR/kWh; exact
+     rational `10.5733 / 140` (`N = 140` slots) lies inside it and the 140-slot
+     window **`[yesterday 13:00 local, today 24:00 local)`** (24 h back-shift of
+     `M2` start `t_k` for `k = 52`) has Nordpool `round4` spot sum `10.5732`
+     vs `10.5733` (off by one `0.0001` sum unit across 140 values, mean within
+     `7e-6` EUR/kWh — another near-match to `[t_k − 24h, m_tomorrow)` `M1`
+     window).
+   - Persisted `buy_addi_cond_timeblocks_v2` has **15 blocks** (`type` `1`/`-1`,
+     `allow_times` ranked, `allow_times_serial` sorted): repo
+     `TimeBlockers::update(rel, 35.0, 40.0)` reproduces **15/15 blocks exactly**
+     (`type`, `allow_times` and `allow_times_serial` all identical) with
+     **148 charge / 34 discharge / 10 skipped** slots (`C2` interval
+     `(34.8465, 35.7775]`, `S1` interval `[39.8782, 40.5914)`). Added derived
+     golden test `allowance::tests::real_fi_192_slot_blocks_match_timeblockers_update`.
+   - Short price-spike block splitting: the correspondent verified in the 2.36.8
+     emulator and on `Vendor` that one quarter above `S1` ends a charge block
+     without re-ranking pre-spike and post-spike cheap slots — on his Dec 2
+     `22:45` spike sample `22:15` is allowed only because of the next expensive
+     period, and **`Vendor` already reproduces that behavior identically** (our
+     `TimeBlockers` translation is unchanged and exact).
+6. **Load-following cross-check on external meters:** on the trace's 192
+   ground-truth discharge slots (`stock_action == -1`), `|grid_w| <= 300 W`
+   holds in **175/192 slots (`91.15%`)** — independently verifying the
+   correspondent's `91%` figure and confirming discharge is house-load-following
+   (grid kept near zero) on `M3P3` slots rather than fixed-watt discharge.
 
 ### 2.11 Held-out validation of `Vendor` on FI stock trace (2026-11-29..12-10)
 
@@ -2794,7 +3026,10 @@ stock `w_discharge` (stock sign; predicted = `-power_w`): **MAE 787.5 W**, RMSE
 energy is now close to stock: charge **140.0 kWh** vs thresholded stock
 141.2 kWh (positive-part stock 143.0), discharge **102.0 kWh** vs thresholded
 stock 92.4 kWh (positive-part stock 131.2). The offline comparison still has
-two structural limitations: stock `M3P2` is load-following and the trace has no
+two structural limitations (note: the first assumption below was corrected after
+`psyche` handler analysis — `M3P3`, not `M3P2`, is the house-load-following policy;
+`M3P2` follows backup `ensureLoadPower` — see §2.10.1 and post-fix table below):
+earlier assumption that `M3` `P2` was house-load-following and the trace has no
 house-load column (live host uses measured load for any negative Discharge), and
 stock idle `M4P1` leaves `0x0FD8=0` giving ~190 W pack bleed while live planner
 Idle emits 0 W (telemetry-equivalent MAE with 190 W idle bleed is 696 W for
@@ -2841,6 +3076,85 @@ trace. Private follow-up RE notes (`bucket/vendor-re-notes/`, not distributed)
 record all tested alternatives and rejected candidates. Use `Vendor` as a local
 best-effort firmware-behavior emulator, not as a claim that it reproduces every
 stock action or watt.
+
+**Post-0.40.1 re-validation with `psyche`-aware `M3` mapping, stock-default
+`PolicyOption` flags and local 7-day `power_forecast` (2026-12-30 data):**
+
+The original FI replay table above (`0.8109` / κ `0.6103`) is the pre-`psyche`
+baseline; unmodified `build_vendor_plan` from `v0.40.1` still reproduces it to
+four decimals (`0.8109`, κ `0.6103`, per-firmware `0.8345 / 0.8279 / 0.7368`,
+Dec 9 `0.547`), as do legacy-equivalent settings on current code
+(`has_additional_load=true, has_built_in_pv=false, local_power_forecast=false`
+— because `ensureM3P3` then upgrades every `M3` to `policy=2` so the new
+`policy == 2` gate passes on all `M3` slots). Segmenting by the firmware start
+lines reported by the correspondent (UTC app start lines Dec 2 `03:23` and
+Dec 8 `07:27`; first affected quarter slots `2026-12-02T03:30:00Z` and
+`2026-12-08T07:30:00Z`, giving segment sizes 290 / 587 / 228 summing to 1,105):
+
+- Firmware `2.35.5` (slots `< 2026-12-02T03:30Z`, n=290)
+- Firmware `2.35.7` (slots `< 2026-12-08T07:30Z` from Dec 2 `03:30`, n=587)
+- Firmware `2.36.8` (slots `>= 2026-12-08T07:30Z`, n=228 — only 20.6% of trace,
+  where legacy baseline fit worst at `0.7368`).
+
+Metrics below use `ok = all 1,105 slots` and `false_dis` = predicted Discharge
+where `stock_action != -1`, `false_chg` = predicted Charge where
+`stock_action != +1` (same convention as the `exp_final` scorer and the
+correspondent's counts `fd=102, fc=41`, `dH/dM` = true-discharge hit/miss):
+
+| Run (`build_vendor_plan` current repo code unless noted) | acc | Cohen κ | false dis | false chg | dH / dM |
+|---|---:|---:|---:|---:|---:|
+| Pre-change baseline (`v0.40.1` or legacy-equivalent settings) | 0.8109 | 0.6103 | 102 | 41 | 170 / 22 |
+| Only `power_forecast` budget set to causal 7d load mean (legacy `M3` mapping, `hal` false) | 0.8109 | 0.6103 | 102 | 41 | 170 / 22 |
+| Only `has_additional_load=true` (legacy mode-only mapping) | 0.8109 | 0.6103 | 102 | 41 | 170 / 22 |
+| Only `M3P3` policy gate with `has_additional_load=false` (ablation extreme) | 0.7475 | 0.2842 | 0 | 41 | 0 / 192 |
+| Current defaults WITHOUT `input.history` (`M3P3` gate, `hal=true`, `hbip=true`, 100W fallback budget) | 0.8127 | 0.6093 | 95 | 41 | 165 / 27 |
+| **Current defaults WITH causal `input.history` 7d `power_forecast`** (15-min external CSV samples `t < now`, slots lacking full 7 prior days fall back to 100 W) | **0.8271** | **0.6218** | **64** | 41 | 150 / 42 |
+| Same flags with complete 7-day load `pf` for every trace day (causal prior-7-day load mean with available-day fill early; independently matches correspondent's reported result) | **0.8489** | **0.6503** | **26** | 41 | 137 / 55 |
+
+Per-firmware accuracy and confusion (`current defaults WITH causal input.history`
+vs pre-change baseline):
+- `2.35.5`: acc `0.8345 → 0.8379` (κ `0.6778 → 0.6814`), false dis `28 → 26`
+- `2.35.7`: acc `0.8279 → 0.8313` (κ `0.6468 → 0.6490`), false dis `35 → 30`
+- `2.36.8`: acc `0.7368 → 0.8026` (+6.6 pp; false dis **`39 → 8`**), but κ dips
+  `0.4096 → 0.3303` because discharges become rarer and hits on that small
+  discharge count drop (`dH/dM` `18/1 → 2/17` — i.e. on this 228-slot segment
+  accuracy gains mostly come from avoiding false discharges by holding more,
+  at the cost of missing many of the 19 true discharges). Discharge recall
+  trade-off is real overall too: with full 7-day `pf` every day `dH/dM` goes
+  `170/22 → 137/55` (`false_dis` halves `102 → 26` while missed discharges rise
+  `22 → 55`).
+
+Full-history subset check (the 362 slots where `input.history` CSV actually had
+full 7 prior days for every hour, `local pf 24h` in plan reason): identical-slot
+baseline vs current default gives acc **`0.7376 → 0.7790`**, `false_dis`
+**`40 → 8`** (`false_chg` `15 → 15`), with `dH/dM` `19/16 → 2/33` on that subset
+(subset κ `0.3077 → 0.2242`). So on FI trace `power_forecast` + `M3P3` mapping
+mainly **suppresses false discharges strongly**, slightly raising overall
+accuracy/κ, at the cost of lower discharge recall. For live `lce` with 30-day
+`history.jsonl` at 5-min sampling, `input.history` reaches full 7-day coverage
+after the first 7 days (steady state uses the complete 7-day mean).
+
+Threshold template (`C1..S2`) sensitivity under the new mapping: fixed
+`35/35/40/40` (the Dec 10 `Non-PV` stored values) gives lower overall accuracy
+than default `0/5` on this trace (e.g. with current defaults and `local pf`
+it does not beat `0/5` overall; fixed `35/40` without policy-aware mapping gave
+`0.781` with `2.36.8` improving to `0.798` while 2.35.7 worsened — matching the
+correspondent's observation that one fixed template pair does not fit the whole
+trace, and per-day oracle template selection is needed for that which is not
+knowable locally without `st_price_track`). Defaults `0/5` retained; measured
+templates can be entered via `c1..s2` settings.
+
+**Correspondent's short-spike and power-forecast questions answered from ELF:**
+`power_forecast` really is computed from historical usage (7-day hourly house
+load mean, §2.10.1 item 3) — his correction was right. His short price-spike
+`TimeBlockers` behavior is already reproduced exactly by `Vendor` (he
+independently verified `Vendor` charges at `22:15` like stock's 2.36.8 block
+code). His emulator-only caveat on `psyche` vs real unit is partially addressed
+by `BmtMcu` being HP5000-only in ELF and by his PC1 trace's allowance-conditioned
+discharge fractions (`~84%` on allowance-pass vs `~30%` on allowance-fail
+fallback) matching the `M3P3` vs `M3P2/M3P1` handler model; still no live bus
+trace of single-tick `LInControl` commands was captured, so treat single-slot
+`psyche` equivalence on PC1 as strongly supported but not bus-captured proof.
 
 ### 2.12 Follow-up deep-dive notes (private, off-git)
 

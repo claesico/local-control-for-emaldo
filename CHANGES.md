@@ -7,6 +7,9 @@
   and the planner's first action, meant for 01:00, was carried out at once. The
   local day now starts with the last hour of the delivery day before, also in
   the Plan graph's price history and in the day's mean price.
+- **History records the running quarter's price.** Each sample's `price` was
+  the next quarter's, so the savings figures were priced 15 minutes off.
+  Samples already recorded are not changed.
 
 ## v0.40.1 — 2026-12-30
 

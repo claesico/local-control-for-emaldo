@@ -1,60 +1,10 @@
-## v0.40.0 — 2026-12-30
+## v0.40.1 — 2026-12-30
 
-Minor release: new local **Phone** and **Vendor** planners, opt-in external AC
-solar in planning, and broader vendor MQTT schedule parity.
+Patch release: `Vendor` planner local spot-price and reference-mean fixes,
+advanced template and opt-in stock `SegmentBuffer` reserve-hysteresis
+settings, and on-battery planner protocol documentation corrections with
+real-data golden tests.
 
-- **New `Phone` planner — local, login-free emulation of the phone app's default
-  plan** (`app/src/phone_planner.rs`, planner id `phone`, label **Phone**).
-  Computed entirely from our own Nordpool spot-price cache (with host-price
-  fallback for unpublished quarters) plus local clock and battery state — never
-  contacts vendor servers, reads tokens or uses cloud plan files. Adds a
-  **Daily throughput** slider (3–25 kWh/day, default 25 kWh/day = unscaled phone
-  behavior; lower values scale charge/discharge power and simulated SoC
-  linearly) and an opt-in **Sleep inverters in quiet slots** setting (default
-  off; also requires global Sleep). Bounded numeric planner settings now render
-  as sliders with a live readout. Formula, caveats and reference-vector
-  validation (192/192 slots exact) are documented in `docs/VENDOR_PLANS.md`.
-- **New `Vendor` planner — local approximation of the stock on-battery
-  price-tracking planner** (`app/src/vendor_planner.rs`, planner id `vendor`,
-  label **Vendor**). Translates stock `linpricetrack` (`linrules` scoring),
-  ranked `buyadditioncond` allowance engine, relative-price template segments
-  and `linscheduled` SoC hysteresis, plus local power/reserve calibration, using
-  only local spot prices (with host-price fallback), clock, SoC, battery limits
-  and host load/PV forecasts. Never contacts vendor servers or reads vendor
-  tokens/cloud plans. Rule and allowance engines were machine-verified against
-  stock `bmt-go` 2.36.8 ELF (core logic verified unchanged in 2.37.3); power
-  levels, low-battery reserve tiers and runtime inputs are documented local
-  approximations. `Vendor` is an explicit opt-in choice — `greedy` stays the
-  fresh-install default and existing planner selections are kept.
-- **Retired the cloud-table `Emaldo cloud` planner and UAC account login:**
-  legacy `planner = "emaldo"` now aliases to `phone`. Removed
-  `vendor_cloud/uac.rs`, `POST /api/v1/emaldo/connect`, the "link an Emaldo
-  account" UI and the `plan_fetch` UAC polling loop; `vendor_cloud.plan_fetch`
-  and `plan_refresh_secs` remain only as legacy no-op config fields so existing
-  config files still parse. Passive vendor plan/directive capture continues for
-  inspection and diagnostics only (never executed by a planner). The **Emaldo
-  servers** switch still runs on the device token alone and stays off by default.
-- **Opt-in external AC solar in shared planner inputs (PR #82, plus review follow-ups):**
-  display-only external solar remains separate by default; optional `net`/`gross`
-  meter modes (`external_pv.planning`) feed corrected load and total PV into load/PV
-  forecasts, history replay and planner `PlannerInput` across built-in planners,
-  preview and backtest. Supports SunSpec (`huawei` added), Growatt and up to 8 distinct
-  Modbus TCP sources (`external_pv.additional`) with host/port/unit normalization,
-  connected-peer alias checks, strict MBAP/byte-count/unit-ID response checks, combined
-  AC limit and metering-topology confirmation, overlap/derived-load/negative-demand
-  guards, per-topology `learning_epoch` persisted in config, and offline staging of SMA
-  CSV3 / FusionSolar JSON exports via `scripts/ac_history.py`. Review follow-ups:
-  `cargo fmt` and `clippy -D warnings` clean; legacy and rejected rows are preserved
-  (never silently dropped) by replay/plugin history; `offline_only` staged rows replay
-  offline without entering live learning; feature-off paths use the exact stock
-  `history::load` / `build` / `build_with` / `learn` paths without extra metadata JSON
-  parsing; `compute_plan` honors caller-supplied `None` forecast/calibration instead of
-  implicitly loading from `ctx.history_dir`; display-only mode accepts signed standby
-  power (e.g. Huawei negative night draw) while planning mode rejects negatives;
-  tests touching global AC state (and global spot-cache state in planner tests) are
-  serialized with state cleanup so default parallel `cargo test` and
-  `--no-default-features` suites pass deterministically in any timezone. Added end-to-end
-  CLI Python tests (including `dataItems: null` gap handling and refusing overwrite).
 - **On-battery planner documentation corrections and real-data golden tests (no
   runtime behavior change):**
   Corrected E2E `0x1A`/`0x1B` and cluster `0x91`/`0x92` payload layouts and field
@@ -126,6 +76,66 @@ solar in planning, and broader vendor MQTT schedule parity.
     matches 864/864 ticks. `Vendor` remains scoped to AI-mode `linpricetrack`
     (`linscheduled` phone-app / `0x1A` schedule blocks intentionally not
     implemented). Details and caveats in `docs/VENDOR_PLANS.md` §2.10.
+- **Deterministic planner tests across timezones (no runtime change):**
+  phone/vendor planner tests are timezone-independent and serialized on global
+  local spot-cache state.
+
+## v0.40.0 — 2026-12-30
+
+Minor release: new local **Phone** and **Vendor** planners, opt-in external AC
+solar in planning, and broader vendor MQTT schedule parity.
+
+- **New `Phone` planner — local, login-free emulation of the phone app's default
+  plan** (`app/src/phone_planner.rs`, planner id `phone`, label **Phone**).
+  Computed entirely from our own Nordpool spot-price cache (with host-price
+  fallback for unpublished quarters) plus local clock and battery state — never
+  contacts vendor servers, reads tokens or uses cloud plan files. Adds a
+  **Daily throughput** slider (3–25 kWh/day, default 25 kWh/day = unscaled phone
+  behavior; lower values scale charge/discharge power and simulated SoC
+  linearly) and an opt-in **Sleep inverters in quiet slots** setting (default
+  off; also requires global Sleep). Bounded numeric planner settings now render
+  as sliders with a live readout. Formula, caveats and reference-vector
+  validation (192/192 slots exact) are documented in `docs/VENDOR_PLANS.md`.
+- **New `Vendor` planner — local approximation of the stock on-battery
+  price-tracking planner** (`app/src/vendor_planner.rs`, planner id `vendor`,
+  label **Vendor**). Translates stock `linpricetrack` (`linrules` scoring),
+  ranked `buyadditioncond` allowance engine, relative-price template segments
+  and `linscheduled` SoC hysteresis, plus local power/reserve calibration, using
+  only local spot prices (with host-price fallback), clock, SoC, battery limits
+  and host load/PV forecasts. Never contacts vendor servers or reads vendor
+  tokens/cloud plans. Rule and allowance engines were machine-verified against
+  stock `bmt-go` 2.36.8 ELF (core logic verified unchanged in 2.37.3); power
+  levels, low-battery reserve tiers and runtime inputs are documented local
+  approximations. `Vendor` is an explicit opt-in choice — `greedy` stays the
+  fresh-install default and existing planner selections are kept.
+- **Retired the cloud-table `Emaldo cloud` planner and UAC account login:**
+  legacy `planner = "emaldo"` now aliases to `phone`. Removed
+  `vendor_cloud/uac.rs`, `POST /api/v1/emaldo/connect`, the "link an Emaldo
+  account" UI and the `plan_fetch` UAC polling loop; `vendor_cloud.plan_fetch`
+  and `plan_refresh_secs` remain only as legacy no-op config fields so existing
+  config files still parse. Passive vendor plan/directive capture continues for
+  inspection and diagnostics only (never executed by a planner). The **Emaldo
+  servers** switch still runs on the device token alone and stays off by default.
+- **Opt-in external AC solar in shared planner inputs (PR #82, plus review follow-ups):**
+  display-only external solar remains separate by default; optional `net`/`gross`
+  meter modes (`external_pv.planning`) feed corrected load and total PV into load/PV
+  forecasts, history replay and planner `PlannerInput` across built-in planners,
+  preview and backtest. Supports SunSpec (`huawei` added), Growatt and up to 8 distinct
+  Modbus TCP sources (`external_pv.additional`) with host/port/unit normalization,
+  connected-peer alias checks, strict MBAP/byte-count/unit-ID response checks, combined
+  AC limit and metering-topology confirmation, overlap/derived-load/negative-demand
+  guards, per-topology `learning_epoch` persisted in config, and offline staging of SMA
+  CSV3 / FusionSolar JSON exports via `scripts/ac_history.py`. Review follow-ups:
+  `cargo fmt` and `clippy -D warnings` clean; legacy and rejected rows are preserved
+  (never silently dropped) by replay/plugin history; `offline_only` staged rows replay
+  offline without entering live learning; feature-off paths use the exact stock
+  `history::load` / `build` / `build_with` / `learn` paths without extra metadata JSON
+  parsing; `compute_plan` honors caller-supplied `None` forecast/calibration instead of
+  implicitly loading from `ctx.history_dir`; display-only mode accepts signed standby
+  power (e.g. Huawei negative night draw) while planning mode rejects negatives;
+  tests touching global AC state are serialized with state cleanup so default parallel
+  `cargo test` and `--no-default-features` suites pass deterministically. Added end-to-end
+  CLI Python tests (including `dataItems: null` gap handling and refusing overwrite).
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

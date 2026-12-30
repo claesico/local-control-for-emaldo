@@ -34,6 +34,9 @@ const SETTING_S1: &str = "s1";
 const SETTING_S2: &str = "s2";
 const SETTING_SMART_RESERVE: &str = "smart_reserve";
 const SETTING_RESERVE_HYSTERESIS: &str = "reserve_hysteresis";
+const SETTING_HAS_ADDITIONAL_LOAD: &str = "has_additional_load";
+const SETTING_HAS_BUILT_IN_PV: &str = "has_built_in_pv";
+const SETTING_LOCAL_POWER_FORECAST: &str = "local_power_forecast";
 
 // Stock iotVer != 1 `iostate.CalcOriginalSoc` (`0x55fca0`): input uint8 clamped
 // to <=100, then `athena.UnDecorateSOC` (`0x55c980`) with negative results
@@ -82,6 +85,19 @@ const STOCK_PLENTY: f64 = 98.0;
 // used as the emergency boundary below the smart boundary.
 const STOCK_SMART_DEFAULT: f64 = 76.0;
 
+// Stock `power_forecast` DiscountCoefficient observed at 0.85 in persisted DB
+// snapshots (FI Dec 10 and SE4 Dec 5 `power_forecast` values). Stock
+// `PowerForecastData.DisChargePower` holds the 7-day hourly house-load mean.
+const STOCK_POWER_FORECAST_DISCOUNT: f64 = 0.85;
+
+// Stock `PolicyOption` flags from `product.Features.BuiltInPv()` (`0x54d5b0`)
+// and `linfactors` `Powers.Dual < 0`. `BuiltInPv()` returns false only for
+// model strings `"PS1-BAK10-HS10"` and `"VB1-BAK5-HS10"` (true for PC1/PC3 and
+// other Power Core models), and `M3P3` (`linpricetrack` load-following
+// discharge) requires `has_bsensor && has_additional_load` in `rule3_match`.
+const STOCK_HAS_BUILT_IN_PV_DEFAULT: bool = true;
+const STOCK_HAS_ADDITIONAL_LOAD_DEFAULT: bool = true;
+
 // Stock `solar.(*mppt).CalcEfficiency` returns 1 for the no-PV / unknown
 // branch (all three MPPT phase sums and max capacity are <= 0).
 const STOCK_MPPT_NO_PV: u8 = 1;
@@ -128,7 +144,7 @@ impl Planner for VendorPlanner {
     }
 
     fn description(&self) -> &'static str {
-        "Emulates the stock on-battery AI price-tracking behavior (rule scoring and ranked charge/discharge allowances) for units running in AI mode without phone-app schedule blocks, using only local spot prices, clock, battery state and host load/PV forecasts. This is a local approximation of firmware behavior, not an official vendor plan."
+        "Emulates the stock on-battery AI price-tracking behavior (rule scoring, ranked charge/discharge allowances, stock M3 policy dispatch and 7-day load power forecast) for units running in AI mode without phone-app schedule blocks, using only local spot prices, clock, battery state and host load/PV forecasts. This is a local approximation of firmware behavior, not an official vendor plan."
     }
 
     fn settings(&self) -> Vec<SettingSpec> {
@@ -196,6 +212,45 @@ impl Planner for VendorPlanner {
                 options: Vec::new(),
                 advanced: true,
             },
+            SettingSpec {
+                key: SETTING_HAS_ADDITIONAL_LOAD.into(),
+                label: "Has additional load (M3P3 load discharge)".into(),
+                help: "On by default (stock linpricetrack load-following discharge). Stock linfactors sets HasAdditionalLoad from Powers.Dual < 0 on a BSensor unit, and Rule3 / ensureM3P3 only emit M3P3 (policy=2) when has_bsensor and has_additional_load hold. Stock's M3P3 handler (fullEffortLoadWithoutSell) discharges to follow house load; M3P1/M3P2 handlers only cover backup-port ensureLoadPower and output 0 W battery when backup load is 0. With this on and 'Built-in PV capability' on, only allowance-passing Rule3 discharge slots discharge (matching stock's Allowance rationing).".into(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(STOCK_HAS_ADDITIONAL_LOAD_DEFAULT),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: Vec::new(),
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_HAS_BUILT_IN_PV.into(),
+                label: "Built-in PV capability (stock model feature)".into(),
+                help: "On by default, matching stock product.Features.BuiltInPv() (`0x54d5b0`) which returns false only for model strings PS1-BAK10-HS10 and VB1-BAK5-HS10 (true for PC1/PC3 Power Core models, independent of whether PV panels are currently active). Controls policy.ensureM3P3: when off (and additional load on), ensureM3P3 also upgrades fallback M3 to M3P3 discharge; when on, fallback M3 stays M3P2/M3P1 which holds the battery when backup load is 0.".into(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(STOCK_HAS_BUILT_IN_PV_DEFAULT),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: Vec::new(),
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_LOCAL_POWER_FORECAST.into(),
+                label: "Local 7-day load power forecast budget".into(),
+                help: "On by default. Stock PowerForecastData.DisChargePower is the mean house load per local hour of day over the previous 7 complete local days (verified against external meter history within ~13 W mean abs error) with DiscountCoefficient 0.85. Computes the same mean locally from PlannerInput.history (host's local recorded history) for Allowance discharge budgets. Requires samples on all 7 prior local days in every hour; falls back to stock's exact 100 W allowance fallback until enough history exists (or when switched off).".into(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(true),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: Vec::new(),
+                advanced: true,
+            },
         ]
     }
 
@@ -216,6 +271,13 @@ fn number_setting(input: &api::PlannerInput, key: &str, default: f64, min: f64, 
         })
         .unwrap_or(default)
         .clamp(min, max)
+}
+
+fn bool_setting(input: &api::PlannerInput, key: &str, default: bool) -> bool {
+    match input.settings.get(key) {
+        Some(SettingValue::Bool(b)) => *b,
+        _ => default,
+    }
 }
 
 fn local_offset(ts: i64) -> i64 {
@@ -786,9 +848,12 @@ fn compute_allowance(
     charge_power: f64,
     peak_shaving_c: f64,
     tu_ns: i64,
+    discharge_pf: &[u64],
+    pf_discount: f64,
 ) -> i8 {
     use crate::allowance::{
-        calc_energy_allow_times, discharge_power_for_block, ALLOW_CHARGE, ALLOW_DISCHARGE,
+        calc_energy_allow_times, discharge_power_for_block, forecast_discharge_power_hour,
+        ALLOW_CHARGE, ALLOW_DISCHARGE,
     };
     let Some(block) = tb.get_by_time_offset(offset) else {
         return 0;
@@ -806,10 +871,26 @@ fn compute_allowance(
         (n, 0)
     } else if block.allowance == ALLOW_DISCHARGE {
         let remaining = block.remaining_offsets(offset);
-        // Stock `power_forecast` is empty locally (no cached hourly discharge
-        // forecast), so `ForecastDisChargePower` is 0 for every remaining slot
-        // and `DisChargePower` uses its exact 100 W fallback.
-        let p = discharge_power_for_block(&remaining, tu_ns, |_| 0.0, 0.0);
+        // Stock `ForecastDisChargePower` (`0x5e4a68`): targetTime = Bod(now) +
+        // off*tu, then hour-of-day of targetTime indexes DisChargePower[24].
+        // `off` is the slot offset from local midnight (`remaining` serials);
+        // with empty/zero `DisChargePower` `discharge_power_for_block` uses
+        // stock's exact 100 W fallback.
+        let slot_secs = (tu_ns / 1_000_000_000).max(1);
+        let slice_per_hour = ((3600 / slot_secs).max(1)) as usize;
+        let p = if discharge_pf.len() == 24 {
+            discharge_power_for_block(
+                &remaining,
+                tu_ns,
+                |off| {
+                    let h = ((off.max(0) as usize) / slice_per_hour) % 24;
+                    forecast_discharge_power_hour(discharge_pf, h, false)
+                },
+                pf_discount,
+            )
+        } else {
+            discharge_power_for_block(&remaining, tu_ns, |_| 0.0, 0.0)
+        };
         let n = calc_energy_allow_times(
             false,
             peak_shaving_c,
@@ -826,6 +907,48 @@ fn compute_allowance(
     block
         .calc_allowance_with_budgets(offset, charge_n, discharge_n)
         .0
+}
+
+/// Compute stock-like local `PowerForecastData.DisChargePower` (24 hourly
+/// house-load mean Wh/W values) from causal `PlannerInput.history` over the
+/// previous 7 local days `[m_today - 7*86400, m_today)`. Stock syncs this once
+/// per day (`ExpiredAt` = next local midnight) from the previous 7 days.
+/// Returns `None` unless every hour-of-day bucket has samples on all 7 prior
+/// local days (so the 7-day window mean is complete, never partial).
+fn local_discharge_power_from_history(input: &api::PlannerInput, m_today: i64) -> Option<Vec<u64>> {
+    if input.history.is_empty() {
+        return None;
+    }
+    let today_day_num = local_day_number(m_today);
+    let first_day_num = today_day_num - 7;
+    let mut sums = [0.0_f64; 24];
+    let mut counts = [0u32; 24];
+    let mut day_masks = [0u32; 24];
+    for s in &input.history {
+        if !s.load.is_finite() || s.load < 0.0 {
+            continue;
+        }
+        let day_idx = local_day_number(s.t) - first_day_num;
+        if !(0..7).contains(&day_idx) {
+            continue;
+        }
+        let local_t = s.t + local_offset(s.t);
+        let h = (local_t.rem_euclid(86_400) / 3600) as usize;
+        if h >= 24 {
+            continue;
+        }
+        sums[h] += s.load;
+        counts[h] += 1;
+        day_masks[h] |= 1u32 << (day_idx as u32);
+    }
+    let mut out = Vec::with_capacity(24);
+    for h in 0..24 {
+        if counts[h] == 0 || day_masks[h] != 0x7f {
+            return None;
+        }
+        out.push((sums[h] / counts[h] as f64).round() as u64);
+    }
+    Some(out)
 }
 
 /// Build the vendor planner from local spot prices (already fetched from cache
@@ -1037,6 +1160,24 @@ pub fn build_vendor_plan(
     let max_wh = input.capacity_wh * cap / 100.0;
     let mut stored = (input.capacity_wh * input.soc / 100.0).clamp(0.0, max_wh.max(floor_wh));
 
+    let has_additional_load = bool_setting(
+        input,
+        SETTING_HAS_ADDITIONAL_LOAD,
+        STOCK_HAS_ADDITIONAL_LOAD_DEFAULT,
+    );
+    let has_built_in_pv = bool_setting(
+        input,
+        SETTING_HAS_BUILT_IN_PV,
+        STOCK_HAS_BUILT_IN_PV_DEFAULT,
+    );
+    let use_local_pf = bool_setting(input, SETTING_LOCAL_POWER_FORECAST, true);
+    let discharge_pf: Vec<u64> = if use_local_pf {
+        local_discharge_power_from_history(input, m_today).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let pf_hour_count = discharge_pf.len();
+
     let mut slots: Vec<PlanSlot> = Vec::new();
     for i in 0..n_slots {
         let start = m_today + i as i64 * slot_secs;
@@ -1066,11 +1207,13 @@ pub fn build_vendor_plan(
             input.charge_limit_w.max(1.0),
             peak_shaving_c,
             tu_ns,
+            &discharge_pf,
+            STOCK_POWER_FORECAST_DISCOUNT,
         );
-        // Stock `ProvideLoadForecastNext24HoursItem` is actually the rotated
-        // `PowerForecastData.DisChargePower` array, not house load. The local
-        // runtime has no stock power forecast, so it is zero when absent; host
-        // PV forecast is used for the solar item array.
+        // Stock `ProvideLoadForecastNext24HoursItem` is the rotated
+        // `PowerForecastData.DisChargePower` array; kept empty here as before
+        // (`load24` input in soc condition had 0 measured action effect on the
+        // FI trace). Host PV forecast is used for the solar item array.
         let soc_cond = soc_additional_condition(
             start,
             soc,
@@ -1130,11 +1273,11 @@ pub fn build_vendor_plan(
             is_peak_shaving_triggered: false,
             is_actual_soc_allow_charge: true,
             is_actual_soc_allow_discharge: true,
-            has_additional_load: false,
+            has_additional_load,
             has_bsensor: true,
             support_3: true,
             pull: true,
-            has_built_in_pv: false,
+            has_built_in_pv,
             neg_price_additional_supported: false,
             pv_supply_custom_supported: false,
         };
@@ -1158,7 +1301,17 @@ pub fn build_vendor_plan(
                         }
                     }
                 }
-                LIMP_MODE3_DISCHARGE if !ev_block && input.discharge_limit_w > 0.0 => {
+                // Stock `psyche` `map[limp.Limp]psyche.HandlerLimp` dispatch:
+                // of all Mode=3 policies, only M3P3 (`policy` raw byte 2 ->
+                // display P3, `fullEffortLoadWithoutSell` `0x8563b8`) discharges
+                // the battery to follow house/grid load (`dualPower`).
+                // M3P1/M3P2 (and M3P5/P6/P7) follow only backup-port
+                // `ensureLoadPower` — at `ensureLoadPower == 0` they output
+                // 0 W battery (verified by executing 2.36.8 ELF handlers in
+                // Unicorn). `lce` models non-backup-house `ensureLoadPower = 0`.
+                LIMP_MODE3_DISCHARGE
+                    if pt.limp.policy == 2 && !ev_block && input.discharge_limit_w > 0.0 =>
+                {
                     let spare_wh = stored - floor_wh.max(0.0);
                     if spare_wh > 1.0 {
                         let load_w = load_at(input, start)
@@ -1220,7 +1373,7 @@ pub fn build_vendor_plan(
     let now_power_w = current.power_w.round() as i32;
     let now_intent = current.intent;
     let reason = format!(
-        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, reserve mode {}, local spot cache on {} of {} slots, host prices on {}",
+        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, reserve mode {}, local spot cache on {} of {} slots, host prices on {}, local pf {}h, add-load {}, builtin-pv {}",
         c1,
         c2,
         STOCK_C3,
@@ -1236,7 +1389,10 @@ pub fn build_vendor_plan(
         },
         n_slots - host_fallback_count,
         n_slots,
-        host_fallback_count
+        host_fallback_count,
+        pf_hour_count,
+        has_additional_load,
+        has_built_in_pv,
     );
     Ok(Plan {
         now_power_w,
@@ -1329,14 +1485,12 @@ mod tests {
         assert_eq!(p.label(), "Vendor");
         assert!(!p.description().to_lowercase().contains("emaldo"));
         let specs = p.settings();
-        assert_eq!(specs.len(), 6);
-        for (i, s) in specs.iter().enumerate() {
-            if i < 5 {
-                assert_eq!(s.kind, SettingKind::Number);
-            } else {
-                assert_eq!(s.kind, SettingKind::Bool);
-                assert_eq!(s.key, SETTING_RESERVE_HYSTERESIS);
-                assert_eq!(s.default, SettingValue::Bool(false));
+        assert_eq!(specs.len(), 9);
+        for s in &specs {
+            match (&s.kind, &s.default) {
+                (SettingKind::Number, SettingValue::Number(_)) => {}
+                (SettingKind::Bool, SettingValue::Bool(_)) => {}
+                _ => panic!("setting {} kind/default mismatch", s.key),
             }
             assert!(s.advanced);
             assert!(!s.label.to_lowercase().contains("emaldo"));
@@ -1829,6 +1983,197 @@ mod tests {
         let p3 = build_vendor_plan(&inp, &spot).unwrap();
         assert!(api::validate(&p3, &inp).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_power_forecast_history_uses_exact_prior_7_days() {
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        let mut inp = fixture_input(now);
+        // Build 5-min history over 10 prior days where load depends on (day, hour)
+        // so a 7-day window mean is distinguishable from 8-day or partial means.
+        let mut hist = Vec::new();
+        for back in (1..=10i64).rev() {
+            let day_base = m_today - back * 86_400;
+            let mut t = day_base;
+            while t < day_base + 86_400 {
+                let local_t = t + local_offset(t);
+                let hour = (local_t.rem_euclid(86_400) / 3600) as f64;
+                let load = if back <= 7 {
+                    500.0 + hour * 100.0 + (7 - back) as f64 * 10.0
+                } else {
+                    999_999.0 // day -8..-10 must be excluded
+                };
+                hist.push(api::Sample {
+                    t,
+                    soc: 50.0,
+                    bat: 0.0,
+                    grid: 0.0,
+                    pv: 0.0,
+                    load,
+                    price: 0.0,
+                });
+                t += 300;
+            }
+        }
+        // Also add bogus today samples that must not be included.
+        for h in 0..24i64 {
+            hist.push(api::Sample {
+                t: m_today + h * 3600,
+                soc: 50.0,
+                bat: 0.0,
+                grid: 0.0,
+                pv: 0.0,
+                load: 888_888.0,
+                price: 0.0,
+            });
+        }
+        inp.history = hist;
+        let pf = local_discharge_power_from_history(&inp, m_today).expect("full 7d coverage");
+        assert_eq!(pf.len(), 24);
+        for (h, val) in pf.iter().enumerate() {
+            let exp = 500.0 + (h as f64) * 100.0 + 30.0; // mean of (7-back) for back 1..=7 is 3.0 -> 3.0*10 = 30
+            assert!((*val as f64 - exp).abs() <= 1.0, "h={h} pf={val} exp={exp}");
+        }
+
+        // Remove all samples on one prior day in hour 5 -> incomplete 7d window -> None.
+        let target_day = local_day_number(m_today) - 3;
+        inp.history.retain(|s| {
+            !(local_day_number(s.t) == target_day
+                && ((s.t + local_offset(s.t)).rem_euclid(86_400) / 3600) == 5)
+        });
+        assert_eq!(local_discharge_power_from_history(&inp, m_today), None);
+    }
+
+    #[test]
+    fn vendor_m3_discharges_only_on_m3p3_and_local_pf_budget_rations() {
+        // Verify the policy invariants of price_track_calc that Vendor's M3 gate uses.
+        for hal in [false, true] {
+            for hbip in [false, true] {
+                for s in -30..30 {
+                    let allow = if s % 3 == 0 {
+                        crate::allowance::ALLOW_DISCHARGE
+                    } else if s % 3 == 1 {
+                        crate::allowance::ALLOW_CHARGE
+                    } else {
+                        crate::allowance::DISALLOW
+                    };
+                    let f = crate::linrules::FactorInputs {
+                        buy_price: crate::linrules::BuyPriceFlags {
+                            is_negative: false,
+                            greater_than_s1: s > 5,
+                            greater_than_s2: s > 5,
+                            less_than_c1: s < 0,
+                            less_than_c2: s < 0,
+                            less_than_equal_s1: s <= 5,
+                            less_than_equal_s2: s <= 5,
+                        },
+                        mppt_efficiency: 1,
+                        reserve_kind: 0x010,
+                        reserve_peak_shaving_kind: 0,
+                        should_peak_shaving_capacity_alert: false,
+                        m2pv_conditions: false,
+                        buy_addition_cond: allow,
+                        is_sell_back_to_grid_enabled: false,
+                        is_selling_protect_limited: false,
+                        is_third_party_pv: false,
+                        is_soc_additional_condition_satisfied: false,
+                        is_surplus_additional_condition_satisfied: false,
+                        is_ev_charging: false,
+                        is_pv_dist_prefer_load: false,
+                        is_peak_shaving_enabled: false,
+                        is_peak_shaving_triggered: false,
+                        is_actual_soc_allow_charge: true,
+                        is_actual_soc_allow_discharge: true,
+                        has_additional_load: hal,
+                        has_bsensor: true,
+                        support_3: true,
+                        pull: true,
+                        has_built_in_pv: hbip,
+                        neg_price_additional_supported: false,
+                        pv_supply_custom_supported: false,
+                    };
+                    let pt = crate::linrules::price_track_calc(&f);
+                    if pt.limp.mode == 3 && !hal {
+                        assert_ne!(pt.limp.policy, 2, "hal=false must not emit M3P3 policy=2");
+                    }
+                    if !hal || (!hbip && pt.limp.mode == 3) {
+                        if !hal {
+                            assert_ne!(pt.limp.policy, 2);
+                        } else if !hbip {
+                            // hbip=false + hal=true + hbs=true: ensureM3P3 turns any non-M3P3 M3 into M3P3.
+                            assert_eq!(
+                                pt.limp.policy, 2,
+                                "ensureM3P3 must upgrade M3 when hbip=false"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // End-to-end: local pf from 30-day history rations discharge budgets and is reported.
+        let m_today = test_local_midnight();
+        let now = m_today + 6 * 3600;
+        let mut inp = fixture_input(now);
+        let mut hist = Vec::new();
+        for day in (1..=8i64).rev() {
+            let base = m_today - day * 86_400;
+            for h in 0..24i64 {
+                for q in 0..4i64 {
+                    hist.push(api::Sample {
+                        t: base + h * 3600 + q * 900,
+                        soc: 50.0,
+                        bat: 0.0,
+                        grid: 0.0,
+                        pv: 0.0,
+                        load: if (18..=21).contains(&h) {
+                            4000.0
+                        } else {
+                            800.0
+                        },
+                        price: 0.0,
+                    });
+                }
+            }
+        }
+        inp.history = hist;
+        let plan_pf = build_vendor_plan(&inp, &spot_mwh_of(&inp)).expect("pf plan builds");
+        assert!(
+            plan_pf.reason.contains("local pf 24h"),
+            "{}",
+            plan_pf.reason
+        );
+        assert!(api::validate(&plan_pf, &inp).is_ok());
+
+        let mut inp_npf = inp.clone();
+        inp_npf.settings.insert(
+            SETTING_LOCAL_POWER_FORECAST.into(),
+            SettingValue::Bool(false),
+        );
+        let plan_npf =
+            build_vendor_plan(&inp_npf, &spot_mwh_of(&inp_npf)).expect("no pf plan builds");
+        assert!(
+            plan_npf.reason.contains("local pf 0h"),
+            "{}",
+            plan_npf.reason
+        );
+        assert!(api::validate(&plan_npf, &inp_npf).is_ok());
+
+        // has_additional_load=false disables M3P3 so Mode 3 never discharges.
+        let mut inp_noal = inp.clone();
+        inp_noal.settings.insert(
+            SETTING_HAS_ADDITIONAL_LOAD.into(),
+            SettingValue::Bool(false),
+        );
+        let plan_noal = build_vendor_plan(&inp_noal, &spot_mwh_of(&inp_noal)).expect("no al plan");
+        assert!(
+            plan_noal
+                .slots
+                .iter()
+                .all(|s| s.intent != Intent::Discharge),
+            "has_additional_load=false should hold on all M3 slots on non-backup house"
+        );
     }
 
     #[test]

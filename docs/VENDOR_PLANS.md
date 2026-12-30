@@ -1886,6 +1886,213 @@ LevelDB instances with colliding key names and must never be mixed):
      `FullEnergy` (`15,808–16,416` Wh drift) vs fixed host capacity, and server
      `Relative` reference windows (`M` split at `14:45` here — §2.10 `M` bullet).
 
+
+5. **Window B longitudinal telemetry cross-check (`"tredjepartsväxelriktare, SE4, firmware 2.36.8"` for B1 and `"tredjepartsväxelriktare, SE4, firmware 2.37.3"` for B2; derived
+   metrics only, no raw CSV rows committed):**
+
+   Data supplied by SE4 User on 2026-12-30 in three CSVs per sub-window (with his
+   `LASMIG.md` description). Timezone `Europe/Stockholm` (`+01:00` throughout).
+   Per his attribution rule: publish **only derived values**, designation
+   `"tredjepartsväxelriktare, SE4"` (with version `2.36.8` or `2.37.3` matching the
+   sub-window), and **no name**. Our cross-check scripts ran offline in scratch
+   directories (not committed); core hysteresis used the repo's real
+   `app/src/vendor_hysteresis.rs` compiled standalone via `rustc`.
+
+   **Versions and sub-window contents:**
+   - Firmware history from startup lines: `v2.36.8` at `2026-12-11 15:47:59Z`,
+     `v2.37.3` at `2026-12-23 02:13:21Z` (`03:13:21` local). On `2026-12-28 06:25Z`
+     (`07:25` local) the daily rootfs package update changed `iot-v2-release`
+     `1.2.1 → 1.3.1`, `iot-v2-monitor` `1.2.1 → 1.2.2`, `iot-v2-setting`
+     `1.2.1 → 1.2.2` and installed `iot-v2-mcu 1.0.6` (`mcu_driver.ko`). SE4 User
+     reports no new app version line on Dec 28 (app version stays 2.37.3; whether
+     `bmt-go` restarted at package update is not confirmed).
+   - Core planner code is unchanged between 2.36.8 and 2.37.3 (§2.13 — `linrules`,
+     `buyadditioncond`, `linscheduled`, `hysteresis`, `segments`, conditions).
+   - **B1 (app 2.36.8):** `matdata` `2026-12-18 08:00`–`2026-12-23 02:45` local
+     (**460** rows, **2** with `data_valid=false` — those exact 2 also have `None`
+     numeric fields), **467** `pushar` rows, **49** `lage` rows. No valid hands-off
+     Window A exists on 2.36.8: Dec 11–18 HA-off period had battery fault SoC stuck
+     at 73% and a missing battery module until restored Dec 17–19.
+   - **B2 (app 2.37.3):** `matdata` `2026-12-23 03:30`–`2026-12-29 23:45` local
+     (**658** rows, **3** with `data_valid=false` — also the 3 `None` rows),
+     **678** `pushar` rows, **79** `lage` rows. Window B1 ended `03:00` Dec 23
+     before the 03:30 B2 start, cleanly separated around the 03:13 OTA.
+   - **No live stock decision logs:** SE4 User reports `/var/log/app.log` has not
+     been written at all since app start on 2.37.3 (mtime `2026-12-23 02:13Z`) and
+     still contains only the old `2026-03-24` block plus startup lines; syslog has
+     no `explain lin`, `reserve mode`, `buyadditioncond` or `update reserve by mode`
+     lines at current log level. Validation below therefore uses battery-reported
+     SoC change and `lage` plan-source signals, not stock `Limp` logs.
+
+   **Column semantics and caveats (from `LASMIG.md`, quantitatively checked):**
+   - `matdata` `ts_local` strings are all exact local quarter marks (`HH:MM:00`),
+     but SE4 User states values were read **shortly after the quarter boundary**.
+     `soc_pct` is battery-reported integer SoC (`"90.0"` etc.); `battery_w`
+     (**positive = discharge**) and `house_load_w` are **HA-derived** from
+     meter-based flows, **instantaneous point samples, not 15-min means**;
+     `battery_w` is not raw unit battery power; `grid_w` (**positive = import**)
+     has 100 W resolution and comes from P1 meter; **PV power is not logged**.
+     `house_load_w` has physically impossible negative values (min `-7,635 W` in
+     B1), confirming derived-flow/sensor-timing artifacts; `battery_w` spans
+     `-8,192` to `+3,266` W (B1). High house loads ~7–8 kW with `battery_w` near 0
+     are EV charging, during which HA holds the battery idle. Because point
+     `battery_w` is noisy and sampled near transitions, **`ΔSoC` over the following
+     15 min from integer `soc_pct` is used as the primary direction ground truth**
+     (cleaner than point `battery_w`), while `battery_w`/`grid_w` are used only for
+     context (e.g. spotting grid import ~8.5 kW during charge episodes).
+   - `pushar` columns: `ts_local`, `source` (all `HL`), `slot_index_now`, `sd_96_int8`
+     (96 space-separated signed ints). Checked on all rows: `slot_index_now` equals
+     `hour*4 + min/15` of `ts_local` on **every row** (0 mismatches); median push
+     spacing `900` s, max push gap `1,803` s (B1) and `2,679` s (B2) — far below 24 h
+     hour-expiry, so fresh non-`-128` hours stay fresh between pushes. Non-zero
+     slots occur **only** at `sidx` or `sidx+1` (`0` outside `(sidx, sidx+1)` count
+     = 0 on all rows); row patterns relative to `sidx`: `()` all-zero (341 B1 / 487
+     B2), `(0, 1)` current+next (109 B1 / 168 B2), `(0,)` current-only (17 B1 / 23
+     B2); zero all-`-128` rows inside `pushar`.
+   - **Reconstruction caveat (important):** `sd` lists are **reconstructed
+     deterministically by HA's builder** from the decision log's current-slot
+     value: current slot `sidx` = value `v`; next slot `sidx+1` = `v` for hold
+     (`0`) and discharge (negative `v`), `0` for charge; all other slots `0`.
+     They are **not** a raw packet capture and **ACKs are not logged**. The most
+     common target codes are `-13` (108 B1 / 163 B2 quarters) and `95` (17 B1 / 21
+     B2 quarters) with a few rare negative targets (`-85`, `-83`, `-76`, `-22`,
+     `-18` — 1–2 quarters each). On IoT v2 these codes round-trip through the SoC
+     codecs as **display-scale SoC targets**: `calcOriginalSocInt8(-13) =
+     UnDecorateSOC(-13) = -15` raw target (`DecorateSOC(-15) = -13` back), and
+     `calcOriginalSocInt8(95) = UnDecorateSOC(95) = 92` raw target
+     (`DecorateSOC(92) = 95` back).
+   - **`srt`/`ert`/`ass` echoed by integration, not set by planner:** integration
+     echoes battery's last reported values (`sdl` always 96), so they are not
+     logged per push and `ass` varies only if battery's reported value varies.
+     The `ass = 1` in Dec 5 DB is therefore battery's own reported value echoed
+     back. Note field-for-field correspondence with `0x1B`
+     `ReadReserveAiScheduledRsp` (`srt/ert/ass/sdl/sd` exported from
+     `UserSmart`/`UserEmergency`/`SettingStatus`): this is consistent with a
+     `0x1B`-read → modify `sd` → `0x1A`-write read-modify-write loop (labeled
+     inference — explains why echoed `ass` preserves battery `SettingStatus = 1`).
+   - **Unlogged `0x80` fallback/error branches:** HA sends all 96 slots `-128`
+     when HA control is turned off (not logged in `pushar`, visible in `lage`), and
+     can also send all `-128` in a few error branches (e.g. planner timeout) that
+     are **not** in `pushar` and only show as `Internal` in `lage`.
+
+   **`linscheduled` validation vs `0`/`-128` — Unicorn machine-code checks and `lage` events:**
+   - **Real 2.36.8 ELF in Unicorn (machine-executed, not inferred from pseudocode):**
+     - `GetByTime` (`0x569fd4`) run on the post-`Import` struct from SE4 User's
+       `0x1A` values: `0` slice bytes return **`target = 0, invalid = 0`** at
+       15:45, 16:00, 16:14, 16:45, 17:00, 18:30 (including all-`0` hour slices);
+       `-10` bytes return **`target = -12, invalid = 0`** at 16:15, 16:30, 16:44.
+     - Package `CheckScheduledType` (`0xc080a0`) run with real
+       `ReserveModeData.IsScheduledMode` (`0x5690a8`) and real `GetByTime`
+       (`0x569fd4`) on `st_reserve_mode` `{Mode: 2, Flag: 1}` (`IsScheduledMode =
+       false` → AI branch): `HoursData[16]` all `0` → **`ok = 1`**;
+       `[0, -10, -10, 0]` at local 16:20 → **`ok = 1`**; all `-128` → **`ok = 0`**.
+     - Therefore on real stock code, `0` slots **do** make `linscheduled` validate
+       and hold (core `M4`), and only `-128`/stale slots fail validation.
+   - **Observed `Override` ↔ `Internal` transitions match that gate:**
+     - HA `off` at `2026-12-23 11:23:35` → battery reports `Internal` at `11:23:40`
+       (~5 s later — consistent with HA sending all `-128` on turn-off → `linscheduled`
+       invalid).
+     - HA `on` at `11:45:37` → battery stays `Internal` until the next scheduled
+       quarter `0x1A` push at `12:00:06` and reports `Override` at `12:00:10`
+       (~4 s after push). Consistent with `battery_reported_plan_source` tracking
+       override vs internal schedule control (label read by HA integration, so
+       exact mapping to `lin` arbiter index is integration-defined).
+     - `ha_control_enabled` in `lage` is `off` only once (that Dec 23
+       `11:23:35–11:45:37` interval); multiple `ha_control_enabled on` rows also
+       appear without preceding `off` rows (re-assertions/reconnections) — so
+       `battery_reported_plan_source` (`Override` vs `Internal`, carrying forward
+       last known across `unknown`/`unavailable` blips of ~1–7 s) is the cleaner
+       regime signal. `Internal` intervals in `lage`: two ~14 min dips in B1
+       (`2026-12-20 10:31:11–10:45:16` and `13:31:13–13:45:14`, HA still on — the
+       suspected error-branch `0x80` sends per `LASMIG`), and in B2 short dips
+       (`10:50:07–10:59:57` ~9.8 min, `11:23:40` onward HA-off dip, `2026-12-28
+       13:49:44–13:50:45` ~1 min).
+
+   **Core `linscheduled` hysteresis simulation on pure `Override` quarters:**
+   - Protocol (labeled offline approximation): 10 s simulation ticks; active
+     `HoursData` slice array = latest `pushar` `sd` with `push.ts <= t` (exact for
+     current-quarter slot `q(t)`; next-slot `q(t)` after quarter rollover uses
+     reconstructed `0`/copy values which match builder rule); non-`Override` ticks
+     (`plan_source != Override`, carrying forward last known across
+     `unknown`/`unavailable` gaps) or `b == -128` marked inactive; `target =
+     calcOriginalSocInt8(b)`; SoC linearly interpolated between integer `matdata`
+     `soc_pct` samples; persistent single repo `HysteresisCtrl[int8]` updated per
+     tick with core `scheduled_limp` formula (`target > 0`: `is_lower_than(target,
+     3)` → `M2` else `M4`; `target == 0` → `M4`; `target < 0`: `is_higher_than(
+     -target, 3)` → `M3` else `M4`). Pre-rolled 1 h before first `matdata`
+     timestamp. Scored quarters = all ticks active (`n = 450` in B1, `n = 644` in
+     B2) with valid SoC at both endpoints. Predicted class = majority tick mode
+     (`M2`/`M3`/`M4`); observed class from `ΔSoC = soc[t+15m] - soc[t]` against
+     threshold `±thr`.
+   - **Mean observed `ΔSoC` and direction counts by predicted majority mode:**
+
+     | Predicted mode | B1 2.36.8: n, mean `ΔSoC`, SoC fell/flat/rose (±0.5%) | B2 2.37.3: n, mean `ΔSoC`, SoC fell/flat/rose (±0.5%) |
+     |---|---|---|
+     | `M2` charge | 15, `+9.27%` (0 / 0 / 15) | 21, `+9.81%` (0 / 0 / 21) |
+     | `M3` discharge | 104, `-1.89%` (102 / 2 / 0) | 162, `-1.38%` (143 / 11 / 8) |
+     | `M4` hold | 331, `-0.06%` (45 / 274 / 12) | 461, `+0.11%` (70 / 372 / 19) |
+
+   - **3-class accuracy / Cohen κ (obs `+1` = SoC rise ≥ `thr`, `-1` = SoC fall ≤ `-thr`):**
+     - B1 (`2.36.8`): `thr = 1%` → core acc **86.9%**, κ **0.722**; `thr = 2%` → acc
+       **90.4%**, κ **0.753**.
+     - B2 (`2.37.3`): `thr = 1%` → core acc **83.2%**, κ **0.657**; `thr = 2%` → acc
+       **81.4%**, κ **0.511**.
+     - **Honest baseline comparison:** naive slot-byte sign (`sd[sidx]` from
+       same-quarter push `>0`/`0`/`<0`) scores almost the same (B1 `87.8%` / `90.4%`,
+       B2 `84.0%` / `81.5%`) because HA's targets sit near extremes (`95` or `-13`)
+       where SoC rarely sits inside the 3-point hysteresis band. Sensitivity to
+       excluding quarters with extra mid-quarter pushes changes accuracy by
+       `< 1` pp. SoC offset sensitivity (`soc ± 2/3/5`) also changes core accuracy
+       by only a few points. Hysteresis reset at Dec 28 `07:25` package update
+       changes B2 accuracy/κ by `0.00` pp.
+   - **What is strongly supported vs what remains open in B1/B2:**
+     - Strongly supported on both 2.36.8 and 2.37.3:
+       - Predicted `M2` charge (`target > 0` above hysteresis band) is followed by
+         real SoC increases in **36/36** quarters (zero counter-direction moves).
+       - Predicted `M3` discharge is followed by SoC decreases in most quarters
+         (`102/104` in B1, `143/162` in B2; mean drops `-1.89%` / `-1.38%` ≈ modest
+         per-quarter discharge consistent with load-following MCU policies rather
+         than max-power export — power policy comes from MCU outside Go ELF per
+         §2.7). Direction inversions on discharge are rare (`0%` B1, ~5% B2).
+       - Quarters with `target = 0` (`M4` hold prediction) have near-zero mean net
+         SoC change (`-0.06%` / `+0.11%`) and mostly tiny `|ΔSoC|` (mean `0.26%` /
+         `0.45%`). Together with `lage` `Override`/`Internal` switch timing and
+         Unicorn `CheckScheduledType` (`0` → `ok = 1`, `-128` → `ok = 0`), this
+         empirically confirms **`0` slots act as real schedule holds rather than
+         price-tracking fallback on stock 2.36.8 and 2.37.3** (contradicting any
+         assumption that HA must write `-128` to hold). This also independently
+         validates the `vendor_hysteresis` + `calcOriginalSocInt8` + `GetByTime`
+         core semantics on real hardware over ~1,100 quarters.
+     - Open/residual effects (do not overclaim causes without wire capture/logs):
+       - A small minority of `M4`-majority quarters charge ≥ +3% (`6` in B1, `16`
+         in B2). In B2 several occur at low/negative Nordpool SEK spot prices
+         (e.g. `-0.08` to `-0.02` SEK/kWh around Dec 27 `06:45–08:45` with P1 grid
+         import ~8.5–8.6 kW, i.e. grid charging at price troughs) or adjacent to
+         `Internal` transition windows. Plausible causes (unproven which): HA's
+         unlogged `0x80` error-branch sends making `linscheduled` invalid →
+         `linpricetrack` grid charging; reconstructed pushes that were not ACKed
+         or not sent on wire; or higher-priority `lin` modes 0–22.
+       - Daylight PV charging during some `-13`/`0` quarters (`grid_w ≈ 0`, SoC
+         rising from PV) is consistent with `linscheduled`'s deferred
+         `ensureM2PV` (`M2PVConditions` → `M2P2F1` `Mode = 2` — on third-party PV
+         (`Pv.GetType() == 1`, true here), `M2PVConditions` `allFive` includes
+         `HasBSensor && Dual > 0` PV AC feed-in, `Soc <= 97` and `BattV < 55.5`,
+         which our simulation did not model because PV/`Dual`/voltage are not
+         logged) and/or `M4` PV-only behavior in MCU/BMS. Core `scheduled_limp`
+         alone omits `ensureM2PV` — a known limit also relevant to `Vendor`'s
+         `m2pv_conditions: false` approximation on third-party PV machines.
+       - Discharge depth per quarter is smaller in B2 (`-1.38%` mean) than B1
+         (`-1.89%`). Nordpool SE4 spot price regime differed (`mean ~0.62 SEK/kWh`
+         in B2 vs `~1.91` in B1 over `matdata` rows) and core planner logic is
+         unchanged between 2.36.8 and 2.37.3 (§2.13) — so we attribute this to
+         site/price/load conditions rather than a firmware rule change.
+     - **Almost no hands-off `linpricetrack` ground truth in Window B:** `matdata`
+       quarters overlapping `Internal`/HA-off for even 1 simulated tick number
+       only **4 in B1** (2 with ≥7.5 min) and **6 in B2** (3 with ≥7.5 min).
+       Window B therefore cannot validate `linpricetrack` (`Vendor`) with
+       statistical meaning; a dedicated multi-day hands-off Window A on 2.37.3 is
+       still needed for `Vendor` validation.
+
 ### 2.9 Explicit limits and items intentionally not overclaimed
 
 - **`linpricetrack` rule truth tables:** now exact and machine-verified in

@@ -1,5 +1,39 @@
-## Unreleased
+## v0.40.0 — 2026-12-30
 
+Minor release: new local **Phone** and **Vendor** planners, opt-in external AC
+solar in planning, and broader vendor MQTT schedule parity.
+
+- **New `Phone` planner — local, login-free emulation of the phone app's default
+  plan** (`app/src/phone_planner.rs`, planner id `phone`, label **Phone**).
+  Computed entirely from our own Nordpool spot-price cache (with host-price
+  fallback for unpublished quarters) plus local clock and battery state — never
+  contacts vendor servers, reads tokens or uses cloud plan files. Adds a
+  **Daily throughput** slider (3–25 kWh/day, default 25 kWh/day = unscaled phone
+  behavior; lower values scale charge/discharge power and simulated SoC
+  linearly) and an opt-in **Sleep inverters in quiet slots** setting (default
+  off; also requires global Sleep). Bounded numeric planner settings now render
+  as sliders with a live readout. Formula, caveats and reference-vector
+  validation (192/192 slots exact) are documented in `docs/VENDOR_PLANS.md`.
+- **New `Vendor` planner — local approximation of the stock on-battery
+  price-tracking planner** (`app/src/vendor_planner.rs`, planner id `vendor`,
+  label **Vendor**). Translates stock `linpricetrack` (`linrules` scoring),
+  ranked `buyadditioncond` allowance engine, relative-price template segments
+  and `linscheduled` SoC hysteresis, plus local power/reserve calibration, using
+  only local spot prices (with host-price fallback), clock, SoC, battery limits
+  and host load/PV forecasts. Never contacts vendor servers or reads vendor
+  tokens/cloud plans. Rule and allowance engines were machine-verified against
+  stock `bmt-go` 2.36.8 ELF (core logic verified unchanged in 2.37.3); power
+  levels, low-battery reserve tiers and runtime inputs are documented local
+  approximations. `Vendor` is an explicit opt-in choice — `greedy` stays the
+  fresh-install default and existing planner selections are kept.
+- **Retired the cloud-table `Emaldo cloud` planner and UAC account login:**
+  legacy `planner = "emaldo"` now aliases to `phone`. Removed
+  `vendor_cloud/uac.rs`, `POST /api/v1/emaldo/connect`, the "link an Emaldo
+  account" UI and the `plan_fetch` UAC polling loop; `vendor_cloud.plan_fetch`
+  and `plan_refresh_secs` remain only as legacy no-op config fields so existing
+  config files still parse. Passive vendor plan/directive capture continues for
+  inspection and diagnostics only (never executed by a planner). The **Emaldo
+  servers** switch still runs on the device token alone and stays off by default.
 - **Opt-in external AC solar in shared planner inputs (PR #82, plus review follow-ups):**
   display-only external solar remains separate by default; optional `net`/`gross`
   meter modes (`external_pv.planning`) feed corrected load and total PV into load/PV
@@ -28,10 +62,11 @@
   `Vendor` planner failed with `Vendor: no prices available for reference mean` and
   fell back to greedy. `combined` now steps on the `m_today` lattice; regression test
   covers sub-quarter offsets of `input.now` with host-only prices.
-- **Documentation links (PR #83, plus one more):** fixed broken internal links in
+- **Documentation links (PR #83, plus more):** fixed broken internal links in
   `docs/ACCESS.md` (now points to `app/OPERATIONS.md`), `docs/DRIVER_OPERATION.md`
   (cloud/grid-rewards anchor and doze-mechanics anchor) and `docs/takeover/INSTALL.md`;
-  linked `docs/EXTERNAL_AC_PLANNING.md` from `docs/README.md` and `docs/index.html`.
+  linked `docs/VENDOR_PLANS.md` and `docs/EXTERNAL_AC_PLANNING.md` from
+  `docs/README.md` and `docs/index.html`.
 
 - **Passive `0x1A` plan recording (`record_override_plan`): 96-slot time wrap fixed**
   (`app/src/vendor_cloud/plan.rs`). Verified in stock `bmt-go` 2.36.8
@@ -43,8 +78,8 @@
   **tomorrow**, inside the 24 h window — which `lce`'s live `set_override` /
   `override_slots` path already did correctly. The passive recorder had
   stamped 96-slot tables at `local_midnight` unrotated, placing those
-  tomorrow-morning slots in the past so the optional `emaldo` planner skipped
-  them; it now rotates 96-slot tables by the current local quarter slot with
+  tomorrow-morning slots in the past in the saved snapshot; it now rotates
+  96-slot tables by the current local quarter slot with
   `start_time` aligned to that quarter (192-slot recording left unchanged).
   Documented that `0x80` normalizes to `0` only inside the full-plan
   `VendorPlan` snapshot format (live `set_override` keeps raw `0x80` bytes and

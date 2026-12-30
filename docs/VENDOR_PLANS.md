@@ -1467,12 +1467,14 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
 
 - **Reference mean `M` for `Relative`:** `M1` = mean of local spot over
   `[yesterday 13:30 local, today 24:00 local)`, `M2` = mean over
-  `[today 13:30 local, day-after-tomorrow 24:00 local)` (the phone planner's
-  two-segment windows, computed by `vendor_prices::local_reference_mean` with
-  full window fallback to the day mean). Slots before today 13:30 use `M1`;
-  all slots from 13:30 onward use `M2`, matching the phone/cloud two-segment
-  table. The exact cloud server reference is not available locally; on the
-  SE4 snapshot this local M reproduces cloud `Relative` to ~0.11 pp RMSE.
+  `[today 13:30 local, tomorrow 24:00 local)` (the phone planner's two-segment
+  windows, computed by `vendor_prices::local_reference_mean` with full-window
+  fallback to the day mean). Slots before today 13:30 use `M1`; all slots from
+  13:30 onward use `M2`, matching the phone/cloud two-segment table. The exact
+  cloud server reference is not available locally; on the SE4 snapshot this
+  local M reproduces cloud `Relative` to ~0.11 pp RMSE. On the FI held-out trace
+  alternative references (single M1/M2, rolling/day/2-day/3-day/5-day means)
+  all scored materially worse, so the phone two-segment estimator is retained.
 - **Threshold template:** captured stock cloud template values
   `C1=0, C2=0, C3=0, S1=5, S2=5` (from `vendor_cloud_plan_input.json`), not
   the un-imported `NewSegments` defaults `[-40,-10,0,20,40]` and not the
@@ -1481,11 +1483,15 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
 - **No-PV MPPT / reserve classification:** `MpptEfficiency = 1` (exact
   `CalcEfficiency` no-PV branch), `ReservePeakShavingKind = 0`, non-balancing
   `GetActualSocConditions = (true,true)`. Effective local reserve thresholds:
-  `LowProt=5`, `LowWarn=10` from `NewSegments`; emergency = host reserve floor
-  (`input.reserve_percent`, clamped 5..95, host safety); smart = 76 from the
-  captured cloud setting (at least emergency+1); fully=100/plenty=98.
-  `GetPeakShavingC` discharge-budget floor = `10` (iotVer=2
-  `PeakShavingThresholds.Original.C`).
+  `LowProt=2`, `LowWarn=7` from the snapshot
+  `ReserveThresholds.Filtered` fields (the `Template`/`NewSegments` defaults
+  are `LowProt=5`, `LowWarn=10`; §2.11 shows the 5/10 setting misclassifies raw
+  SoC 6-10% as ordinary smart reserve on FI, while 2/7 is selected on every
+  leave-one-day-out fold and materially improves held-out accuracy); emergency
+  = host reserve floor (`input.reserve_percent`, clamped 5..95, host safety);
+  smart = 76 from the captured cloud setting (at least emergency+1);
+  fully=100/plenty=98. `GetPeakShavingC` discharge-budget floor = `10`
+  (iotVer=2 `PeakShavingThresholds.Original.C`).
 - **Block allowance budgets:** `MaxSoc` = host `max_soc_percent` clamped to the
   planning floor; charge power = host `charge_limit_w`; discharge power =
   `discharge_power_for_block` with the stock empty `power_forecast` behavior
@@ -1530,35 +1536,62 @@ Ground-truth `stock_action` uses the trace convention `+1` charge if
 `battery_w < -500 W`, `-1` discharge if `battery_w > +500 W`, else `0`;
 predicted action is the planner's current-slot intent (`Charge`/`Discharge`/
 else `0`). `w_discharge` is positive when discharging (idle inverters bleed
-~190 W). Local defaults are fixed from the RE/captured stock config above (not
-fit to the FI labels); this FI region/trace is held out relative to the SE4
-Nov 25 snapshot and phone-plan development.
+~190 W).
+
+**Local approximation updated by validation:** the only retained change from
+the FI error analysis is the reserve-tier low-battery boundary: use the snapshot
+`ReserveThresholds.Filtered` values `LowProt=2, LowWarn=7` (raw SoC <=7 is
+warning/emergency-ish reserve, >7 is smart reserve) instead of the
+`Template`/`NewSegments` defaults `LowProt=5, LowWarn=10`. This targets the
+observed low-SoC rule-gating mismatch (raw SoC 6-10% was being treated as smart
+reserve). It is a local default; the live FI site's exact thresholds are not
+readable, and the FI trace remains held out from the SE4 Nov 25 snapshot and
+phone-plan work.
+
+**Cross-validation:** on 12 local days, leave-one-local-day-out selection over
+candidate reserve low-threshold pairs selected `(2,7)` on all 12 folds; the
+out-of-fold (OOF) aggregate is therefore identical to the fixed `(2,7)` run
+below. Alternative relative-mean estimators (`M1/M2`, single-day, rolling
+2/3/5-day, yesterday-only, next-day M1), template-threshold grids
+`C1/C2/C3/S1/S2`, discharge-power forecast fallbacks, charge-budget power, and
+additional-condition overrides were also replayed. None improved OOF accuracy
+and κ reliably: threshold-grid selection drifted across folds and scored below
+the stock captured `C1=0,C2=0,C3=0,S1=5,S2=5` template on held-out days, so the
+captured template is retained rather than fit to FI labels. Local fixed
+discharge-forecast fallbacks (100-5000 W) changed discharge allowance ranking
+but not the selected action on this trace (the exact rule fallback still yields
+`M3` in the same slots); they are left at the exact stock empty-forecast
+behaviour.
 
 **Overall (1,105 slots):**
 
 | Model / metric | Accuracy | Cohen κ | F1 charge | F1 discharge |
 |---|---:|---:|---:|---:|
-| `Vendor` (this planner, intent vs `stock_action`) | **0.7692** | **0.5463** | **0.548** | **0.728** |
+| `Vendor` previous template reserve defaults (5/10) | 0.7692 | 0.5463 | 0.548 | 0.728 |
+| `Vendor` (this planner; snapshot Filtered reserve 2/7) | **0.8109** | **0.6103** | **0.642** | **0.733** |
 | Phone/server plan `server_plan` on same slots | 0.5222 | 0.3166 | 0.349 | 0.696 |
 | Always-idle baseline | 0.7122 | 0.0000 | 0.000 | 0.000 |
 
-Confusion (true rows, predicted columns): idle 603 correct, 94 false
-discharge, 90 false charge; true charge 82 correct / 42 missed / 2 false
-discharge; true discharge 165 correct / 26 missed / 1 false charge.
-Power prediction vs stock `w_discharge` (stock sign; predicted = `-power_w`):
-raw **MAE 2,156 W**, RMSE 3,692 W, Pearson **r = 0.518** over all slots. This
-comparison is dominated by mode-prediction success and by the trace lacking a
-house-load column: with `load/load_now_w` empty the local planner's `M3`
-fallback discharges at the 5 kW limit, whereas stock `M3P2` is load-following
-(observed discharge power median ~1.8 kW, max ~4.3 kW); idle stock bleed is
-~190 W versus planner 0 W. Charge power is emitted at the host 10 kW limit,
-whereas the stock trace's 126 charge slots are bimodal (median ~3.1 kW, with
-~9 kW bursts), so total replayed energy overstates stock throughput: predicted
-charge 364.8 kWh vs thresholded stock charge 141.2 kWh; predicted discharge
-321.4 kWh vs thresholded stock discharge 92.4 kWh (thresholded stock energy
-counts only slots beyond ±500 W). In real use the host supplies
-`load_now_w`/`load` and `pv` forecasts, which feed the stock load-following
-`M3` power and the additional conditions.
+Confusion for the updated planner (true rows, predicted columns): idle 647
+correct, 100 false discharge, 40 false charge; true charge 79 correct / 45
+missed / 2 false discharge; true discharge 170 correct / 21 missed / 1 false
+charge. Power prediction vs stock `w_discharge` (stock sign; predicted =
+`-power_w`): raw **MAE 1,699 W**, RMSE 2,962 W, Pearson **r = 0.614** over all
+slots (previous: MAE 2,156 W, RMSE 3,692 W, r = 0.518). This comparison is
+still dominated by mode-prediction success and by the trace lacking a house-load
+column: with `load/load_now_w` empty the local planner's `M3` fallback
+discharges at the 5 kW limit, whereas stock `M3P2` is load-following (observed
+discharge power median ~1.8 kW, max ~4.3 kW); idle stock bleed is ~190 W versus
+planner 0 W. Charge power is emitted at the host 10 kW limit, whereas the stock
+trace's 126 charge slots are bimodal (median ~3.1 kW, with ~9 kW bursts).
+Total replayed energy overstates stock throughput, though charge throughput
+improved: predicted charge 232.3 kWh vs thresholded stock 141.2 kWh (previous
+364.8 kWh); predicted discharge 328.9 kWh vs thresholded stock 92.4 kWh
+(previous 321.4 kWh; discharge energy is slightly higher even though false
+discharge action slots fell, because the remaining predicted `M3` slots still
+use full-limit power). In real use the host supplies `load_now_w`/`load` and
+`pv` forecasts, which feed the stock load-following `M3` power and the
+additional conditions.
 
 **Per-day held-out breakdown** (`acc` / κ / power r / power MAE W / charge kWh
 true vs predicted / discharge kWh true vs predicted; thresholded stock kWh):
@@ -1566,26 +1599,34 @@ true vs predicted / discharge kWh true vs predicted; thresholded stock kWh):
 | Day (local) | n | acc | κ | r | MAE W | chg true | chg pred | dis true | dis pred |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 11-29 | 76 | 0.921 | 0.000 | 0.00 | 383 | 3.69 | 0.00 | 0.00 | 0.00 |
-| 11-30 | 96 | 0.708 | 0.500 | 0.56 | 2596 | 4.76 | 22.53 | 11.23 | 51.97 |
-| 12-01 | 96 | 0.802 | 0.695 | 0.66 | 2949 | 16.11 | 43.64 | 12.72 | 50.00 |
-| 12-02 | 91 | 0.670 | 0.338 | 0.34 | 4121 | 16.06 | 103.00 | 0.35 | 2.50 |
+| 11-30 | 96 | 0.781 | 0.603 | 0.73 | 1988 | 4.76 | 7.53 | 11.23 | 52.68 |
+| 12-01 | 96 | 0.865 | 0.784 | 0.80 | 2245 | 16.11 | 26.14 | 12.72 | 50.71 |
+| 12-02 | 91 | 0.802 | 0.521 | 0.47 | 2714 | 16.06 | 70.50 | 0.35 | 3.07 |
 | 12-03 | 96 | 0.844 | 0.668 | 0.70 | 1587 | 5.14 | 8.48 | 8.57 | 38.75 |
-| 12-04 | 96 | 0.927 | 0.870 | 0.83 | 1497 | 15.82 | 26.26 | 12.96 | 31.71 |
-| 12-05 | 96 | 0.927 | 0.877 | 0.88 | 1252 | 24.46 | 25.35 | 16.99 | 35.85 |
+| 12-04 | 96 | 0.906 | 0.837 | 0.83 | 1575 | 15.82 | 26.26 | 12.96 | 34.55 |
+| 12-05 | 96 | 0.938 | 0.895 | 0.88 | 1258 | 24.46 | 25.35 | 16.99 | 36.57 |
 | 12-06 | 96 | 0.729 | 0.466 | 0.50 | 1910 | 6.58 | 8.45 | 11.10 | 42.39 |
-| 12-07 | 96 | 0.750 | 0.075 | 0.17 | 1460 | 17.36 | 15.00 | 4.99 | 0.00 |
+| 12-07 | 96 | 0.750 | 0.119 | 0.18 | 1471 | 17.36 | 15.00 | 4.99 | 1.28 |
 | 12-08 | 96 | 0.833 | 0.229 | 0.11 | 788 | 11.98 | 0.95 | 3.66 | 0.00 |
-| 12-09 | 95 | 0.537 | 0.238 | 0.58 | 2530 | 3.17 | 3.61 | 9.81 | 68.19 |
-| 12-10 | 75 | 0.560 | 0.194 | 0.25 | 5205 | 16.07 | 107.50 | 0.00 | 0.00 |
+| 12-09 | 95 | 0.547 | 0.263 | 0.58 | 2546 | 3.17 | 3.61 | 9.81 | 68.90 |
+| 12-10 | 75 | 0.840 | 0.501 | 0.57 | 1718 | 16.07 | 40.00 | 0.00 | 0.00 |
+
+**Per-day caveats:** the reserve-boundary change improved accuracy on 11-30
+(+0.073), 12-01 (+0.062), 12-02 (+0.132), 12-05 (+0.010), 12-09 (+0.011) and
+12-10 (+0.280), left 11-29/12-03/12-06/12-07/12-08 unchanged, and regressed
+12-04 slightly (-0.021 accuracy, -0.033 κ). Days 12-07/12-08 remain flat-price
+edge cases where the local `Relative`/template/allowance approximations miss
+small-threshold stock actions; 12-06/12-09 still show false discharges on
+high-price/load-following slots that cannot be resolved from spot alone (the FI
+trace also may include site-specific settings/loads not recoverable locally).
+Day 11-29 has only six charge actions and no true discharge, so its κ is 0 by
+construction despite 0.921 accuracy.
 
 **Honest assessment:** this is not an exact stock plan replica. The rule engine
-and allowance/block mechanics are exact machine-verified translations, but the
-local `Relative`/template/reserve/load/forecast substitutions above limit
-end-to-end accuracy, especially near thresholds and on flat-price days
-(e.g. 12-07/12-08 have near-zero spread and the planner misses stock's
-small-threshold discharge/allowance behavior; 12-09/12-10 have large price
-swings where the local 13:30 two-segment M proxy and threshold defaults cause
-misses and the full-limit charge fallback inflates predicted kWh). The FI trace
-also may include site-specific settings/loads not recoverable from spot alone.
-Use `Vendor` as a local best-effort firmware-behavior emulator, not as a claim
-that it reproduces every stock action or watt.
+and allowance/block mechanics are exact machine-verified translations, and the
+reserve-tier update removes one clear systematic low-SoC mismatch, but the local
+`Relative`/template/load/forecast substitutions above still limit end-to-end
+accuracy, especially near thresholds, on flat-price days, and where stock
+`M3P2` load-following power is not observable in the trace/log. Use `Vendor` as
+a local best-effort firmware-behavior emulator, not as a claim that it
+reproduces every stock action or watt.

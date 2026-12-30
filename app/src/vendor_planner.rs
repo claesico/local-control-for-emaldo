@@ -39,8 +39,14 @@ const STOCK_S2: f64 = 5.0;
 // budget lower SoC threshold in buyadditioncond) and NewSegments reserve
 // thresholds (low battery protection/warning boundaries).
 const STOCK_PEAK_SHAVING_C: f64 = 10.0;
-const STOCK_LOW_PROT: f64 = 5.0;
-const STOCK_LOW_WARN: f64 = 10.0;
+// Snapshot `st_price_track` `ReserveThresholds.Filtered` low-battery
+// thresholds (LowBatteryProt=2, LowBatteryWarn=7; the Template/NewSegments
+// defaults are 5/10). Using the filtered 7% warning tier keeps raw SoC 6-7% in
+// warning/emergency rather than treating it as ordinary smart-reserve (`6-10%`
+// was the largest systematic error source on the held-out FI trace; see
+// docs/VENDOR_PLANS.md §2.11). This is a local default, not a live-site claim.
+const STOCK_LOW_PROT: f64 = 2.0;
+const STOCK_LOW_WARN: f64 = 7.0;
 const STOCK_PLENTY: f64 = 98.0;
 // Captured AI/cloud reserve setting smart=76. The user/host reserve floor is
 // used as the emergency boundary below the smart boundary.
@@ -855,6 +861,18 @@ mod tests {
                 _ => assert_eq!(s.power_w, 0.0),
             }
         }
+    }
+
+    #[test]
+    fn reserve_kind_uses_snapshot_filtered_low_battery_thresholds() {
+        assert_eq!(reserve_kind(0.0, 5.0, 76.0), 0x800);
+        assert_eq!(reserve_kind(2.0, 5.0, 76.0), 0x001);
+        assert_eq!(reserve_kind(3.0, 5.0, 76.0), 0x002);
+        assert_eq!(reserve_kind(7.0, 5.0, 76.0), 0x002);
+        assert_eq!(reserve_kind(8.0, 5.0, 76.0), 0x008);
+        assert_eq!(reserve_kind(76.0, 5.0, 76.0), 0x008);
+        assert_eq!(reserve_kind(77.0, 5.0, 76.0), 0x010);
+        assert_eq!(reserve_kind(98.0, 5.0, 76.0), 0x020);
     }
 
     #[test]

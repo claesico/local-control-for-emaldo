@@ -222,6 +222,7 @@ fn solar039_raw_roundtrip_total_pv_gap_and_forecast_provenance() {
 #[test]
 fn solar039_net_gross_off_gaps_and_all_dispatch_paths() {
     let _guard = crate::acsolar::test_guard();
+    let _cache_guard = crate::prices::local_cache_test_guard();
     let now = start();
     let rows = vec![(600.0, 1100.0, false); 96];
     let mut reference = None;
@@ -351,6 +352,7 @@ fn solar039_no_future_surplus_from_cold_start() {
 #[ignore = "requires explicitly supplied local comparison CSV"]
 fn solar039_comparison28_history_to_all_planners() {
     let _guard = crate::acsolar::test_guard();
+    let _cache_guard = crate::prices::local_cache_test_guard();
     let path = std::env::var("SOLAR039_COMPARISON_CSV").expect("local CSV path");
     let text = std::fs::read_to_string(path).unwrap();
     let mut rows = Vec::new();
@@ -428,6 +430,7 @@ fn assert_dispatch(id: &str, reason: &str) {
 #[test]
 fn solar039_guard_fault_injection_and_configuration_boundary() {
     let _guard = crate::acsolar::test_guard();
+    let _cache_guard = crate::prices::local_cache_test_guard();
     let t = start() - 900;
     topology(Some(1.0));
     let base = crate::acsolar::current_config().unwrap();

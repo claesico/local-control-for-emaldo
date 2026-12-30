@@ -491,13 +491,23 @@ mod tests {
         -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15, -15,
     ];
 
-    const REF_MIDNIGHT: i64 = 1_798_498_800; // 2026-12-28 23:00 UTC = 2026-12-29 00:00 local (+1h)
+    const REF_MIDNIGHT: i64 = 1_798_498_800; // 2026-12-28 23:00 UTC: reference table midnight (UTC+1)
 
-    fn fixture_spot() -> Vec<(i64, f64)> {
+    /// Local midnight (in the test process's timezone) of the local calendar day
+    /// containing `REF_MIDNIGHT + 12 h`, so planner-level tests build on the
+    /// local-day lattice regardless of the machine's timezone.
+    fn test_local_midnight() -> i64 {
+        local_midnight_of_day(local_day_number(REF_MIDNIGHT + 12 * 3600))
+    }
+
+    /// 60 h of fixture prices starting 12 h before `midnight` (yesterday 12:00
+    /// local through day-after-tomorrow 00:00 local on a 24 h day), covering
+    /// both reference-mean windows and the 48 h plan horizon.
+    fn fixture_spot_at(midnight: i64) -> Vec<(i64, f64)> {
         SPOT_EUR_MWH
             .iter()
             .enumerate()
-            .map(|(k, p)| (REF_MIDNIGHT + (SPOT_FIRST_INDEX + k as i64) * 900, *p))
+            .map(|(k, p)| (midnight + (SPOT_FIRST_INDEX + k as i64) * 900, *p))
             .collect()
     }
 
@@ -543,7 +553,8 @@ mod tests {
 
     #[test]
     fn phone_formula_matches_reference_phone_table_from_public_spot() {
-        let spot = fixture_spot();
+        // Fixed absolute timestamps: pure formula reference vector (UTC+1 day).
+        let spot = fixture_spot_at(REF_MIDNIGHT);
         let ct = compute_code_table(
             &spot,
             &[],
@@ -563,16 +574,21 @@ mod tests {
             .count();
         assert_eq!(exact, 192, "expected 192/192 exact slot match, got {exact}");
 
-        // Planner output at default 25 kWh/day passes host validation.
-        let inp = fixture_input(REF_MIDNIGHT + 13 * 3600, &spot);
-        let plan = build_phone_plan(&inp, &spot, DEFAULT_THROUGHPUT_KWH).expect("plan builds");
+        // Planner output at default 25 kWh/day passes host validation (anchored
+        // to this machine's local midnight so the test is timezone-independent).
+        let m_today = test_local_midnight();
+        let local_spot = fixture_spot_at(m_today);
+        let inp = fixture_input(m_today + 13 * 3600, &local_spot);
+        let plan =
+            build_phone_plan(&inp, &local_spot, DEFAULT_THROUGHPUT_KWH).expect("plan builds");
         assert!(api::validate(&plan, &inp).is_ok());
     }
 
     #[test]
     fn throughput_slider_defaults_to_25_and_scales_energy_down() {
-        let spot = fixture_spot();
-        let inp = fixture_input(REF_MIDNIGHT, &spot);
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
+        let inp = fixture_input(m_today, &spot);
         let p25 = build_phone_plan(&inp, &spot, 25.0).expect("25 plan");
         let p125 = build_phone_plan(&inp, &spot, 12.5).expect("12.5 plan");
         let p3 = build_phone_plan(&inp, &spot, 3.0).expect("3 plan");
@@ -643,8 +659,9 @@ mod tests {
 
     #[test]
     fn falls_back_to_host_prices_when_spot_cache_empty() {
-        let spot = fixture_spot();
-        let now = REF_MIDNIGHT + 12 * 3600; // midday
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
+        let now = m_today + 12 * 3600; // midday local
         let inp = fixture_input(now, &spot);
         let plan = build_phone_plan(&inp, &[], 25.0).expect("host price fallback works");
         assert!(api::validate(&plan, &inp).is_ok());
@@ -653,12 +670,22 @@ mod tests {
 
     #[test]
     fn planner_reads_local_nordpool_cache_files_end_to_end() {
+        let _ctx_guard = crate::prices::local_cache_test_guard();
+        struct CacheCtxReset;
+        impl Drop for CacheCtxReset {
+            fn drop(&mut self) {
+                crate::prices::clear_local_cache_context();
+            }
+        }
+        let _cache_reset = CacheCtxReset;
+
         let dir = std::env::temp_dir().join(format!("lce-phone-cache-it-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let area = "TESTAREA_PHONE";
         let currency = "EUR";
-        let spot = fixture_spot();
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
         // Group fixture spot values into per-local-date cache files exactly like prices.rs.
         let mut by_date: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
             std::collections::BTreeMap::new();
@@ -685,11 +712,8 @@ mod tests {
         }
         crate::prices::set_local_cache_context(dir.clone(), area.into(), currency.into());
 
-        // Evaluate at 13:45 local slot time on day 1 (REF_MIDNIGHT + 14*3600 - local offset diff is small;
-        // compute local midday directly from local clock helper).
-        let day_num = local_day_number(REF_MIDNIGHT);
-        let m_today = local_midnight_of_day(day_num);
-        let now = m_today + 14 * 3600; // 14:00 local -> future starts inside segment 2
+        // Evaluate at 14:00 local -> future starts inside segment 2.
+        let now = m_today + 14 * 3600;
         let mut inp = fixture_input(now, &spot);
         let specs = PhonePlanner.settings();
         inp.settings = api::resolve_settings(&specs, None);
@@ -717,9 +741,10 @@ mod tests {
 
     #[test]
     fn sleep_overlay_is_opt_in_and_requires_global_sleep() {
-        let spot = fixture_spot();
-        let mut inp = fixture_input(REF_MIDNIGHT + 11 * 3600, &spot); // late morning quiet idle period
-                                                                      // Default (opt-in off): no Sleep slots even when global sleep is enabled.
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
+        let mut inp = fixture_input(m_today + 11 * 3600, &spot); // late morning local
+                                                                 // Default (opt-in off): no Sleep slots even when global sleep is enabled.
         inp.sleep_min_slots = 4;
         let off = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
         assert!(off.slots.iter().all(|s| s.intent != Intent::Sleep));

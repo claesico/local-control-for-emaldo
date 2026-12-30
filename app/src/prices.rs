@@ -168,6 +168,26 @@ pub fn set_local_cache_context(dir: PathBuf, area: String, currency: String) {
     }
 }
 
+#[cfg(test)]
+static LOCAL_CACHE_CTX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialize tests that override the process-global local cache context or run
+/// planners (`phone`/`vendor`) that read it.
+#[cfg(test)]
+pub fn local_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    LOCAL_CACHE_CTX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub fn clear_local_cache_context() {
+    let cell = LOCAL_CACHE_CTX.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = None;
+    }
+}
+
 /// Read cached day-ahead spot slots in `[from_ts, to_ts)` from the local
 /// `prices-<area>-<date>.json` files only. Never performs network fetches.
 /// Values are in the cached `currency` unit (`eur_mwh` field = price/MWh in that

@@ -51,8 +51,9 @@ solar in planning, and broader vendor MQTT schedule parity.
   parsing; `compute_plan` honors caller-supplied `None` forecast/calibration instead of
   implicitly loading from `ctx.history_dir`; display-only mode accepts signed standby
   power (e.g. Huawei negative night draw) while planning mode rejects negatives;
-  tests touching global AC state are serialized with state cleanup so default parallel
-  `cargo test` and `--no-default-features` suites pass deterministically. Added end-to-end
+  tests touching global AC state (and global spot-cache state in planner tests) are
+  serialized with state cleanup so default parallel `cargo test` and
+  `--no-default-features` suites pass deterministically in any timezone. Added end-to-end
   CLI Python tests (including `dataItems: null` gap handling and refusing overwrite).
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned

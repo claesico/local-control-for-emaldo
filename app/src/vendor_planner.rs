@@ -816,31 +816,33 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    const REF_MIDNIGHT: i64 = 1_798_498_800; // 2026-12-28 23:00 UTC = local midnight +1h
+    const REF_MIDNIGHT: i64 = 1_798_498_800; // fixed reference instant for pure-function tests
+
+    /// Local midnight (in the test process's timezone) of the local calendar
+    /// day containing `REF_MIDNIGHT + 12 h` — timezone-independent lattice.
+    fn test_local_midnight() -> i64 {
+        local_midnight_of_day(local_day_number(REF_MIDNIGHT + 12 * 3600))
+    }
 
     fn fixture_input(now: i64) -> api::PlannerInput {
-        let spot: Vec<(i64, f64)> = (0..240)
-            .map(|i| {
-                let p = if (i % 96) < 32 {
+        let m_today = test_local_midnight();
+        // Continuous prices from yesterday 12:00 local through day+3 00:00
+        // local (84 h), covering the 48 h plan window in any timezone.
+        let spot: Vec<(i64, f64)> = (-48..336)
+            .map(|i: i64| {
+                let r = i.rem_euclid(96);
+                let p = if r < 32 {
                     0.02
-                } else if (i % 96) < 64 {
+                } else if r < 64 {
                     0.08
                 } else {
                     0.15
                 };
-                (REF_MIDNIGHT + (i as i64 - 48) * 900, p)
+                (m_today + i * 900, p)
             })
             .collect();
         api::PlannerInput {
-            prices: spot
-                .iter()
-                .map(|(s, p)| (*s, *p, *p))
-                .chain(
-                    (0..96)
-                        .map(|i| (REF_MIDNIGHT + 240 * 900 + i * 900, 0.05))
-                        .map(|(s, p)| (s, p, p)),
-                )
-                .collect(),
+            prices: spot.iter().map(|(s, p)| (*s, *p, *p)).collect(),
             pv: vec![],
             load: vec![],
             load_now_w: 0.0,
@@ -888,7 +890,7 @@ mod tests {
 
     #[test]
     fn vendor_plan_builds_and_validates() {
-        let inp = fixture_input(REF_MIDNIGHT + 12 * 3600);
+        let inp = fixture_input(test_local_midnight() + 12 * 3600);
         let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
         let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
         assert!(api::validate(&plan, &inp).is_ok());
@@ -900,7 +902,7 @@ mod tests {
 
     #[test]
     fn vendor_plan_builds_when_now_is_not_aligned_to_quarter_seconds() {
-        let base = REF_MIDNIGHT + 12 * 3600;
+        let base = test_local_midnight() + 12 * 3600;
         // Host prices only (empty local spot cache). Sub-second offsets into
         // the same slot must not change reference means or slot intents.
         let mut reference: Option<Vec<Intent>> = None;
@@ -919,7 +921,7 @@ mod tests {
 
     #[test]
     fn stock_rule_reference_matches_expected_signs_and_limits() {
-        let inp = fixture_input(REF_MIDNIGHT + 6 * 3600);
+        let inp = fixture_input(test_local_midnight() + 6 * 3600);
         let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
         let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
         for s in &plan.slots {

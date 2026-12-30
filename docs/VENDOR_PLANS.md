@@ -494,7 +494,9 @@ For comparison, before discovering the forward-slope mask rule:
 Everything in Section 2 was extracted from **the stock firmware binary itself**
 (`iot-v2.36.8` unpacked ELF, ARM32 little-endian Go executable, package prefix
 `gitlab.sca.im/server/bmt-go/`, ~41,886 functions in `.gopclntab`) and cross-checked
-against real stock LevelDB leftovers from our battery's `/root/db/db`:
+against real stock LevelDB leftovers from our battery's `/root/db/db`. The newer
+`iot-v2.37.3` OTA binary was also unpacked and compared: both are Go 1.27.4
+builds and the core planner is unchanged (see §2.13).
 
 - **Methods used:**
   - Go `pclntab` symbol names and source file paths; `.go.type` Go reflect metadata
@@ -1723,3 +1725,30 @@ experiment ledger `TRIED_UNTRIED.md`. Key corrections are folded into §2.9–§
   techspecs (`MaxBatteryCharging <=10800 W`), and `NeedFullCharge=true` /
   `MaxSoc=100` on stock app path; SE4 `Original` buffers differ from FI trace
   behavior, leaving site settings/SoC scale as the principal open unknown.
+
+### 2.13 Firmware version check (2.35.7 → 2.36.8 → 2.37.3)
+
+- **`Vendor` target:** our exact Rust translations and golden fixtures target
+  `iot-v2.36.8`. The `iot-v2.37.3` OTA binary (UPX-unpacked locally; both builds
+  are Go 1.27.4) has **identical core planner logic**: `linpricetrack`,
+  `linrules` (`Rule1`–`Rule4`), `buyadditioncond`, `soc/surplus` conditions,
+  `linfactors`, `segments` reserve/actual-SoC logic, `linscheduled`,
+  `hysteresis`, `solar.(*mppt)`, `forecast/power`, `athena`, `psyche`/`limpops`
+  show no function-set or size changes; normalized disassembly differs only by
+  stack/field offsets (from an 8-byte `linfactors` growth) and relocated
+  literal pools. Re-running a sample of `linrules` golden vectors on the 2.37.3
+  ELF produced zero mismatches. The 2.37.3 changes are peripheral: FCR
+  confirmation/retry, high-telemetry frequency, file upload,
+  `emergencyChargeConfig`, a preemption notification in `SelectReserveMode`,
+  manual-selling logging, third-party-PV accumulated-power age filtering, and
+  the P5-adaptor limp path — none used by the standard-MCU `Vendor` path.
+- **`2.35.7 → 2.36.8` is a real planner discontinuity:** in 2.35.7
+  `socAdditionCond.IsSocAdditionalConditionSatisfied` is a 312-byte simple
+  datasource comparison, whereas 2.36.8 is the 1,948-byte peak-deficit-window
+  algorithm (new `firstPeakDeficitWindow`/`ceilTime`); `surplusAdditionCond`,
+  `Rule2`–`Rule4`, `linfactors.Result` (adds `HasAdditionalLoad`),
+  `GreaterThanC1`, M2P2F1 state, `segments.GetActualSocConditions`, and the
+  allowance/power-forecast internals also changed. Our planner does **not**
+  emulate 2.35.7; the FI trace unit ran 2.35.x→2.36.8, so pre-update FI days are
+  a known version mismatch in the held-out validation above. Detailed private
+  comparison notes are in `bucket/vendor-re-notes/version_diff_*.md`.

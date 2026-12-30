@@ -12,7 +12,9 @@ ELF.
 kept only in our private off-git bucket, and the unit tests skip the large golden
 passes unless the corresponding environment variable points to a local copy.
 Every vector was cross-checked at generation time against an independent Python
-reference model; all suites had zero mismatches.
+reference model; all suites had zero mismatches. The core planner functions
+targeted by these fixtures were re-checked in `iot-v2.37.3` and are unchanged
+(see `docs/VENDOR_PLANS.md` §2.13).
 
 ## Files and binary layouts (all integers little-endian, floats IEEE-754 LE `f64`)
 

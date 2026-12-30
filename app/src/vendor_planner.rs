@@ -10,11 +10,13 @@
 //
 // The rule engine (`linrules`), ranked time-block allowance engine
 // (`allowance`), local relative-price formula (`vendor_prices`) and schedule
-// hysteresis (`vendor_hysteresis`) are machine-verified against the firmware
-// ELF. This module supplies local equivalents for the stock cloud/local runtime
-// inputs they consume (relative prices, template thresholds, reserve levels,
-// load/solar forecasts) and converts the resulting `Limp` mode to driver plan
-// slots. Details and validation are in docs/VENDOR_PLANS.md section 2.
+// hysteresis (`vendor_hysteresis`) are machine-verified against the 2.36.8
+// firmware ELF; the 2.37.3 core planner functions are unchanged (see
+// docs/VENDOR_PLANS.md §2.13). This module supplies local equivalents for the
+// stock cloud/local runtime inputs they consume (relative prices, template
+// thresholds, reserve levels, load/solar forecasts) and converts the resulting
+// `Limp` mode to driver plan slots. Details and validation are in
+// docs/VENDOR_PLANS.md section 2.
 
 use lce_planner_api as api;
 use lce_planner_api::{Intent, Plan, PlanSlot, Planner, PlannerError};

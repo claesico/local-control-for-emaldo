@@ -534,9 +534,12 @@ pub fn build_vendor_plan(
     // fallback fills gaps). `local_reference_mean` matches the phone M1/M2
     // reference window; we call it for today's M1 and the next-day reference
     // used after 13:30.
+    // Build on the m_today slot lattice: local_reference_mean looks up exact
+    // quarter timestamps (t1330 / local midnight), so stepping from an
+    // unaligned input.now would put every entry off-grid and find n == 0.
     let mut combined: Vec<(i64, f64)> = Vec::new();
-    let mut t = input.now - 3 * 86_400;
-    let end = input.now + 4 * 86_400;
+    let mut t = m_today - 3 * 86_400;
+    let end = m_today + 6 * 86_400;
     while t < end {
         if let Some((p, _)) = price_for_ts(t) {
             combined.push((t, p));
@@ -893,6 +896,25 @@ mod tests {
         assert!(plan.slots.iter().any(|s| s.intent == Intent::Discharge));
         assert!(!plan.reason.to_lowercase().contains("emaldo"));
         assert!(plan.reason.contains("local stock on-battery"));
+    }
+
+    #[test]
+    fn vendor_plan_builds_when_now_is_not_aligned_to_quarter_seconds() {
+        let base = REF_MIDNIGHT + 12 * 3600;
+        // Host prices only (empty local spot cache). Sub-second offsets into
+        // the same slot must not change reference means or slot intents.
+        let mut reference: Option<Vec<Intent>> = None;
+        for offset in [0, 1, 437, 899] {
+            let inp = fixture_input(base + offset);
+            let plan = build_vendor_plan(&inp, &[]).expect("unaligned now must build plan");
+            assert!(api::validate(&plan, &inp).is_ok());
+            let intents: Vec<Intent> = plan.slots.iter().map(|s| s.intent).collect();
+            if let Some(first) = &reference {
+                assert_eq!(first, &intents, "offset {offset} changed slot intents");
+            } else {
+                reference = Some(intents);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # External AC solar for planning
 
-This opt-in experiment builds on Local 0.39.0. It uses Local's own Modbus
+This opt-in experiment is disabled by default. It uses Local's own Modbus
 reader, five-minute history, weather forecast and planner inputs. It does
 not require an add-on, home automation server or inverter web credentials.
 
@@ -85,8 +85,11 @@ python3 tests/make_ac_fixture.py "$SOLAR039_COMPARISON_CSV" &&
   TZ=UTC cargo test --manifest-path app/Cargo.toml --offline --locked solar039 -- --ignored --test-threads=1 --nocapture
 ```
 
-Expect two passing tests, 96 slots, 4543 Wh and six planner paths in each
-mode. Keep the generated CSV out of version control.
+Expect two passing tests, 96 input fixture slots, 4543 Wh and every built-in
+planner path (`greedy`, `dp`, `simple`, `patient`, `phone`, `vendor`, plus
+`pendulum` with the default feature) in both net and gross modes, with
+`requested=` equal to `active=` on every planner. Plan slot counts follow
+each planner's current horizon. Keep the generated CSV out of version control.
 
 ## Optional offline comparison
 
@@ -108,6 +111,13 @@ a day with no offset change. Ambiguous local times are rejected. Missing
 counter endpoints and decreases are gaps. Interval averages approximate
 instantaneous readings. The example uses a hypothetical 8000 W AC limit.
 The staged output has no verified live configuration identifier. Do not
-use it for live control. Duplicate production deltas, including counters
-with different lifetime offsets, are rejected when all shared increments
-match and at least one is positive.
+use it for live control: its rows are marked `offline_only` and are ignored
+by live learning (`corrected` / `learn_dir` / load-profile training) and
+live collection guards. Offline replay (`learning::replay` and therefore
+`backtest` history runs) applies their `power_w`/`add_back` values only while
+external AC planning is switched on; as with live history, switching planning
+off restores raw recorded samples for replay. Legacy rows from before the
+current meter topology and rejected live rows are never silently dropped
+from replay — they retain their raw recorded values. Duplicate production
+deltas, including counters with different lifetime offsets, are rejected
+when all shared increments match and at least one is positive.

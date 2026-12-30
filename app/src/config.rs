@@ -1872,7 +1872,11 @@ impl ExternalPvConfig {
             return false;
         }
         let key = |host: &str, port, unit| {
-            (host.trim().trim_end_matches('.').to_ascii_lowercase(), port, unit)
+            (
+                host.trim().trim_end_matches('.').to_ascii_lowercase(),
+                port,
+                unit,
+            )
         };
         let mut seen = std::collections::HashSet::new();
         seen.insert(key(&self.host, self.port, self.unit_id));

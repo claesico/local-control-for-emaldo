@@ -13,6 +13,7 @@
 // No OTA, no vendor cloud, vendor app and identity files untouched.
 
 mod accounts;
+mod acsolar;
 mod backlight;
 mod backtest;
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
@@ -40,7 +41,6 @@ mod ev_driver;
 mod ev_schedule;
 mod ev_transaction;
 mod evtap;
-mod acsolar;
 mod extpv;
 mod font;
 mod fuse;

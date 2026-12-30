@@ -288,42 +288,84 @@ fn build_profile(samples: &[Sample], temp: Option<TempTerm>, signed: bool) -> Lo
 /// added when it is switched on and a temperature series has been fetched
 /// (`outtemp.rs` keeps it next to the history).
 pub fn from_dir_with(dir: &std::path::Path, cfg: &crate::config::LoadTempConfig) -> LoadForecast {
-    let records = crate::history::learning::records(dir);
-    let active = if crate::acsolar::current_config().is_some() && crate::acsolar::requested().is_none() { None } else { records.last().and_then(|r| r.ac_solar.as_ref()).map(|a| if a.rejected.is_some() { -1.0 } else { a.add_back })
-        .or_else(|| crate::acsolar::requested().map(|m| if crate::acsolar::context().2.is_some() { -1.0 } else { m })) };
-    let samples: Vec<_> = if active.is_some() {
-        records.iter().filter(|r| r.ac_solar.is_some()).filter_map(|r| r.corrected()).collect()
-    } else {
-        // Turning the option off restores the original raw-data behaviour.
-        records.iter().map(|r| r.sample.clone()).collect()
-    };
     let temp = if cfg.enabled && cfg.w_per_degree > 0.0 {
         crate::outtemp::load_cached(dir).map(|s| TempTerm::new(cfg, s))
-    } else { None };
-    let mut f = if active.is_some() { build_profile(&samples, temp, true) } else { build_with(&samples, temp) };
-    if let Some(add_back) = active {
+    } else {
+        None
+    };
+    let Some(requested) = crate::acsolar::requested() else {
+        // Planning off (or legacy installation): exact stock raw-sample path.
+        let samples = crate::history::load(dir);
+        return match temp {
+            Some(t) => build_with(&samples, Some(t)),
+            None => build(&samples),
+        };
+    };
+    let records = crate::history::learning::records(dir);
+    let active = records
+        .last()
+        .and_then(|r| r.ac_solar.as_ref())
+        .map(|a| {
+            if a.rejected.is_some() {
+                -1.0
+            } else {
+                a.add_back
+            }
+        })
+        .unwrap_or_else(|| {
+            if crate::acsolar::context().2.is_some() {
+                -1.0
+            } else {
+                requested
+            }
+        });
+    let samples: Vec<_> = records
+        .iter()
+        .filter(|r| r.ac_solar.is_some())
+        .filter_map(|r| r.corrected())
+        .collect();
+    let mut f = build_profile(&samples, temp, true);
+    {
+        let add_back = active;
         let mut counts = vec![0usize; QUARTERS];
-        for s in &samples { counts[local_dow_quarter(s.t).1] += 1; }
+        for s in &samples {
+            counts[local_dow_quarter(s.t).1] += 1;
+        }
         // Smoothing includes both neighbours; all three must have coverage.
-        let ready: Vec<_> = (0..QUARTERS).map(|q| {
-            [(q + QUARTERS - 1) % QUARTERS, q, (q + 1) % QUARTERS]
-                .iter().all(|i| counts[*i] >= MIN_BUCKET)
-        }).collect();
+        let ready: Vec<_> = (0..QUARTERS)
+            .map(|q| {
+                [(q + QUARTERS - 1) % QUARTERS, q, (q + 1) % QUARTERS]
+                    .iter()
+                    .all(|i| counts[*i] >= MIN_BUCKET)
+            })
+            .collect();
         f.learned = ready.iter().any(|r| *r);
         let net_samples: Vec<_> = records.iter().filter_map(|r| r.signed_net()).collect();
         let mut net_known = vec![false; QUARTERS];
-        for s in &net_samples { net_known[local_dow_quarter(s.t).1] = true; }
+        for s in &net_samples {
+            net_known[local_dow_quarter(s.t).1] = true;
+        }
         // Do not smooth signed fallback over missing quarters using defaults.
         let mut net = build_profile(&net_samples, None, true);
         let mut net_quarters = vec![Vec::new(); QUARTERS];
-        for s in &net_samples { net_quarters[local_dow_quarter(s.t).1].push(s.load); }
+        for s in &net_samples {
+            net_quarters[local_dow_quarter(s.t).1].push(s.load);
+        }
         for (q, values) in net_quarters.into_iter().enumerate() {
             if !values.is_empty() {
                 let value = median(values);
-                for d in 0..7 { net.weekday_quarter[d * QUARTERS + q] = value; }
+                for d in 0..7 {
+                    net.weekday_quarter[d * QUARTERS + q] = value;
+                }
             }
         }
-        f.ac = Some(AcProfile { scope: crate::acsolar::context().0, ready, net_known, net: Box::new(net), add_back });
+        f.ac = Some(AcProfile {
+            scope: crate::acsolar::context().0,
+            ready,
+            net_known,
+            net: Box::new(net),
+            add_back,
+        });
     }
     f
 }
@@ -331,29 +373,48 @@ pub fn from_dir_with(dir: &std::path::Path, cfg: &crate::config::LoadTempConfig)
 /// Prepare once before planner dispatch, including all extended horizon slots.
 /// None means legacy behaviour. Net fallback is split into consumption and
 /// surplus because the planner contract expects nonnegative load and PV.
+pub type AcSeries = (Vec<(i64, f64)>, Vec<(i64, f64)>);
+
 pub fn ac_series(
-    f: Option<&LoadForecast>, times: &[i64], current_load: f64, current_net: f64,
-    scale: f64, pv: &[(i64, f64)],
-) -> Option<(Vec<(i64, f64)>, Vec<(i64, f64)>)> {
-    if crate::acsolar::current_config().is_some() && crate::acsolar::requested().is_none() { return None; }
-    let missing = || Some((times.iter().map(|t| (*t,current_load.max(0.0)*scale)).collect(),
-                              times.iter().map(|t| (*t,0.0)).collect()));
-    if crate::acsolar::blocked() { return missing(); }
-    let Some(f) = f else { return if crate::acsolar::requested().is_some() { missing() } else { None }; };
-    let Some(ac) = f.ac.as_ref() else { return if crate::acsolar::requested().is_some() { missing() } else { None }; };
+    f: Option<&LoadForecast>,
+    times: &[i64],
+    current_load: f64,
+    current_net: f64,
+    scale: f64,
+    pv: &[(i64, f64)],
+) -> Option<AcSeries> {
+    // Only forecasts built with an active AC profile participate; a non-AC
+    // forecast (or None) always keeps stock behaviour regardless of globals.
+    let (f, ac) = f.and_then(|f| f.ac.as_ref().map(|ac| (f, ac)))?;
+    let missing = || {
+        Some((
+            times
+                .iter()
+                .map(|t| (*t, current_load.max(0.0) * scale))
+                .collect(),
+            times.iter().map(|t| (*t, 0.0)).collect(),
+        ))
+    };
+    if crate::acsolar::blocked() {
+        return missing();
+    }
     let trusted = ac.add_back >= 0.0 && ac.scope == crate::acsolar::context().0;
+    if !trusted {
+        // Topology/mode is untrusted: no historical net and no PV credit.
+        return missing();
+    }
     let now = crate::telemetry::now_unix() as i64;
     let mut loads = Vec::with_capacity(times.len());
     let mut solar = Vec::with_capacity(times.len());
     for &t in times {
         let q = local_dow_quarter(t).1;
-        let production = pv.iter().filter(|(s, _)| *s <= t && t < *s + 3600)
-            .max_by_key(|(s, _)| *s).map(|(_, w)| *w).unwrap_or(0.0);
-        if !trusted {
-            // Topology/mode is untrusted: no historical net and no PV credit.
-            loads.push((t, current_load.max(0.0) * scale));
-            solar.push((t, 0.0));
-        } else if ac.ready[q] {
+        let production = pv
+            .iter()
+            .filter(|(s, _)| *s <= t && t < *s + 3600)
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, w)| *w)
+            .unwrap_or(0.0);
+        if ac.ready[q] {
             loads.push((t, f.at(t).max(0.0) * scale));
             solar.push((t, production));
         } else if ac.add_back == 0.0 && !ac.net_known[q] {

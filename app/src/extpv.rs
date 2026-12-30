@@ -326,8 +326,7 @@ fn collect(
         device.planning = cfg.planning_mode();
         device.topology_confirmed = cfg.topology_confirmed;
         device.external_limit_w = cfg.external_limit_w;
-        let next = read(index + 1, &device)
-            .map_err(|e| format!("inverter {}: {e}", index + 2))?;
+        let next = read(index + 1, &device).map_err(|e| format!("inverter {}: {e}", index + 2))?;
         check_power(cfg, next.ac_power_w)?;
         total.model.push_str(" + ");
         total.model.push_str(&next.model);
@@ -344,16 +343,34 @@ fn collect(
 }
 
 fn check_power(cfg: &ExternalPvConfig, w: f64) -> Result<(), String> {
-    if !w.is_finite() || w < 0.0 || (cfg.planning_mode() != crate::config::AcPlanning::Off
-        && (!(1..=1_000_000).contains(&cfg.external_limit_w) || w > cfg.external_limit_w as f64)) {
+    // Display-only keeps signed AC readings (e.g. Huawei night standby draw);
+    // planning requires non-negative generation within the confirmed limit.
+    if !w.is_finite()
+        || (cfg.planning_mode() != crate::config::AcPlanning::Off
+            && (w < 0.0
+                || !(1..=1_000_000).contains(&cfg.external_limit_w)
+                || w > cfg.external_limit_w as f64))
+    {
         return Err("external AC source/total outside configured limit".into());
     }
     Ok(())
 }
 // Canonical socket identity uses the already established connection; no DNS.
-fn claim_peer(seen: &mut std::collections::HashSet<(std::net::IpAddr, u16, u8)>, peer: std::net::SocketAddr, unit: u8) -> Result<(), String> {
-    let ip = match peer.ip() { std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer.ip()), ip => ip };
-    if !seen.insert((ip, peer.port(), unit)) { return Err("duplicate external PV peer IP/port/unit (alias)".into()); }
+fn claim_peer(
+    seen: &mut std::collections::HashSet<(std::net::IpAddr, u16, u8)>,
+    peer: std::net::SocketAddr,
+    unit: u8,
+) -> Result<(), String> {
+    let ip = match peer.ip() {
+        std::net::IpAddr::V6(v) => v
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(peer.ip()),
+        ip => ip,
+    };
+    if !seen.insert((ip, peer.port(), unit)) {
+        return Err("duplicate external PV peer IP/port/unit (alias)".into());
+    }
     Ok(())
 }
 
@@ -380,10 +397,24 @@ pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
                 if !cfg.active() || !cfg.valid() {
                     if cfg.planning_mode() != crate::config::AcPlanning::Off {
                         crate::acsolar::publish_checked(&cfg, None, true);
-                        telem.update(|st| publish(&mut st.external_pv, Err("invalid external PV topology/configuration".into()), now_unix()));
-                        if was_ok != Some(false) { telem.add_event("warn", "extpv", "invalid external PV topology/configuration"); }
+                        telem.update(|st| {
+                            publish(
+                                &mut st.external_pv,
+                                Err("invalid external PV topology/configuration".into()),
+                                now_unix(),
+                            )
+                        });
+                        if was_ok != Some(false) {
+                            telem.add_event(
+                                "warn",
+                                "extpv",
+                                "invalid external PV topology/configuration",
+                            );
+                        }
                         was_ok = Some(false);
-                    } else { telem.update(|st| st.external_pv = ExternalPvState::default()); }
+                    } else {
+                        telem.update(|st| st.external_pv = ExternalPvState::default());
+                    }
                     std::thread::sleep(Duration::from_secs(POLL_SECS));
                     continue;
                 }
@@ -391,22 +422,55 @@ pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
                 let mut peers = std::collections::HashSet::new();
                 let mut result = collect(&cfg, |i, device| {
                     // Connect first, reject an alias before reading its registers.
-                    if clients[i].is_none() { clients[i] = Some(Client::connect(device.host.trim(), device.port)?); }
-                    let peer = clients[i].as_ref().unwrap().stream.peer_addr().map_err(|e| e.to_string())?;
+                    if clients[i].is_none() {
+                        clients[i] = Some(Client::connect(device.host.trim(), device.port)?);
+                    }
+                    let peer = clients[i]
+                        .as_ref()
+                        .unwrap()
+                        .stream
+                        .peer_addr()
+                        .map_err(|e| e.to_string())?;
                     claim_peer(&mut peers, peer, device.unit_id)?;
                     let r = poll(&mut clients[i], device)?;
                     if cfg.planning_mode() != crate::config::AcPlanning::Off {
                         let st = telem.current();
-                        if let Some(e) = crate::acsolar::measurement_reason(st.load.net_w, st.pv.power_w, r.ac_power_w, 0.5, cfg.external_limit_w) { return Err(e.into()); }
+                        if let Some(e) = crate::acsolar::measurement_reason(
+                            st.load.net_w,
+                            st.pv.power_w,
+                            r.ac_power_w,
+                            0.5,
+                            cfg.external_limit_w,
+                        ) {
+                            return Err(e.into());
+                        }
                     }
                     Ok(r)
                 });
                 if cfg.planning_mode() != crate::config::AcPlanning::Off {
                     let st = telem.current();
-                    if let Err(e) = crate::acsolar::eligibility(&cfg) { result = Err(e.into()); }
+                    if let Err(e) = crate::acsolar::eligibility(&cfg) {
+                        result = Err(e.into());
+                    }
                     if let Ok(r) = &result {
-                        let restore = if cfg.planning_mode() == crate::config::AcPlanning::Net { 1.0 } else { 0.0 };
-                        if let Some(e) = crate::acsolar::derived_reason(&st, restore, r.ac_power_w).or_else(|| crate::acsolar::measurement_reason(st.load.net_w, st.pv.power_w, r.ac_power_w, restore, cfg.external_limit_w)) { result = Err(e.into()); }
+                        let restore = if cfg.planning_mode() == crate::config::AcPlanning::Net {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        if let Some(e) = crate::acsolar::derived_reason(&st, restore, r.ac_power_w)
+                            .or_else(|| {
+                                crate::acsolar::measurement_reason(
+                                    st.load.net_w,
+                                    st.pv.power_w,
+                                    r.ac_power_w,
+                                    restore,
+                                    cfg.external_limit_w,
+                                )
+                            })
+                        {
+                            result = Err(e.into());
+                        }
                     }
                 }
                 let current = config.get().external_pv;
@@ -473,26 +537,58 @@ mod tests {
     #[test]
     fn guard_peer_alias_and_source_total_limits() {
         use crate::config::AcPlanning;
-        let mut seen=std::collections::HashSet::new();
-        claim_peer(&mut seen,"127.0.0.1:502".parse().unwrap(),1).unwrap();
-        assert!(claim_peer(&mut seen,"[::ffff:127.0.0.1]:502".parse().unwrap(),1).is_err());
-        claim_peer(&mut seen,"127.0.0.1:502".parse().unwrap(),2).unwrap();
-        claim_peer(&mut seen,"127.0.0.1:503".parse().unwrap(),1).unwrap();
-        let mut cfg=ExternalPvConfig{enabled:true,host:"offline.invalid".into(),planning:AcPlanning::Net,topology_confirmed:true,external_limit_w:5000,..Default::default()};
-        for w in [f64::NAN,f64::INFINITY,-1.0,5001.0] { assert!(check_power(&cfg,w).is_err()); }
-        assert!(check_power(&cfg,5000.0).is_ok());
-        cfg.additional.push(crate::config::ExternalPvSource{host:"second.invalid".into(),port:502,unit_id:1,kind:ExternalPvKind::Huawei});
-        assert!(collect(&cfg,|_,_|Ok(Reading{ac_power_w:3000.0,..decode(&block()).unwrap()})).is_err());
-        assert!(collect(&cfg,|i,_|Ok(Reading{ac_power_w:if i==0{5001.0}else{0.0},..decode(&block()).unwrap()})).is_err());
-        assert_eq!(collect(&cfg,|_,_|Ok(Reading{ac_power_w:2500.0,..decode(&block()).unwrap()})).unwrap().ac_power_w,5000.0);
+        let mut seen = std::collections::HashSet::new();
+        claim_peer(&mut seen, "127.0.0.1:502".parse().unwrap(), 1).unwrap();
+        assert!(claim_peer(&mut seen, "[::ffff:127.0.0.1]:502".parse().unwrap(), 1).is_err());
+        claim_peer(&mut seen, "127.0.0.1:502".parse().unwrap(), 2).unwrap();
+        claim_peer(&mut seen, "127.0.0.1:503".parse().unwrap(), 1).unwrap();
+        let mut cfg = ExternalPvConfig {
+            enabled: true,
+            host: "offline.invalid".into(),
+            planning: AcPlanning::Net,
+            topology_confirmed: true,
+            external_limit_w: 5000,
+            ..Default::default()
+        };
+        for w in [f64::NAN, f64::INFINITY, -1.0, 5001.0] {
+            assert!(check_power(&cfg, w).is_err());
+        }
+        assert!(check_power(&cfg, 5000.0).is_ok());
+        cfg.additional.push(crate::config::ExternalPvSource {
+            host: "second.invalid".into(),
+            port: 502,
+            unit_id: 1,
+            kind: ExternalPvKind::Huawei,
+        });
+        assert!(collect(&cfg, |_, _| Ok(Reading {
+            ac_power_w: 3000.0,
+            ..decode(&block()).unwrap()
+        }))
+        .is_err());
+        assert!(collect(&cfg, |i, _| Ok(Reading {
+            ac_power_w: if i == 0 { 5001.0 } else { 0.0 },
+            ..decode(&block()).unwrap()
+        }))
+        .is_err());
+        assert_eq!(
+            collect(&cfg, |_, _| Ok(Reading {
+                ac_power_w: 2500.0,
+                ..decode(&block()).unwrap()
+            }))
+            .unwrap()
+            .ac_power_w,
+            5000.0
+        );
     }
 
     #[test]
     #[ignore = "requires an offline comparison CSV and isolated process"]
     fn solar039_single_day_from_registers() {
+        let _guard = crate::acsolar::test_guard();
         use crate::config::{AcPlanning, ExternalPvSource};
         use crate::{acsolar, history, loadforecast};
-        let csv = std::fs::read_to_string(std::env::var("SOLAR039_COMPARISON_CSV").unwrap()).unwrap();
+        let csv =
+            std::fs::read_to_string(std::env::var("SOLAR039_COMPARISON_CSV").unwrap()).unwrap();
         let dir = std::env::temp_dir().join(format!("ac-replay-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let cfg = ExternalPvConfig {
@@ -535,7 +631,8 @@ mod tests {
             acsolar::publish(cfg.planning_mode(), power);
             let s: history::Sample = serde_json::from_value(serde_json::json!({
                 "t":t, "load":watts(4), "pv":0, "soc":50, "price":0, "grid":0, "bat":0
-            })).unwrap();
+            }))
+            .unwrap();
             history::append_with_ac(&dir, &s, acsolar::snapshot());
             sum += power.unwrap_or_default() / 4.0;
             rows.push((t, watts(4), watts(5), missing));
@@ -547,9 +644,9 @@ mod tests {
         let f = loadforecast::from_dir_with(&dir, &Default::default());
         assert!(!f.learned);
         let times: Vec<_> = rows.iter().map(|r| r.0).collect();
-        let (load, solar) = loadforecast::ac_series(
-            Some(&f), &times, 0.0, 0.0, 1.0, &[(times[0], 9999.0)]
-        ).unwrap();
+        let (load, solar) =
+            loadforecast::ac_series(Some(&f), &times, 0.0, 0.0, 1.0, &[(times[0], 9999.0)])
+                .unwrap();
         for (i, r) in records.iter().enumerate() {
             let (t, net, gross, missing) = rows[i];
             assert_eq!(r.sample.t, t);
@@ -561,7 +658,10 @@ mod tests {
             }
         }
         acsolar::configure(&ExternalPvConfig::default());
-        println!("single-day replay: {} slots, {sum} Wh, net preserved", rows.len());
+        println!(
+            "single-day replay: {} slots, {sum} Wh, net preserved",
+            rows.len()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -570,7 +670,10 @@ mod tests {
         use crate::config::AcPlanning;
         let mut regs = block();
         regs[AC_POWER] = 0;
-        assert_eq!(sunspec_reading(&regs, AcPlanning::Net).unwrap().ac_power_w, 0.0);
+        assert_eq!(
+            sunspec_reading(&regs, AcPlanning::Net).unwrap().ac_power_w,
+            0.0
+        );
         for field in [AC_POWER, AC_POWER + 1] {
             let mut missing = regs.clone();
             missing[field] = NOT_AVAILABLE_I16;
@@ -589,6 +692,27 @@ mod tests {
         assert!(decode_huawei(&[0x8000, 0], &[0, 0]).is_err());
         assert!(decode_huawei(&[0, 0], &[0xffff, 0xffff]).is_err());
         assert!(decode_huawei(&[0], &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn display_allows_negative_standby_power_while_planning_rejects_it() {
+        use crate::config::AcPlanning;
+        let mut cfg = ExternalPvConfig {
+            enabled: true,
+            host: "display.invalid".into(),
+            planning: AcPlanning::Off,
+            ..Default::default()
+        };
+        assert!(check_power(&cfg, -4.0).is_ok());
+        assert!(check_power(&cfg, f64::NAN).is_err());
+        assert!(check_power(&cfg, f64::INFINITY).is_err());
+        let display = collect(&cfg, |_, _| decode_huawei(&[0xffff, 0xfffc], &[0, 1])).unwrap();
+        assert_eq!(display.ac_power_w, -4.0);
+        cfg.planning = AcPlanning::Net;
+        cfg.topology_confirmed = true;
+        cfg.external_limit_w = 10_000;
+        assert!(check_power(&cfg, -4.0).is_err());
+        assert!(collect(&cfg, |_, _| decode_huawei(&[0xffff, 0xfffc], &[0, 1])).is_err());
     }
 
     #[test]

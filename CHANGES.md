@@ -1,5 +1,38 @@
 ## Unreleased
 
+- **Opt-in external AC solar in shared planner inputs (PR #82, plus review follow-ups):**
+  display-only external solar remains separate by default; optional `net`/`gross`
+  meter modes (`external_pv.planning`) feed corrected load and total PV into load/PV
+  forecasts, history replay and planner `PlannerInput` across built-in planners,
+  preview and backtest. Supports SunSpec (`huawei` added), Growatt and up to 8 distinct
+  Modbus TCP sources (`external_pv.additional`) with host/port/unit normalization,
+  connected-peer alias checks, strict MBAP/byte-count/unit-ID response checks, combined
+  AC limit and metering-topology confirmation, overlap/derived-load/negative-demand
+  guards, per-topology `learning_epoch` persisted in config, and offline staging of SMA
+  CSV3 / FusionSolar JSON exports via `scripts/ac_history.py`. Review follow-ups:
+  `cargo fmt` and `clippy -D warnings` clean; legacy and rejected rows are preserved
+  (never silently dropped) by replay/plugin history; `offline_only` staged rows replay
+  offline without entering live learning; feature-off paths use the exact stock
+  `history::load` / `build` / `build_with` / `learn` paths without extra metadata JSON
+  parsing; `compute_plan` honors caller-supplied `None` forecast/calibration instead of
+  implicitly loading from `ctx.history_dir`; display-only mode accepts signed standby
+  power (e.g. Huawei negative night draw) while planning mode rejects negatives;
+  tests touching global AC state are serialized with state cleanup so default parallel
+  `cargo test` and `--no-default-features` suites pass deterministically. Added end-to-end
+  CLI Python tests (including `dataItems: null` gap handling and refusing overwrite).
+- **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
+  `build_vendor_plan` built its `combined` price series stepping from unaligned
+  `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the
+  local-midnight/13:30 lattice. On any tick where `now` was not an exact 900 s multiple
+  (almost all live ticks), `local_reference_mean` found zero matching entries and the
+  `Vendor` planner failed with `Vendor: no prices available for reference mean` and
+  fell back to greedy. `combined` now steps on the `m_today` lattice; regression test
+  covers sub-quarter offsets of `input.now` with host-only prices.
+- **Documentation links (PR #83, plus one more):** fixed broken internal links in
+  `docs/ACCESS.md` (now points to `app/OPERATIONS.md`), `docs/DRIVER_OPERATION.md`
+  (cloud/grid-rewards anchor and doze-mechanics anchor) and `docs/takeover/INSTALL.md`;
+  linked `docs/EXTERNAL_AC_PLANNING.md` from `docs/README.md` and `docs/index.html`.
+
 - **Passive `0x1A` plan recording (`record_override_plan`): 96-slot time wrap fixed**
   (`app/src/vendor_cloud/plan.rs`). Verified in stock `bmt-go` 2.36.8
   `ReserveScheduledAiData.parseScheduledBmtpData` (`0x56a8a4`) and `GetByTime`

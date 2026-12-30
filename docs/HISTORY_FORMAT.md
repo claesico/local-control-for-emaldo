@@ -21,9 +21,12 @@ Appends only touch today's file: the write cost does not grow with history, and
 the raw window is what the learned load/PV models read.
 
 Download the whole history from **History → Download full history (JSONL)**
-(`GET /api/v1/history/export`): raw samples first, then the daily roll-ups, one
-JSON object per line, oldest first. Handle it like any other user data — it
-contains only your own energy readings.
+(`GET /api/v1/history/export`): raw samples first (optionally carrying an
+`ac_solar` annotation on rows recorded while external AC solar planning is
+configured; the `Sample` fields themselves are untouched and imports ignore
+the annotation), then the daily roll-ups, one JSON object per line, oldest
+first. Handle it like any other user data — it contains only your own energy
+readings.
 
 ## Raw sample (one line)
 

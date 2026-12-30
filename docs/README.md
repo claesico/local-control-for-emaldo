@@ -24,6 +24,7 @@ statement rather than kept as "correction" chains.
 | [`VENDOR-CONFIG.md`](VENDOR-CONFIG.md) | Vendor `config.toml` keys (the stock firmware's own settings) |
 | [`VENDOR_PLANS.md`](VENDOR_PLANS.md) | Vendor plans: phone-visible plan vs. on-battery plan (and why phone never goes to battery); exact phone plan formula, throughput, price-only replica & caveats; verified local `lin` / `linscheduled` / `linpricetrack` / `buyadditioncond` on-battery algorithm, inputs, SoC codec and hardware execution |
 | [`HISTORY_FORMAT.md`](HISTORY_FORMAT.md) | History storage (raw 5-min segments, daily roll-up, retention) and how to import an export from another system |
+| [`EXTERNAL_AC_PLANNING.md`](EXTERNAL_AC_PLANNING.md) | Opt-in external AC solar (SunSpec/Huawei/Growatt over Modbus TCP, up to 8 inverters) in shared planner inputs: net/gross meter modes, safeguards, offline replay/import |
 | [`EMALDO_STATE_GATE.md`](EMALDO_STATE_GATE.md) | How the stock app leaves `Unconfigured` (config identity + link-online gate), with the measured trail |
 | [`EMULATOR_BENCH.md`](EMULATOR_BENCH.md) | Operating manual for the QEMU emulator bench (units, gates, log map, probes, traps) |
 | [`ACCESS.md`](ACCESS.md) | SSH access to the module, persisting it, and isolating the vendor (cloud + remote tunnel), with safety/rollback |

@@ -1581,7 +1581,7 @@ baud default also holds in v2.36.8).
   and drops the inverter to "silent serial nodes ignored" — the bank
   shows 3→2 inverters; restarting the driver recovers all three.
 - **Sleep/doze logs and counters need context (see the
-  [Sleep and doze guide](#sleep-and-doze)).** During Sleep,
+  [Doze mechanics guide](#doze-mechanics-cycling-and-behaviour-updated-for-v0338)).** During Sleep,
   `read cycle: hisolar blocks ... timeout` warnings are expected and
   `inverters` telemetry retains last pre-sleep values — check
   `sleep.sleeping` (MQTT `sleep/sleeping`), not `inverters[].running`.

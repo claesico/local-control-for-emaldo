@@ -30,12 +30,19 @@ def counter(path, zone):
     with path.open(encoding="utf-8-sig") as src:
         if path.suffix.lower() == ".csv":
             rows = csv.reader(src)
-            header = next(row for row in rows if "Metering.TotWhOut" in row)
+            header = next((row for row in rows if "Metering.TotWhOut" in row), None)
+            if header is None:
+                raise ValueError("Expected SMA Metering.TotWhOut column")
             k = header.index("Metering.TotWhOut")
-            next(rows)
-            if next(rows)[k] != "[Wh]":
+            next(rows, None)
+            unit_row = next(rows, None)
+            if not unit_row or len(unit_row) <= k or unit_row[k] != "[Wh]":
                 raise ValueError("Expected SMA TotWhOut in Wh")
             for row in rows:
+                if not row or all(not cell.strip() for cell in row):
+                    continue
+                if len(row) <= k or not row[0].strip():
+                    raise ValueError("Truncated SMA CSV row")
                 dt = datetime.strptime(row[0], "%d.%m.%Y %H:%M:%S")
                 a = dt.replace(tzinfo=zone, fold=0)
                 b = dt.replace(tzinfo=zone, fold=1)
@@ -44,16 +51,22 @@ def counter(path, zone):
                 put(int(a.timestamp()), row[k])
         else:
             obj = json.load(src, parse_float=Decimal)
-            if "points" in obj:
+            if not isinstance(obj, dict):
+                raise ValueError("Expected FusionSolar JSON object")
+            if "points" in obj and isinstance(obj["points"], dict):
                 pairs = obj["points"].items()
+            elif isinstance(obj.get("data"), list):
+                pairs = ((r["collectTime"], r.get("dataItems")) for r in obj["data"])
             else:
-                pairs = ((r["collectTime"], r["dataItems"]) for r in obj["data"])
+                raise ValueError("Expected FusionSolar points or data list")
             dates = set()
             for ms, data in pairs:
                 if int(ms) % 1000:
                     raise ValueError("Fractional timestamp")
                 dates.add(datetime.fromtimestamp(int(ms) // 1000, zone).date())
-                if data.get("day_cap") is not None:
+                # Huawei exports can contain null dataItems for missing intervals;
+                # skip them so the interval stays a gap rather than crashing.
+                if isinstance(data, dict) and data.get("day_cap") is not None:
                     put(int(ms) // 1000, Decimal(str(data["day_cap"])) * 1000)
             if len(dates) != 1:
                 raise ValueError("Use one local day per Huawei day_cap export")
@@ -92,13 +105,16 @@ def stage(rows, powers, mode, *, confirmed=False, limit_w=0):
     seen = set()
     result = []
     for row in rows:
+        if not isinstance(row, dict) or type(row.get("t")) is not int:
+            raise ValueError("History row must be an object with integer t")
         t = row["t"]
         if t in seen or t % 300 or "ac_solar" in row:
             raise ValueError("Duplicate, misaligned or already annotated history")
         seen.add(t)
         ac = powers.get(t, -1.0)
-        load, core = row["load"], row["pv"]
-        if not all(math.isfinite(x) for x in (ac, load, core)) or core < 0:
+        load, core = row.get("load"), row.get("pv")
+        nums = (ac, load, core)
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in nums) or core < 0:
             raise ValueError("Invalid power measurement")
         if t in powers and not 0 <= ac <= limit_w:
             raise ValueError("External power outside configured bounds")

@@ -137,11 +137,10 @@ pub fn learn(samples: &[Sample], forecast_hours: &[i64], forecast_w: &[f64]) -> 
 /// calibration from Open-Meteo's historical forecast used to be stored here
 /// and then won over this for good, which froze the learning.)
 pub fn learn_dir(dir: &std::path::Path) -> SolarCalibration {
-    let records = crate::history::learning::records(dir);
-    if crate::acsolar::requested().is_some() || (crate::acsolar::current_config().is_none() && records.last().is_some_and(|r| r.ac_solar.is_some())) {
-        return learn_records(&records);
+    if crate::acsolar::requested().is_some() {
+        return learn_records(&crate::history::learning::records(dir));
     }
-    let samples: Vec<_> = records.into_iter().map(|r| r.sample).collect();
+    let samples = crate::history::load(dir);
     match crate::solar::load_cached(dir) {
         Some(f) => learn(&samples, &f.hours, &f.power_w),
         None => SolarCalibration::default(),
@@ -156,21 +155,35 @@ pub fn learn_records(records: &[crate::history::learning::Record]) -> SolarCalib
     let mut per_hour = vec![Vec::new(); 24];
     for r in records {
         let Some(s) = r.corrected() else { continue };
-        let Some((issued, predicted)) = r.ac_solar.as_ref().and_then(|a| a.forecast) else { continue };
-        if issued >= s.t || !predicted.is_finite() || predicted < 50.0 { continue; }
+        let Some((issued, predicted)) = r.ac_solar.as_ref().and_then(|a| a.forecast) else {
+            continue;
+        };
+        if issued >= s.t || !predicted.is_finite() || predicted < 50.0 {
+            continue;
+        }
         let ratio = (s.pv / predicted).clamp(0.0, 3.0);
         ratios.push(ratio);
         per_hour[local_hour(s.t)].push(ratio);
     }
     if ratios.len() < MIN_SAMPLES {
-        return SolarCalibration { samples: ratios.len(), ..Default::default() };
+        return SolarCalibration {
+            samples: ratios.len(),
+            ..Default::default()
+        };
     }
     let global = median(ratios.clone()).clamp(SCALE_MIN, SCALE_MAX);
     let mut hourly = [global; 24];
     for (h, v) in per_hour.iter().enumerate() {
-        if v.len() >= 3 { hourly[h] = median(v.clone()).clamp(SCALE_MIN, SCALE_MAX); }
+        if v.len() >= 3 {
+            hourly[h] = median(v.clone()).clamp(SCALE_MIN, SCALE_MAX);
+        }
     }
-    SolarCalibration { global, hourly, samples: ratios.len(), learned: true }
+    SolarCalibration {
+        global,
+        hourly,
+        samples: ratios.len(),
+        learned: true,
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +275,7 @@ mod tests {
 
     #[test]
     fn learn_dir_ignores_a_stored_calibration_file() {
+        let _guard = crate::acsolar::test_guard();
         // The one-off calibration used to be stored here and then won over
         // the learners for good (frozen learning). learn_dir must not read
         // it: without a forecast the correction is the identity, and with

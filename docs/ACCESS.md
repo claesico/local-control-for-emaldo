@@ -198,7 +198,7 @@ systemctl is-active emaldo-access.service
 
 The bridge implements the full cut reversibly. Use it if you have the bridge
 installed; the detailed behaviour lives in
-[`../bridge/OPERATIONS.md`](../bridge/OPERATIONS.md#mode-switch-one-command-reversible).
+[`../app/OPERATIONS.md`](../app/OPERATIONS.md#mode-switch-one-command-reversible).
 `mode local` does, in order:
 
 1. snapshot `/root/db` → `backups/db-<unix>.tar.gz`;

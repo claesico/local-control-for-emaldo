@@ -88,6 +88,13 @@ pub fn registry() -> Vec<Entry> {
             order: 4,
             make: || Arc::new(crate::phone_planner::PhonePlanner),
         },
+        // Local translation of the stock on-battery price-tracking planner.
+        Entry {
+            id: crate::vendor_planner::PLANNER_ID,
+            label: "Vendor",
+            order: 5,
+            make: || Arc::new(crate::vendor_planner::VendorPlanner),
+        },
     ];
     // --- third-party models (feature-gated) -------------------------------
     #[cfg(feature = "pendulum")]

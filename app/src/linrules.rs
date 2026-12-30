@@ -6,9 +6,10 @@
 // `handler.calc` winner scoring / fallback, and the `policy.ensure*` post-selection
 // Limp mutation chain.
 //
-// Pure, deterministic functions. Machine-verified against the real ELF machine
-// code executed in Unicorn (`vendor_fixtures/linrules_match.bin`,
-// `vendor_fixtures/linrules_calc.bin`).
+// Pure, deterministic functions. Machine-verified offline against the real ELF
+// machine code executed in Unicorn; fixture binaries are kept off-git and
+// supplied via optional env vars (`LCE_VENDOR_LINRULES_MATCH_FIXTURE` /
+// `LCE_VENDOR_LINRULES_CALC_FIXTURE`).
 
 #![allow(dead_code)] // complete engine surface retained for planner & tests
 
@@ -537,8 +538,11 @@ mod tests {
     }
 
     #[test]
-    fn rule_match_functions_match_elf_golden_vectors() {
-        let data = include_bytes!("vendor_fixtures/linrules_match.bin");
+    fn rule_match_functions_match_optional_elf_golden_vectors() {
+        let Ok(path) = std::env::var("LCE_VENDOR_LINRULES_MATCH_FIXTURE") else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read linrules match fixture");
         assert_eq!(&data[0..4], b"LRM1");
         let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
         assert_eq!(count, 15_933);
@@ -576,8 +580,11 @@ mod tests {
     }
 
     #[test]
-    fn price_track_calc_matches_elf_golden_vectors() {
-        let data = include_bytes!("vendor_fixtures/linrules_calc.bin");
+    fn price_track_calc_matches_optional_elf_golden_vectors() {
+        let Ok(path) = std::env::var("LCE_VENDOR_LINRULES_CALC_FIXTURE") else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read linrules calc fixture");
         assert_eq!(&data[0..4], b"LRC1");
         let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
         assert_eq!(count, 20_000);
@@ -634,5 +641,63 @@ mod tests {
         println!(
             "verified 20,000 ELF calc vectors (None/default/r1/r2/r3/r4 = {rules_hit:?}, modes = {limp_modes:?})"
         );
+    }
+    #[test]
+    fn rule_engine_core_branches_and_roundtrip() {
+        // Rule2 smart-reserve charge branch: allow_charge + soc condition +
+        // eff <= 2 + Relative < C2 -> score 3, M2P2.
+        let f_charge = FactorInputs {
+            buy_price: BuyPriceFlags {
+                less_than_c2: true,
+                less_than_equal_s1: true,
+                less_than_equal_s2: true,
+                ..Default::default()
+            },
+            mppt_efficiency: 1,
+            reserve_kind: 0x008,
+            buy_addition_cond: 1,
+            is_soc_additional_condition_satisfied: true,
+            is_actual_soc_allow_charge: true,
+            is_actual_soc_allow_discharge: true,
+            pull: true,
+            ..Default::default()
+        };
+        let r2 = rule2_match(&f_charge);
+        assert_eq!((r2.score, r2.limp.mode), (3, 2));
+        let calc_charge = price_track_calc(&f_charge);
+        assert_eq!(calc_charge.limp.mode, 2);
+        assert_eq!(calc_charge.rule, Some("rule2"));
+
+        // Rule3 plenty-reserve discharge branch B.
+        let f_discharge = FactorInputs {
+            buy_price: BuyPriceFlags {
+                greater_than_s1: true,
+                ..Default::default()
+            },
+            mppt_efficiency: 1,
+            reserve_kind: 0x010,
+            buy_addition_cond: -1,
+            is_actual_soc_allow_charge: true,
+            is_actual_soc_allow_discharge: true,
+            pull: true,
+            ..Default::default()
+        };
+        let r3 = rule3_match(&f_discharge);
+        assert_eq!((r3.score, r3.limp.mode), (3, 3));
+        let calc_dis = price_track_calc(&f_discharge);
+        assert_eq!(calc_dis.limp.mode, 3);
+        assert_eq!(calc_dis.rule, Some("rule3"));
+
+        // No rule scores -> fallback M3P2 ("default"); pull=false -> no explain.
+        let f_idle = FactorInputs {
+            pull: true,
+            ..Default::default()
+        };
+        let fb = price_track_calc(&f_idle);
+        assert_eq!(fb.pre_ensure_limp, Limp::new(3, 1, 0));
+        assert_eq!(fb.limp.mode, 3);
+        assert_eq!(fb.rule, Some("default"));
+        let f_nopull = FactorInputs::default();
+        assert_eq!(price_track_calc(&f_nopull).rule, None);
     }
 }

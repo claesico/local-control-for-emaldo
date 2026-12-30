@@ -100,6 +100,9 @@ mod util;
 // [vendor_cloud] seam: official-server leg (presence + diagnostics + gated
 // control). Remove with the app/src/vendor_cloud/ directory.
 mod vendor_cloud;
+mod vendor_hysteresis;
+mod vendor_planner;
+mod vendor_prices;
 mod web;
 
 use std::path::PathBuf;

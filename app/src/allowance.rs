@@ -374,8 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn energy_allow_times_matches_elf_golden_vectors() {
-        let data = include_bytes!("vendor_fixtures/bac_energy.bin");
+    fn energy_allow_times_matches_optional_elf_golden_vectors() {
+        let Ok(path) = std::env::var("LCE_VENDOR_BAC_ENERGY_FIXTURE") else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read bac_energy fixture");
         assert_eq!(&data[0..4], b"BAC1");
         let mut r = Reader::new(&data[4..]);
         let count = r.u32();
@@ -400,8 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn time_blockers_and_calc_allowance_match_elf_golden_stream() {
-        let data = include_bytes!("vendor_fixtures/bac_blocks.bin");
+    fn time_blockers_and_calc_allowance_match_optional_elf_golden_stream() {
+        let Ok(path) = std::env::var("LCE_VENDOR_BAC_BLOCKS_FIXTURE") else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read bac_blocks fixture");
         assert_eq!(&data[0..4], b"BACB");
         let mut r = Reader::new(&data[4..]);
         let n_ops = r.u32();
@@ -529,5 +535,40 @@ mod tests {
         assert!((p - 1000.0).abs() < 1e-9);
         assert_eq!(forecast_discharge_power_hour(&[0; 24], 5, true), 1000.0);
         assert_eq!(forecast_discharge_power_hour(&[0; 24], 5, false), 0.0);
+    }
+    #[test]
+    fn energy_duration_and_ranked_block_allowance_semantics() {
+        // 50% SoC -> 100% at 5 kW on a 15 kWh pack takes 1.5 h = 6 slots.
+        assert_eq!(
+            calc_energy_allow_times(true, 100.0, 5000.0, 50.0, 15_000.0, 100.0, 900_000_000_000),
+            6
+        );
+        assert_eq!(
+            calc_energy_allow_times(true, 100.0, 5000.0, 100.0, 15_000.0, 100.0, 900_000_000_000),
+            0
+        );
+
+        // Non-contiguous charge block: middle band is skipped without flushing.
+        let mut tb = TimeBlockers::default();
+        tb.update(&[-15.0, 0.0, -20.0], -10.0, 20.0);
+        assert_eq!(tb.list.len(), 1);
+        let b = &tb.list[0];
+        assert_eq!(b.allowance, ALLOW_CHARGE);
+        assert_eq!(b.allow_times, vec![2, 0]); // cheapest-first
+        assert_eq!(b.allow_times_serial, vec![0, 2]);
+        // Offset 0 has cheaper future slot 2 in the same block: budget 1 excludes it.
+        assert_eq!(
+            b.calc_allowance_with_budgets(0, 1, 0),
+            (DISALLOW, REASON_RANK_EXCLUDED, None)
+        );
+        assert_eq!(
+            b.calc_allowance_with_budgets(0, 2, 0),
+            (ALLOW_CHARGE, REASON_ALLOW, None)
+        );
+        // Empty update preserves the old block list.
+        tb.update(&[], -10.0, 20.0);
+        assert_eq!(tb.list.len(), 1);
+        assert_eq!(tb.get_allowance(2, 1, 0), ALLOW_CHARGE);
+        assert_eq!(tb.get_allowance(99, 100, 100), DISALLOW);
     }
 }

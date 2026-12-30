@@ -763,13 +763,38 @@ schedule applies) or index 25 (`priceTracking`).
 | `Rule1` (index 2) | `{1, 1, 0}` → `"M1P2"` | Scored rule not using `Allowance` (does not call `AllowCharge`/`AllowDischarge`). |
 | `Rule4` (index 3) | `{4, 1, 0}` → `"M4P2"` | Scored hold-path rule (default `Mode = 4`, `Policy` raw `1` = `"P2"`). |
 
-Note on exhaustiveness: the **rules order, default `Limp`s, highest-score winner +
-tie rule, zero-score fallback `{Mode:3, Policy:1, Flag:0}`, and `Rule2`/`Rule3`
-`AllowCharge`/`AllowDischarge` gating** above are directly verified. The complete
-leaf-by-leaf boolean condition list producing every score value inside `Rule1`–
-`Rule4` was **not** exhaustively tabulated here (§2.9); rule code addresses are
-provided for anyone extending it (`Rule2.Match` `0xc97870`, `Rule3.Match`
-`0xc97d94`, `handler.calc` `0xc98980`).
+**Exact rule logic implemented and machine-verified (`app/src/linrules.rs`,
+offline ELF fixtures: 15,933×4 rule vectors and 20,000 full `handler.calc`
+vectors; fixtures are not checked in and run via optional env vars):**
+
+- `Rule1` (`{1,1,0}`): requires `IsSellBackToGridEnabled && !IsNegative &&
+  !IsSellingProtectLimited && MpptEfficiency == 3`; then `reserveKindMap >= 6`
+  gives `Score=2`, and if `IsActualSocAllowDischarge` is true and mapped kind
+  `>= 7`, raw `Policy=3` when `Support(3)` is false. Default/early `Score=0`.
+- `Rule2` (`{2,1,0}`): requires `IsActualSocAllowCharge`. Score `103` if
+  `ReservePeakShavingKind` maps to `staticpeak(11)`, `!IsPeakShavingTriggered`,
+  and `LessThanEqualS1`. Score `2` if mapped `ReserveKind <= 4` and
+  `LessThanEqualS2`. Otherwise requires `AllowCharge()` (raw `Allowance == 1`)
+  and `IsSocAdditionalConditionSatisfied`; then Score `3` when
+  `(mrk >= 6 && MpptEfficiency == 1 && LessThanC1)` or
+  `(mrk == 5 && MpptEfficiency <= 2 && LessThanC2)`.
+- `Rule3` (`{3,1,0}`): requires `IsActualSocAllowDischarge`. If `mrk <= 5 &&
+  MpptEfficiency == 3`, Score `2` unconditionally. Otherwise:
+  (A) `mrk >= 6 && eff <= 2 && IsSurplusAdditionalConditionSatisfied &&
+  !IsSocAdditionalConditionSatisfied` → Score `3`; (B) `AllowDischarge()`
+  (raw `Allowance == -1`) `&& mrk >= 6 && eff <= 2 && GreaterThanS1` → Score
+  `3`; (C) `AllowDischarge() && mrk == 5 && eff <= 2 && GreaterThanS2` →
+  Score `3`. On Score-3 branches raw `Policy=2` (`"P3"`) when
+  `HasBSensor && HasAdditionalLoad`.
+- `Rule4` (`{4,1,0}`): Score `104` for `IsEvCharging && LessThanEqualS2 &&
+  mrk == 4`; Score `103` for `staticpeak && !triggered && GreaterThanS1`;
+  Score `3` for `(mrk >= 6 && eff <= 2 && LessThanEqualS1)` or
+  `(mrk == 5 && eff <= 2 && LessThanEqualS2)`; Score `2` for
+  `mrk <= 4 && GreaterThanS2`. Else `0`.
+- `BuyPriceKind.IsNegative` (`0x7cf594`) tests **`Absolute < 0`** (field `+8`),
+  not `Relative`; the threshold comparisons use `Relative` (`+0`).
+  `Mppt.CalcEfficiency` (`0x7cdcac`) returns Eff `1` when the three MPPT phase
+  sums and max capacity are all `<= 0` (the no-PV/unknown branch).
 
 **`linfactors.Result` inputs into those rules (`Calc` fields and sources):**
 
@@ -1078,6 +1103,60 @@ hourly forecast value). Logged string: `"lower threshold discharge duration: %.2
 delta soc: %.0f, full energy: %.0f, max battery discharging: %.2f, timeunit: %v,
 allowTimesCounts: %d"`.
 
+#### 2.4.5 Additional conditions, reserve-kind thresholds, and MPPT no-PV default
+
+Exact formulas decoded from the disassembly (`socAdditionCond` `0x805f0c`,
+`surplusAdditionCond` `0x806bf4`, `datasource` `0x5e99cc..0x5e9d60`,
+`segments` readers/`ReserveKind` `0x7d2410`):
+
+- `ceilTime(t, tu)` (`0x806b00`): floor `t` to `tu`; if already aligned return
+  `t`, else return `floor + tu`.
+- `firstPeakDeficitWindow(now, tu)` (`0x8066a8`): scan from `now.Truncate(tu)` in
+  `tu` steps up to `now + 24 h` for the first contiguous run where the current
+  price's `Relative > GetS1()`; returns `(start, end=ceilTime(first_non_peak))`
+  or no window when no slot exceeds `S1`.
+- `socAdditionalCondition.IsSocAdditionalConditionSatisfied(soc, fullEnergyWh)`
+  (`0x805f0c`): returns false if `prices`/`location` nil or time unit is 0, or
+  if no peak window is found. With `nowFloor = now.Truncate(1h)`:
+  `startOffset = clamp((start - nowFloor)/1h, max(0), <=24)`;
+  `endOffset = min(24, (ceilTime(end, 1h) - nowFloor)/1h)` (Go truncation toward
+  zero); false when `endOffset <= startOffset`. Otherwise sums
+  `max(0, loadHour[i] - solarHour[i])` over `[startOffset, endOffset)` from the
+  24-hour item forecasts; `thresholdC = GetPeakShavingC()`;
+  `dischargeable = max(0, trunc(float64(soc - thresholdC) / 100 * fullEnergyWh))`.
+  If `dischargeable <= deficit` return **true**; else compute
+  `x = max(0, trunc(float64(100 - soc) / 100 * fullEnergyWh))`,
+  `surplus = ProvideNetEnergySurplusEnergy()`, and return **`x >= surplus`**
+  (the verified line-79 comparison; there is no `ProvideCFullChargeEnergy` call
+  in this function).
+- `surplusAdditionCond.IsEnergySurplusConditionSatisfied(soc, fullEnergyWh)`
+  (`0x806bf4`): `surplus = ProvideNetEnergySurplusEnergy()`,
+  `deficit = ProvideNetEnergyDeficitEnergy()`,
+  `threshold = uint8(GetSmartBatteryThreshold())`,
+  `dischargeableSurplus = ProvideDischargeableSurplusEnergy(soc, int8(threshold),
+  fullEnergyWh)`, `x = max(0, trunc(float32(100 - soc) / 100 * fullEnergyWh))`.
+  Returns true iff `dischargeableSurplus > deficit && surplus >= deficit &&
+  x < (surplus - deficit)`.
+- `ProvideNetEnergySurplusEnergy` (`0x5e9acc`): sum over 24 hours of
+  `max(0, solar[h] - load[h])`. `ProvideNetEnergyDeficitEnergy` (`0x5e9b9c`):
+  sum of `max(0, load[h] - solar[h])` from hour 0 until the first non-deficit
+  hour after at least one deficit hour (the verified loop break).
+  `ProvideDischargeableSurplusEnergy` (`0x5e9c80`): `max(0, trunc(f32(soc -
+  threshold)/100 * f32(fullEnergyWh)))`. `ProvideCFullChargeEnergy` (`0x5e9cfc`):
+  `f32(int8 maxSoc - int8 soc)/100 * f32(fullEnergy)` truncated to int64.
+- `LinFactors.reserveKind` calls `Segments.ReserveKind(uint8(Soc),
+  uint8(ActualSoc))`; `Segments.ReserveKind` compares the computed thresholds
+  and `GetSmartBatteryThreshold`/`GetFullyBatteryThreshold`/`GetPlenty...`/
+  `GetEmergency...`/`GetLow...` all read the `Original` 7-byte reserve detail
+  (`SegmentsData+0x73..0x79`), while `GetPeakShavingC` (`0x7d2d2c`) returns
+  `PeakShavingThresholds.Original.C` (`+0x42`) in non-balancing mode.
+  `GetActualSocConditions` returns `(true, true)` outside balancing
+  (`balancingValidate == 0`) as above.
+- `Mppt.CalcEfficiency` (`0x7cdcac`) return values on the no-PV branch are `1`;
+  the stock no-PV local planner therefore uses `MpptEfficiency = 1` (which
+  enables `Rule2`'s `mrk >= 6 && eff == 1 && LessThanC1` charge path and keeps
+  `Rule3`'s `eff <= 2` discharge paths reachable).
+
 ### 2.5 Consolidated inventory of inputs to the on-battery plan
 
 Bringing §2.3 and §2.4 together, these are the **verified inputs** into stock's
@@ -1315,15 +1394,16 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
 
 ### 2.9 Explicit limits and items intentionally not overclaimed
 
-- **`linpricetrack` rule truth tables:** `[Rule3, Rule2, Rule1, Rule4]` order,
-  tie-breaking, default `Limp`s, zero-score fallback `M3P2`, `Rule2` `AllowCharge`
-  and `Rule3` `AllowDischarge` gates (and their exclusivity in the binary), outer
-  `IsActualSocAllowCharge/Discharge` gates, and `GetActualSocConditions` behavior
-  are all directly verified. The **complete leaf-by-leaf boolean mapping to every
-  `Score` integer** inside `Rule1`–`Rule4` is **not** exhaustively tabulated in
-  this document (only verified branch scores/gates in §2.3.2 are stated). Rule
-  functions to extend from: `Rule2.Match` `0xc97870`, `Rule3.Match` `0xc97d94`,
-  `handler.calc` `0xc98980`.
+- **`linpricetrack` rule truth tables:** now exact and machine-verified in
+  `app/src/linrules.rs` offline against the ELF golden vectors
+  (`linrules_match.bin` 15,933×4 vectors and `linrules_calc.bin` 20,000 full
+  `handler.calc` vectors), including `[Rule3, Rule2, Rule1, Rule4]`, tie-breaking, defaults,
+  zero-score fallback `M3P2`, and all `ensure*` mutations. The **local
+  `Vendor` planner** cannot be exact about the cloud inputs those rules consume:
+  the cloud reference mean behind `Relative`, the per-site `PricesTemplate`
+  thresholds and reserve thresholds, real load/PV forecasts, `power_forecast`
+  discharge power, and the site's AC power/phase limits are not present locally;
+  §2.10–§2.11 state the substitutions and measured error explicitly.
 - **Modes 0–21 `Validate()` conditions:** their concrete types, list order, and
   priority are exact (table §2.3); we did not decompile each special mode's full
   `Validate()` predicate here (off-grid, low battery, emergency charge, FCR,
@@ -1360,3 +1440,152 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
   (full table in investigation notes); individual handler power-flow bodies are
   not expanded here since standard MCU machines execute via `DefaultStrategy`
   BMTP `LInControl`.
+
+### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
+
+The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5, no
+settings) is a local-only translation of the default stock on-battery
+price-tracking path (`linpricetrack`, index 25 of the `lin` arbiter). It uses
+**only local runtime inputs**: the local Nordpool spot cache (with host
+`PlannerInput::prices` fallback for unavailable slots), local clock/timezone,
+raw SoC, capacity, host charge/discharge limits, reserve/max-SoC settings, host
+load/PV forecasts and EV/forced-idle constraints. It never performs a network
+request, never reads a vendor token/login/cloud plan, and contains no vendor
+brand name in its user-visible label, description, help or reason text.
+
+Implemented modules (all pure Rust, no Unicorn dependency at runtime):
+
+| Module | Role | Verification |
+|---|---|---|
+| `app/src/linrules.rs` | Exact `Rule1..Rule4.Match`, `[3,2,1,4]` winner/tie/fallback, `PolicyOption`/`ensureM2PV`/`M3P3`/`P1`/`P5`/`P6`/`P7`, `Limp` | Offline ELF golden vectors (not checked in; optional env hooks) + self-contained unit tests |
+| `app/src/allowance.rs` | Exact `TimeBlockers.Update` (price-ranked blocks), `calcAllowance` budget/rank loop, `calc_energy_allow_times`, `discharge_power_for_block`, `ForecastDisChargePower` fallback | Offline ELF golden vectors (4,000 energy vectors; 27,120 block ops; not checked in; optional env hooks) + self-contained unit tests |
+| `app/src/vendor_prices.rs` | Exact `Relative = 100 * tanh(price/M - 1)` functional form, local M reference window, stock time-unit offset | Offline check against the local persisted `prices_data_v6` snapshot (RMSE ≈ 0.11 pp with local M; raw snapshot not checked in) and unit tests for the formula/local 13:30→midnight window |
+| `app/src/vendor_hysteresis.rs` | Exact `HysteresisCtrl[int8]` state machine for `linscheduled` target-SoC hysteresis | Offline Unicorn ELF golden vectors (3,000 sequences, 45,539 updates, 97,620 queries, 0 mismatches; not checked in, optional `LCE_VENDOR_HYSTERESIS_FIXTURE` env hook) and self-contained unit tests |
+| `app/src/vendor_planner.rs` | Local substitutions + slot execution: relative series, block allowance query, reserve-kind classification, additional conditions, `price_track_calc` → `Limp` → `PlanSlot` | Unit tests (trademark, build/validate, subcondition helpers, schedule hysteresis helper, registration); held-out FI validation in §2.11 |
+
+**Local substitutions (honestly approximate, not claimed as stock cloud data):**
+
+- **Reference mean `M` for `Relative`:** `M1` = mean of local spot over
+  `[yesterday 13:30 local, today 24:00 local)`, `M2` = mean over
+  `[today 13:30 local, day-after-tomorrow 24:00 local)` (the phone planner's
+  two-segment windows, computed by `vendor_prices::local_reference_mean` with
+  full window fallback to the day mean). Slots before today 13:30 use `M1`;
+  all slots from 13:30 onward use `M2`, matching the phone/cloud two-segment
+  table. The exact cloud server reference is not available locally; on the
+  SE4 snapshot this local M reproduces cloud `Relative` to ~0.11 pp RMSE.
+- **Threshold template:** captured stock cloud template values
+  `C1=0, C2=0, C3=0, S1=5, S2=5` (from `vendor_cloud_plan_input.json`), not
+  the un-imported `NewSegments` defaults `[-40,-10,0,20,40]` and not the
+  frozen snapshot's all-zero `RelativePrice` (documented in §2.8). These are
+  fixed defaults; the planner has no cloud template input at runtime.
+- **No-PV MPPT / reserve classification:** `MpptEfficiency = 1` (exact
+  `CalcEfficiency` no-PV branch), `ReservePeakShavingKind = 0`, non-balancing
+  `GetActualSocConditions = (true,true)`. Effective local reserve thresholds:
+  `LowProt=5`, `LowWarn=10` from `NewSegments`; emergency = host reserve floor
+  (`input.reserve_percent`, clamped 5..95, host safety); smart = 76 from the
+  captured cloud setting (at least emergency+1); fully=100/plenty=98.
+  `GetPeakShavingC` discharge-budget floor = `10` (iotVer=2
+  `PeakShavingThresholds.Original.C`).
+- **Block allowance budgets:** `MaxSoc` = host `max_soc_percent` clamped to the
+  planning floor; charge power = host `charge_limit_w`; discharge power =
+  `discharge_power_for_block` with the stock empty `power_forecast` behavior
+  (all hourly values 0 → exact `100 W` fallback, discount 0 → 1.0). So charge
+  allowance is ranked/budgeted by SoC/charge power, while discharge allowance
+  is effectively block membership in the common no-forecast case.
+- **Additional conditions:** `socAdditionalCondition` and
+  `surplusAdditionalCondition` use the exact formulas from §2.4.5 with host
+  `load`/`pv` series converted to 24 hourly Wh items (zeros when absent). With
+  no load/PV forecast the soc condition reduces to "a future peak window with
+  `Relative > S1` exists" and the surplus condition is false (matching zero
+  surplus/deficit).
+- **`Limp` mode → `PlanSlot`:** `M2` → `Charge` at host `charge_limit_w` until
+  host `max_soc` (round-trip efficiency `sqrt(round_trip_eff)`); `M3` →
+  `Discharge` load-following limited by host `load` forecast / `load_now_w`
+  (or full `discharge_limit_w` when no load measurement exists) and host
+  discharge limit/SoC floor; `M1`/`M4`/`M5` → `Idle` in the no-PV baseline
+  (M4 is the stock hold/PV-only mode; M1 requires sell-back/strong-MPPT and is
+  normally unreachable with `MpptEfficiency=1`; M5 is peak-shaving). Host
+  `forced_idle` and `ev_slots` suppress charge/discharge; slots are 48 h from
+  local midnight and unavailable future prices error rather than inventing
+  data (host prices fall back where supplied).
+- **Scheduled path note:** the stock `linscheduled` path (index 23) runs only
+  with a fresh AI/traditional schedule; `PlannerInput` has no local AI schedule
+  payload and the frozen stock DB had an invalid/expired AI schedule, so the
+  default `Vendor` planner uses `linpricetrack`. The exact hysteresis helper
+  (`scheduled_limp`) is retained/tested in `vendor_planner.rs` using
+  `vendor_hysteresis` so a local schedule source can drive it later without
+  changing the stock rule semantics.
+
+### 2.11 Held-out validation of `Vendor` on FI stock trace (2026-11-29..12-10)
+
+**Data and protocol (no vendor cloud inputs at prediction time):** offline replay
+of 1,105 fifteen-minute slots (12 local days, FI day-ahead EUR/kWh spot series,
+real stock battery power/SoC trace from `stock-plan-vs-battery`); 243 slots have
+empty `plan_source`, 862 `Internal`. At each slot the planner is invoked with
+`now = slot start`, the trace's **current** `soc` (observable at that time),
+capacity 15 kWh, host limits 10 kW charge / 5 kW discharge, reserve 5%,
+`slot_secs=900`, host prices = the day-ahead series and local spot cache = the
+same cached series; no use of future SoC/action labels in the decision.
+Ground-truth `stock_action` uses the trace convention `+1` charge if
+`battery_w < -500 W`, `-1` discharge if `battery_w > +500 W`, else `0`;
+predicted action is the planner's current-slot intent (`Charge`/`Discharge`/
+else `0`). `w_discharge` is positive when discharging (idle inverters bleed
+~190 W). Local defaults are fixed from the RE/captured stock config above (not
+fit to the FI labels); this FI region/trace is held out relative to the SE4
+Nov 25 snapshot and phone-plan development.
+
+**Overall (1,105 slots):**
+
+| Model / metric | Accuracy | Cohen κ | F1 charge | F1 discharge |
+|---|---:|---:|---:|---:|
+| `Vendor` (this planner, intent vs `stock_action`) | **0.7692** | **0.5463** | **0.548** | **0.728** |
+| Phone/server plan `server_plan` on same slots | 0.5222 | 0.3166 | 0.349 | 0.696 |
+| Always-idle baseline | 0.7122 | 0.0000 | 0.000 | 0.000 |
+
+Confusion (true rows, predicted columns): idle 603 correct, 94 false
+discharge, 90 false charge; true charge 82 correct / 42 missed / 2 false
+discharge; true discharge 165 correct / 26 missed / 1 false charge.
+Power prediction vs stock `w_discharge` (stock sign; predicted = `-power_w`):
+raw **MAE 2,156 W**, RMSE 3,692 W, Pearson **r = 0.518** over all slots. This
+comparison is dominated by mode-prediction success and by the trace lacking a
+house-load column: with `load/load_now_w` empty the local planner's `M3`
+fallback discharges at the 5 kW limit, whereas stock `M3P2` is load-following
+(observed discharge power median ~1.8 kW, max ~4.3 kW); idle stock bleed is
+~190 W versus planner 0 W. Charge power is emitted at the host 10 kW limit,
+whereas the stock trace's 126 charge slots are bimodal (median ~3.1 kW, with
+~9 kW bursts), so total replayed energy overstates stock throughput: predicted
+charge 364.8 kWh vs thresholded stock charge 141.2 kWh; predicted discharge
+321.4 kWh vs thresholded stock discharge 92.4 kWh (thresholded stock energy
+counts only slots beyond ±500 W). In real use the host supplies
+`load_now_w`/`load` and `pv` forecasts, which feed the stock load-following
+`M3` power and the additional conditions.
+
+**Per-day held-out breakdown** (`acc` / κ / power r / power MAE W / charge kWh
+true vs predicted / discharge kWh true vs predicted; thresholded stock kWh):
+
+| Day (local) | n | acc | κ | r | MAE W | chg true | chg pred | dis true | dis pred |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 11-29 | 76 | 0.921 | 0.000 | 0.00 | 383 | 3.69 | 0.00 | 0.00 | 0.00 |
+| 11-30 | 96 | 0.708 | 0.500 | 0.56 | 2596 | 4.76 | 22.53 | 11.23 | 51.97 |
+| 12-01 | 96 | 0.802 | 0.695 | 0.66 | 2949 | 16.11 | 43.64 | 12.72 | 50.00 |
+| 12-02 | 91 | 0.670 | 0.338 | 0.34 | 4121 | 16.06 | 103.00 | 0.35 | 2.50 |
+| 12-03 | 96 | 0.844 | 0.668 | 0.70 | 1587 | 5.14 | 8.48 | 8.57 | 38.75 |
+| 12-04 | 96 | 0.927 | 0.870 | 0.83 | 1497 | 15.82 | 26.26 | 12.96 | 31.71 |
+| 12-05 | 96 | 0.927 | 0.877 | 0.88 | 1252 | 24.46 | 25.35 | 16.99 | 35.85 |
+| 12-06 | 96 | 0.729 | 0.466 | 0.50 | 1910 | 6.58 | 8.45 | 11.10 | 42.39 |
+| 12-07 | 96 | 0.750 | 0.075 | 0.17 | 1460 | 17.36 | 15.00 | 4.99 | 0.00 |
+| 12-08 | 96 | 0.833 | 0.229 | 0.11 | 788 | 11.98 | 0.95 | 3.66 | 0.00 |
+| 12-09 | 95 | 0.537 | 0.238 | 0.58 | 2530 | 3.17 | 3.61 | 9.81 | 68.19 |
+| 12-10 | 75 | 0.560 | 0.194 | 0.25 | 5205 | 16.07 | 107.50 | 0.00 | 0.00 |
+
+**Honest assessment:** this is not an exact stock plan replica. The rule engine
+and allowance/block mechanics are exact machine-verified translations, but the
+local `Relative`/template/reserve/load/forecast substitutions above limit
+end-to-end accuracy, especially near thresholds and on flat-price days
+(e.g. 12-07/12-08 have near-zero spread and the planner misses stock's
+small-threshold discharge/allowance behavior; 12-09/12-10 have large price
+swings where the local 13:30 two-segment M proxy and threshold defaults cause
+misses and the full-limit charge fallback inflates predicted kWh). The FI trace
+also may include site-specific settings/loads not recoverable from spot alone.
+Use `Vendor` as a local best-effort firmware-behavior emulator, not as a claim
+that it reproduces every stock action or watt.

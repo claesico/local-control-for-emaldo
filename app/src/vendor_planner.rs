@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Johannes Wilm
+//
+// "Vendor" planner — local translation of the stock on-battery local
+// price-tracking planner (`linpricetrack` / `linrules` + `buyadditioncond` +
+// segment reserve classification + block dispatch), using only local runtime
+// inputs (local spot cache with host-price fallback, clock, SoC, battery
+// limits, and host load/PV forecasts). It never contacts vendor servers and
+// never reads vendor tokens or cloud plans.
+//
+// The rule engine (`linrules`), ranked time-block allowance engine
+// (`allowance`), local relative-price formula (`vendor_prices`) and schedule
+// hysteresis (`vendor_hysteresis`) are machine-verified against the firmware
+// ELF. This module supplies local equivalents for the stock cloud/local runtime
+// inputs they consume (relative prices, template thresholds, reserve levels,
+// load/solar forecasts) and converts the resulting `Limp` mode to driver plan
+// slots. Details and validation are in docs/VENDOR_PLANS.md section 2.
+
+use lce_planner_api as api;
+use lce_planner_api::{Intent, Plan, PlanSlot, Planner, PlannerError};
+
+pub const PLANNER_ID: &str = "vendor";
+const PLANNER_LABEL: &str = "Vendor";
+
+const SLOT_SECS: i64 = 900;
+
+// Captured stock price-template thresholds (`vendor_cloud_plan_input.json`:
+// smart=76, s1=s2=5, c1=c2=c3=0). NewSegments defaults are
+// [-40,-10,0,20,40] and the frozen snapshot had all-zero RelativePrice; these
+// are the local default threshold template used when no vendor template is
+// available at runtime.
+const STOCK_C1: f64 = 0.0;
+const STOCK_C2: f64 = 0.0;
+const STOCK_C3: f64 = 0.0;
+const STOCK_S1: f64 = 5.0;
+const STOCK_S2: f64 = 5.0;
+
+// Stock iotVer=2 PeakShavingThresholds.Original.C (the discharge energy
+// budget lower SoC threshold in buyadditioncond) and NewSegments reserve
+// thresholds (low battery protection/warning boundaries).
+const STOCK_PEAK_SHAVING_C: f64 = 10.0;
+const STOCK_LOW_PROT: f64 = 5.0;
+const STOCK_LOW_WARN: f64 = 10.0;
+const STOCK_PLENTY: f64 = 98.0;
+// Captured AI/cloud reserve setting smart=76. The user/host reserve floor is
+// used as the emergency boundary below the smart boundary.
+const STOCK_SMART_DEFAULT: f64 = 76.0;
+
+// Stock `solar.(*mppt).CalcEfficiency` returns 1 for the no-PV / unknown
+// branch (all three MPPT phase sums and max capacity are <= 0).
+const STOCK_MPPT_NO_PV: u8 = 1;
+
+// Stock `Limp` mode values from the verified rule engine.
+const LIMP_MODE1: u8 = 1;
+const LIMP_MODE2_CHARGE: u8 = 2;
+const LIMP_MODE3_DISCHARGE: u8 = 3;
+const LIMP_MODE4_HOLD: u8 = 4;
+const LIMP_MODE5_PEAK: u8 = 5;
+
+pub struct VendorPlanner;
+
+impl Planner for VendorPlanner {
+    fn id(&self) -> &'static str {
+        PLANNER_ID
+    }
+
+    fn label(&self) -> &'static str {
+        PLANNER_LABEL
+    }
+
+    fn description(&self) -> &'static str {
+        "Emulates the stock on-battery local price-tracking behavior (rule scoring and ranked charge/discharge allowances) using only local spot prices, clock, battery state and host load/PV forecasts. This is a local approximation of firmware behavior, not an official vendor plan."
+    }
+
+    fn plan(&self, input: &api::PlannerInput) -> Result<Plan, PlannerError> {
+        let spot =
+            crate::prices::local_cached_spot_range(input.now - 2 * 86_400, input.now + 3 * 86_400);
+        build_vendor_plan(input, &spot)
+    }
+}
+
+fn local_offset(ts: i64) -> i64 {
+    crate::timectl::local_offset_secs(ts)
+}
+
+fn local_clock_of_day(day_num: i64, sec_of_day: i64) -> i64 {
+    let base = day_num * 86_400 + sec_of_day;
+    let t1 = base - local_offset(base);
+    base - local_offset(t1)
+}
+
+fn local_midnight_of_day(day_num: i64) -> i64 {
+    local_clock_of_day(day_num, 0)
+}
+
+fn local_day_number(ts: i64) -> i64 {
+    (ts + local_offset(ts)).div_euclid(86_400)
+}
+
+fn find_price(series: &[(i64, f64)], ts: i64) -> Option<f64> {
+    if series.is_empty() {
+        return None;
+    }
+    if let Ok(i) = series.binary_search_by_key(&ts, |s| s.0) {
+        return Some(series[i].1);
+    }
+    let i = series.partition_point(|s| s.0 < ts);
+    if i == 0 {
+        return None;
+    }
+    let (s0, p0) = series[i - 1];
+    let next_s = series.get(i).map(|x| x.0).unwrap_or(s0 + 3600);
+    if ts < next_s && next_s - s0 <= 3600 {
+        Some(p0)
+    } else {
+        None
+    }
+}
+
+fn price_at_host(input: &api::PlannerInput, start: i64) -> f64 {
+    input
+        .prices
+        .iter()
+        .find(|(s, _, _)| *s == start)
+        .map(|(_, import, _)| *import)
+        .unwrap_or(0.0)
+}
+
+fn pv_at(input: &api::PlannerInput, start: i64) -> f64 {
+    input
+        .pv
+        .iter()
+        .find(|(s, _)| *s == start)
+        .map(|(_, w)| *w)
+        .unwrap_or(0.0)
+}
+
+fn load_at(input: &api::PlannerInput, start: i64) -> Option<f64> {
+    input
+        .load
+        .iter()
+        .find(|(s, _)| *s == start)
+        .map(|(_, w)| *w)
+}
+
+fn spot_at_ts(spot: &[(i64, f64)], ts: i64) -> bool {
+    spot.iter().any(|(s, _)| *s == ts)
+}
+
+/// `ceilTime(t, tu)` from `socadditioncond.go` (`0x806b00`): align up to the
+/// next time-unit boundary, leaving an already-aligned time unchanged.
+fn ceil_time(t: i64, tu: i64) -> i64 {
+    if tu <= 0 {
+        return t;
+    }
+    let r = t.div_euclid(tu) * tu;
+    if r == t {
+        t
+    } else {
+        r + tu
+    }
+}
+
+fn align_floor(t: i64, tu: i64) -> i64 {
+    if tu <= 0 {
+        t
+    } else {
+        t.div_euclid(tu) * tu
+    }
+}
+
+/// Build the 24 hourly energy forecasts (Wh) starting at `start` from a W
+/// series. Missing series produce zeros, matching stock datasource defaults
+/// when no forecast payload is available.
+fn hourly_wh(series: &[(i64, f64)], start: i64, slot_secs: i64) -> [i64; 24] {
+    let mut out = [0.0_f64; 24];
+    if slot_secs <= 0 {
+        return [0; 24];
+    }
+    let slot_h = slot_secs as f64 / 3600.0;
+    for &(s, w) in series {
+        let dt = s - start;
+        if (0..24 * 3600).contains(&dt) && w.is_finite() && w > 0.0 {
+            let h = (dt / 3600) as usize;
+            if h < 24 {
+                out[h] += w * slot_h;
+            }
+        }
+    }
+    let mut res = [0i64; 24];
+    for h in 0..24 {
+        res[h] = out[h].max(0.0) as i64;
+    }
+    res
+}
+
+/// Exact `datasource.ProvideNetEnergySurplusEnergy` (`0x5e9acc`): sum of
+/// `max(0, solar[h] - load[h])` over 24 hours.
+fn net_energy_surplus(load: &[i64; 24], solar: &[i64; 24]) -> i64 {
+    let mut sum = 0i64;
+    for h in 0..24 {
+        if solar[h] > load[h] {
+            sum = sum.saturating_add(solar[h] - load[h]);
+        }
+    }
+    sum
+}
+
+/// Exact `datasource.ProvideNetEnergyDeficitEnergy` (`0x5e9b9c`): sum of
+/// `max(0, load[h] - solar[h])` until the first non-deficit hour after at
+/// least one deficit hour (matches the verified loop break).
+fn net_energy_deficit(load: &[i64; 24], solar: &[i64; 24]) -> i64 {
+    let mut sum = 0i64;
+    let mut saw_deficit = false;
+    for h in 0..24 {
+        if solar[h] < load[h] {
+            sum = sum.saturating_add(load[h] - solar[h]);
+            saw_deficit = true;
+        } else if saw_deficit {
+            break;
+        }
+    }
+    sum
+}
+
+/// Exact `datasource.ProvideDischargeableSurplusEnergy` (`0x5e9c80`) with
+/// f32 arithmetic and truncation toward zero.
+fn dischargeable_surplus_wh(soc: f64, threshold: f64, full_energy_wh: f64) -> i64 {
+    let s = soc as f32 - threshold as f32;
+    let v = (s / 100.0_f32) * (full_energy_wh as f32);
+    let x = v as i64; // truncates toward zero like runtime.float64toint64
+    if x < 0 {
+        0
+    } else {
+        x
+    }
+}
+
+/// Exact `datasource.ProvideCFullChargeEnergy` (`0x5e9cfc`): signed int8
+/// difference divided by 100 times full energy (f32), truncated to int64.
+#[allow(dead_code)]
+fn full_charge_energy_wh(max_soc: i8, soc: i8, full_energy_wh: u32) -> i64 {
+    let d = max_soc.wrapping_sub(soc) as f32;
+    let v = (d / 100.0_f32) * (full_energy_wh as f32);
+    v as i64
+}
+
+/// `firstPeakDeficitWindow` (`0x8066a8`): scan from the time-unit floor of
+/// `now` in time-unit steps up to `now + 24 h` for the first contiguous window
+/// whose Relative price is `> s1`. Returns `(start, end)` on success.
+fn first_peak_window(rel_series: &[(i64, f64)], now: i64, tu: i64, s1: f64) -> Option<(i64, i64)> {
+    if tu <= 0 || rel_series.is_empty() {
+        return None;
+    }
+    let t0 = align_floor(now, tu);
+    let limit = now.saturating_add(24 * 3600);
+    let mut t = t0;
+    let mut start: Option<i64> = None;
+    while t <= limit {
+        let above = find_price(rel_series, t).is_some_and(|p| p > s1);
+        if let Some(st) = start {
+            if !above {
+                return Some((st, ceil_time(t, tu)));
+            }
+        } else if above {
+            start = Some(t);
+        }
+        t += tu;
+    }
+    start.map(|st| (st, ceil_time(t, tu)))
+}
+
+/// Exact `socAdditionalCondition.IsSocAdditionalConditionSatisfied`
+/// (`0x805f0c`) with local forecasts. Returns `false` when no peak window is
+/// found (no future price > S1 in the next 24 h).
+#[allow(clippy::too_many_arguments)]
+fn soc_additional_condition(
+    now: i64,
+    soc: f64,
+    full_energy_wh: f64,
+    peak_shaving_c: f64,
+    rel_series: &[(i64, f64)],
+    load: &api::PlannerInput,
+    solar: &api::PlannerInput,
+    tu: i64,
+) -> bool {
+    let Some((start, end)) = first_peak_window(rel_series, now, tu, STOCK_S1) else {
+        return false;
+    };
+    if end <= start {
+        return false;
+    }
+    let now_hour_floor = align_floor(now, 3600);
+    // Disassembly at 0x806044-0x806140:
+    //   startOffset = max(0, (start - now.Truncate(1h)) / 1h)
+    //   endOffset   = min(24, (ceilTime(end, 1h) - now.Truncate(1h)) / 1h)
+    // (Go integer division truncates toward zero).
+    let start_off = ((start - now_hour_floor) / 3600).clamp(0, 24);
+    let end_aligned = ceil_time(end, 3600);
+    let end_off = ((end_aligned - now_hour_floor) / 3600).clamp(0, 24);
+    if end_off <= start_off {
+        return false;
+    }
+    let load_h = hourly_wh(&load.load, now, SLOT_SECS);
+    let solar_h = hourly_wh(&solar.pv, now, SLOT_SECS);
+    let mut deficit = 0i64;
+    for h in start_off as usize..end_off as usize {
+        if load_h[h] > solar_h[h] {
+            deficit = deficit.saturating_add(load_h[h] - solar_h[h]);
+        }
+    }
+    let dischargeable = (((soc - peak_shaving_c) / 100.0 * full_energy_wh) as i64).max(0);
+    if dischargeable <= deficit {
+        return true;
+    }
+    let x = (((100.0 - soc) / 100.0 * full_energy_wh) as i64).max(0);
+    let surplus = net_energy_surplus(&load_h, &solar_h);
+    x >= surplus
+}
+
+/// Exact `surplusAdditionCond.IsEnergySurplusConditionSatisfied` (`0x806bf4`).
+fn surplus_additional_condition(
+    now: i64,
+    soc: f64,
+    full_energy_wh: f64,
+    smart_threshold: f64,
+    load: &api::PlannerInput,
+    solar: &api::PlannerInput,
+) -> bool {
+    let load_h = hourly_wh(&load.load, now, SLOT_SECS);
+    let solar_h = hourly_wh(&solar.pv, now, SLOT_SECS);
+    let surplus = net_energy_surplus(&load_h, &solar_h);
+    let deficit = net_energy_deficit(&load_h, &solar_h);
+    let dischargeable = dischargeable_surplus_wh(soc, smart_threshold, full_energy_wh);
+    if dischargeable <= deficit {
+        return false;
+    }
+    if surplus < deficit {
+        return false;
+    }
+    let x = (((100.0 - soc) as f32 / 100.0_f32) * full_energy_wh as f32) as i64;
+    let x = x.max(0);
+    x < surplus - deficit
+}
+
+/// Local reserve classification used for `ReserveKind`. Mirrors the observed
+/// firmware thresholds: 0/unknown at SoC 0, protection <=5, warning <=10,
+/// emergency <= host reserve floor, smart <=76, plenty/fully above.
+fn reserve_kind(soc: f64, emergency: f64, smart: f64) -> u16 {
+    let s = soc.round().clamp(0.0, 255.0);
+    if s <= 0.0 {
+        0x800
+    } else if s <= STOCK_LOW_PROT {
+        0x001
+    } else if s <= STOCK_LOW_WARN {
+        0x002
+    } else if s <= emergency {
+        0x004
+    } else if s <= smart {
+        0x008
+    } else if s >= STOCK_PLENTY {
+        0x020
+    } else {
+        0x010
+    }
+}
+
+/// Exact `scheduled.handler.calc` core (see docs §2.3.1): SoC-target
+/// hysteresis using the verified `HysteresisCtrl[int8]` port. Stock uses this
+/// only when a fresh AI/traditional schedule is present; local PlannerInput
+/// carries no AI schedule payload, so the default vendor planner drives the
+/// price-tracking path. Kept here so schedule support can be enabled locally.
+#[allow(dead_code)]
+fn scheduled_limp(
+    target: i8,
+    soc: i8,
+    hyst: &mut crate::vendor_hysteresis::HysteresisCtrl,
+) -> crate::linrules::Limp {
+    use crate::linrules::Limp;
+    hyst.update(soc);
+    if target > 0 {
+        if hyst.is_lower_than(target, 3) {
+            Limp::new(2, 0, 0)
+        } else {
+            Limp::new(4, 0, 0)
+        }
+    } else if target == 0 {
+        Limp::new(4, 0, 0)
+    } else {
+        let reserve = target.wrapping_neg();
+        if hyst.is_higher_than(reserve, 3) {
+            Limp::new(3, 0, 0)
+        } else {
+            Limp::new(4, 0, 0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_allowance(
+    tb: &crate::allowance::TimeBlockers,
+    offset: i32,
+    soc: f64,
+    full_energy_wh: f64,
+    max_soc: f64,
+    charge_power: f64,
+    peak_shaving_c: f64,
+    tu_ns: i64,
+) -> i8 {
+    use crate::allowance::{
+        calc_energy_allow_times, discharge_power_for_block, ALLOW_CHARGE, ALLOW_DISCHARGE,
+    };
+    let Some(block) = tb.get_by_time_offset(offset) else {
+        return 0;
+    };
+    let (charge_n, discharge_n) = if block.allowance == ALLOW_CHARGE {
+        let n = calc_energy_allow_times(
+            true,
+            max_soc,
+            charge_power,
+            soc,
+            full_energy_wh,
+            max_soc,
+            tu_ns,
+        );
+        (n, 0)
+    } else if block.allowance == ALLOW_DISCHARGE {
+        let remaining = block.remaining_offsets(offset);
+        // Stock `power_forecast` is empty locally (no cached hourly discharge
+        // forecast), so `ForecastDisChargePower` is 0 for every remaining slot
+        // and `DisChargePower` uses its exact 100 W fallback.
+        let p = discharge_power_for_block(&remaining, tu_ns, |_| 0.0, 0.0);
+        let n = calc_energy_allow_times(
+            false,
+            peak_shaving_c,
+            p,
+            soc,
+            full_energy_wh,
+            max_soc,
+            tu_ns,
+        );
+        (0, n)
+    } else {
+        (0, 0)
+    };
+    block
+        .calc_allowance_with_budgets(offset, charge_n, discharge_n)
+        .0
+}
+
+/// Build the vendor planner from local spot prices (already fetched from cache
+/// by the caller, in the same currency/MWh unit as cached spot; ratios are
+/// currency-independent) and host price fallback.
+pub fn build_vendor_plan(
+    input: &api::PlannerInput,
+    spot: &[(i64, f64)],
+) -> Result<Plan, PlannerError> {
+    if input.capacity_wh <= 0.0 {
+        return Err(PlannerError("Vendor: battery capacity unknown".into()));
+    }
+    let slot_secs = if input.slot_secs > 0 {
+        input.slot_secs
+    } else {
+        SLOT_SECS
+    };
+    let slot_h = slot_secs as f64 / 3600.0;
+    let mut host_series: Vec<(i64, f64)> =
+        input.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+    host_series.sort_by_key(|s| s.0);
+
+    let mut spot_sorted: Vec<(i64, f64)> = spot
+        .iter()
+        .copied()
+        .filter(|(_, p)| p.is_finite() && *p > 0.0)
+        .collect();
+    spot_sorted.sort_by_key(|s| s.0);
+    spot_sorted.dedup_by_key(|s| s.0);
+    let host_sorted = host_series.clone();
+
+    let day_num = local_day_number(input.now);
+    let m_today = local_midnight_of_day(day_num);
+    let m_tomorrow = local_midnight_of_day(day_num + 1);
+    if m_tomorrow - m_today < 20 * 3600 {
+        return Err(PlannerError("Vendor: unexpected local day geometry".into()));
+    }
+    let m_day2 = local_midnight_of_day(day_num + 2);
+    let t_1330 = local_clock_of_day(day_num, 13 * 3600 + 30 * 60);
+
+    let price_for_ts = |ts: i64| -> Option<(f64, bool)> {
+        if let Some(p) = find_price(&spot_sorted, ts) {
+            return Some((p, true));
+        }
+        find_price(&host_sorted, ts).map(|p| (p, false))
+    };
+
+    // Combined series for local reference mean (spot values preferred, host
+    // fallback fills gaps). `local_reference_mean` matches the phone M1/M2
+    // reference window; we call it for today's M1 and the next-day reference
+    // used after 13:30.
+    let mut combined: Vec<(i64, f64)> = Vec::new();
+    let mut t = input.now - 3 * 86_400;
+    let end = input.now + 4 * 86_400;
+    while t < end {
+        if let Some((p, _)) = price_for_ts(t) {
+            combined.push((t, p));
+        }
+        t += slot_secs;
+    }
+    combined.sort_by_key(|s| s.0);
+    combined.dedup_by_key(|s| s.0);
+
+    let m1 = crate::vendor_prices::local_reference_mean(
+        &combined,
+        m_today,
+        m_tomorrow,
+        slot_secs,
+        local_offset,
+    )
+    .ok_or_else(|| PlannerError("Vendor: no prices available for reference mean".into()))?;
+    let m2 = crate::vendor_prices::local_reference_mean(
+        &combined,
+        m_tomorrow,
+        m_day2,
+        slot_secs,
+        local_offset,
+    )
+    .unwrap_or(m1);
+
+    let n_slots = ((m_day2 - m_today) / slot_secs).max(0) as usize;
+    if n_slots < 24 {
+        return Err(PlannerError("Vendor: unexpected horizon".into()));
+    }
+    let mut rels: Vec<(i64, f64)> = Vec::with_capacity(n_slots);
+    let mut abs_prices: Vec<f64> = Vec::with_capacity(n_slots);
+    let mut host_fallback_count = 0usize;
+    for i in 0..n_slots {
+        let ts = m_today + i as i64 * slot_secs;
+        let Some((p, from_cache)) = price_for_ts(ts) else {
+            return Err(PlannerError(format!("Vendor: missing price at slot {ts}")));
+        };
+        if !from_cache {
+            host_fallback_count += 1;
+        }
+        let reference = if ts < t_1330 { m1 } else { m2 };
+        let r = crate::vendor_prices::relative_percent(p, reference);
+        rels.push((ts, r));
+        abs_prices.push(p);
+    }
+
+    // Today+tomorrow relative block table: the stock system calls
+    // `TimeBlockers.Update(AllValues(), C2, S1)` with indices starting at local
+    // midnight today. Days shorter/longer than 96 slots are still handled by
+    // the same slot-index offsets.
+    let mut tb = crate::allowance::TimeBlockers::default();
+    let rel_values: Vec<f64> = rels.iter().map(|(_, r)| *r).collect();
+    tb.update(&rel_values, STOCK_C2, STOCK_S1);
+
+    let slice_per_hour = (3600 / slot_secs).max(1);
+    let offset_now = crate::vendor_prices::time_unit_offset(
+        ((input.now + local_offset(input.now)).rem_euclid(86_400)) / 3600,
+        (((input.now + local_offset(input.now)).rem_euclid(86_400)) % 3600) / 60,
+        slice_per_hour,
+        slot_secs,
+    ) as i32;
+
+    let emergency = input.reserve_percent.clamp(5.0, 95.0);
+    let smart = STOCK_SMART_DEFAULT.max(emergency + 1.0);
+    let floor = crate::optimizer::planner_floor_percent(
+        input.reserve_percent,
+        input.reserve_margin_percent,
+    );
+    let cap = input.max_soc_percent.clamp(floor, 100.0);
+    let max_soc_threshold = cap;
+    let tu_ns = slot_secs.saturating_mul(1_000_000_000);
+    let one_way = input.round_trip_eff.clamp(0.5, 1.0).sqrt();
+    let floor_wh = input.capacity_wh * floor / 100.0;
+    let max_wh = input.capacity_wh * cap / 100.0;
+    let mut stored = (input.capacity_wh * input.soc / 100.0).clamp(0.0, max_wh.max(floor_wh));
+
+    let mut slots: Vec<PlanSlot> = Vec::new();
+    for i in 0..n_slots {
+        let start = m_today + i as i64 * slot_secs;
+        let end_ts = start + slot_secs;
+        if end_ts <= input.now {
+            continue;
+        }
+        let rel = rels[i].1;
+        let abs_price = abs_prices[i];
+        let soc = (stored / input.capacity_wh * 100.0).clamp(0.0, 100.0);
+        let offset_i = i as i32;
+        let offset = if start <= input.now && input.now < end_ts {
+            offset_now.max(0)
+        } else {
+            offset_i
+        };
+        let allow = compute_allowance(
+            &tb,
+            offset,
+            soc,
+            input.capacity_wh,
+            max_soc_threshold,
+            input.charge_limit_w.max(1.0),
+            STOCK_PEAK_SHAVING_C,
+            tu_ns,
+        );
+        let soc_cond = soc_additional_condition(
+            start,
+            soc,
+            input.capacity_wh,
+            STOCK_PEAK_SHAVING_C,
+            &rels,
+            input,
+            input,
+            slot_secs,
+        );
+        let surplus_cond =
+            surplus_additional_condition(start, soc, input.capacity_wh, smart, input, input);
+        let rk = reserve_kind(soc, emergency, smart);
+        let ev_block = input.ev_slots.contains(&start);
+        let factors = crate::linrules::FactorInputs {
+            buy_price: crate::linrules::BuyPriceFlags {
+                is_negative: abs_price < 0.0,
+                greater_than_s1: rel > STOCK_S1,
+                greater_than_s2: rel > STOCK_S2,
+                less_than_c1: rel < STOCK_C1,
+                less_than_c2: rel < STOCK_C2,
+                less_than_equal_s1: rel <= STOCK_S1,
+                less_than_equal_s2: rel <= STOCK_S2,
+            },
+            mppt_efficiency: STOCK_MPPT_NO_PV,
+            reserve_kind: rk,
+            reserve_peak_shaving_kind: 0,
+            should_peak_shaving_capacity_alert: false,
+            m2pv_conditions: false,
+            buy_addition_cond: allow,
+            is_sell_back_to_grid_enabled: input.sell_from_battery,
+            is_selling_protect_limited: false,
+            is_third_party_pv: false,
+            is_soc_additional_condition_satisfied: soc_cond,
+            is_surplus_additional_condition_satisfied: surplus_cond,
+            is_ev_charging: ev_block,
+            is_pv_dist_prefer_load: false,
+            is_peak_shaving_enabled: false,
+            is_peak_shaving_triggered: false,
+            is_actual_soc_allow_charge: true,
+            is_actual_soc_allow_discharge: true,
+            has_additional_load: false,
+            has_bsensor: true,
+            support_3: true,
+            pull: true,
+            has_built_in_pv: false,
+            neg_price_additional_supported: false,
+            pv_supply_custom_supported: false,
+        };
+        let pt = crate::linrules::price_track_calc(&factors);
+        let mode = pt.limp.mode;
+        let force_idle = input.forced_idle.contains(&start);
+        let mut intent = Intent::Idle;
+        let mut power = 0.0_f64;
+        if !force_idle {
+            match mode {
+                LIMP_MODE2_CHARGE if !ev_block && input.charge_limit_w > 0.0 => {
+                    let room_wh = max_wh - stored;
+                    if room_wh > 1.0 {
+                        let raw = (room_wh / one_way / slot_h).min(input.charge_limit_w);
+                        if raw >= 1.0 {
+                            intent = Intent::Charge;
+                            power = raw;
+                            stored = (stored + raw * slot_h * one_way).min(max_wh);
+                        }
+                    }
+                }
+                LIMP_MODE3_DISCHARGE if !ev_block && input.discharge_limit_w > 0.0 => {
+                    let spare_wh = stored - floor_wh.max(0.0);
+                    if spare_wh > 1.0 {
+                        let load_w = load_at(input, start)
+                            .filter(|w| w.is_finite() && *w > 1.0)
+                            .or_else(|| {
+                                if input.load_now_w.is_finite() && input.load_now_w > 1.0 {
+                                    Some(input.load_now_w)
+                                } else {
+                                    None
+                                }
+                            });
+                        let requested = match load_w {
+                            Some(w) => w.min(input.discharge_limit_w),
+                            // No local load measurement/forecast: fall back to
+                            // the configured discharge limit (full-effort path).
+                            None => input.discharge_limit_w,
+                        };
+                        let raw = (spare_wh * one_way / slot_h).min(requested).max(0.0);
+                        if raw >= 1.0 {
+                            intent = Intent::Discharge;
+                            power = -raw;
+                            stored = (stored - raw * slot_h / one_way).max(floor_wh);
+                        }
+                    }
+                }
+                LIMP_MODE1 | LIMP_MODE4_HOLD | LIMP_MODE5_PEAK | LIMP_MODE2_CHARGE
+                | LIMP_MODE3_DISCHARGE => {
+                    intent = Intent::Idle;
+                }
+                _ => {
+                    intent = Intent::Idle;
+                }
+            }
+        }
+        let estimated = input.estimated_from.is_some_and(|from| start >= from)
+            || (start >= m_today && !spot_at_ts(&spot_sorted, start));
+        slots.push(PlanSlot {
+            start,
+            price: price_at_host(input, start),
+            pv_w: pv_at(input, start),
+            intent,
+            power_w: power,
+            estimated,
+            reserved_up_w: None,
+            reserved_down_w: None,
+            balancing_revenue_eur: 0.0,
+        });
+    }
+
+    if slots.is_empty() {
+        return Err(PlannerError("Vendor: no future slots in horizon".into()));
+    }
+    let current = slots
+        .iter()
+        .find(|s| s.start <= input.now && s.start + slot_secs > input.now)
+        .or_else(|| slots.first())
+        .ok_or_else(|| PlannerError("Vendor: empty plan".into()))?;
+    let now_power_w = current.power_w.round() as i32;
+    let now_intent = current.intent;
+    let reason = format!(
+        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={}/{}/{}/{}/{}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, local spot cache on {} of {} slots, host prices on {}",
+        STOCK_C1 as i32,
+        STOCK_C2 as i32,
+        STOCK_C3 as i32,
+        STOCK_S1 as i32,
+        STOCK_S2 as i32,
+        STOCK_PEAK_SHAVING_C,
+        smart,
+        emergency,
+        n_slots - host_fallback_count,
+        n_slots,
+        host_fallback_count
+    );
+    Ok(Plan {
+        now_power_w,
+        now_intent,
+        reason,
+        slots,
+        est_saving_eur: 0.0,
+        balancing_revenue_eur: 0.0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const REF_MIDNIGHT: i64 = 1_798_498_800; // 2026-12-28 23:00 UTC = local midnight +1h
+
+    fn fixture_input(now: i64) -> api::PlannerInput {
+        let spot: Vec<(i64, f64)> = (0..240)
+            .map(|i| {
+                let p = if (i % 96) < 32 {
+                    0.02
+                } else if (i % 96) < 64 {
+                    0.08
+                } else {
+                    0.15
+                };
+                (REF_MIDNIGHT + (i as i64 - 48) * 900, p)
+            })
+            .collect();
+        api::PlannerInput {
+            prices: spot
+                .iter()
+                .map(|(s, p)| (*s, *p, *p))
+                .chain(
+                    (0..96)
+                        .map(|i| (REF_MIDNIGHT + 240 * 900 + i * 900, 0.05))
+                        .map(|(s, p)| (s, p, p)),
+                )
+                .collect(),
+            pv: vec![],
+            load: vec![],
+            load_now_w: 0.0,
+            soc: 50.0,
+            capacity_wh: 15_000.0,
+            reserve_percent: 10.0,
+            reserve_margin_percent: 0.0,
+            max_soc_percent: 100.0,
+            charge_limit_w: 10_000.0,
+            discharge_limit_w: 5_000.0,
+            round_trip_eff: 0.95,
+            min_spread: 0.01,
+            wear_eur_per_kwh: 0.0,
+            self_consumption_w: 0.0,
+            sell_from_battery: false,
+            pv_routing: false,
+            forced_idle: vec![],
+            forced: vec![],
+            ev_slots: vec![],
+            balancing: vec![],
+            now,
+            slot_secs: 900,
+            sleep_min_slots: 0,
+            idle_cost_w: 0.0,
+            history: vec![],
+            estimated_from: None,
+            pv_raw: vec![],
+            site: None,
+            state_dir: None,
+            settings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn vendor_planner_has_no_vendor_brand_in_ui_strings_and_registers() {
+        let p = VendorPlanner;
+        assert_eq!(p.id(), "vendor");
+        assert_eq!(p.label(), "Vendor");
+        assert!(!p.description().to_lowercase().contains("emaldo"));
+        assert!(p.settings().is_empty());
+        assert!(crate::planners::is_registered("vendor"));
+        let reg = crate::planners::make_planner("vendor").unwrap();
+        assert_eq!(reg.id(), "vendor");
+    }
+
+    #[test]
+    fn vendor_plan_builds_and_validates() {
+        let inp = fixture_input(REF_MIDNIGHT + 12 * 3600);
+        let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+        let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
+        assert!(api::validate(&plan, &inp).is_ok());
+        assert!(plan.slots.iter().any(|s| s.intent == Intent::Charge));
+        assert!(plan.slots.iter().any(|s| s.intent == Intent::Discharge));
+        assert!(!plan.reason.to_lowercase().contains("emaldo"));
+        assert!(plan.reason.contains("local stock on-battery"));
+    }
+
+    #[test]
+    fn stock_rule_reference_matches_expected_signs_and_limits() {
+        let inp = fixture_input(REF_MIDNIGHT + 6 * 3600);
+        let spot: Vec<(i64, f64)> = inp.prices.iter().map(|(s, imp, _)| (*s, *imp)).collect();
+        let plan = build_vendor_plan(&inp, &spot).expect("plan builds");
+        for s in &plan.slots {
+            assert!(s.power_w <= inp.charge_limit_w + 1.0);
+            assert!(-s.power_w <= inp.discharge_limit_w + 1.0);
+            match s.intent {
+                Intent::Charge => assert!(s.power_w > 0.0),
+                Intent::Discharge => assert!(s.power_w < 0.0),
+                _ => assert_eq!(s.power_w, 0.0),
+            }
+        }
+    }
+
+    #[test]
+    fn subcondition_helpers_match_verified_stock_semantics() {
+        let load = [100i64; 24];
+        let solar = [0i64; 24];
+        assert_eq!(net_energy_surplus(&load, &solar), 0);
+        assert_eq!(net_energy_deficit(&load, &solar), 2400);
+        assert_eq!(dischargeable_surplus_wh(70.0, 30.0, 15_000.0), 6000);
+        assert_eq!(dischargeable_surplus_wh(20.0, 30.0, 15_000.0), 0);
+        assert_eq!(full_charge_energy_wh(100, 50, 15_000), 7500);
+        assert_eq!(ceil_time(900, 900), 900);
+        assert_eq!(ceil_time(901, 900), 1800);
+        let rel_t = vec![
+            (REF_MIDNIGHT, 0.0),
+            (REF_MIDNIGHT + 900, 0.0),
+            (REF_MIDNIGHT + 2 * 3600, 10.0),
+            (REF_MIDNIGHT + 3 * 3600, 10.0),
+            (REF_MIDNIGHT + 4 * 3600, 0.0),
+        ];
+        assert_eq!(
+            first_peak_window(&rel_t, REF_MIDNIGHT, 900, STOCK_S1),
+            Some((REF_MIDNIGHT + 2 * 3600, REF_MIDNIGHT + 4 * 3600))
+        );
+        // No future peak -> false.
+        let rels_low = vec![(0, 0.0), (900, 0.0), (1800, 0.0)];
+        assert_eq!(first_peak_window(&rels_low, 0, 900, STOCK_S1), None);
+        let inp = fixture_input(REF_MIDNIGHT);
+        assert!(!surplus_additional_condition(
+            0, 80.0, 15_000.0, 30.0, &inp, &inp
+        ));
+        assert!(soc_additional_condition(
+            REF_MIDNIGHT,
+            50.0,
+            15_000.0,
+            10.0,
+            &rel_t,
+            &inp,
+            &inp,
+            900
+        ));
+    }
+
+    #[test]
+    fn scheduled_hysteresis_core_tracks_target_band() {
+        let mut h = crate::vendor_hysteresis::HysteresisCtrl::new();
+        // Positive target: charge while below target band, hold at/above.
+        assert_eq!(scheduled_limp(80, 50, &mut h).mode, LIMP_MODE2_CHARGE);
+        assert_eq!(scheduled_limp(80, 90, &mut h).mode, LIMP_MODE4_HOLD);
+        // Negative target -R: discharge while above R+margin band, hold below.
+        let mut h2 = crate::vendor_hysteresis::HysteresisCtrl::new();
+        assert_eq!(scheduled_limp(-15, 80, &mut h2).mode, LIMP_MODE3_DISCHARGE);
+        assert_eq!(scheduled_limp(-15, 10, &mut h2).mode, LIMP_MODE4_HOLD);
+        // Zero target always holds.
+        assert_eq!(scheduled_limp(0, 90, &mut h2).mode, LIMP_MODE4_HOLD);
+    }
+}

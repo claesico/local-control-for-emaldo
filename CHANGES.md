@@ -1,3 +1,13 @@
+## Unreleased
+
+- **Home Assistant: 43 entities no longer stay "unknown".** On/off values are
+  published as `true`/`false`, but the generated entities left Home Assistant
+  waiting for `ON`/`OFF`; the charger mode, charger switch and heat-film mode
+  arrived with JSON quotes; a charge limit above 3400 W and a charger current of
+  0 A did not fit their number entities; and the charger state was the whole
+  charger record. Generated text values also lose their quotes. Topics and
+  payloads are unchanged.
+
 ## v0.40.2 — 2026-12-31
 
 Patch release: persist server `C1..S2` price templates to disk and feed them

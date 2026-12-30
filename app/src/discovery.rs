@@ -30,7 +30,11 @@ pub fn mode_label(st: &State) -> String {
 /// Value template for text states. `publish_state` sends every value as JSON,
 /// so a string arrives with its quotes ("sleep") and Home Assistant showed
 /// them; `policy/mode` is also sent bare (retained). This reads both.
-const UNQUOTE: &str = "{{ value | trim('\"') }}";
+pub(crate) const UNQUOTE: &str = "{{ value | trim('\"') }}";
+/// On/off values reach the same topic in two spellings: `"on"` from the fast
+/// schedule and `true` from the minute snapshot. Reads both as `on`/`off`.
+pub(crate) const ON_OFF: &str =
+    "{{ 'on' if (value | trim('\"') | lower) in ['true', 'on'] else 'off' }}";
 
 /// The topic the Home Assistant mode select reads. Its payload is the bare
 /// label ("simple", not "\"simple\""), because the select matches the text
@@ -416,7 +420,7 @@ pub fn publish_discovery(
             serde_json::json!({
                 "cmd_t": format!("{base}/cmd/gridrewards_pause"),
                 "stat_t": format!("{base}/gridrewards/paused"),
-                "val_tpl": UNQUOTE,
+                "val_tpl": ON_OFF,
                 "payload_on": "true", "payload_off": "false",
                 "state_on": "on", "state_off": "off",
                 "icon": "mdi:pause-circle-outline",
@@ -454,7 +458,7 @@ pub fn publish_discovery(
             "Inverter sleep",
             serde_json::json!({
             "stat_t": format!("{base}/sleep/sleeping"),
-            "val_tpl": UNQUOTE, "payload_on": "on", "payload_off": "off",
+            "val_tpl": ON_OFF, "payload_on": "on", "payload_off": "off",
             "icon": "mdi:sleep"}),
         );
     }
@@ -478,7 +482,7 @@ pub fn publish_discovery(
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": crate::config::MAX_BATTERY_POWER_W, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
@@ -488,7 +492,7 @@ pub fn publish_discovery(
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": crate::config::MAX_BATTERY_POWER_W, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
@@ -527,6 +531,7 @@ pub fn publish_discovery(
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_switch"),
             "stat_t": format!("{base}/ev/switch_state"),
+            "val_tpl": UNQUOTE,
             "payload_on": "start", "payload_off": "stop",
             "state_on": "charging", "state_off": "idle",
             "device_class": "outlet"}),
@@ -538,7 +543,7 @@ pub fn publish_discovery(
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_set_current"),
             "stat_t": format!("{base}/ev/target_current_a"),
-            "unit_of_meas": "A", "min": 6, "max": 16, "step": 1,
+            "unit_of_meas": "A", "min": 0, "max": 16, "step": 1,
             "mode": "box", "entity_category": "config"}),
         );
         add(
@@ -548,6 +553,7 @@ pub fn publish_discovery(
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_mode"),
             "stat_t": format!("{base}/ev/auto_mode"),
+            "val_tpl": UNQUOTE,
             "options": ["auto", "manual"],
             "entity_category": "config"}),
         );
@@ -643,6 +649,7 @@ pub fn publish_discovery(
         "Battery heating mode",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/heat_film"), "stat_t": format!("{base}/battery/heat_film_mode"),
+        "val_tpl": UNQUOTE,
         "options": ["auto", "on", "off"], "icon": "mdi:thermometer", "entity_category": "config"}),
     );
     add(
@@ -1007,6 +1014,44 @@ mod fan_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         c.close();
         handle.join().unwrap()
+    }
+
+    #[test]
+    fn control_entities_accept_the_values_they_are_sent() {
+        let mut st = State::default();
+        st.ev.available = true;
+        st.policy.mode = "optimize".into();
+        let sent = capture_mqtt(&st);
+        let config = |topic: &str| -> serde_json::Value {
+            let topic = format!("homeassistant/{topic}/config");
+            let json = &sent[sent.find(&topic).expect("announced") + topic.len()..];
+            let json = &json[json.find('{').unwrap()..];
+            serde_json::Deserializer::from_str(json)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        // Everything the settings page accepts has to fit the number entity.
+        for limit in ["charge_limit", "discharge_limit"] {
+            assert_eq!(
+                config(&format!("number/HMvTESTDEVICE1/{limit}"))["max"],
+                crate::config::MAX_BATTERY_POWER_W
+            );
+        }
+        // 0 A while nothing charges.
+        assert_eq!(config("number/HMvTESTDEVICE1/ev_current")["min"], 0);
+        for text in [
+            "select/HMvTESTDEVICE1/ev_mode",
+            "switch/HMvTESTDEVICE1/ev_charging",
+            "select/HMvTESTDEVICE1/heat_film_mode",
+        ] {
+            assert_eq!(config(text)["val_tpl"], UNQUOTE, "{text}");
+        }
+        assert_eq!(
+            config("binary_sensor/HMvTESTDEVICE1/inverter_sleep")["val_tpl"],
+            ON_OFF
+        );
     }
 
     #[test]

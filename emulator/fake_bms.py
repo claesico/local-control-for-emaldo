@@ -41,7 +41,7 @@ Environment:
   BMS_WATER     water sensor word (default 1000 = dry; below 620 = water alarm)
   BMS_STUCK_SEATS  comma list of "cab_seat" (e.g. "1_2"): seats that answer
                 discovery but stay silent on 7C 01 until power-cycled off/on
-                with CAN type 2 (models Leif's stuck module).
+                with CAN type 2 (models SE4 User's stuck module).
   BMS_REJECT_OFF   comma list of "cab_seat": seats whose cabinet answers an
                 OFF command with [00] and keeps the seat powered on (tests
                 the rejected-OFF diagnostic path).

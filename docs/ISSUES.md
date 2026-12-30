@@ -24,7 +24,7 @@ _Last reviewed 2026-12-29._
 **Full case file & next-occurrence capture runbook:**
 [`STUCK_MODULE_RECOVERY.md`](STUCK_MODULE_RECOVERY.md).
 
-- **Field case (Leif, 2026-12, BST hardware, vendor `2.35.7 → 2.36.8`):** pack 2
+- **Field case (SE4 User, 2026-12, BST hardware, vendor `2.35.7 → 2.36.8`):** pack 2
   answered CAN discovery but emitted a constant `7C 80 0F 91 DC` frame with no
   valid BAK report (`battery=null`); packs 1 and 3 stayed healthy.
 - **Did not revive it:** `lce probe mcu-reset` (live sidecar Bmtp is silent) and
@@ -32,7 +32,7 @@ _Last reviewed 2026-12-29._
   `reporting_after=false`). Vendor reboot / "Konfigurera om" fixed local
   networking only.
 - **What revived it:** vendor IoT-button reset (3 beeps → reboot → 2 beeps) +
-  app recommissioning over **Ethernet** — all three packs returned. On Leif's
+  app recommissioning over **Ethernet** — all three packs returned. On SE4 User's
   vendor-managed unit, `net-helper.service` (sshd `:59282`), `authorized_keys`,
   and `/root` (including `lce`) **survived** the reset.
 - **Still unknown:** what commissioning sent on CAN/MCU to wake the pack

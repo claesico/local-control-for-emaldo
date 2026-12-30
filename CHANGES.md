@@ -1490,7 +1490,7 @@ hold-off fix from #48.
 
 - **BST inverter family (Power Store) — dual-family driver with
   auto-detection.** The vendor's `inverters/bst` package was disassembled
-  (Leif's Store report + our app binary): telemetry FC03 `0xFE06` x24,
+  (SE4 User's Store report + our app binary): telemetry FC03 `0xFE06` x24,
   setpoint FC06 `0xFE1D` s16 sign-inverted, +-3600 W/phase, slave 0xFF,
   MPPT/battery-max unsupported. `hardware.inverter_family` defaults to
   **"auto"**: one read-only probe at startup (0x0FA0 on slave 1 vs
@@ -1589,7 +1589,7 @@ hold-off fix from #48.
   its mean equals the known horizon's mean, past the last known price — so
   the planner can hold a charge for a cheaper day after tomorrow instead of
   only valuing stored energy at the end-of-horizon mean. Validated in a
-  shadow comparison over 48 winter days by Leif Kristiansson against his
+  shadow comparison over 48 winter days by SE4 User against his
   planning model built around exactly this longer price horizon: with
   identical inputs the algorithms match, and the whole measured difference
   came from the price picture. The profile needs at least three cached days

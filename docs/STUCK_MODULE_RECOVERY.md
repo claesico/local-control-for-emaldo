@@ -1,6 +1,6 @@
 # Stuck battery module after interrupted vendor OTA — case file & recovery notes
 
-**Status (2026-12-17):** open (`ISSUES.md` §3). One field case (Leif, BST
+**Status (2026-12-17):** open (`ISSUES.md` §3). One field case (SE4 User, BST
 hardware, vendor app `2.35.7 → 2.36.8`, `lce` v0.29.x installed alongside the
 vendor stack). The module was recovered by the **vendor's IoT-button reset +
 app recommissioning**, not by `lce`. The CAN/MCU sequence that actually revived
@@ -14,7 +14,7 @@ exit-code fixes). Wire formats: `BMTPSDK_WIRE_FORMAT.md` §8b–§8c.
 
 ## 1. System context & timeline
 
-- **Hardware:** Leif's Emaldo unit (3 battery packs, cabinet 1 seats 1–3;
+- **Hardware:** SE4 User's Emaldo unit (3 battery packs, cabinet 1 seats 1–3;
   inverters reporting factory **BST**, unlike our HiSolar `emaldo-battery`).
   Vendor stack (`app` / hermes + `cabinet` / canapp) was managing the battery;
   `lce-driver` was stopped/disabled for the local probes.
@@ -29,7 +29,7 @@ exit-code fixes). Wire formats: `BMTPSDK_WIRE_FORMAT.md` §8b–§8c.
   `status 1 1 1`, `inverter_factory BST`, `con_power 1`).
 - **2026-12-16 ~10:30 UTC:** `v0.29.1 lce probe can-reset 1 2` →
   `off_reply=[00]`, `on_reply=[01]`, `reporting_after=false`. Module 2 unchanged.
-- **2026-12-16 (later, local time UTC+1):** Leif ran the front-panel IoT-button
+- **2026-12-16 (later, local time UTC+1):** SE4 User ran the front-panel IoT-button
   reset (3 beeps → reboot → 2 beeps) and recommissioned in the Emaldo app over
   **Ethernet**. The battery "chimed loudly" during commissioning and **all three
   modules came back**, module 2 fully healthy (`lce probe can-poke 1 2` returned
@@ -67,13 +67,13 @@ exit-code fixes). Wire formats: `BMTPSDK_WIRE_FORMAT.md` §8b–§8c.
 **What worked:** front-panel **IoT button** vendor reset (3 beeps → reboot →
 2 beeps) + **recommissioning in the Emaldo app over Ethernet**.
 
-**What the reset wipes vs preserves** (`FACTORY_RESET_RESTORE.md` + Leif's
+**What the reset wipes vs preserves** (`FACTORY_RESET_RESTORE.md` + SE4 User's
 post-recovery SSH check on `2026-12-16/17`):
 
 - **Wiped/reset:** vendor provisioning state — `.reset_data` and `.regtoken`
   re-created at commissioning; legacy vendor db reset; `/etc/hps/networking`
   and `/etc/wpa_supplicant` credentials cleared on our earlier test unit.
-- **Survived on Leif's unit (verified by live SSH login):**
+- **Survived on SE4 User's unit (verified by live SSH login):**
   - `net-helper.service` (`sshd -D` on port **59282**) — `active` + `enabled`
   - `authorized_keys` (ed25519, installed 2026-12-10)
   - Everything under `/root`, including all `lce` versions (`0.29.2` included)
@@ -131,7 +131,7 @@ whole-disk image `device-mmcblk1-full.img` also exists — `RECOVERY_HARDWARE.md
 
 ## 6. Next occurrence: capture the recovery before recommissioning
 
-The catch-22 Leif hit — needing SSH *during* vendor recovery — is avoidable on a
+The catch-22 SE4 User hit — needing SSH *during* vendor recovery — is avoidable on a
 unit configured like his: `net-helper.service` (sshd on `:59282`) and `/root`
 survived the IoT reset. Even better, a **disk-logging** capture does not depend
 on the SSH session or network staying up during commissioning.
@@ -140,7 +140,7 @@ on the SSH session or network staying up during commissioning.
 analysis workstation.
 
 ```sh
-# 0. Safety: only on a unit still running the vendor stack (like Leif's), NOT
+# 0. Safety: only on a unit still running the vendor stack (like SE4 User's), NOT
 #    on an lce-hardened unit where factory reset breaks networking/control.
 #    Check SSH survival path first:
 systemctl is-active net-helper.service && ss -ltnp | grep 59282

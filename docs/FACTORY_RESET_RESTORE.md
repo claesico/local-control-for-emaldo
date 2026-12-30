@@ -35,7 +35,7 @@ It is a *partial* reset: it clears vendor state but leaves the OS intact.
 `/root` after the reset is a *superset* of the backup (33 entries vs 12): the
 reset deletes nothing there, it only writes `.reset_data`.
 
-**Field confirmation (2026-12-16, Leif's vendor-managed unit):** after an
+**Field confirmation (2026-12-16, SE4 User's vendor-managed unit):** after an
 IoT-button reset (3 beeps → reboot → 2 beeps) + recommissioning in the app,
 `net-helper.service` (sshd on `:59282`), `authorized_keys`, and `/root`
 (including all `lce` binaries) survived; `.regtoken` and `.reset_data` were

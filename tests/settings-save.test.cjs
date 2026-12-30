@@ -122,6 +122,83 @@ function fixture() {
   return f;
 }
 
+test('external PV defaults to display only and saves a site with two different inverter makes', async () => {
+  const f = fixture();
+  assert.equal(f.field('cfg_extpv_planning').value, 'off');
+  f.field('cfg_extpv_on').checked = true;
+  f.field('cfg_extpv_planning').value = 'net';
+  f.field('cfg_extpv_kind').value = 'sunspec';
+  f.field('cfg_extpv_host').value = 'garage.test';
+  f.field('cfg_extpv_unit').value = '126';
+  f.field('extpv_add').onclick();
+  f.field('cfg_extpv_0_kind').value = 'huawei';
+  f.field('cfg_extpv_0_host').value = ' house.test ';
+  f.field('cfg_extpv_limit').value = '23000';
+  f.field('cfg_extpv_verified').checked = true;
+  assert.ok(await f.ctx.saveSettings('solar'));
+  assert.deepEqual(f.stored().external_pv, {
+    topology_confirmed: true, external_limit_w: 23000,
+    enabled: true, planning: 'net', kind: 'sunspec', host: 'garage.test', port: 502, unit_id: 126,
+    additional: [{kind: 'huawei', host: 'house.test', port: 502, unit_id: 1}],
+  });
+  f.fill();
+  assert.equal(f.field('cfg_extpv_0_kind').value, 'huawei');
+  f.field('cfg_extpv_planning').value = 'gross';
+  f.field('cfg_extpv_0_remove').onclick();
+  assert.equal(await f.ctx.saveSettings('solar'), false);
+  f.field('cfg_extpv_limit').value = '8000';
+  f.field('cfg_extpv_verified').checked = true;
+  assert.ok(await f.ctx.saveSettings('solar'));
+  assert.deepEqual(f.stored().external_pv.additional, []);
+  assert.equal(f.stored().external_pv.planning, 'gross');
+});
+
+test('planning requires explicit confirmation, a whole watt limit and reconfirmation after edits', async () => {
+  const f = fixture();
+  f.field('cfg_extpv_on').checked = true;
+  f.field('cfg_extpv_host').value = 'garage.test';
+  f.field('cfg_extpv_planning').value = 'net';
+  for (const limit of ['', '0', '-50', '1000001', '5000.5']) {
+    f.field('cfg_extpv_limit').value = limit;
+    f.field('cfg_extpv_verified').checked = true;
+    assert.equal(await f.ctx.saveSettings('solar'), false);
+  }
+  f.field('cfg_extpv_limit').value = '8000';
+  for (const name of ['limit', 'host', 'kind', 'unit', 'planning', 'port', 'on']) {
+    f.field('cfg_extpv_verified').checked = true;
+    f.field('cfg_extpv_' + name).oninput();
+    assert.equal(await f.ctx.saveSettings('solar'), false);
+  }
+  assert.equal(f.configPosts().length, 0);
+  f.field('cfg_extpv_planning').value = 'off';
+  assert.ok(await f.ctx.saveSettings('solar'));
+  assert.equal(f.stored().external_pv.topology_confirmed, false);
+});
+
+test('a different settings page cannot enable unconfirmed external PV', async () => {
+  const f = fixture();
+  const before = f.stored().external_pv;
+  f.field('cfg_extpv_on').checked = true;
+  f.field('cfg_extpv_planning').value = 'gross';
+  f.field('cfg_extpv_host').value = 'not-verified.test';
+  assert.ok(await f.ctx.saveSettings('ev'));
+  assert.deepEqual(f.stored().external_pv, before);
+});
+
+test('external PV rejects duplicate endpoints, limits the list and preserves unsaved fields', async () => {
+  const f = fixture();
+  f.field('cfg_extpv_host').value = 'garage.test';
+  f.field('extpv_add').onclick();
+  f.field('cfg_extpv_0_host').value = 'GARAGE.TEST.';
+  assert.equal(await f.ctx.saveSettings('solar'), false);
+  assert.match(f.field('extpv_error').textContent, /duplicate/);
+  assert.equal(f.configPosts().length, 0);
+  for (let i = 0; i < 8; ++i) f.field('extpv_add').onclick();
+  assert.equal(f.field('extpv_extra').dataset.count, '7');
+  assert.equal(f.field('extpv_add').disabled, true);
+  assert.equal(f.field('cfg_extpv_0_host').value, 'GARAGE.TEST.');
+});
+
 const tariffKeys = (body) => Object.keys(body || {}).filter((k) => k.startsWith('policy.optimizer.tariff'));
 const TARIFF_FIELD_IDS = ['cfg_tariff_markup', 'cfg_tariff_import_share', 'cfg_tariff_export_share',
   'cfg_tariff_hourly_extra', 'cfg_tariff_vat', 'cfg_tariff_export_fee', 'cfg_tariff_export_floor'];

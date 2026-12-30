@@ -3962,6 +3962,65 @@ async function putConfig(c, base, extra) {
   return call("/api/v1/config", Object.assign(patch, extra));
 }
 
+// Keep the first device's legacy fields. Adding or removing another device
+// must preserve unsaved edits to the other rows.
+function readExtraPv() {
+  const count = Number($("extpv_extra").dataset.count || 0);
+  return Array.from({ length: count }, (_, i) => {
+    const p = "cfg_extpv_" + i + "_";
+    return {
+      kind: $(p + "kind").value,
+      host: $(p + "host").value.trim(),
+      port: Number($(p + "port").value),
+      unit_id: Number($(p + "unit").value),
+    };
+  });
+}
+
+function invalidatePvConfirmation() {
+  if ($("cfg_extpv_verified")) $("cfg_extpv_verified").checked = false;
+}
+
+function renderExtraPv(rows) {
+  const container = $("extpv_extra"), add = $("extpv_add");
+  if (!container || !add) return;
+  container.dataset.count = String(rows.length);
+  // Only indices and the static make selector are markup. Device addresses
+  // and all other saved values go straight to the input properties.
+  container.innerHTML = rows.map((_, i) => {
+    const p = "cfg_extpv_" + i + "_";
+    return `<h4>Inverter ${i + 2}</h4>
+      <div class="sgrid">
+        <div class="srow"><label for="${p}kind">Make</label><div class="f"><select id="${p}kind">${$("cfg_extpv_kind").innerHTML}</select></div></div>
+        <div class="srow"><label for="${p}host">Host / IP</label><div class="f"><input id="${p}host" required></div></div>
+        <div class="srow"><label for="${p}port">Port</label><div class="f"><input id="${p}port" type="number" min="1" max="65535" required></div></div>
+        <div class="srow"><label for="${p}unit">Unit id</label><div class="f"><input id="${p}unit" type="number" min="1" max="247" required></div></div>
+      </div>
+      <p><button type="button" id="${p}remove" data-admin>Remove inverter ${i + 2}</button></p>`;
+  }).join("");
+  rows.forEach((row, i) => {
+    const p = "cfg_extpv_" + i + "_";
+    $(p + "kind").value = row.kind || "sunspec";
+    $(p + "host").value = row.host || "";
+    $(p + "port").value = row.port ?? 502;
+    $(p + "unit").value = row.unit_id ?? 1;
+    for (const suffix of ["kind", "host", "port", "unit"]) {
+      $(p + suffix).oninput = invalidatePvConfirmation;
+    }
+    $(p + "remove").onclick = () => {
+      invalidatePvConfirmation();
+      renderExtraPv(readExtraPv().filter((_, j) => i !== j));
+    };
+  });
+  add.disabled = rows.length >= 7;
+  add.onclick = () => {
+    if (!add.disabled) {
+      invalidatePvConfirmation();
+      renderExtraPv([...readExtraPv(), {}]);
+    }
+  };
+}
+
 function fillSettingsFields(CFG) {
   // A fresh config refill discards any unsaved preset's hourly grid share.
   TARIFF_PRESET_HOURLY_SHARE = null;
@@ -4108,6 +4167,14 @@ function fillSettingsFields(CFG) {
   if ($("cfg_extpv_host")) $("cfg_extpv_host").value = xp.host || "";
   if ($("cfg_extpv_port")) $("cfg_extpv_port").value = xp.port ?? 502;
   if ($("cfg_extpv_unit")) $("cfg_extpv_unit").value = xp.unit_id ?? 1;
+  if ($("cfg_extpv_planning")) $("cfg_extpv_planning").value = xp.planning || "off";
+  if ($("cfg_extpv_limit")) $("cfg_extpv_limit").value = xp.external_limit_w || "";
+  if ($("cfg_extpv_verified")) $("cfg_extpv_verified").checked = xp.topology_confirmed === true;
+  for (const suffix of ["on", "kind", "host", "port", "unit", "planning", "limit"]) {
+    const el = $("cfg_extpv_" + suffix);
+    if (el) el.oninput = invalidatePvConfirmation;
+  }
+  renderExtraPv(xp.additional || []);
   const oc = OCPP || {};
   if ($("cfg_ev_allow_both")) $("cfg_ev_allow_both").checked = !!hw.ev_allow_both;
   if ($("cfg_ocpp_on")) {
@@ -4748,14 +4815,49 @@ async function saveSettings(section) {
       limit_percent: Math.round(n("cfg_fuseguard_pct", 80)),
     };
   }
-  if ($("cfg_extpv_on")) {
+  if (section === "solar" && $("cfg_extpv_on")) {
     c.external_pv = {
       enabled: $("cfg_extpv_on").checked,
       kind: $("cfg_extpv_kind").value,
       host: $("cfg_extpv_host").value.trim(),
-      port: Math.max(1, Math.min(65535, Math.round(n("cfg_extpv_port", 502)))),
-      unit_id: Math.max(1, Math.min(247, Math.round(n("cfg_extpv_unit", 1)))),
+      port: Number($("cfg_extpv_port").value),
+      unit_id: Number($("cfg_extpv_unit").value),
+      planning: $("cfg_extpv_planning")?.value || "off",
+      external_limit_w: Number($("cfg_extpv_limit")?.value || 0),
+      topology_confirmed: $("cfg_extpv_verified")?.checked === true,
+      additional: $("extpv_extra") ? readExtraPv() : (CFG.external_pv?.additional || []),
     };
+    const xp = c.external_pv, seen = new Set();
+    const devices = [xp, ...xp.additional];
+    if ($("extpv_error")) $("extpv_error").textContent = "";
+    for (const [i, device] of devices.entries()) {
+      const { host, port, unit_id } = device;
+      const key = JSON.stringify([host.toLowerCase().replace(/\.+$/, ""), port, unit_id]);
+      const missing = !host && (i > 0 || (xp.enabled && (xp.planning !== "off" || devices.length > 1)));
+      const invalid = !Number.isInteger(port) || port < 1 || port > 65535 ||
+        !Number.isInteger(unit_id) || unit_id < 1 || unit_id > 247;
+      const reason = missing ? "enter a host or IP address" : seen.has(key) ? "duplicate Modbus device"
+        : invalid ? "use port 1–65535 and unit ID 1–247" : "";
+      if (reason) {
+        const error = "External inverter " + (i + 1) + ": " + reason + ".";
+        msg("cfg_msg", error, "warn");
+        if ($("extpv_error")) $("extpv_error").textContent = error;
+        return false;
+      }
+      seen.add(key);
+    }
+    if (!xp.enabled || xp.planning === "off") {
+      xp.topology_confirmed = false;
+      xp.planning = "off";
+      if (!Number.isInteger(xp.external_limit_w) || xp.external_limit_w < 0 ||
+          xp.external_limit_w > 1000000) xp.external_limit_w = 0;
+    } else if (!xp.topology_confirmed || !Number.isInteger(xp.external_limit_w) ||
+               xp.external_limit_w < 1 || xp.external_limit_w > 1000000) {
+      const error = "Enter the combined external AC limit in whole watts (1–1000000) and confirm the meter setup, or switch planning off.";
+      msg("cfg_msg", error, "warn");
+      if ($("extpv_error")) $("extpv_error").textContent = error;
+      return false;
+    }
   }
   // The per-phase split is password-protected on the server: the field's
   // value rides along and is only checked when the save touches that group.
@@ -4989,7 +5091,7 @@ function wzOpen() {
   $("wz_export_fee").value = "";
   const ext = (CFG && CFG.external_pv) || {};
   $("wz_pv_conn").value = ext.enabled ? "own" : "battery";
-  $("wz_ext_kind").value = ext.kind === "sunspec" ? "sunspec" : "growatt";
+  $("wz_ext_kind").value = ext.kind || "growatt";
   $("wz_ext_host").value = ext.host || "";
   $("wz_savings").checked = !!(CFG && CFG.web && CFG.web.show_savings);
   const hw = (CFG && CFG.hardware) || {};
@@ -5154,9 +5256,16 @@ async function wzApply() {
   }
   if ($("wz_pv").value === "yes") {
     const own = $("wz_pv_conn").value === "own";
+    const oldPv = c.external_pv || {};
+    const changedPv = !own || !oldPv.enabled || oldPv.kind !== $("wz_ext_kind").value ||
+      oldPv.host !== $("wz_ext_host").value.trim();
     c.external_pv = Object.assign(c.external_pv || {}, own
       ? { enabled: true, kind: $("wz_ext_kind").value, host: $("wz_ext_host").value.trim() }
       : { enabled: false });
+    if (changedPv) {
+      c.external_pv.planning = "off";
+      c.external_pv.topology_confirmed = false;
+    }
   }
   c.web = Object.assign(c.web || {}, { show_savings: $("wz_savings").checked });
   c.hardware = c.hardware || {};

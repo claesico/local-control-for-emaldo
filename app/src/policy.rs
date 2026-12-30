@@ -146,7 +146,7 @@ pub fn site_of(s: &crate::config::SolarConfig) -> Option<lce_planner_api::Site> 
 
 /// Recorded history in the contract's shape.
 fn planner_history(dir: &std::path::Path) -> Vec<lce_planner_api::Sample> {
-    crate::history::load(dir)
+    crate::history::learning::replay(dir)
         .into_iter()
         .map(|s| lce_planner_api::Sample {
             t: s.t,
@@ -1267,6 +1267,8 @@ struct PlanKey {
     /// Outdoor-temperature term of the load forecast: its settings and the
     /// age of the temperature forecast.
     load_temp: (bool, i64, i64, u64),
+    history_revision: u64,
+    ac_topology: u64,
 }
 
 impl PlanKey {
@@ -1277,6 +1279,8 @@ impl PlanKey {
         gr_fingerprint: u64,
     ) -> PlanKey {
         PlanKey {
+            history_revision: crate::history::learning_revision(),
+            ac_topology: crate::acsolar::revision(),
             gr_fingerprint,
             slot: now as i64 / 900,
             prices_at: st.prices.updated_at,
@@ -2684,6 +2688,14 @@ fn compute_plan(
     planner_override: Option<&str>,
     ctx: &PlannerContext,
 ) -> (i32, String, crate::optimizer::Plan) {
+    let loaded_forecast = if forecast.is_none() {
+        ctx.history_dir.as_deref().map(|d| crate::loadforecast::from_dir_with(d, &policy.optimizer.load_temp))
+    } else { None };
+    let forecast = forecast.or(loaded_forecast.as_ref());
+    let loaded_cal = if solar_cal.is_none() {
+        ctx.history_dir.as_deref().map(crate::solarcal::learn_dir)
+    } else { None };
+    let solar_cal = solar_cal.or(loaded_cal.as_ref());
     let o = &policy.optimizer;
     let planner = planner_override.unwrap_or(o.planner.as_str());
     let now = crate::telemetry::now_unix() as i64;
@@ -2777,7 +2789,7 @@ fn compute_plan(
     // Quick (greedy) reasons on the import price of the same series the
     // Optimal planner uses, so its estimated tomorrow matches Optimal's.
     let greedy_prices: Vec<(i64, f64)> = planner_triples.iter().map(|(s, i, _)| (*s, *i)).collect();
-    let pv_raw: Vec<(i64, f64)> = st
+    let mut pv_raw: Vec<(i64, f64)> = st
         .solar
         .next_hours
         .iter()
@@ -2794,11 +2806,12 @@ fn compute_plan(
         })
         .collect();
     // Learned correction of the raw physics forecast, when available.
-    let pv: Vec<(i64, f64)> = pv_raw
+    let mut pv: Vec<(i64, f64)> = pv_raw
         .iter()
         .map(|&(t, w)| (t, solar_cal.map(|c| c.apply(t, w)).unwrap_or(w)))
         .collect();
-    let load_w = planning_load_w(st);
+    let ac_active = forecast.is_some_and(|f| f.ac.is_some());
+    let mut load_w = if ac_active { st.load.net_w } else { planning_load_w(st) };
     // Plan for more load than forecast (`load_margin_percent`).
     let load_scale = 1.0 + o.load_margin_percent.max(0.0) / 100.0;
     let capacity_wh = if o.capacity_wh > 0.0 {
@@ -2865,13 +2878,23 @@ fn compute_plan(
 
     // Only trust a forecast that actually learned something from the
     // history; otherwise both planners fall back to the current load.
-    let load_series: Vec<(i64, f64)> = match forecast {
-        Some(f) if f.learned => prices
-            .iter()
-            .map(|(s, _)| (*s, f.at(*s) * load_scale))
-            .collect(),
+    let mut load_series: Vec<(i64, f64)> = match forecast {
+        Some(f) if f.learned => prices.iter().map(|(s, _)| (*s, f.at(*s) * load_scale)).collect(),
         _ => Vec::new(),
     };
+    let times: Vec<_> = price_triples.iter().chain(&planner_triples)
+        .map(|(t, _, _)| *t).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if let Some((loads, solar)) = crate::loadforecast::ac_series(
+        forecast, &times, st.load.net_w, st.load.net_w - st.pv.power_w, load_scale, &pv,
+    ) {
+        load_series = loads;
+        pv = solar;
+        // Third-party models must not regenerate PV from site/raw weather
+        // when a bucket has intentionally selected measured-net fallback.
+        pv_raw = pv.clone();
+        load_w = load_series.iter().find(|(t, _)| *t <= now && now < *t + 900)
+            .map(|(_, w)| *w / load_scale).unwrap_or(load_w.max(0.0));
+    }
 
     // DP planner when selected; any failure falls back to greedy, which is
     // always safe to run.
@@ -2884,13 +2907,6 @@ fn compute_plan(
         && !planner.eq_ignore_ascii_case("dp")
         && (crate::planners::is_registered(planner) || crate::planners::is_sidecar(planner))
     {
-        let load_series: Vec<(i64, f64)> = match forecast {
-            Some(f) if f.learned => prices
-                .iter()
-                .map(|(s, _)| (*s, f.at(*s) * load_scale))
-                .collect(),
-            _ => Vec::new(),
-        };
         let ev_slots: Vec<i64> = if o.ev_no_discharge && st.vehicle_w > 500.0 {
             vec![now - now.rem_euclid(900)]
         } else {
@@ -2899,7 +2915,7 @@ fn compute_plan(
         let pin = lce_planner_api::PlannerInput {
             prices: price_triples.clone(),
             pv: pv.clone(),
-            load: load_series,
+            load: load_series.clone(),
             // Scaled like the forecast and like the built-ins' load_w, so
             // a plugin gets the load margin on the current load too.
             load_now_w: load_w * load_scale,
@@ -2935,7 +2951,7 @@ fn compute_plan(
                 .unwrap_or_default(),
             estimated_from,
             pv_raw: pv_raw.clone(),
-            site: ctx.site.clone(),
+            site: if ac_active { None } else { ctx.site.clone() },
             state_dir: ctx
                 .history_dir
                 .as_deref()
@@ -7161,3 +7177,7 @@ mod bank_tests {
         f.cleanup();
     }
 }
+
+#[cfg(test)]
+#[path = "solar039_tests.rs"]
+mod solar039_tests;

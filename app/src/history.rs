@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "history_learning.rs"]
+pub mod learning;
+
 pub const SAMPLE_SECS: u64 = 300; // 5 minutes
 
 /// Raw window and roll-up retention while the config is not yet available
@@ -200,24 +203,62 @@ impl Default for Retention {
 
 /// Append one sample to today's segment (dedup by slot within that segment).
 pub fn append(dir: &Path, s: &Sample) {
+    append_record(dir, s, None);
+}
+
+/// Record aggregate external AC coverage without changing measured fields.
+pub fn append_with_ac(dir: &Path, s: &Sample, ac: Option<(f64, f64)>) {
+    append_scoped(dir, s, ac, &crate::acsolar::context().0);
+}
+
+fn append_scoped(dir: &Path, s: &Sample, ac: Option<(f64, f64)>, scope: &str) {
+    let observation = ac.map(|(power_w, add_back)| {
+        let mut a = learning::Observation::capture(dir, s.t, power_w, add_back);
+        if a.scope != scope { a.rejected = Some("configuration changed during history sample".into()); }
+        let (_, limit, _) = crate::acsolar::context();
+        if let Some(reason) = crate::acsolar::measurement_reason(s.load, s.pv, power_w, add_back, limit) {
+            a.rejected = Some(reason.into());
+        }
+        a
+    });
+    append_record(dir, s, observation);
+}
+
+static LEARNING_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn learning_revision() -> u64 {
+    LEARNING_REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn append_record(dir: &Path, s: &Sample, ac_solar: Option<learning::Observation>) {
     let p = seg_path(dir, day_of(s.t));
-    let line = serde_json::to_string(s).unwrap_or_default();
+    let mut planning_sample = ac_solar.is_some();
+    let line = serde_json::to_string(&learning::Record { sample: s.clone(), ac_solar }).unwrap_or_default();
     // Drop a previous write of the same slot in this file (the sampler can be
     // restarted inside a slot). Only today's file is read, never the window.
     let mut lines: Vec<String> = Vec::new();
     if let Ok(txt) = std::fs::read_to_string(&p) {
+        // Also invalidate on removal of opt-in metadata, while keeping
+        // ordinary display-only installations on their usual plan cadence.
+        planning_sample |= txt.lines().last().is_some_and(|l| l.contains("\"ac_solar\""));
         for l in txt.lines() {
             if let Some(v) = Sample::from_json_line(l) {
                 if v.t != s.t {
                     lines.push(l.to_string());
+                } else {
+                    planning_sample |= l.contains("\"ac_solar\"");
                 }
             }
         }
     }
     lines.push(line);
     if let Ok(mut f) = std::fs::File::create(&p) {
+        let mut ok = true;
         for l in &lines {
-            let _ = writeln!(f, "{l}");
+            ok &= writeln!(f, "{l}").is_ok();
+        }
+        if ok && f.flush().is_ok() && planning_sample {
+            LEARNING_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -528,8 +569,8 @@ pub fn load_rollups(dir: &Path) -> Vec<DailyRollup> {
 /// carry `n` and `soc_mean`, which a raw `Sample` never does).
 pub fn export_jsonl(dir: &Path, raw_days: u64) -> String {
     let mut out = String::new();
-    for s in load_window(dir, raw_days) {
-        if let Ok(l) = serde_json::to_string(&s) {
+    for r in learning::raw_records_window(dir, raw_days) {
+        if let Ok(l) = serde_json::to_string(&r) {
             out.push_str(&l);
             out.push('\n');
         }
@@ -583,6 +624,7 @@ pub fn start(
         .name("history".into())
         .spawn(move || {
             let mut last_maintain = 0u64;
+            let mut last_guard_reason = None;
             loop {
                 let ret = retention();
                 let st = telem.current();
@@ -608,7 +650,18 @@ pub fn start(
                         sp: st.policy.setpoint_w as f64,
                         sleep: st.sleep.sleeping,
                     };
-                    append(&dir, &s);
+                    let scope = crate::acsolar::context().0;
+                    let mut ac = crate::acsolar::snapshot();
+                    let derived_reason = ac.and_then(|(w,r)| crate::acsolar::derived_reason(&st,r,w));
+                    if derived_reason.is_some() { ac = ac.map(|(_,r)| (-2.0,r)); }
+                    let reason = derived_reason.map(str::to_string).or_else(|| ac.and_then(|(w,r)| crate::acsolar::context().2.or_else(||
+                        crate::acsolar::measurement_reason(s.load,s.pv,w,r,crate::acsolar::context().1).map(str::to_string))
+                        .or_else(|| (w == -2.0).then(|| "collector rejected external AC observation".into()))));
+                    if reason != last_guard_reason {
+                        if let Some(e) = &reason { telem.add_event("warn", "extpv", format!("history rejected: {e}")); }
+                        last_guard_reason = reason;
+                    }
+                    append_scoped(&dir, &s, ac, &scope);
                     // Housekeeping at most hourly, and not on every sample.
                     let nowu = crate::telemetry::now_unix();
                     if nowu - last_maintain >= 3600 {

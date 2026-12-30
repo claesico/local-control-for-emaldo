@@ -1113,7 +1113,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <option value="battery">The battery's own solar input</option><option value="own">Their own inverter (a separate box)</option></select></div>
           <div class="help">With their own inverter, the battery reads it over the network to see what the panels make.</div></div>
         <div class="srow wz-pv wz-ext"><label for="wz_ext_kind">Inverter make</label><div class="f"><select id="wz_ext_kind">
-          <option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge and most others)</option></select></div></div>
+          <option value="growatt">Growatt</option><option value="sunspec">SunSpec (SMA, SolarEdge)</option><option value="huawei">Huawei SUN2000</option></select></div></div>
         <div class="srow wz-pv wz-ext"><label for="wz_ext_host">Inverter address</label><div class="f"><input id="wz_ext_host" placeholder="192.168.1.50"></div>
           <div class="help">Its IP address on your network; the router's list of devices shows it.</div></div>
       </div>
@@ -1529,15 +1529,28 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <button id="metno-check" class="ghost">Check the weather at your address (yr.no)</button></p>
       <p class="muted small">The forecast corrects itself from what your panels actually produce, every time the plan is recalculated.</p>
       <div data-pane="driver">
-        <h3>External solar inverter</h3>
+        <h3>External solar inverters</h3>
         <div class="sgrid">
-          <div class="srow"><label for="cfg_extpv_on">Read an external inverter</label><div class="f"><input id="cfg_extpv_on" type="checkbox"></div>
-            <div class="help">Shows the second PV system on the Overview. Read-only (Modbus TCP).</div></div>
-          <div class="srow"><label for="cfg_extpv_kind">Make</label><div class="f"><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SolarEdge etc.)</option></select></div></div>
+          <div class="srow"><label for="cfg_extpv_on">Read all external inverters</label><div class="f"><input id="cfg_extpv_on" type="checkbox"></div>
+            <div class="help">Shows combined AC power on the Overview. Each inverter needs read access over Modbus TCP. Check that another controller does not need exclusive access.</div></div>
+          <div class="srow"><label for="cfg_extpv_planning">Use in planning</label><div class="f"><select id="cfg_extpv_planning">
+            <option value="off">Off (display only)</option>
+            <option value="net">Net load (external solar deducted)</option>
+            <option value="gross">Gross load (full consumption)</option>
+          </select></div>
+            <div class="help">Leave off unless you know how load is measured. For planning, include every external inverter exactly once and match the forecast to all panels. Choose Net only if load already subtracts all external generation. Choose Gross if it subtracts none.</div></div>
+          <div class="srow"><label for="cfg_extpv_limit">Combined external AC limit (W)</label><div class="f"><input id="cfg_extpv_limit" type="number" min="1" max="1000000" step="1"></div>
+            <div class="help">For planning, enter the maximum combined AC output of the external inverters in watts. Use the AC output rating or a verified lower limit, not the panel capacity in kWp.</div></div>
+          <div class="srow"><label for="cfg_extpv_verified">Metering verified</label><div class="f"><input id="cfg_extpv_verified" type="checkbox"></div>
+            <div class="help">I checked consumption against an independent meter during production. Each external inverter appears once and its output is separate from the core PV reading. Leave planning off if unsure.</div></div>
+          <div class="srow"><label for="cfg_extpv_kind">Make</label><div class="f"><select id="cfg_extpv_kind"><option value="growatt">Growatt</option><option value="sunspec">SunSpec (SMA, SolarEdge)</option><option value="huawei">Huawei SUN2000</option></select></div></div>
           <div class="srow"><label for="cfg_extpv_host">Host / IP</label><div class="f"><input id="cfg_extpv_host" placeholder="192.168.1.50"></div></div>
           <div class="srow"><label for="cfg_extpv_port">Port</label><div class="f"><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="502"></div></div>
           <div class="srow"><label for="cfg_extpv_unit">Unit id</label><div class="f"><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div></div>
         </div>
+        <div id="extpv_extra"></div>
+        <button type="button" id="extpv_add" data-admin>Add inverter</button>
+        <div id="extpv_error" role="alert"></div>
         <p class="muted small" id="extpv_status">–</p>
       </div>
     </div>

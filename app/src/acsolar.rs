@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Short-lived handoff between the Modbus worker and the history sampler.
+//! Never perform network or file I/O while holding this lock.
+use crate::config::AcPlanning;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+struct Observation {
+    mode: AcPlanning,
+    at: Instant,
+    watts: Option<f64>,
+}
+
+impl Observation {
+    fn sample(&self, now: Instant) -> Option<(f64, f64)> {
+        let restore = match self.mode {
+            AcPlanning::Off => return None,
+            AcPlanning::Gross => 0.0,
+            AcPlanning::Net => 1.0,
+        };
+        let watts = self.watts.filter(|w| {
+            w.is_finite() && *w >= 0.0 && now.duration_since(self.at) <= Duration::from_secs(30)
+        });
+        Some((if self.watts == Some(-2.0) { -2.0 } else { watts.unwrap_or(-1.0) }, restore))
+    }
+}
+
+// A change of configuration must never pair old watts with a new scope.
+static LATEST: Mutex<Option<(String, Observation)>> = Mutex::new(None);
+
+fn store_sample(scope: String, mode: AcPlanning, watts: Option<f64>) {
+    let obs = Observation { mode, watts, at: Instant::now() };
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((scope, obs));
+}
+
+pub fn publish(mode: AcPlanning, watts: Option<f64>) {
+    // Called with None while CONFIG is locked during a transition.
+    let scope = if watts.is_some() { context().0 } else { String::new() };
+    store_sample(scope, mode, watts);
+}
+
+pub fn snapshot() -> Option<(f64, f64)> {
+    let restore = requested()?;
+    let (scope, _, reason) = context();
+    let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let sampled = latest.as_ref().and_then(|(source, obs)| obs.sample(Instant::now()).map(|(w,r)| (source,w,r)));
+    Some(match sampled {
+        Some((source,w,r)) if reason.is_none() && (source.is_empty() || *source == scope) && r == restore => (w,r),
+        _ => (-2.0,restore),
+    })
+}
+
+pub fn publish_checked(cfg: &crate::config::ExternalPvConfig, watts: Option<f64>, rejected: bool) {
+    store_sample(scope_for(cfg), cfg.planning_mode(), if rejected { Some(-2.0) } else { watts });
+}
+static CONFIG: Mutex<Option<crate::config::ExternalPvConfig>> = Mutex::new(None);
+static STORE: Mutex<Option<std::sync::Arc<crate::config::Store>>> = Mutex::new(None);
+pub fn register(store: std::sync::Arc<crate::config::Store>) {
+    *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+}
+pub fn configure(cfg: &crate::config::ExternalPvConfig) {
+    let mut previous = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = cfg.clone();
+    if let Some(old) = previous.as_ref() { preserve_epoch(old, &mut cfg); }
+    if previous.as_ref() != Some(&cfg) {
+        publish(cfg.planning_mode(), None);
+        *previous = Some(cfg);
+    }
+}
+/// Ignore a caller-supplied epoch. Persist a fresh epoch on every topology,
+/// limit or mode change, including off/on and A -> B -> A transitions.
+pub fn preserve_epoch(old: &crate::config::ExternalPvConfig, new: &mut crate::config::ExternalPvConfig) {
+    new.learning_epoch = old.learning_epoch.clone();
+    if old != new {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        new.learning_epoch = format!("{}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+}
+pub fn current_config() -> Option<crate::config::ExternalPvConfig> {
+    let live = STORE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cfg = live.map(|s| s.get().external_pv)
+        .or_else(|| CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    cfg
+}
+pub fn requested() -> Option<f64> {
+    match current_config()?.planning_mode() { AcPlanning::Off => None, AcPlanning::Net => Some(1.0), AcPlanning::Gross => Some(0.0) }
+}
+fn scope_for(cfg: &crate::config::ExternalPvConfig) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(cfg).unwrap_or_default().hash(&mut hash);
+    format!("guard1-{:016x}", hash.finish())
+}
+
+pub fn context() -> (String, u32, Option<String>) {
+    let Some(cfg) = current_config() else { return (String::new(), 0, Some("topology not confirmed".into())); };
+    (scope_for(&cfg), cfg.external_limit_w, eligibility(&cfg).err().map(str::to_string))
+}
+/// A rejected live observation must invalidate cached plans immediately,
+/// without waiting for the five-minute history sampler.
+pub fn blocked() -> bool { snapshot().is_some_and(|(w,_)| w == -2.0) }
+pub fn revision() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    context().0.hash(&mut hash); blocked().hash(&mut hash); hash.finish()
+}
+pub fn eligibility(cfg: &crate::config::ExternalPvConfig) -> Result<(), &'static str> {
+    if !cfg.topology_confirmed { return Err("topology not confirmed"); }
+    if !(1..=1_000_000).contains(&cfg.external_limit_w) { return Err("explicit external AC limit required (1..=1000000 W)"); }
+    if !cfg.valid() { return Err("invalid external PV configuration"); }
+    if cfg.planning_mode() == AcPlanning::Off { return Err("external AC planning off"); }
+    Ok(())
+}
+/// Derived load is explicitly core PV + grid - charging battery, hence it
+/// is net of separate AC PV. It cannot truthfully be declared gross. Also
+/// reject the frozen value derive_load retains outside its accepted range.
+pub fn derived_reason(st: &crate::telemetry::State, restore: f64, external: f64) -> Option<&'static str> {
+    if !st.load.derived || external < 100.0 { return None; }
+    if restore == 0.0 { return Some("derived load is net: gross mode inconsistent"); }
+    let balance = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    if !balance.is_finite() || (st.load.net_w - balance).abs() > 50.0_f64.max(balance.abs()*0.05) {
+        return Some("derived net load is stale/inconsistent with power balance");
+    }
+    None
+}
+
+/// A conservative heuristic, not proof of physical topology. Equal production
+/// can occur on independent roofs; fail closed and ask for measurement review.
+pub fn measurement_reason(load: f64, core: f64, external: f64, restore: f64, limit: u32) -> Option<&'static str> {
+    if !load.is_finite() || !core.is_finite() || core < 0.0 { return Some("invalid core/load measurement"); }
+    if external >= 0.0 && (!external.is_finite() || external > limit as f64) { return Some("external AC exceeds configured limit"); }
+    if external.is_nan() || external.is_infinite() { return Some("invalid external AC"); }
+    if external >= 100.0 && core >= 100.0 && (external-core).abs() <= 20.0_f64.max(external.max(core)*0.03) {
+        return Some("possible overlap with core PV");
+    }
+    if restore == 0.0 && load < 0.0 { return Some("negative gross load: check net/gross mode"); }
+    if restore == 1.0 && external >= 0.0 && load + external < 0.0 { return Some("negative reconstructed load: check topology/mode"); }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ExternalPvConfig, ExternalPvKind, ExternalPvSource};
+
+    #[test]
+    fn derived_net_gross_and_frozen_load() {
+        let mut st=crate::telemetry::State::default();
+        st.load.derived=true;st.load.net_w=600.0;st.grid.net_w=600.0;
+        assert!(derived_reason(&st,0.0,1000.0).is_some());
+        assert!(derived_reason(&st,1.0,1000.0).is_none());
+        st.grid.net_w=-4000.0;
+        assert!(derived_reason(&st,1.0,1000.0).is_some());
+        st.load.derived=false;
+        assert!(derived_reason(&st,0.0,1000.0).is_none());
+    }
+
+    #[test]
+    fn legacy_defaults_and_duplicate_channels() {
+        let mut cfg: ExternalPvConfig = serde_json::from_str(
+            r#"{"enabled":true,"host":"Garage","kind":"sunspec","unit_id":126}"#,
+        ).unwrap();
+        assert_eq!(cfg.planning_mode(), AcPlanning::Off);
+        assert!(cfg.valid());
+        cfg.planning = AcPlanning::Net;
+        cfg.additional.push(ExternalPvSource {
+            host: "garage.".into(), port: 502, unit_id: 126, kind: ExternalPvKind::Huawei,
+        });
+        assert!(!cfg.valid());
+        cfg.additional[0].unit_id = 1;
+        assert!(cfg.valid());
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<ExternalPvConfig>(&encoded).unwrap(), cfg);
+        cfg.enabled = false;
+        assert_eq!(cfg.planning_mode(), AcPlanning::Off);
+    }
+
+    #[test]
+    fn old_poll_finishing_after_a_config_change_is_rejected() {
+        let a = ExternalPvConfig {
+            host: "source-a.invalid".into(), enabled: true, planning: AcPlanning::Net,
+            external_limit_w: 10000, topology_confirmed: true, ..Default::default()
+        };
+        let b = ExternalPvConfig { host: "source-b.invalid".into(), ..a.clone() };
+        configure(&b);
+        let b = current_config().unwrap();
+        publish_checked(&a, Some(1000.0), false);
+        assert_eq!(snapshot(), Some((-2.0, 1.0)));
+        publish_checked(&b, Some(1000.0), false);
+        assert_eq!(snapshot(), Some((1000.0, 1.0)));
+        configure(&ExternalPvConfig::default());
+    }
+
+    #[test]
+    fn stale_missing_and_zero_are_distinct() {
+        let at = Instant::now();
+        let mut obs = Observation { mode: AcPlanning::Net, at, watts: Some(0.0) };
+        assert_eq!(obs.sample(at), Some((0.0, 1.0)));
+        assert_eq!(obs.sample(at + Duration::from_secs(31)), Some((-1.0, 1.0)));
+        obs.mode = AcPlanning::Gross;
+        obs.watts = Some(1368.0);
+        assert_eq!(obs.sample(at), Some((1368.0, 0.0)));
+        for bad in [None, Some(f64::NAN), Some(-10.0)] {
+            obs.watts = bad;
+            assert_eq!(obs.sample(at), Some((-1.0, 0.0)));
+        }
+        obs.mode = AcPlanning::Off;
+        assert_eq!(obs.sample(at), None);
+    }
+}

@@ -1978,7 +1978,7 @@ impl WebServer {
                 stream,
                 400,
                 "application/json",
-                br#"{"error":"invalid external_pv: host too long or bad characters, port must be > 0, unit_id 1..=247"}"#,
+                br#"{"error":"invalid external_pv: use up to 8 distinct devices with valid hosts, port 1..=65535 and unit ID 1..=247"}"#,
             );
             return;
         }

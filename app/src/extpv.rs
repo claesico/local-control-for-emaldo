@@ -3,11 +3,11 @@
 // (Ported from Hannes Westman's fork: github.com/klaparp/local-control-for-emaldo.)
 //
 // External solar inverter (AC side) over Modbus TCP: SolarEdge / SunSpec here,
-// Growatt in extpv/growatt.rs. The user picks the make in the settings.
+// Huawei SUN2000 here, Growatt in extpv/growatt.rs.
 //
 // Read-only by construction: the only function codes ever sent are FC03 and
-// FC04 (read holding / input registers). The values are shown to the user;
-// they do not enter the battery's own PV or load figures.
+// FC04 (read holding / input registers). Optional planning history uses a
+// complete AC snapshot, without rewriting the battery's telemetry.
 //
 // SunSpec starts at 40000 (zero-based). The inverter may follow other models.
 //
@@ -21,7 +21,7 @@ use crate::telemetry::{now_unix, ExternalPvState};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BASE: u16 = 40000;
 /// 40000..=40109: common block plus the inverter model up to its status.
@@ -155,7 +155,11 @@ impl Client {
             .read_exact(&mut header)
             .map_err(|e| format!("no answer: {e}"))?;
         let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
-        if header[0..2] != self.transaction.to_be_bytes() || !(2..=254).contains(&length) {
+        if header[0..2] != self.transaction.to_be_bytes()
+            || header[2..4] != [0, 0]
+            || header[6] != unit
+            || !(2..=254).contains(&length)
+        {
             return Err("malformed answer".into());
         }
         let mut body = vec![0u8; length - 1];
@@ -169,7 +173,7 @@ impl Client {
             ));
         }
         let expected = usize::from(count) * 2;
-        if body[0] != function || body.len() != expected + 2 {
+        if body[0] != function || body.len() != expected + 2 || usize::from(body[1]) != expected {
             return Err("unexpected answer".into());
         }
         Ok(body[2..]
@@ -194,15 +198,39 @@ fn poll(client: &mut Option<Client>, cfg: &ExternalPvConfig) -> Result<Reading, 
 
 fn read_inverter(client: &mut Client, cfg: &ExternalPvConfig) -> Result<Reading, String> {
     match cfg.kind {
-        ExternalPvKind::Sunspec => read_sunspec(client, cfg.unit_id),
+        ExternalPvKind::Sunspec => read_sunspec(client, cfg),
         ExternalPvKind::Growatt => read_growatt(client, cfg.unit_id),
+        ExternalPvKind::Huawei => {
+            let power = client.read(FC_READ_HOLDING, cfg.unit_id, 32080, 2)?;
+            let energy = client.read(FC_READ_HOLDING, cfg.unit_id, 32106, 2)?;
+            decode_huawei(&power, &energy)
+        }
     }
+}
+
+// SUN2000 active power is signed W; lifetime yield is in 0.01 kWh.
+fn decode_huawei(power: &[u16], energy: &[u16]) -> Result<Reading, String> {
+    let pair = |v: &[u16]| match v {
+        [hi, lo] => Ok((u32::from(*hi) << 16) | u32::from(*lo)),
+        _ => Err("invalid Huawei register pair".to_string()),
+    };
+    let watts = pair(power)? as i32;
+    let yield_raw = pair(energy)?;
+    if matches!(watts, i32::MIN | i32::MAX) || yield_raw >= u32::MAX - 1 {
+        return Err("Huawei AC measurement unavailable".into());
+    }
+    Ok(Reading {
+        model: "Huawei SUN2000".into(),
+        ac_power_w: f64::from(watts),
+        lifetime_kwh: f64::from(yield_raw) / 100.0,
+        ..Default::default()
+    })
 }
 
 /// Walk the model chain by declared length. Some devices reject reads
 /// spanning models, or even gaps between supported fields within a model.
-fn read_sunspec(client: &mut Client, unit: u8) -> Result<Reading, String> {
-    let mut read = |start, count| client.read(FC_READ_HOLDING, unit, start, count);
+fn read_sunspec(client: &mut Client, cfg: &ExternalPvConfig) -> Result<Reading, String> {
+    let mut read = |start, count| client.read(FC_READ_HOLDING, cfg.unit_id, start, count);
     let mut regs = read(BASE, 2)?;
     if text(&regs) != "SunS" {
         return Err("not a SunSpec device (no SunS marker at 40000)".into());
@@ -236,11 +264,23 @@ fn read_sunspec(client: &mut Client, unit: u8) -> Result<Reading, String> {
                 }
                 regs[index..index + count as usize].copy_from_slice(&read(data + offset, count)?);
             }
-            return decode(&regs);
+            return sunspec_reading(&regs, cfg.planning_mode());
         }
         at = next;
     }
     Err("SunSpec inverter model not found".into())
+}
+
+fn sunspec_reading(regs: &[u16], mode: crate::config::AcPlanning) -> Result<Reading, String> {
+    let reading = decode(regs)?;
+    // Legacy display can still show the night counter without watts.
+    if mode != crate::config::AcPlanning::Off
+        && (regs[AC_POWER] == NOT_AVAILABLE_I16
+            || !(-10..=10).contains(&(regs[AC_POWER + 1] as i16)))
+    {
+        return Err("SunSpec AC measurement unavailable".into());
+    }
+    Ok(reading)
 }
 
 fn read_growatt_map(client: &mut Client, unit: u8, map: &growatt::Map) -> Result<Reading, String> {
@@ -272,28 +312,113 @@ fn read_growatt(client: &mut Client, unit: u8) -> Result<Reading, String> {
     fallback.expect("there is at least one map")
 }
 
+// Read each configured source exactly once. Never mix a new reading with a
+// cached value from a previous cycle or publish an incomplete sum.
+fn collect(
+    cfg: &ExternalPvConfig,
+    mut read: impl FnMut(usize, &ExternalPvConfig) -> Result<Reading, String>,
+) -> Result<Reading, String> {
+    let start = Instant::now();
+    let mut total = read(0, cfg)?;
+    check_power(cfg, total.ac_power_w)?;
+    for (index, source) in cfg.additional.iter().enumerate() {
+        let mut device = source.as_config();
+        device.planning = cfg.planning_mode();
+        device.topology_confirmed = cfg.topology_confirmed;
+        device.external_limit_w = cfg.external_limit_w;
+        let next = read(index + 1, &device)
+            .map_err(|e| format!("inverter {}: {e}", index + 2))?;
+        check_power(cfg, next.ac_power_w)?;
+        total.model.push_str(" + ");
+        total.model.push_str(&next.model);
+        total.status = format!("{} inverters", index + 2);
+        total.ac_power_w += next.ac_power_w;
+        total.dc_power_w += next.dc_power_w;
+        total.lifetime_kwh += next.lifetime_kwh;
+    }
+    if !total.ac_power_w.is_finite() || start.elapsed() > Duration::from_secs(POLL_SECS) {
+        return Err("invalid or stale external PV snapshot".into());
+    }
+    check_power(cfg, total.ac_power_w)?;
+    Ok(total)
+}
+
+fn check_power(cfg: &ExternalPvConfig, w: f64) -> Result<(), String> {
+    if !w.is_finite() || w < 0.0 || (cfg.planning_mode() != crate::config::AcPlanning::Off
+        && (!(1..=1_000_000).contains(&cfg.external_limit_w) || w > cfg.external_limit_w as f64)) {
+        return Err("external AC source/total outside configured limit".into());
+    }
+    Ok(())
+}
+// Canonical socket identity uses the already established connection; no DNS.
+fn claim_peer(seen: &mut std::collections::HashSet<(std::net::IpAddr, u16, u8)>, peer: std::net::SocketAddr, unit: u8) -> Result<(), String> {
+    let ip = match peer.ip() { std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer.ip()), ip => ip };
+    if !seen.insert((ip, peer.port(), unit)) { return Err("duplicate external PV peer IP/port/unit (alias)".into()); }
+    Ok(())
+}
+
 /// Background poller. Settings are re-read every cycle, so changes made in
 /// the web UI apply without a restart.
 pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
+    crate::acsolar::register(config.clone());
     std::thread::Builder::new()
         .name("extpv".into())
         .spawn(move || {
-            let mut client = None;
+            let mut clients = Vec::new();
             let mut connected_to = ExternalPvConfig::default();
             let mut was_ok = None;
             loop {
                 let cfg = config.get().external_pv;
+                crate::acsolar::configure(&cfg);
                 if cfg != connected_to {
-                    client = None;
+                    clients.clear();
+                    crate::acsolar::publish(cfg.planning_mode(), None);
+                    telem.update(|st| st.external_pv = ExternalPvState::default());
                     connected_to = cfg.clone();
                     was_ok = None;
                 }
-                if !cfg.active() {
-                    telem.update(|st| st.external_pv = ExternalPvState::default());
+                if !cfg.active() || !cfg.valid() {
+                    if cfg.planning_mode() != crate::config::AcPlanning::Off {
+                        crate::acsolar::publish_checked(&cfg, None, true);
+                        telem.update(|st| publish(&mut st.external_pv, Err("invalid external PV topology/configuration".into()), now_unix()));
+                        if was_ok != Some(false) { telem.add_event("warn", "extpv", "invalid external PV topology/configuration"); }
+                        was_ok = Some(false);
+                    } else { telem.update(|st| st.external_pv = ExternalPvState::default()); }
                     std::thread::sleep(Duration::from_secs(POLL_SECS));
                     continue;
                 }
-                let result = poll(&mut client, &cfg);
+                clients.resize_with(1 + cfg.additional.len(), || None);
+                let mut peers = std::collections::HashSet::new();
+                let mut result = collect(&cfg, |i, device| {
+                    // Connect first, reject an alias before reading its registers.
+                    if clients[i].is_none() { clients[i] = Some(Client::connect(device.host.trim(), device.port)?); }
+                    let peer = clients[i].as_ref().unwrap().stream.peer_addr().map_err(|e| e.to_string())?;
+                    claim_peer(&mut peers, peer, device.unit_id)?;
+                    let r = poll(&mut clients[i], device)?;
+                    if cfg.planning_mode() != crate::config::AcPlanning::Off {
+                        let st = telem.current();
+                        if let Some(e) = crate::acsolar::measurement_reason(st.load.net_w, st.pv.power_w, r.ac_power_w, 0.5, cfg.external_limit_w) { return Err(e.into()); }
+                    }
+                    Ok(r)
+                });
+                if cfg.planning_mode() != crate::config::AcPlanning::Off {
+                    let st = telem.current();
+                    if let Err(e) = crate::acsolar::eligibility(&cfg) { result = Err(e.into()); }
+                    if let Ok(r) = &result {
+                        let restore = if cfg.planning_mode() == crate::config::AcPlanning::Net { 1.0 } else { 0.0 };
+                        if let Some(e) = crate::acsolar::derived_reason(&st, restore, r.ac_power_w).or_else(|| crate::acsolar::measurement_reason(st.load.net_w, st.pv.power_w, r.ac_power_w, restore, cfg.external_limit_w)) { result = Err(e.into()); }
+                    }
+                }
+                let current = config.get().external_pv;
+                if current != cfg {
+                    crate::acsolar::publish(current.planning_mode(), None);
+                    continue;
+                }
+                crate::acsolar::publish_checked(
+                    &cfg,
+                    result.as_ref().ok().map(|r| r.ac_power_w),
+                    result.is_err(),
+                );
                 let ok = result.is_ok();
                 // Log changes only, not every failed poll.
                 if was_ok != Some(ok) {
@@ -342,6 +467,174 @@ fn publish(state: &mut ExternalPvState, result: Result<Reading, String>, now: u6
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    // Replay a single day without inventing training history. Counter
+    // differences in Wh are converted to quarter-average W for fake registers.
+    #[test]
+    fn guard_peer_alias_and_source_total_limits() {
+        use crate::config::AcPlanning;
+        let mut seen=std::collections::HashSet::new();
+        claim_peer(&mut seen,"127.0.0.1:502".parse().unwrap(),1).unwrap();
+        assert!(claim_peer(&mut seen,"[::ffff:127.0.0.1]:502".parse().unwrap(),1).is_err());
+        claim_peer(&mut seen,"127.0.0.1:502".parse().unwrap(),2).unwrap();
+        claim_peer(&mut seen,"127.0.0.1:503".parse().unwrap(),1).unwrap();
+        let mut cfg=ExternalPvConfig{enabled:true,host:"offline.invalid".into(),planning:AcPlanning::Net,topology_confirmed:true,external_limit_w:5000,..Default::default()};
+        for w in [f64::NAN,f64::INFINITY,-1.0,5001.0] { assert!(check_power(&cfg,w).is_err()); }
+        assert!(check_power(&cfg,5000.0).is_ok());
+        cfg.additional.push(crate::config::ExternalPvSource{host:"second.invalid".into(),port:502,unit_id:1,kind:ExternalPvKind::Huawei});
+        assert!(collect(&cfg,|_,_|Ok(Reading{ac_power_w:3000.0,..decode(&block()).unwrap()})).is_err());
+        assert!(collect(&cfg,|i,_|Ok(Reading{ac_power_w:if i==0{5001.0}else{0.0},..decode(&block()).unwrap()})).is_err());
+        assert_eq!(collect(&cfg,|_,_|Ok(Reading{ac_power_w:2500.0,..decode(&block()).unwrap()})).unwrap().ac_power_w,5000.0);
+    }
+
+    #[test]
+    #[ignore = "requires an offline comparison CSV and isolated process"]
+    fn solar039_single_day_from_registers() {
+        use crate::config::{AcPlanning, ExternalPvSource};
+        use crate::{acsolar, history, loadforecast};
+        let csv = std::fs::read_to_string(std::env::var("SOLAR039_COMPARISON_CSV").unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("ac-replay-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = ExternalPvConfig {
+            host: "one.invalid".into(),
+            enabled: true,
+            kind: ExternalPvKind::Sunspec,
+            planning: AcPlanning::Net,
+            topology_confirmed: true,
+            external_limit_w: 20000,
+            additional: vec![ExternalPvSource {
+                host: "two.invalid".into(),
+                kind: ExternalPvKind::Huawei,
+                port: 502,
+                unit_id: 1,
+            }],
+            ..Default::default()
+        };
+        acsolar::configure(&cfg);
+        let mut rows = Vec::new();
+        let mut sum = 0.0;
+        for line in csv.lines().skip(1) {
+            let c: Vec<_> = line.split(',').collect();
+            let watts = |i: usize| c[i].parse::<f64>().unwrap() * 4.0;
+            let t = c[0].parse::<i64>().unwrap();
+            let missing = c[6].eq_ignore_ascii_case("true");
+            let result = collect(&cfg, |i, device| {
+                if missing && i == 1 {
+                    return Err("unconfirmed last interval".into());
+                }
+                if i == 0 {
+                    let mut regs = block();
+                    regs[AC_POWER] = watts(1) as u16;
+                    sunspec_reading(&regs, device.planning_mode())
+                } else {
+                    decode_huawei(&[0, watts(2) as u16], &[0, 0])
+                }
+            });
+            assert_eq!(result.is_err(), missing);
+            let power = result.ok().map(|r| r.ac_power_w);
+            acsolar::publish(cfg.planning_mode(), power);
+            let s: history::Sample = serde_json::from_value(serde_json::json!({
+                "t":t, "load":watts(4), "pv":0, "soc":50, "price":0, "grid":0, "bat":0
+            })).unwrap();
+            history::append_with_ac(&dir, &s, acsolar::snapshot());
+            sum += power.unwrap_or_default() / 4.0;
+            rows.push((t, watts(4), watts(5), missing));
+        }
+        // Stop supplying live watts without changing the configured topology.
+        acsolar::publish(cfg.planning_mode(), None);
+        let records = history::learning::records(&dir);
+        assert_eq!(records.len(), rows.len());
+        let f = loadforecast::from_dir_with(&dir, &Default::default());
+        assert!(!f.learned);
+        let times: Vec<_> = rows.iter().map(|r| r.0).collect();
+        let (load, solar) = loadforecast::ac_series(
+            Some(&f), &times, 0.0, 0.0, 1.0, &[(times[0], 9999.0)]
+        ).unwrap();
+        for (i, r) in records.iter().enumerate() {
+            let (t, net, gross, missing) = rows[i];
+            assert_eq!(r.sample.t, t);
+            assert!((load[i].1 - solar[i].1 - net).abs() < 0.001);
+            if missing {
+                assert!(r.corrected().is_none());
+            } else {
+                assert!((r.corrected().unwrap().load - gross).abs() < 0.001);
+            }
+        }
+        acsolar::configure(&ExternalPvConfig::default());
+        println!("single-day replay: {} slots, {sum} Wh, net preserved", rows.len());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planning_distinguishes_unavailable_sunspec_from_zero() {
+        use crate::config::AcPlanning;
+        let mut regs = block();
+        regs[AC_POWER] = 0;
+        assert_eq!(sunspec_reading(&regs, AcPlanning::Net).unwrap().ac_power_w, 0.0);
+        for field in [AC_POWER, AC_POWER + 1] {
+            let mut missing = regs.clone();
+            missing[field] = NOT_AVAILABLE_I16;
+            assert!(sunspec_reading(&missing, AcPlanning::Off).is_ok());
+            assert!(sunspec_reading(&missing, AcPlanning::Net).is_err());
+            assert!(sunspec_reading(&missing, AcPlanning::Gross).is_err());
+        }
+    }
+
+    #[test]
+    fn huawei_signed_watts_and_yield() {
+        let r = decode_huawei(&[0xffff, 0xfffc], &[0x0012, 0x0b10]).unwrap();
+        assert_eq!(r.ac_power_w, -4.0);
+        assert_eq!(r.lifetime_kwh, 11824.8);
+        assert!(decode_huawei(&[0x7fff, 0xffff], &[0, 0]).is_err());
+        assert!(decode_huawei(&[0x8000, 0], &[0, 0]).is_err());
+        assert!(decode_huawei(&[0, 0], &[0xffff, 0xffff]).is_err());
+        assert!(decode_huawei(&[0], &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn complete_ac_snapshot_or_no_sum() {
+        use crate::config::{AcPlanning, ExternalPvSource};
+        let cfg = ExternalPvConfig {
+            host: "garage".into(),
+            enabled: true,
+            kind: ExternalPvKind::Sunspec,
+            planning: AcPlanning::Net,
+            topology_confirmed: true,
+            external_limit_w: 20000,
+            additional: vec![ExternalPvSource {
+                host: "house".into(),
+                kind: ExternalPvKind::Huawei,
+                port: 502,
+                unit_id: 1,
+            }],
+            ..Default::default()
+        };
+        let mut calls = 0;
+        let total = collect(&cfg, |i, device| {
+            assert_eq!(i, calls);
+            calls += 1;
+            assert_eq!(device.planning_mode(), AcPlanning::Net);
+            match device.kind {
+                ExternalPvKind::Sunspec => decode(&block()),
+                ExternalPvKind::Huawei => decode_huawei(&[0, 1000], &[0, 100]),
+                _ => panic!("unexpected source"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(total.ac_power_w, 5321.0);
+        assert!((total.lifetime_kwh - 1235.567).abs() < 1e-9);
+        for missing in 0..2 {
+            assert!(collect(&cfg, |i, _| {
+                if missing == i {
+                    Err("offline".into())
+                } else {
+                    decode(&block())
+                }
+            })
+            .is_err());
+        }
+    }
 
     fn put_text(regs: &mut [u16], value: &str) {
         for (i, chunk) in value.as_bytes().chunks(2).enumerate() {
@@ -554,6 +847,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             unit_id: 1,
+            ..Default::default()
         };
         let mut client = None;
         let readings = (0..polls).map(|_| poll(&mut client, &cfg)).collect();

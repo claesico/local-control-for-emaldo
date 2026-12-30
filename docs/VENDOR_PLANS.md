@@ -1560,7 +1560,16 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
 **Data and protocol (no vendor cloud inputs at prediction time):** offline replay
 of 1,105 fifteen-minute slots (12 local days, FI day-ahead EUR/kWh spot series,
 real stock battery power/SoC trace from `stock-plan-vs-battery`); 243 slots have
-empty `plan_source`, 862 `Internal`. At each slot the planner is invoked with
+empty `plan_source`, 862 `Internal`. **Provenance:** the trace is from an
+external Finnish correspondent's stock unit (Finland, stock AI mode setting,
+firmware 2.35.x→2.36.8; CSV emailed and downloaded 2026-12-29), **not** our own
+SE4 battery and unaffected by our Nov 20 takeover / Nov 23 local planner. The
+correspondent's Dec 10 LevelDB and HA history were also inspected read-only
+(provenance/plan-source confirmation); the FI unit had no fresh cloud AI
+schedule persisted during the trace window, so local `linpricetrack` fallback
+was the active stock path. Our own battery's Nov 25/Dec 8 DB snapshot was used
+only for static reverse-engineering facts/defaults, not as execution ground
+truth. At each slot the planner is invoked with
 `now = slot start`, the trace's **current** `soc` (observable at that time),
 capacity 15 kWh, host limits 10 kW charge / 5 kW discharge, reserve 5%,
 `slot_secs=900`, host prices = the day-ahead series and local spot cache = the

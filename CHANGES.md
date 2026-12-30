@@ -1,3 +1,13 @@
+## Unreleased
+
+- **Finland and the Baltics: the hour after midnight has prices again.** Nord
+  Pool's delivery day runs midnight to midnight Central European time, which is
+  01:00 to 01:00 there. The driver switched to the new day's file at local
+  midnight, so from 00:00 to 01:00 there was no price for the running quarter,
+  and the planner's first action, meant for 01:00, was carried out at once. The
+  local day now starts with the last hour of the delivery day before, also in
+  the Plan graph's price history and in the day's mean price.
+
 ## v0.40.1 — 2026-12-30
 
 Patch release: `Vendor` planner local spot-price and reference-mean fixes,

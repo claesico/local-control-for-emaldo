@@ -76,7 +76,11 @@ solar in planning, and broader vendor MQTT schedule parity.
   `M1`/`M2` split (so `Relative` segment splits are not assumed fixed at 13:30).
   Also documents derived-only Window B cross-check metrics on `tredjepartsväxelriktare, SE4`
   (firmware `2.36.8` and `2.37.3` respectively, no personal name) and standardizes
-  correspondent attribution strings to `"tredjepartsväxelriktare, SE4"`.
+  correspondent attribution strings to `"tredjepartsväxelriktare, SE4"`. Also records
+  offline current-action ablations of shipped `Vendor` vs stock-like `linpricetrack`
+  on SE4 inputs (engine inputs exact, local substitutions still change ~13–18% of
+  current action classes and miss ~18–33% of reference discharge slots) and notes
+  negative spot prices being filtered by `Vendor` cache handling.
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

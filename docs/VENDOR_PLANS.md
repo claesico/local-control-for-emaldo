@@ -1443,8 +1443,7 @@ LevelDB instances with colliding key names and must never be mixed):
   Items 2 and 3 below were re-verified directly against this directory and are
   unchanged; item 1's `st_reserve_scheduled_ai_v2` claim **had a cross-DB parsing
   mixup** and is corrected below.
-- **Snapshot B (correspondent's unit, `"third-party inverter, SE4, firmware
-  2.35.7"`, firmware at last DB write Dec 5):** full eMMC image taken read-only
+- **Snapshot B (correspondent's unit, `"tredjepartsväxelriktare, SE4, firmware 2.35.7"`, firmware at last DB write Dec 5):** full eMMC image taken read-only
   from a copy on **2026-12-10** with battery off since **2026-12-05 16:17 local**;
   `/root/db/db` only (`009694.ldb` + `009692.log` WAL applied over it by highest
   sequence number per key, tombstones respected); values verbatim after removing
@@ -1583,8 +1582,7 @@ LevelDB instances with colliding key names and must never be mixed):
       proving those `100` bytes are genuine persisted stock data on two separate
       units, not a LevelDB parser artifact.
 
-4. **Independent second unit (Snapshot B — `"third-party inverter, SE4, firmware
-   2.35.7"` at snapshot time; OTA to 2.36.8 on `2026-12-11 15:47 UTC`):**
+4. **Independent second unit (Snapshot B — `"tredjepartsväxelriktare, SE4, firmware 2.35.7"` at snapshot time; OTA to 2.36.8 on `2026-12-11 15:47 UTC`):**
 
    Data provenance: `/root/db/db` latest values (`.log` WAL applied over `.ldb` by
    highest sequence number, tombstones respected) plus the unit's `/var/log/app.log`

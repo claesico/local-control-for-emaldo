@@ -170,7 +170,7 @@ sd[h*SlicePerHour : (h+1)*SlicePerHour]`). `GetByTime(now)` indexes
 units) and **repeats at the same local clock times each day while fresh** — `sd` is
 **not** 96 today-slots followed by 96 tomorrow-slots.
 
-Empirical confirmation on a second unit's stock LevelDB (`third-party inverter, SE4,
+Empirical confirmation on a second unit's stock LevelDB (`tredjepartsväxelriktare, SE4,
 firmware 2.35.7`, snapshot from a read-only 2026-12-10 eMMC image, `.log` WAL applied
 by highest sequence number in `/root/db/db` only): its Home Assistant `0x1A` push
 wrote `UserSmartReserveThreshold: 25, UserEmergencyReserveThreshold: 10`,

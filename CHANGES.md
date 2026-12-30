@@ -68,14 +68,15 @@ solar in planning, and broader vendor MQTT schedule parity.
   `Original` vs `Filtered` (`GetPeakShavingC` = `Original.Emergency` when peak
   shaving is off). Fixed a cross-DB LevelDB key-name collision in earlier snapshot
   notes. Added self-contained golden unit tests from an independent correspondent's
-  real stock LevelDB and app log (`third-party inverter, SE4, firmware 2.35.7`
+  real stock LevelDB and app log (`tredjepartsväxelriktare, SE4, firmware 2.35.7`
   plus older pre-2.34.15 log variants) verifying 192-slot `TimeBlockers::update`
   blocks, all 40 energy-duration budget variants (4,429 log lines) and rule scores /
   winners / tie-break counts (16,352 score rows) in `allowance.rs` and `linrules.rs`,
   plus a `vendor_prices.rs` golden test pinning Dec 5 `Relative` to the `14:45` (`k = 59`)
-  `M1`/`M2` split,
-  and documented that `Relative` reference-mean split can fall at 14:45 (`k = 59`)
-  rather than fixed 13:30.
+  `M1`/`M2` split (so `Relative` segment splits are not assumed fixed at 13:30).
+  Also documents derived-only Window B cross-check metrics on `tredjepartsväxelriktare, SE4`
+  (firmware `2.36.8` and `2.37.3` respectively, no personal name) and standardizes
+  correspondent attribution strings to `"tredjepartsväxelriktare, SE4"`.
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

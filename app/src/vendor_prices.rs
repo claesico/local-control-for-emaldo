@@ -219,7 +219,7 @@ mod tests {
     }
 
     // Real cloud `prices_data_v6` Relative check on Dec 5 2026
-    // (`third-party inverter, SE4, firmware 2.35.7`). The segment boundary is
+    // (`tredjepartsväxelriktare, SE4, firmware 2.35.7`). The segment boundary is
     // slot k = 59 (14:45 local), not 13:30 (slot 54): M2 is exact mean(A[59:192])
     // and M1 is midpoint of the rounding-consistent interval from slots 0..58.
     // Raw prices DB is not committed; only selected derived (index, Absolute,

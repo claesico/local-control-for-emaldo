@@ -33,6 +33,23 @@ const SETTING_C2: &str = "c2";
 const SETTING_S1: &str = "s1";
 const SETTING_S2: &str = "s2";
 const SETTING_SMART_RESERVE: &str = "smart_reserve";
+const SETTING_RESERVE_HYSTERESIS: &str = "reserve_hysteresis";
+
+// Stock iotVer != 1 `iostate.CalcOriginalSoc` (`0x55fca0`): input uint8 clamped
+// to <=100, then `athena.UnDecorateSOC` (`0x55c980`) with negative results
+// clamped to 0. Extracted by executing ELF `CalcOriginalSoc` in Unicorn for all
+// inputs 0..=105 (values identical for every input >=100).
+const CALC_ORIGINAL_SOC_V2: [u8; 101] = [
+    6, 6, 6, 6, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+    72, 73, 74, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 89, 90, 91, 92, 93,
+    94, 95, 96, 97,
+];
+
+fn calc_original_soc(raw: i32) -> i8 {
+    CALC_ORIGINAL_SOC_V2[raw.clamp(0, 100) as usize] as i8
+}
 
 // Default stock price-template thresholds (`vendor_cloud_plan_input.json`:
 // smart=76, s1=s2=5, c1=c2=c3=0). NewSegments defaults are
@@ -156,13 +173,26 @@ impl Planner for VendorPlanner {
             SettingSpec {
                 key: SETTING_SMART_RESERVE.into(),
                 label: "Smart reserve SoC threshold".into(),
-                help: "SoC percent boundary of the smart reserve band in local reserve-kind classification and the surplus additional condition (stock Original Smart reserve level). Default 76; observed around 27-76 depending on unit reserve settings. Also keep the driver reserve floor near the unit's emergency reserve (e.g. 12%), since it sets local emergency and peak-shaving-C floors.".into(),
+                help: "Smart reserve level in SoC percent. With default stateless reserve mode this is the SoC boundary directly (default 76). With 'Stock hysteresis reserve buffers' enabled it is the raw user smart reserve threshold (srt, as set in the app) and is converted by stock calcOriginalSoc (e.g. 25 -> Original.Smart 27, 76 -> 74).".into(),
                 kind: SettingKind::Number,
                 default: SettingValue::Number(STOCK_SMART_DEFAULT),
                 unit: "%".into(),
                 min: Some(5.0),
                 max: Some(99.0),
                 step: Some(1.0),
+                options: Vec::new(),
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_RESERVE_HYSTERESIS.into(),
+                label: "Stock hysteresis reserve buffers".into(),
+                help: "Off by default (keeps simple stateless SoC reserve tiers). On uses stock's exact SegmentBuffer hysteresis comparer (initReserveBuffers + FindCurrentBuffer) on Original reserve thresholds derived by stock UpdateReserveByMode rules: Original.Smart = min(calcOriginalSoc(smart_reserve), Plenty 98), Original.Emergency = max(calcOriginalSoc(driver reserve floor as ert), 10), LowBatteryWarn/Prot 10/5, Fully 100. Also uses Original.Emergency as GetPeakShavingC (peak shaving off) and Original.Smart in surplus conditions. For SE4 srt/ert=25/10 set smart_reserve=25 and driver reserve floor=10% to get Original Smart/Emergency 27/12.".into(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(false),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
                 options: Vec::new(),
                 advanced: true,
             },
@@ -479,6 +509,240 @@ fn reserve_kind(soc: f64, emergency: f64, smart: f64) -> u16 {
     }
 }
 
+/// One `SegmentBuffer` band (`kind` uint16 value; `0` models the initial nil
+/// `Kind` interface in a zeroed `currentBuffer`; `upper`/`lower` int8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SegmentBand {
+    kind: u16,
+    upper: i8,
+    lower: i8,
+}
+
+/// Exact stock normal-reserve `segmentBufferComparer` (`initReserveBuffers`
+/// `0x7d0220`, `FindCurrentBuffer` `0x7bbfd8`) plus `ReserveKind` cache semantics
+/// (`0x7d2410`) for the non-balancing path. State advances per SoC update from a
+/// cold-start comparer (`cur` zeroed, `cached_rk = 0x800`). Verified 8,472/8,472
+/// exact in checked-in unit tests against real 2.36.8 ELF `ReserveKind` calls
+/// (23,100/23,100 ELF calls matched across all checked-in and offline sweeps).
+#[derive(Clone, Copy)]
+struct SegmentBufferReserve {
+    asc: [SegmentBand; 6],
+    desc: [SegmentBand; 6],
+    cur: SegmentBand,
+    cached_rk: u16,
+}
+
+impl SegmentBufferReserve {
+    /// `orig` is the 7-byte `Original` detail `[F, P, Sm, E, Note, LW, LP]`
+    /// (`initReserveBuffers` offsets `+0x73..+0x79`; `Note` is unused in bands).
+    fn from_original_detail(orig: [i8; 7]) -> Self {
+        let (f, p, sm, e, lw, lp) = (orig[0], orig[1], orig[2], orig[3], orig[5], orig[6]);
+        // int8 wrapping arithmetic exactly as ARM int8 add/sub in stock.
+        let asc = [
+            SegmentBand {
+                kind: 0x001,
+                upper: lp.wrapping_add(2),
+                lower: 0,
+            },
+            SegmentBand {
+                kind: 0x002,
+                upper: lw.wrapping_add(3),
+                lower: lp,
+            },
+            SegmentBand {
+                kind: 0x004,
+                upper: e.wrapping_add(3),
+                lower: lw,
+            },
+            SegmentBand {
+                kind: 0x008,
+                upper: sm,
+                lower: e,
+            },
+            SegmentBand {
+                kind: 0x010,
+                upper: p,
+                lower: sm.wrapping_sub(3),
+            },
+            SegmentBand {
+                kind: 0x020,
+                upper: f,
+                lower: p.wrapping_sub(6),
+            },
+        ];
+        let desc = [asc[5], asc[4], asc[3], asc[2], asc[1], asc[0]];
+        Self {
+            asc,
+            desc,
+            cur: SegmentBand::default(),
+            cached_rk: 0x800,
+        }
+    }
+
+    /// `UpdateReserveByMode` `Original` derivation for iotVer=2:
+    /// `Sm = min(calcOriginalSoc(rawSmart), Plenty)`, `E = max(calcOriginalSoc(rawE), 10)`,
+    /// `F = 100` (`NewSegments` `Original.Fully`), `P = Template.Plenty`, `LW = 10`, `LP = 5`.
+    fn from_raw_reserve(raw_smart: i32, raw_emergency: i32, plenty: i8) -> Self {
+        let sm = (calc_original_soc(raw_smart) as i32).min(plenty as i32) as i8;
+        let e = calc_original_soc(raw_emergency).max(10);
+        Self::from_original_detail([100, plenty, sm, e, 15, 10, 5])
+    }
+
+    fn set_cur(&mut self, b: SegmentBand) {
+        self.cur = b;
+        if b.kind != 0 {
+            self.cached_rk = b.kind;
+        }
+    }
+
+    fn update(&mut self, soc: i32) -> u16 {
+        // `FindCurrentBuffer(a uint8)` compares zero-extended uint8 SoC against
+        // int8 `upper`/`lower`. Early-return when inside `[curLo, curUp]` keeps
+        // both `cur` and `cached_rk` unchanged.
+        let cur_up = self.cur.upper as i32;
+        let cur_lo = self.cur.lower as i32;
+        if soc > cur_up {
+            let mut cand = self.desc[0];
+            for elem in self.desc.iter().copied() {
+                if soc <= elem.upper as i32 {
+                    cand = elem;
+                    continue;
+                }
+                self.set_cur(cand);
+                return self.cached_rk;
+            }
+            self.set_cur(self.desc[5]);
+            if soc >= cur_lo {
+                return self.cached_rk;
+            }
+        } else if soc >= cur_lo {
+            return self.cached_rk;
+        }
+        let mut cand = self.asc[0];
+        for elem in self.asc.iter().copied() {
+            if soc >= elem.lower as i32 {
+                cand = elem;
+                continue;
+            }
+            self.set_cur(cand);
+            return self.cached_rk;
+        }
+        self.set_cur(self.asc[5]);
+        self.cached_rk
+    }
+
+    fn valid_state(&self, cur: SegmentBand, cached_rk: u16) -> bool {
+        let cur_ok = (cur.kind == 0 && cur.upper == 0 && cur.lower == 0) || self.asc.contains(&cur);
+        cur_ok
+            && matches!(
+                cached_rk,
+                0x800 | 0x001 | 0x002 | 0x004 | 0x008 | 0x010 | 0x020
+            )
+    }
+
+    fn with_state(&self, cur: SegmentBand, cached_rk: u16) -> Self {
+        Self {
+            asc: self.asc,
+            desc: self.desc,
+            cur,
+            cached_rk,
+        }
+    }
+
+    /// Advance persistent comparer state for a live tick at `now` and persist
+    /// pre/post states (best-effort) so repeated calls at the same `now` are
+    /// idempotent and later ticks continue from the previous tick's post-state.
+    /// Only continues a stored state when `last_now` is within the last hour
+    /// and not in the future relative to `now` (cold start otherwise).
+    fn step_persistent(
+        &self,
+        state_file: Option<&std::path::Path>,
+        now: i64,
+        soc_now: i32,
+    ) -> (Self, u16) {
+        let mut base = self.with_state(SegmentBand::default(), 0x800);
+        if let Some(path) = state_file {
+            if let Ok(txt) = std::fs::read_to_string(path) {
+                let nums: Vec<&str> = txt.split_whitespace().collect();
+                if let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = nums.as_slice() {
+                    if let (
+                        Ok(kb),
+                        Ok(ub),
+                        Ok(lb),
+                        Ok(rb),
+                        Ok(ka),
+                        Ok(ua),
+                        Ok(la),
+                        Ok(ra),
+                        Ok(ln),
+                    ) = (
+                        a0.parse::<u16>(),
+                        a1.parse::<i8>(),
+                        a2.parse::<i8>(),
+                        a3.parse::<u16>(),
+                        a4.parse::<u16>(),
+                        a5.parse::<i8>(),
+                        a6.parse::<i8>(),
+                        a7.parse::<u16>(),
+                        a8.parse::<i64>(),
+                    ) {
+                        let (b_cur, b_rk) = (
+                            SegmentBand {
+                                kind: kb,
+                                upper: ub,
+                                lower: lb,
+                            },
+                            rb,
+                        );
+                        let (a_cur, a_rk) = (
+                            SegmentBand {
+                                kind: ka,
+                                upper: ua,
+                                lower: la,
+                            },
+                            ra,
+                        );
+                        if ln <= now
+                            && now - ln <= 3600
+                            && self.valid_state(b_cur, b_rk)
+                            && self.valid_state(a_cur, a_rk)
+                        {
+                            let (c0, r0) = if ln == now {
+                                (b_cur, b_rk)
+                            } else {
+                                (a_cur, a_rk)
+                            };
+                            base = self.with_state(c0, r0);
+                        }
+                    }
+                }
+            }
+        }
+        let before = base;
+        let mut after = base;
+        let rk_now = after.update(soc_now);
+        if let Some(path) = state_file {
+            let line = format!(
+                "{} {} {} {} {} {} {} {} {}\n",
+                before.cur.kind,
+                before.cur.upper,
+                before.cur.lower,
+                before.cached_rk,
+                after.cur.kind,
+                after.cur.upper,
+                after.cur.lower,
+                after.cached_rk,
+                now
+            );
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, line).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+        (after, rk_now)
+    }
+}
+
 /// Exact `scheduled.handler.calc` core (see docs §2.3.1): SoC-target
 /// hysteresis using the verified `HysteresisCtrl[int8]` port. Stock uses this
 /// only when a fresh AI/traditional schedule is present; local PlannerInput
@@ -714,10 +978,53 @@ pub fn build_vendor_plan(
 
     let emergency = input.reserve_percent.clamp(5.0, 95.0);
     let smart = smart_setting.max(emergency + 1.0);
+    let use_reserve_hyst = matches!(
+        input.settings.get(SETTING_RESERVE_HYSTERESIS),
+        Some(SettingValue::Bool(true))
+    );
     // Peak shaving is disabled in the local baseline; stock GetPeakShavingC
-    // then returns the reserve Emergency threshold (and UpdateReserveByMode
-    // clamps Original.Emergency >= 10). Keep that effective lower bound.
-    let peak_shaving_c = emergency.max(STOCK_PEAK_SHAVING_C);
+    // returns the reserve Emergency threshold. Default stateless mode keeps
+    // the host-reserve approximation; buffered Original mode uses exact
+    // Original.Emergency = max(calcOriginalSoc(ert), 10).
+    let orig_e = calc_original_soc(emergency.round() as i32).max(10);
+    let orig_sm =
+        (calc_original_soc(smart_setting.round() as i32) as i32).min(STOCK_PLENTY as i32) as i8;
+    let peak_shaving_c = if use_reserve_hyst {
+        orig_e as f64
+    } else {
+        emergency.max(STOCK_PEAK_SHAVING_C)
+    };
+    let surplus_smart = if use_reserve_hyst {
+        orig_sm as f64
+    } else {
+        smart
+    };
+    let (shown_smart, shown_emergency) = if use_reserve_hyst {
+        (orig_sm as f64, orig_e as f64)
+    } else {
+        (smart, emergency)
+    };
+    let seg_proto = SegmentBufferReserve::from_raw_reserve(
+        smart_setting.round() as i32,
+        emergency.round() as i32,
+        STOCK_PLENTY as i8,
+    );
+    // Live comparer state at current SoC (persisted via state_dir when host
+    // provides one and hysteresis mode is on; cold-started otherwise).
+    let state_file = if use_reserve_hyst {
+        input
+            .state_dir
+            .as_deref()
+            .map(|d| std::path::PathBuf::from(d).join("segment_buffer_reserve_v1.txt"))
+    } else {
+        None
+    };
+    let (seg_now, seg_now_rk) = seg_proto.step_persistent(
+        state_file.as_deref(),
+        input.now,
+        (input.soc.round()).clamp(0.0, 100.0) as i32,
+    );
+    let mut seg_fwd = seg_now;
     let floor = crate::optimizer::planner_floor_percent(
         input.reserve_percent,
         input.reserve_margin_percent,
@@ -775,9 +1082,24 @@ pub fn build_vendor_plan(
             slot_secs,
             s1,
         );
-        let surplus_cond =
-            surplus_additional_condition(start, soc, input.capacity_wh, smart, &[], &input.pv);
-        let rk = reserve_kind(soc, emergency, smart);
+        let surplus_cond = surplus_additional_condition(
+            start,
+            soc,
+            input.capacity_wh,
+            surplus_smart,
+            &[],
+            &input.pv,
+        );
+        let rk = if use_reserve_hyst {
+            if start <= input.now && input.now < end_ts {
+                // Current slot: state already advanced once at soc_now above.
+                seg_now_rk
+            } else {
+                seg_fwd.update(soc.round() as i32)
+            }
+        } else {
+            reserve_kind(soc, emergency, smart)
+        };
         let ev_block = input.ev_slots.contains(&start);
         let factors = crate::linrules::FactorInputs {
             buy_price: crate::linrules::BuyPriceFlags {
@@ -898,15 +1220,20 @@ pub fn build_vendor_plan(
     let now_power_w = current.power_w.round() as i32;
     let now_intent = current.intent;
     let reason = format!(
-        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, local spot cache on {} of {} slots, host prices on {}",
+        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, reserve mode {}, local spot cache on {} of {} slots, host prices on {}",
         c1,
         c2,
         STOCK_C3,
         s1,
         s2,
-        STOCK_PEAK_SHAVING_C,
-        smart,
-        emergency,
+        peak_shaving_c,
+        shown_smart,
+        shown_emergency,
+        if use_reserve_hyst {
+            "stock SegmentBuffer hysteresis"
+        } else {
+            "stateless tiers"
+        },
         n_slots - host_fallback_count,
         n_slots,
         host_fallback_count
@@ -1002,9 +1329,15 @@ mod tests {
         assert_eq!(p.label(), "Vendor");
         assert!(!p.description().to_lowercase().contains("emaldo"));
         let specs = p.settings();
-        assert_eq!(specs.len(), 5);
-        for s in &specs {
-            assert_eq!(s.kind, SettingKind::Number);
+        assert_eq!(specs.len(), 6);
+        for (i, s) in specs.iter().enumerate() {
+            if i < 5 {
+                assert_eq!(s.kind, SettingKind::Number);
+            } else {
+                assert_eq!(s.kind, SettingKind::Bool);
+                assert_eq!(s.key, SETTING_RESERVE_HYSTERESIS);
+                assert_eq!(s.default, SettingValue::Bool(false));
+            }
             assert!(s.advanced);
             assert!(!s.label.to_lowercase().contains("emaldo"));
             assert!(!s.help.to_lowercase().contains("emaldo"));
@@ -1323,6 +1656,179 @@ mod tests {
         let p_sr = build_vendor_plan(&inp_sr, &spot).expect("smart reserve plan");
         assert!(p_sr.reason.contains("reserve smart/emergency=30/10%"));
         assert!(api::validate(&p_sr, &inp_sr).is_ok());
+    }
+
+    #[test]
+    fn calc_original_soc_matches_extracted_elf_table() {
+        assert_eq!(calc_original_soc(0), 6);
+        assert_eq!(calc_original_soc(10), 12);
+        assert_eq!(calc_original_soc(25), 27);
+        assert_eq!(calc_original_soc(27), 28);
+        assert_eq!(calc_original_soc(40), 41);
+        assert_eq!(calc_original_soc(56), 56);
+        assert_eq!(calc_original_soc(70), 69);
+        assert_eq!(calc_original_soc(76), 74);
+        assert_eq!(calc_original_soc(100), 97);
+        // Out-of-range clamps input to 0..=100 (and negatives clamp >= 0 in stock).
+        assert_eq!(calc_original_soc(105), 97);
+        assert_eq!(calc_original_soc(-5), 6);
+    }
+
+    #[test]
+    fn segment_buffer_matches_elf_reservekind_vectors() {
+        // `Original` detail `[F, P, Sm, E, Note, LW, LP]` produced by real ELF
+        // UpdateReserveByMode for raw (srt, ert, tplP) = (25,10,98), (76,15,98),
+        // (56,56,98), (70,30,98), (27,10,98), (40,20,80). Expected uint16
+        // ReserveKind outputs are from real 2.36.8 ELF ReserveKind (`0x7d2410`)
+        // executed in Unicorn (derived enum values only; see fixtures README).
+        const ORIG6: [[i8; 7]; 6] = [
+            [100, 98, 27, 12, 15, 10, 5],
+            [100, 98, 74, 17, 15, 10, 5],
+            [100, 98, 56, 56, 15, 10, 5],
+            [100, 98, 69, 31, 15, 10, 5],
+            [100, 98, 28, 12, 15, 10, 5],
+            [100, 80, 41, 22, 15, 10, 5],
+        ];
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u32(&mut self) -> u32 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 32) as u32
+            }
+            fn range(&mut self, n: i32) -> i32 {
+                (self.next_u32() % n as u32) as i32
+            }
+        }
+        fn lcg_seqs(seed: u64) -> Vec<Vec<i32>> {
+            let mut rng = Lcg(seed);
+            let mut seqs: Vec<Vec<i32>> = vec![(0..=105).collect(), (0..=105).rev().collect()];
+            let deltas = [-6, -4, -3, 3, 4, 6];
+            for _ in 0..6 {
+                let mut soc = 50i32;
+                let mut seq = Vec::with_capacity(200);
+                for _ in 0..200 {
+                    let r = rng.range(10);
+                    if r < 4 {
+                        soc += rng.range(5) - 2;
+                    } else if r < 8 {
+                        soc += deltas[rng.range(6) as usize];
+                    } else {
+                        soc = rng.range(106);
+                    }
+                    soc = soc.clamp(0, 105);
+                    seq.push(soc);
+                }
+                seqs.push(seq);
+            }
+            seqs
+        }
+
+        let hex: String = include_str!("vendor_fixtures/rk_buf_expected_lcg.hex")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(hex.len() % 4, 0);
+        let expected: Vec<u16> = hex
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u16::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+
+        let mut idx = 0usize;
+        for (ci, orig) in ORIG6.iter().enumerate() {
+            for seq in lcg_seqs(12345 + (ci as u64) * 977) {
+                // Cold start per sequence: zero currentBuffer, cache.reserveKind=0x800.
+                let mut sb = SegmentBufferReserve::from_original_detail(*orig);
+                for soc in seq {
+                    let got = sb.update(soc);
+                    assert_eq!(
+                        got, expected[idx],
+                        "ci={ci} tick={idx} soc={soc} orig={orig:?}"
+                    );
+                    idx += 1;
+                }
+            }
+        }
+        assert_eq!(idx, 8_472);
+        assert_eq!(idx, expected.len());
+    }
+
+    #[test]
+    fn reserve_hysteresis_setting_uses_original_bands() {
+        let m_today = test_local_midnight();
+        let now = m_today + 12 * 3600;
+        let mut inp = fixture_input(now);
+        inp.reserve_percent = 10.0;
+        let specs = VendorPlanner.settings();
+        let mut stored = BTreeMap::new();
+        stored.insert("smart_reserve".into(), SettingValue::Number(25.0));
+        stored.insert("reserve_hysteresis".into(), SettingValue::Bool(true));
+        inp.settings = api::resolve_settings(&specs, Some(&stored));
+        let spot = spot_mwh_of(&inp);
+        let plan = build_vendor_plan(&inp, &spot).expect("hysteresis plan builds");
+        assert!(api::validate(&plan, &inp).is_ok());
+        // srt=25 -> Original.Smart=27, ert=10 -> Original.Emergency=12, PS.C=12.
+        assert!(
+            plan.reason.contains("peak-shaving floor 12%"),
+            "{}",
+            plan.reason
+        );
+        assert!(
+            plan.reason.contains("reserve smart/emergency=27/12%"),
+            "{}",
+            plan.reason
+        );
+        assert!(plan.reason.contains("stock SegmentBuffer hysteresis"));
+        assert!(!plan.reason.to_lowercase().contains("emaldo"));
+    }
+
+    #[test]
+    fn segment_buffer_persistent_state_is_idempotent_and_recovers_from_garbage() {
+        let dir = std::env::temp_dir().join(format!("lce-vp-segbuf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m_today = test_local_midnight();
+        let base_now = m_today + 12 * 3600;
+        let mut inp = fixture_input(base_now);
+        inp.reserve_percent = 10.0;
+        inp.state_dir = Some(dir.to_string_lossy().into_owned());
+        let mut stored = BTreeMap::new();
+        stored.insert("smart_reserve".into(), SettingValue::Number(25.0));
+        stored.insert("reserve_hysteresis".into(), SettingValue::Bool(true));
+        inp.settings = api::resolve_settings(&VendorPlanner.settings(), Some(&stored));
+        let spot = spot_mwh_of(&inp);
+
+        // Tick 1 then tick 2 (15 min later), then repeat tick 2 (preview/tick retry).
+        inp.soc = 11.0;
+        let p1 = build_vendor_plan(&inp, &spot).unwrap();
+        inp.now = base_now + 900;
+        inp.soc = 13.0;
+        let p2 = build_vendor_plan(&inp, &spot).unwrap();
+        let p2_again = build_vendor_plan(&inp, &spot).unwrap();
+        assert_eq!(p2.now_intent, p2_again.now_intent);
+        assert_eq!(p2.now_power_w, p2_again.now_power_w);
+        assert_eq!(
+            p2.slots.iter().map(|s| s.intent).collect::<Vec<_>>(),
+            p2_again.slots.iter().map(|s| s.intent).collect::<Vec<_>>()
+        );
+        assert!(dir.join("segment_buffer_reserve_v1.txt").exists());
+        let _ = p1;
+
+        // Corrupt state file must not break planning (falls back to cold start).
+        std::fs::write(
+            dir.join("segment_buffer_reserve_v1.txt"),
+            b"not a valid state",
+        )
+        .unwrap();
+        inp.now = base_now + 1800;
+        let p3 = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(api::validate(&p3, &inp).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

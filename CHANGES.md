@@ -94,19 +94,38 @@ solar in planning, and broader vendor MQTT schedule parity.
     best-effort failure handling), preventing fresh-install/cache-gap `M1`
     fallback to today's mean (which alone flipped 61.5% of counterfactual
     current actions on narrow `-18/-16` bands).
-  - Adds five advanced settings (`c1`, `c2`, `s1`, `s2` default `0/0/5/5`,
-    `smart_reserve` default `76`; all default values unchanged from previous
-    hardcoded constants): slots above/below `s1`/`c2` feed `TimeBlockers` and
-    rule flags, `s1` feeds `soc_additional_condition`'s peak window, and
-    `smart_reserve` feeds reserve-kind tiers and surplus conditions. Re-running
-    the Dec 5 4,416-state counterfactual grid with measured `C1/C2/S1/S2` and
-    matching `smart_reserve`/reserve floor raises current-action agreement with
-    the stock-input `linpricetrack` reference from 81.7% / 87.3% to **92.0% /
-    92.4%**, with missed reference discharges (discharge → hold) dropping from
-    33.3% / 17.6% to **0%** and zero hold → discharge false triggers. `Vendor`
-    remains scoped to AI-mode `linpricetrack` (`linscheduled` phone-app / `0x1A`
-    schedule blocks intentionally not implemented). Details and caveats in
-    `docs/VENDOR_PLANS.md` §2.10.
+  - Adds six advanced settings (`c1`, `c2`, `s1`, `s2` default `0/0/5/5`,
+    `smart_reserve` default `76`, `reserve_hysteresis` default `false`; all
+    default values unchanged from previous behavior): slots above/below
+    `s1`/`c2` feed `TimeBlockers` and rule flags, `s1` feeds
+    `soc_additional_condition`'s peak window, and `smart_reserve` feeds
+    reserve-kind tiers and surplus conditions. Re-running the Dec 5 4,416-state
+    counterfactual grid with measured `C1/C2/S1/S2` and matching
+    `smart_reserve`/reserve floor raises current-action agreement with the
+    stock-input `linpricetrack` reference from 81.7% / 87.3% to **92.0% / 92.4%**,
+    with missed reference discharges (discharge → hold) dropping from 33.3% /
+    17.6% to **0%** and zero hold → discharge false triggers. Moving only the
+    `M` split from fixed `13:30` (`k = 54`) to Dec 5's true server `k = 59`
+    (`14:45`) raises both templates to **100.00% (4,416/4,416)** — the entire
+    remaining ~8% was server cached-plan generation timing (`k` = first slot
+    at/after server plan generation, linked to when next-day prices reached the
+    vendor server), not local reserve/budget inputs.
+  - `reserve_hysteresis` (`Bool`, off by default) enables an exact port of stock
+    `SegmentBuffer` reserve hysteresis (`initReserveBuffers` `0x7d0220` +
+    `FindCurrentBuffer` `0x7bbfd8` + `ReserveKind` `0x7d2410` cache semantics)
+    and exact `CalcOriginalSoc` (`0x55fca0`) `Original` threshold derivation
+    (`Original.Smart = min(calcOriginalSoc(srt), 98)`, `Original.Emergency =
+    max(calcOriginalSoc(ert), 10)`, low `10/5`, `Fully` 100), also using
+    `Original.Emergency` as `GetPeakShavingC` and `Original.Smart` in surplus
+    conditions. In this mode `smart_reserve` is raw `srt` (`25` → `27`) and
+    driver reserve floor is raw `ert` (`10` → `12`). Live comparer state
+    persists idempotently per tick in `state_dir`. Verified 8,472/8,472 exact
+    against real 2.36.8 ELF `ReserveKind` calls in unit tests (plus 14,628
+    offline vectors = 23,100 total, 0 mismatches). On rolling Dec 5 trajectories
+    against a `SegmentBuffer` reference at matched `k`, buffered `Vendor`
+    matches 864/864 ticks. `Vendor` remains scoped to AI-mode `linpricetrack`
+    (`linscheduled` phone-app / `0x1A` schedule blocks intentionally not
+    implemented). Details and caveats in `docs/VENDOR_PLANS.md` §2.10.
 - **`Vendor` planner reference-mean alignment fix (surfaced by PR #82 replay tests):**
   `build_vendor_plan` built its `combined` price series stepping from unaligned
   `input.now`, while `local_reference_mean` looked up exact quarter timestamps on the

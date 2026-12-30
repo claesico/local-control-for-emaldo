@@ -2172,8 +2172,9 @@ LevelDB instances with colliding key names and must never be mixed):
 ### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
 
 The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5,
-five opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` defaulting to `0`,
-`0`, `5`, `5` and `smart_reserve` defaulting to `76`) is a local-only
+six opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` defaulting to `0`,
+`0`, `5`, `5`, `smart_reserve` defaulting to `76` and `reserve_hysteresis`
+(`Bool`, default `false`) for exact stock `SegmentBuffer` hysteresis bands) is a local-only
 translation of the stock on-battery AI price-tracking path (`linpricetrack`,
 index 25 of the `lin` arbiter). **Intentional scope:** it models `linpricetrack`
 for units run in AI mode; it does **not** emulate `linscheduled` phone-app /
@@ -2369,7 +2370,9 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   shows exact-default `Original` buffers 5/10/74/17 score worse on FI, which
   may use a filtered/displayed SoC scale; 2/7 remains an FI-calibrated local
   approximation selected on all 12 leave-one-day-out folds, not direct stock
-  `Original` equivalence); emergency = host reserve floor (`input.reserve_percent`,
+  `Original` equivalence — in opt-in `reserve_hysteresis` mode exact
+  `SegmentBuffer` bands with `LW=10, LP=5` replace this stateless tier table,
+  see below); emergency = host reserve floor (`input.reserve_percent`,
   clamped 5..95, host safety); `smart` = `max(smart_reserve setting (default
   STOCK_SMART_DEFAULT=76), emergency + 1)`;
   local `plenty` cut point `98`. Local `reserve_kind` (`vendor_planner.rs`) is a
@@ -2602,27 +2605,115 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
         **92.44%** (`4,082/4,416`), reference discharge row **`0 / 0 / 1,156`**
         (0 missed discharges), reference hold row `2,089 / 124 / 0` (**0 false
         discharges from hold**).
-      - The remaining ~7.6–8.0% divergence is almost entirely charge-side and
-        matches the local `M` single-input ablation (**8.0% / 7.6%** action
-        flips from hardcoded `13:30` vs server `k = 59` split on narrow
-        `Relative` bands) plus stateless `rk` low tiers (`LowProt/LowWarn` `2/7`
-        vs unit `Original` `5/10`). `k` varies server-side by day so cannot be
-        fixed by one constant, and stock's stateful `SegmentBuffer` `rk` and
-        `st_price_track` are not available in `PlannerInput` without reading
-        them from the battery.
+      - **Decomposition of that remaining ~7.6–8.0% divergence — it is 100%
+        the `k` split, not reserve tiers or budget:** re-running real
+        `build_vendor_plan` with only the local `M` split moved from fixed
+        `t_1330` (`k = 54`, `13:30`) to Dec 5's true server split `k = 59`
+        (`14:45`) on the same 4,416-state grid (same measured `C1/C2/S1/S2`
+        settings, same `smart=27`/`reserve=12`, same pure-spot `M1` window):
+        agreement becomes **100.00% (`4,416/4,416`, confusion matrix identity
+        diagonal)** on **both** `-18` and `-8` templates (whether `m1` window
+        stays `[yesterday 13:30, today 24:00)` or uses `[yesterday 13:15, ...)`).
+        Mechanism: slots `54..58` (`13:30`–`14:45`) are `< k = 59` in stock so
+        stock scores them with `M1` (`≈ 3.90`), whereas fixed `13:30` `Vendor`
+        scores them with `M2` (`≈ 2.97`); the lower `M2` raises `p/M - 1` and
+        shifts `Relative` sharply upward on narrow `[-18, -16]` bands (all 5/192
+        band flips live in `54..58`, zero outside). The remaining `k` error is
+        therefore **server cached-plan generation timing**, not local reserve,
+        budget or PV-flag inputs on these states.
+  - **Why `k` varies (server generation time, matching late next-day price
+    availability):** on phone `rpn` cached plans, `k` was already verified to be
+    **the first time-unit slot at/after the server cached plan's generation
+    timestamp** (`k = 54` = `13:30` local on Dec 29 `v2-minute`, `k = 59` =
+    `14:45` on Dec 26, `k = 13` hourly `13:00` bucket on `v3` — §1.7). Dec 5
+    on-battery `prices_data_v6` has `k = 59` (`14:45`) as well. Consistent with
+    delayed Nordpool day-ahead publication or delayed vendor server fetch /
+    plan-build: on days tomorrow's prices reach the vendor server late, its
+    cached plan generation slips from ~`13:30` to e.g. `14:45` and `Relative`
+    switches from `M1` to `M2 = mean(p[k:])` at that later slot. Implications:
+    - Past days' exact `k` cannot be reconstructed from public Nordpool prices
+      alone (it depends on vendor server generation timing), though `M1`/`M2`
+      functional form is exact (`tanh(p/M - 1)`).
+    - Fetching spot directly from Nordpool means **our own** prices are never
+      delayed by vendor server plan generation, but stock's `Relative` band
+      edges on a late-generation day remain anchored to that day's server `k`
+      (not to `13:30` and not to when lce fetched spot). Fixed `13:30` differs
+      from stock only inside `[13:30, k)` on late-generation days (5 quarters
+      on Dec 5, `0.95%` max state error even with imperfect `m1` window start).
+  - **Why `LowProt/LowWarn` `2/7` vs `5/10` tiers alone change `linrules`
+    actions by 0 — and what `SegmentBuffer` actually does:**
+    `reserveKindMap` (`reserve_kind_map` in `linrules.rs`) maps
+    `0x001 → 1` (protection), `0x002 → 2` (warning), `0x004 → 4` (emergency),
+    `0x008 → 5` (smart), `0x010 → 6` (plenty), `0x020 → 7` (fully). With
+    `Vendor`'s fixed flags (`mppt_efficiency = 1`, `is_ev_charging = false`) all
+    `linrules` `mrk` predicates reduce to **`mrk <= 4` vs `mrk == 5` vs
+    `mrk >= 6`** (`< 6`, `<= 5` and `< 7` coincide with these for non-zero
+    mapped codes; `mrk == 4` only appears under `is_ev_charging`, and `Rule1`'s
+    `mrk` checks sit behind `mppt_efficiency == 3`). Codes `1`, `2` and `4`
+    are therefore **one indistinguishable class `mrk <= 4`** to `linrules`, so
+    moving `LowProt/LowWarn` inside that class never flips `Limp.Mode` — this
+    is structural, not an artifact of the Dec 5 grid.
+  - **What DOES cross rule boundaries is hysteresis on `Original` buffer
+    edges — now ported exactly as opt-in `reserve_hysteresis` (`false` by
+    default):** stock `initReserveBuffers` (`0x7d0220`) builds six bands from
+    `Original` `[F, P, Sm, E, Note, LW, LP]`:
+    `0x001 (up=LP+2, lo=0)`, `0x002 (up=LW+3, lo=LP)`, `0x004 (up=E+3, lo=LW)`,
+    `0x008 (up=Sm, lo=E)`, `0x010 (up=P, lo=Sm-3)`, `0x020 (up=F, lo=P-6)`,
+    with `desc` = reverse band order, and `FindCurrentBuffer` (`0x7bbfd8`)
+    keeps `currentBuffer` while `curLo <= soc <= curUp` (stateful hysteresis
+    with 3 pp overlap zones `E..E+3` and `Sm-3..Sm` between the `≤4`/`5`/`≥6`
+    classes: SoC `14` can be `0x004` emergency (`mrk=4`) when rising from below
+    vs `0x008` smart (`mrk=5`) when falling from above). `ReserveKind`
+    (`0x7d2410`) updates `cache.reserveKind` only when `current.Kind` is the
+    concrete `ReserveKind` type (cold-start `soc=0` returns initial `0x800`).
+    `SegmentBufferReserve` in `vendor_planner.rs` implements this exact
+    machine (`int8` wrapping band math included) plus exact
+    `iostate.CalcOriginalSoc` v2 (`0x55fca0`, full 101-entry Unicorn-extracted
+    table) and `UpdateReserveByMode` `Original` derivation:
+    `Original.Smart = min(calcOriginalSoc(raw srt), Plenty=98)`,
+    `Original.Emergency = max(calcOriginalSoc(raw ert), 10)`, `F=100, LW=10,
+    LP=5`. In hysteresis mode `smart_reserve` is raw `srt` (e.g. `25` → `Sm=27`)
+    and host `input.reserve_percent` is raw `ert` (e.g. `10` → `E=12`), and
+    `GetPeakShavingC` (`Original.Emergency` when PS off = `12`) and
+    `surplus_additional_condition` (`Original.Smart`) use those exact values.
+    Live comparer state persists across ticks via
+    `state_dir/segment_buffer_reserve_v1.txt` (atomic temp+rename; validated
+    against current bands; continues only within 1 h and not from future
+    timestamps; stores both pre- and post-update states so repeated calls at
+    the same `now` are idempotent; `state_dir = None` or missing/corrupt/stale
+    file → deterministic cold start at current SoC). Default `false` preserves
+    FI-calibrated `2/7` stateless behavior and §2.11 results.
+    - **Verification:** unit test
+      `segment_buffer_matches_elf_reservekind_vectors` replays **8,472 real
+      2.36.8 ELF `ReserveKind` (`0x7d2410`) outputs** across 6 `Original`
+      configs (including SE4 `27/12` and overlapping `Sm = E = 56`) × 8 SoC
+      sequences (ramps + LCG walks) with **0 mismatches** (checked-in
+      `rk_buf_expected_lcg.hex` holds derived `uint16` enum values only). Offline
+      sweeps also verified 14,628 additional ELF vectors with **0 mismatches**
+      (23,100 ELF calls total) and all band tables byte-identical to
+      `initReserveBuffers`.
+    - **Rolling trajectory check on Dec 5 prices (9 initial SoCs × 96 quarter
+      ticks = 864 ticks, reference `linpricetrack` `rk` driven by persistent
+      `SegmentBuffer`):** persistent stateless `Original` reference vs
+      `SegmentBuffer` reference differed on only **0–1 tick per 96** (1 tick in
+      864 total); `Vendor` with `reserve_hysteresis = true` (`smart_reserve=25`,
+      `reserve=10`, state persisted in `state_dir`) and `k=59` matched the
+      `SegmentBuffer` reference on **864/864 ticks (100.0%)**, whereas
+      stateless `Vendor` differed on that 1 hysteresis-boundary tick. (The
+      static 4,416-state grid above used a stateless `Original` reference `rk`
+      because a single static `(slot, soc)` point has no trajectory history.)
   - **Summary verdict after local fixes:** `Vendor`'s rule/allowance/hysteresis
     engines are exact. For its intended scope (AI-mode `linpricetrack` operation
     without stock schedule blocks, which remains intentionally out of scope per
     project design), local code defects are fixed (negative spot dropped,
     per-kWh/per-MWh host fallback scale mismatch, tariff host mixing in `M`,
-    missing-yesterday `m1` fallback via one-time prefetch) and measured-template
-    settings (`c1..s2`, `smart_reserve`, driver reserve floor near unit emergency
-    reserve) bring Dec 5 counterfactual current-action agreement to **~92%**
-    with **zero missed reference discharges and zero hold→discharge false
-    triggers** on both observed SE4 templates. Defaults stay `0/5` so units
-    without configured thresholds behave as before; remaining error is mainly
-    server-side `k` split timing and unavailable local `SegmentBuffer`/template
-    state.
+    missing-yesterday `m1` fallback via one-time prefetch), exact `SegmentBuffer`
+    reserve hysteresis is available as opt-in `reserve_hysteresis`, and
+    measured-template settings (`c1..s2`, `smart_reserve`, driver reserve floor)
+    bring Dec 5 counterfactual current-action agreement to **~92%** with zero
+    missed reference discharges and zero hold→discharge false triggers — and to
+    **100.00% (4,416/4,416 on both templates)** once the day's server split `k`
+    is known. Defaults stay unchanged so existing behavior is preserved.
 
 ### 2.11 Held-out validation of `Vendor` on FI stock trace (2026-11-29..12-10)
 

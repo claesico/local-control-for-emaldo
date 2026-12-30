@@ -129,3 +129,19 @@ local)`), and the offline persisted-day check (not checked in) anchors its exact
 planner's trademark-safe UI strings, settings, negative/zero spot handling,
 per-MWh host fallback scaling, pure-spot reference means, registration,
 build/validate path, sub-condition helpers and schedule-hysteresis helper.
+
+`rk_buf_expected_lcg.hex` holds **derived enum outputs only** from executing
+stock 2.36.8 `ReserveKind` (`0x7d2410`) in Unicorn (no firmware code, no user or
+correspondent data): for six `Original` reserve threshold configurations
+(derived via real `UpdateReserveByMode` from raw `srt/ert` `(25,10)`, `(76,15)`,
+`(56,56)`, `(70,30)`, `(27,10)` with `Template.Plenty=98`, and `(40,20)` with
+`Plenty=80`), eight SoC input sequences each (cold start `currentBuffer` zero and
+`cache.reserveKind = 0x800` per sequence, `ReserveKind(soc, 50)` with
+`balancingValidate = 0`): ascending `0..=105`, descending `105..=0`, and six
+200-tick LCG walks starting at SoC 50 with per-config LCG seed `12345 + ci*977`
+(LCG `s = s*6364136223846793005 + 1442695040888963407 (mod 2^64)`, `next = s>>32`,
+`range(n) = next % n`; per tick `r = range(10)`: `r < 4` → `+= range(5) - 2`,
+`r < 8` → `+= [-6,-4,-3,3,4,6][range(6)]`, else `soc = range(106)`, clamped
+`0..=105`). Each expected `uint16` is stored as 4 lowercase hex digits
+(8,472 values total). `segment_buffer_matches_elf_reservekind_vectors`
+regenerates the inputs and checks every output exactly.

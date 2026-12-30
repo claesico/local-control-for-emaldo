@@ -35,16 +35,18 @@ const STOCK_C3: f64 = 0.0;
 const STOCK_S1: f64 = 5.0;
 const STOCK_S2: f64 = 5.0;
 
-// Stock iotVer=2 PeakShavingThresholds.Original.C (the discharge energy
-// budget lower SoC threshold in buyadditioncond) and NewSegments reserve
-// thresholds (low battery protection/warning boundaries).
+// Stock iotVer=2 PeakShavingThresholds.Original.C lower bound / emergency
+// fallback (GetPeakShavingC returns the reserve Emergency threshold when peak
+// shaving is disabled, clamped >=10 by UpdateReserveByMode in the stock app
+// path), and NewSegments reserve thresholds.
 const STOCK_PEAK_SHAVING_C: f64 = 10.0;
 // Snapshot `st_price_track` `ReserveThresholds.Filtered` low-battery
-// thresholds (LowBatteryProt=2, LowBatteryWarn=7; the Template/NewSegments
-// defaults are 5/10). Using the filtered 7% warning tier keeps raw SoC 6-7% in
-// warning/emergency rather than treating it as ordinary smart-reserve (`6-10%`
-// was the largest systematic error source on the held-out FI trace; see
-// docs/VENDOR_PLANS.md §2.11). This is a local default, not a live-site claim.
+// thresholds (LowBatteryProt=2, LowBatteryWarn=7; Template/NewSegments defaults
+// and stock Original low fields are 5/10, and runtime ReserveKind uses Original
+// buffers). Follow-up area-A RE showed the exact-default Original 5/10/74/17
+// buffers score worse on the FI trace (which may use a filtered/displayed SoC
+// scale); 2/7 remains an FI-calibrated local approximation, not direct stock
+// Original equivalence. See docs/VENDOR_PLANS.md §2.11.
 const STOCK_LOW_PROT: f64 = 2.0;
 const STOCK_LOW_WARN: f64 = 7.0;
 const STOCK_PLENTY: f64 = 98.0;
@@ -598,6 +600,10 @@ pub fn build_vendor_plan(
 
     let emergency = input.reserve_percent.clamp(5.0, 95.0);
     let smart = STOCK_SMART_DEFAULT.max(emergency + 1.0);
+    // Peak shaving is disabled in the local baseline; stock GetPeakShavingC
+    // then returns the reserve Emergency threshold (and UpdateReserveByMode
+    // clamps Original.Emergency >= 10). Keep that effective lower bound.
+    let peak_shaving_c = emergency.max(STOCK_PEAK_SHAVING_C);
     let floor = crate::optimizer::planner_floor_percent(
         input.reserve_percent,
         input.reserve_margin_percent,
@@ -637,7 +643,7 @@ pub fn build_vendor_plan(
             input.capacity_wh,
             max_soc_threshold,
             input.charge_limit_w.max(1.0),
-            STOCK_PEAK_SHAVING_C,
+            peak_shaving_c,
             tu_ns,
         );
         // Stock `ProvideLoadForecastNext24HoursItem` is actually the rotated
@@ -648,7 +654,7 @@ pub fn build_vendor_plan(
             start,
             soc,
             input.capacity_wh,
-            STOCK_PEAK_SHAVING_C,
+            peak_shaving_c,
             &rels,
             &[],
             &input.pv,

@@ -1444,10 +1444,26 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
   itself has no `ExpiredAt` check (it indexes `DisChargePower[hour]` and applies
   the EV `1000 W` fallback), but the surrounding **`PowerForecastData.Sync`**
   does: zero/past `ExpiredAt` fetches cloud `GetForecastPower` and persists
-  `power_forecast` with a next-local-midnight expiry, while a future `ExpiredAt`
-  skips refresh. `Manual(w,c,d)` can also overwrite all 24 hourly powers +
-  discount. `ForecastChargePower` (`0x5e4830`) was verified to return
-  `techSpecs.MaxBatteryCharging()`.
+  `power_forecast` with a next-local-midnight expiry; a future `ExpiredAt`
+  skips refresh; cloud error returns false with no mutation/persist.
+  `Manual(w,c,d)` overwrites all 24 powers + discount (duration <=0 yields
+  zero `time.Time`). `ForecastChargePower` (`0x5e4830`) returns
+  `techSpecs.MaxBatteryCharging() = min(invertersMaxPower,
+  trunc(float32(GetChargeEnergy()) * BatteryChargeRatio))`; PC1 reference
+  specs: 3×3600 W max (10800 W system), charge ratio 1.6C / discharge 10/7C,
+  bypassWirePower 3600 W/phase, idlePower 200 W, `NeedFullCharge` unconditional
+  true on stock app path (`enablePolicy=false`) → `MaxSoc()=100.0`.
+- **Reserve buffer/SoC scale caveat:** follow-up area-A RE shows
+  `SegmentsData.UpdateReserveByMode` derives `Original.Smart/Emergency` via
+  `calcOriginalSoc(raw export)` (clamped `Original.Emergency >= 10`), copies
+  `Template.Plenty`; normal runtime `ReserveKind`/threshold getters read
+  `Original`/`Balancing` buffers (six `SegmentBuffer` bands over
+  `Original` low fields), not `Filtered`. `Filtered` (`LowProt=2, LowWarn=7` on
+  the SE4 snapshot) is derived/exported state. `GetPeakShavingC` returns
+  reserve `Emergency` when peak shaving is disabled. The FI trace's
+  `soc` scale/persisted `Original` thresholds were not recovered; the local
+  planner's 2/7 tiers are an FI-calibrated approximation to that uncertainty,
+  not direct stock `Original` equivalence.
 - **MCU power loop / `psyche` handler bodies:** on standard MCU hardware
   `DefaultStrategy` sends BMTP `LInControl` (command bytes `{6,0}`) with payload
   `{Select:7, Role:1, Mode, &rawPolicy}` and **no watts/Flag/Duration**; the
@@ -1503,13 +1519,15 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   `GetActualSocConditions = (true,true)`. Effective local reserve thresholds:
   `LowProt=2`, `LowWarn=7` from the snapshot
   `ReserveThresholds.Filtered` fields (the `Template`/`NewSegments` defaults
-  are `LowProt=5`, `LowWarn=10`; §2.11 shows the 5/10 setting misclassifies raw
-  SoC 6-10% as ordinary smart reserve on FI, while 2/7 is selected on every
-  leave-one-day-out fold and materially improves held-out accuracy); emergency
-  = host reserve floor (`input.reserve_percent`, clamped 5..95, host safety);
-  smart = 76 from the captured cloud setting (at least emergency+1);
-  fully=100/plenty=98. `GetPeakShavingC` discharge-budget floor = `10`
-  (iotVer=2 `PeakShavingThresholds.Original.C`).
+  and stock `Original` low fields are `LowProt=5`, `LowWarn=10`; follow-up RE
+  shows exact-default `Original` buffers 5/10/74/17 score worse on FI, which
+  may use a filtered/displayed SoC scale; 2/7 remains an FI-calibrated local
+  approximation selected on all 12 leave-one-day-out folds, not direct stock
+  `Original` equivalence); emergency = host reserve floor (`input.reserve_percent`,
+  clamped 5..95, host safety); smart = 76 from the captured cloud setting (at
+  least emergency+1); fully=100/plenty=98. `GetPeakShavingC` effective
+  discharge-budget/soc-cond floor = `max(emergency, 10)` (stock fallback to
+  reserve `Emergency` when peak shaving disabled, clamped >=10).
 - **Block allowance budgets:** `MaxSoc` = host `max_soc_percent` clamped to the
   planning floor; charge power = host `charge_limit_w`; discharge power =
   `discharge_power_for_block` with the stock empty `power_forecast` behavior
@@ -1681,3 +1699,27 @@ trace. Private follow-up RE notes (`bucket/vendor-re-notes/`, not distributed)
 record all tested alternatives and rejected candidates. Use `Vendor` as a local
 best-effort firmware-behavior emulator, not as a claim that it reproduces every
 stock action or watt.
+
+### 2.12 Follow-up deep-dive notes (private, off-git)
+
+Additional reverse-engineering reports from the four-area audit are kept in the
+private bucket (`bucket/vendor-re-notes/`, gitignored, not distributed):
+`area_scheduled_modes.md`, `area_datasources_conditions.md`,
+`area_limp_power_mapping.md`, `area_reserve_allowance.md`, plus the running
+experiment ledger `TRIED_UNTRIED.md`. Key corrections are folded into §2.9–§2.11:
+- `priceTracking.Name()` is `"ai mode"`; stock logs saying `reserve mode: ai mode`
+  mean local `linpricetrack`, not cloud AI schedule. `server_plan`/`plan_source`
+  in the FI CSV come from HA `schedule_chart` / `EmaldoPlanSourceSensor`; pure
+  `linscheduled` is falsified on FI (0.52–0.57 accuracy vs 0.8109).
+- Stock `soc/surplus` conditions match our Rust translations on 1,105/1,105 FI
+  slots; stock “24h load forecast” is rotated `PowerForecastData.DisChargePower`,
+  `IsEvCharging` is false except HP5000, and `IsSellBackToGridEnabled` is
+  VPP+selling-protect.
+- Standard MCU `LInControl` carries only Mode/Policy; MCU firmware owns watt
+  loops. M3 is load-following/no-export; idle ~190 W is pack housekeeping at
+  zero setpoint. Power bands/prior are calibrated local approximations.
+- Area-A final report verifies `UpdateReserveByMode`/`ReserveKind` formulas,
+  `GetPeakShavingC` emergency fallback, `PowerForecastData.Sync` expiry, PC1
+  techspecs (`MaxBatteryCharging <=10800 W`), and `NeedFullCharge=true` /
+  `MaxSoc=100` on stock app path; SE4 `Original` buffers differ from FI trace
+  behavior, leaving site settings/SoC scale as the principal open unknown.

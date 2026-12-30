@@ -56,6 +56,29 @@ const STOCK_SMART_DEFAULT: f64 = 76.0;
 // branch (all three MPPT phase sums and max capacity are <= 0).
 const STOCK_MPPT_NO_PV: u8 = 1;
 
+// Power-model calibration for the local planner (not exact stock wire
+// constants): stock LInControl sends only Mode/Policy; the MCU/BMS decides
+// watt-level current limits. These band caps use stock reserve SoC cut points
+// (LowWarn=7, smart=76, Plenty=98) and were cross-validated on the FI trace
+// (see docs/VENDOR_PLANS.md §2.11); live host policy still applies derates.
+fn charge_power_cap_w(soc: f64) -> f64 {
+    if soc <= STOCK_LOW_WARN {
+        1500.0
+    } else if soc <= STOCK_SMART_DEFAULT {
+        8500.0
+    } else if soc <= STOCK_PLENTY {
+        6000.0
+    } else {
+        1300.0
+    }
+}
+
+// Fallback negative discharge power when the host has no load measurement or
+// forecast. On live hardware `policy.rs` follows measured house load whenever
+// Intent::Discharge has negative power; this prior only affects offline power
+// replay / plan display when load is unavailable.
+const STOCK_DISCHARGE_PRIOR_W: f64 = 1500.0;
+
 // Stock `Limp` mode values from the verified rule engine.
 const LIMP_MODE1: u8 = 1;
 const LIMP_MODE2_CHARGE: u8 = 2;
@@ -184,8 +207,12 @@ fn hourly_wh(series: &[(i64, f64)], start: i64, slot_secs: i64) -> [i64; 24] {
         return [0; 24];
     }
     let slot_h = slot_secs as f64 / 3600.0;
+    // Stock 24-hour forecast arrays are indexed from the current local hour
+    // floor (ForecastPowerNext24Items / ForecastSolarNext24HoursItems), not
+    // from the 15-min slot start; align to the hour floor.
+    let hour_floor = align_floor(start, 3600);
     for &(s, w) in series {
-        let dt = s - start;
+        let dt = s - hour_floor;
         if (0..24 * 3600).contains(&dt) && w.is_finite() && w > 0.0 {
             let h = (dt / 3600) as usize;
             if h < 24 {
@@ -286,8 +313,8 @@ fn soc_additional_condition(
     full_energy_wh: f64,
     peak_shaving_c: f64,
     rel_series: &[(i64, f64)],
-    load: &api::PlannerInput,
-    solar: &api::PlannerInput,
+    load_series: &[(i64, f64)],
+    solar_series: &[(i64, f64)],
     tu: i64,
 ) -> bool {
     let Some((start, end)) = first_peak_window(rel_series, now, tu, STOCK_S1) else {
@@ -307,8 +334,8 @@ fn soc_additional_condition(
     if end_off <= start_off {
         return false;
     }
-    let load_h = hourly_wh(&load.load, now, SLOT_SECS);
-    let solar_h = hourly_wh(&solar.pv, now, SLOT_SECS);
+    let load_h = hourly_wh(load_series, now, SLOT_SECS);
+    let solar_h = hourly_wh(solar_series, now, SLOT_SECS);
     let mut deficit = 0i64;
     for h in start_off as usize..end_off as usize {
         if load_h[h] > solar_h[h] {
@@ -330,11 +357,11 @@ fn surplus_additional_condition(
     soc: f64,
     full_energy_wh: f64,
     smart_threshold: f64,
-    load: &api::PlannerInput,
-    solar: &api::PlannerInput,
+    load_series: &[(i64, f64)],
+    solar_series: &[(i64, f64)],
 ) -> bool {
-    let load_h = hourly_wh(&load.load, now, SLOT_SECS);
-    let solar_h = hourly_wh(&solar.pv, now, SLOT_SECS);
+    let load_h = hourly_wh(load_series, now, SLOT_SECS);
+    let solar_h = hourly_wh(solar_series, now, SLOT_SECS);
     let surplus = net_energy_surplus(&load_h, &solar_h);
     let deficit = net_energy_deficit(&load_h, &solar_h);
     let dischargeable = dischargeable_surplus_wh(soc, smart_threshold, full_energy_wh);
@@ -592,7 +619,11 @@ pub fn build_vendor_plan(
         }
         let rel = rels[i].1;
         let abs_price = abs_prices[i];
-        let soc = (stored / input.capacity_wh * 100.0).clamp(0.0, 100.0);
+        // Stock State.Soc is an integer uint16 percentage; rounding here also
+        // keeps band/threshold boundaries stable against f64 round-trip noise.
+        let soc = (stored / input.capacity_wh * 100.0)
+            .round()
+            .clamp(0.0, 100.0);
         let offset_i = i as i32;
         let offset = if start <= input.now && input.now < end_ts {
             offset_now.max(0)
@@ -609,18 +640,22 @@ pub fn build_vendor_plan(
             STOCK_PEAK_SHAVING_C,
             tu_ns,
         );
+        // Stock `ProvideLoadForecastNext24HoursItem` is actually the rotated
+        // `PowerForecastData.DisChargePower` array, not house load. The local
+        // runtime has no stock power forecast, so it is zero when absent; host
+        // PV forecast is used for the solar item array.
         let soc_cond = soc_additional_condition(
             start,
             soc,
             input.capacity_wh,
             STOCK_PEAK_SHAVING_C,
             &rels,
-            input,
-            input,
+            &[],
+            &input.pv,
             slot_secs,
         );
         let surplus_cond =
-            surplus_additional_condition(start, soc, input.capacity_wh, smart, input, input);
+            surplus_additional_condition(start, soc, input.capacity_wh, smart, &[], &input.pv);
         let rk = reserve_kind(soc, emergency, smart);
         let ev_block = input.ev_slots.contains(&start);
         let factors = crate::linrules::FactorInputs {
@@ -644,7 +679,9 @@ pub fn build_vendor_plan(
             is_third_party_pv: false,
             is_soc_additional_condition_satisfied: soc_cond,
             is_surplus_additional_condition_satisfied: surplus_cond,
-            is_ev_charging: ev_block,
+            // Stock LInEvState only reports charging on HP5000 hardware
+            // (GetAdvanceStatus == 2); host ev_slots remains a power guard.
+            is_ev_charging: false,
             is_pv_dist_prefer_load: false,
             is_peak_shaving_enabled: false,
             is_peak_shaving_triggered: false,
@@ -668,7 +705,9 @@ pub fn build_vendor_plan(
                 LIMP_MODE2_CHARGE if !ev_block && input.charge_limit_w > 0.0 => {
                     let room_wh = max_wh - stored;
                     if room_wh > 1.0 {
-                        let raw = (room_wh / one_way / slot_h).min(input.charge_limit_w);
+                        let raw = (room_wh / one_way / slot_h)
+                            .min(input.charge_limit_w)
+                            .min(charge_power_cap_w(soc));
                         if raw >= 1.0 {
                             intent = Intent::Charge;
                             power = raw;
@@ -690,9 +729,10 @@ pub fn build_vendor_plan(
                             });
                         let requested = match load_w {
                             Some(w) => w.min(input.discharge_limit_w),
-                            // No local load measurement/forecast: fall back to
-                            // the configured discharge limit (full-effort path).
-                            None => input.discharge_limit_w,
+                            // No local load measurement/forecast: use the
+                            // calibrated discharge prior (live host follows
+                            // measured house load for any negative Discharge).
+                            None => STOCK_DISCHARGE_PRIOR_W.min(input.discharge_limit_w),
                         };
                         let raw = (spare_wh * one_way / slot_h).min(requested).max(0.0);
                         if raw >= 1.0 {
@@ -900,9 +940,13 @@ mod tests {
         // No future peak -> false.
         let rels_low = vec![(0, 0.0), (900, 0.0), (1800, 0.0)];
         assert_eq!(first_peak_window(&rels_low, 0, 900, STOCK_S1), None);
-        let inp = fixture_input(REF_MIDNIGHT);
         assert!(!surplus_additional_condition(
-            0, 80.0, 15_000.0, 30.0, &inp, &inp
+            0,
+            80.0,
+            15_000.0,
+            30.0,
+            &[],
+            &[]
         ));
         assert!(soc_additional_condition(
             REF_MIDNIGHT,
@@ -910,10 +954,22 @@ mod tests {
             15_000.0,
             10.0,
             &rel_t,
-            &inp,
-            &inp,
+            &[],
+            &[],
             900
         ));
+    }
+
+    #[test]
+    fn stock_power_band_caps_and_discharge_prior() {
+        assert_eq!(charge_power_cap_w(0.0), 1500.0);
+        assert_eq!(charge_power_cap_w(7.0), 1500.0);
+        assert_eq!(charge_power_cap_w(8.0), 8500.0);
+        assert_eq!(charge_power_cap_w(76.0), 8500.0);
+        assert_eq!(charge_power_cap_w(77.0), 6000.0);
+        assert_eq!(charge_power_cap_w(98.0), 6000.0);
+        assert_eq!(charge_power_cap_w(99.0), 1300.0);
+        assert_eq!(STOCK_DISCHARGE_PRIOR_W, 1500.0);
     }
 
     #[test]

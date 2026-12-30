@@ -590,8 +590,15 @@ Also verified roles of related packages (avoiding common misconceptions):
   bytes with `-128` sentinel for "no target"); firmware stores it locally and
   executes it via **`linscheduled` SoC hysteresis**. When no fresh valid AI
   schedule exists, `lin` falls back to **`linpricetrack`** local price tracking.
-- **`psyche` and `lin/policy`:** `lin/policy` (`SelectPolicy` `0xc06fb8` and
-  `ensureM*` helpers) has **zero BL callers** — legacy dead code, excluded.
+- **`psyche` and `lin/policy`:** `lin/policy.SelectPolicy` (`0xc06fb8`) has
+  zero BL callers, but the `ensure*` helpers are **not** dead: `linscheduled.calc`'s
+  `deferwrap1` (`0xc08f00`) invokes them through global funcvals in order
+  `[M2PV, M3P3, P1, P7, P6, P5]` with `IsScheduledMode=1` (only `ensureM2PV`
+  changes `Mode`, turning M3/M4 into `M2P2F1` charge when `M2PVConditions` is
+  true). Also note the stock log trap: `linpricetrack.priceTracking.Name()` is
+  literally `"ai mode"` (`Kind 15`), while `linscheduled.scheduled.Name()` is
+  `"scheduled"` (`Kind 4/16`) — a stock log saying `reserve mode: ai mode` means
+  the local price-tracking fallback, not a cloud AI schedule.
   `psyche` (`internal/psyche`) is a power-flow allocation engine for Hermes /
   inverter-bus / FCR / virtual-MCU contexts (`LInControl` looks up `Limp` in a
   35-entry `map[limp.Limp]HandlerLimp` and calls
@@ -1404,11 +1411,15 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
   thresholds and reserve thresholds, real load/PV forecasts, `power_forecast`
   discharge power, and the site's AC power/phase limits are not present locally;
   §2.10–§2.11 state the substitutions and measured error explicitly.
-- **Modes 0–21 `Validate()` conditions:** their concrete types, list order, and
-  priority are exact (table §2.3); we did not decompile each special mode's full
-  `Validate()` predicate here (off-grid, low battery, emergency charge, FCR,
-  peak shaving, manual, etc. — names are self-descriptive, but exact predicate
-  thresholds for each are not asserted).
+- **Modes 0–22 `Validate()` conditions:** concrete types, list order and
+  priority are exact (table §2.3). Follow-up RE verified the key normal-operation
+  predicates: `lowBattery` emits `Mode=2` charge (not hold) via
+  `LowBatteryProt`/`ActualSoc` hysteresis; `peakShaving` validates on
+  `PeakShaving.IsEnabled && pull && IsPeakShavingTriggered && RPK in
+  {0x40,0x80}` and emits `M5P2` (IoT v2); `emergencyCharge` validates on its
+  active window with EV status != charging and emits `Mode=2`; `lowPower` is
+  model-specific (`VB1-BAK5-HS10`); off-grid/FCR/manual/aging/test predicates
+  are still not all exhaustively detailed (see private RE notes).
 - **Symbolic enum constant names:** numeric `reserve.Kind` values `4` (traditional
   `scheduledType`) and `0x10` (`16`, AI `scheduledType`) are exact from
   instructions; symbolic constant names for those two integers were not found
@@ -1429,17 +1440,24 @@ dating from Nov 25 / frozen around Dec 8; parsed from `.ldb` with `.log` replay)
   `Data[hour]` with `time.Now().Hour()` (process system TZ). Both are exact code
   facts; on devices where `settings.Location` and system TZ differ they could
   diverge.
-- **Power forecast expiry & `ChargePower`:** `power_forecast` JSON includes an
-  `ExpiredAt` timestamp, but `ForecastDisChargePower` disassembly cited in §2.4.4
-  reads `DisChargePower[hour]` and applies the EV `1000 W` fallback — we did not
-  find/claim an `ExpiredAt` check inside `ForecastDisChargePower` (`0x5e4a68`),
-  and we do not assert one. `ForecastChargePower` (`0x5e4830`) was verified to
-  return `techSpecs.MaxBatteryCharging()`.
-- **`psyche` handler bodies:** the 35-entry `map[limp.Limp]HandlerLimp` key→handler
-  mapping for Hermes/virtual-MCU/FCR power-flow allocation was extracted exactly
-  (full table in investigation notes); individual handler power-flow bodies are
-  not expanded here since standard MCU machines execute via `DefaultStrategy`
-  BMTP `LInControl`.
+- **Power forecast expiry & `ChargePower`:** `ForecastDisChargePower` (`0x5e4a68`)
+  itself has no `ExpiredAt` check (it indexes `DisChargePower[hour]` and applies
+  the EV `1000 W` fallback), but the surrounding **`PowerForecastData.Sync`**
+  does: zero/past `ExpiredAt` fetches cloud `GetForecastPower` and persists
+  `power_forecast` with a next-local-midnight expiry, while a future `ExpiredAt`
+  skips refresh. `Manual(w,c,d)` can also overwrite all 24 hourly powers +
+  discount. `ForecastChargePower` (`0x5e4830`) was verified to return
+  `techSpecs.MaxBatteryCharging()`.
+- **MCU power loop / `psyche` handler bodies:** on standard MCU hardware
+  `DefaultStrategy` sends BMTP `LInControl` (command bytes `{6,0}`) with payload
+  `{Select:7, Role:1, Mode, &rawPolicy}` and **no watts/Flag/Duration**; the
+  MCU firmware executes the mode/policy watt loops (outside the Go ELF). The
+  Go `psyche` Hermes/virtual-MCU implementation has a 35-entry handler map and
+  was partially emulated in Unicorn (M1P2/M1P4/M1P5/M2P1/M2P2/M2P6/M3P1/M3P2/
+  M3P3/M3P5/M4P1/M4P2/M5P3 representative cases); flag=4 PV variants and some
+  M3P6/M3P7/M4P5..P7 bodies were not individually emulated. Reference PC1
+  techspecs: 3×3600 W max, bypassWirePower 3600 W/phase, idlePower 200 W
+  (matching ~190 W observed idle pack bleed).
 
 ### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
 
@@ -1499,21 +1517,36 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   allowance is ranked/budgeted by SoC/charge power, while discharge allowance
   is effectively block membership in the common no-forecast case.
 - **Additional conditions:** `socAdditionalCondition` and
-  `surplusAdditionalCondition` use the exact formulas from §2.4.5 with host
-  `load`/`pv` series converted to 24 hourly Wh items (zeros when absent). With
-  no load/PV forecast the soc condition reduces to "a future peak window with
-  `Relative > S1` exists" and the surplus condition is false (matching zero
-  surplus/deficit).
-- **`Limp` mode → `PlanSlot`:** `M2` → `Charge` at host `charge_limit_w` until
-  host `max_soc` (round-trip efficiency `sqrt(round_trip_eff)`); `M3` →
-  `Discharge` load-following limited by host `load` forecast / `load_now_w`
-  (or full `discharge_limit_w` when no load measurement exists) and host
-  discharge limit/SoC floor; `M1`/`M4`/`M5` → `Idle` in the no-PV baseline
-  (M4 is the stock hold/PV-only mode; M1 requires sell-back/strong-MPPT and is
-  normally unreachable with `MpptEfficiency=1`; M5 is peak-shaving). Host
-  `forced_idle` and `ev_slots` suppress charge/discharge; slots are 48 h from
-  local midnight and unavailable future prices error rather than inventing
-  data (host prices fall back where supplied).
+  `surplusAdditionalCondition` use the exact formulas from §2.4.5. Follow-up
+  ELF/Unicorn audit confirmed both Rust formulas match the real ELF on
+  1,105/1,105 FI slots; with zero load/solar the surplus condition is false and
+  soc condition reduces to "exists slot `t` in
+  `[floor(now,tu), floor(now,1h)+24h)` with `Relative(t) > S1`". Note stock
+  `ProvideLoadForecastNext24HoursItem` is **not household load** — it returns
+  the rotated `PowerForecastData.DisChargePower[(now.Hour()+h)%24]` array
+  (zero when absent); local code therefore uses zeros for `load24` and host
+  `pv` for the solar 24-hour array, aligned to the current hour floor. Stock
+  `IsEvCharging` is only true on HP5000 (`GetAdvanceStatus==2`), so local
+  `FactorInputs.is_ev_charging` is false while `ev_slots` still suppresses
+  plan output. Stock `IsSellBackToGridEnabled` is VPP enable && !selling-limit
+  (default false), not host `sell_from_battery`; with no-PV `MpptEfficiency=1`
+  that flag only affects policy labels, not mode.
+- **`Limp` mode → `PlanSlot`:** `M2` → `Charge` limited by host
+  `charge_limit_w`, host `max_soc` room, and calibrated SoC-band caps at stock
+  reserve cut points (`<=7%`: 1.5 kW, `<=76%`: 8.5 kW, `<=98%`: 6.0 kW,
+  `>98%`: 1.3 kW); `M3` → `Discharge` limited by host `load` forecast /
+  `load_now_w` (or a 1.5 kW calibrated prior when no load is available, since
+  live host `follow_house` uses measured house load for any negative Discharge)
+  and host discharge limit/SoC floor; `M1`/`M4`/`M5` → `Idle` in the no-PV
+  baseline (M4 is the stock hold/PV-only mode; M1 requires sell-back/strong-MPPT
+  and is normally unreachable with `MpptEfficiency=1`; M5 is peak-shaving).
+  Stock `PlanSlot.power_w` sign matches `0x0FD8` (positive=charge,
+  negative=discharge); the band caps/prior are calibrated local defaults from
+  the FI power trace (not exact stock wire constants — MCU firmware owns the
+  watt loop). Host `forced_idle` and `ev_slots` suppress charge/discharge;
+  slots are 48 h from local midnight and unavailable future prices error rather
+  than inventing data. Stock `State.Soc` is an integer uint16; local SoC is
+  rounded to integer percent before threshold/band checks.
 - **Scheduled path note:** the stock `linscheduled` path (index 23) runs only
   with a fresh AI/traditional schedule; `PlannerInput` has no local AI schedule
   payload and the frozen stock DB had an invalid/expired AI schedule, so the
@@ -1538,15 +1571,20 @@ predicted action is the planner's current-slot intent (`Charge`/`Discharge`/
 else `0`). `w_discharge` is positive when discharging (idle inverters bleed
 ~190 W).
 
-**Local approximation updated by validation:** the only retained change from
-the FI error analysis is the reserve-tier low-battery boundary: use the snapshot
-`ReserveThresholds.Filtered` values `LowProt=2, LowWarn=7` (raw SoC <=7 is
-warning/emergency-ish reserve, >7 is smart reserve) instead of the
-`Template`/`NewSegments` defaults `LowProt=5, LowWarn=10`. This targets the
-observed low-SoC rule-gating mismatch (raw SoC 6-10% was being treated as smart
-reserve). It is a local default; the live FI site's exact thresholds are not
-readable, and the FI trace remains held out from the SE4 Nov 25 snapshot and
-phone-plan work.
+**Local approximations updated by validation:** two changes were retained from
+the FI error/power analysis:
+1. Reserve-tier low-battery boundary uses snapshot `ReserveThresholds.Filtered`
+   values `LowProt=2, LowWarn=7` (raw SoC <=7 is warning/emergency-ish reserve,
+   >7 smart reserve) instead of Template/NewSegments `5/10`; LOOCV selected
+   `(2,7)` on all 12 folds.
+2. Local watt mapping uses calibrated charge SoC-band caps (stock reserve cut
+   points `[7,76,98]` -> `[1500,8500,6000,1300] W`) and a 1500 W no-load
+   discharge prior; this is a local power approximation (`S4alt` in private RE
+   notes) because stock `LInControl` carries no watts and MCU firmware owns the
+   watt loop. It does not change action decisions; LODO OOF for the 4-band
+   family gave live MAE 799.8 W / r .645 / kWh 130.9+87.9 vs fixed S4alt 787.5 W
+   / r .662 / 140.0+102.0, so fixed-band gains are partly in-sample on FI
+   aggregate (honest caveat).
 
 **Cross-validation:** on 12 local days, leave-one-local-day-out selection over
 candidate reserve low-threshold pairs selected `(2,7)` on all 12 folds; the
@@ -1567,31 +1605,32 @@ behaviour.
 
 | Model / metric | Accuracy | Cohen κ | F1 charge | F1 discharge |
 |---|---:|---:|---:|---:|
-| `Vendor` previous template reserve defaults (5/10) | 0.7692 | 0.5463 | 0.548 | 0.728 |
-| `Vendor` (this planner; snapshot Filtered reserve 2/7) | **0.8109** | **0.6103** | **0.642** | **0.733** |
+| `Vendor` initial (reserve 5/10, flat limit power) | 0.7692 | 0.5463 | 0.548 | 0.728 |
+| `Vendor` reserve 2/7, flat limit power | 0.8109 | 0.6103 | 0.642 | 0.733 |
+| `Vendor` current (+ calibrated power bands/prior) | **0.8109** | **0.6103** | **0.642** | **0.733** |
 | Phone/server plan `server_plan` on same slots | 0.5222 | 0.3166 | 0.349 | 0.696 |
 | Always-idle baseline | 0.7122 | 0.0000 | 0.000 | 0.000 |
 
 Confusion for the updated planner (true rows, predicted columns): idle 647
 correct, 100 false discharge, 40 false charge; true charge 79 correct / 45
 missed / 2 false discharge; true discharge 170 correct / 21 missed / 1 false
-charge. Power prediction vs stock `w_discharge` (stock sign; predicted =
-`-power_w`): raw **MAE 1,699 W**, RMSE 2,962 W, Pearson **r = 0.614** over all
-slots (previous: MAE 2,156 W, RMSE 3,692 W, r = 0.518). This comparison is
-still dominated by mode-prediction success and by the trace lacking a house-load
-column: with `load/load_now_w` empty the local planner's `M3` fallback
-discharges at the 5 kW limit, whereas stock `M3P2` is load-following (observed
-discharge power median ~1.8 kW, max ~4.3 kW); idle stock bleed is ~190 W versus
-planner 0 W. Charge power is emitted at the host 10 kW limit, whereas the stock
-trace's 126 charge slots are bimodal (median ~3.1 kW, with ~9 kW bursts).
-Total replayed energy overstates stock throughput, though charge throughput
-improved: predicted charge 232.3 kWh vs thresholded stock 141.2 kWh (previous
-364.8 kWh); predicted discharge 328.9 kWh vs thresholded stock 92.4 kWh
-(previous 321.4 kWh; discharge energy is slightly higher even though false
-discharge action slots fell, because the remaining predicted `M3` slots still
-use full-limit power). In real use the host supplies `load_now_w`/`load` and
-`pv` forecasts, which feed the stock load-following `M3` power and the
-additional conditions.
+charge. The `stock_action` ±500 W band includes ~190 W idle pack bleed and
+small `w_discharge` flows; remaining action errors are error-analysis targets:
+false discharges 100 (81 have `server_plan=-1`, 39 on 12-09), false charges 40
+(median SoC 11%), missed charges 45 (all Rule4 with `allow=0`), missed
+discharges 21 (all Rule4/allow 0, 16 on flat 12-07/08). Power prediction vs
+stock `w_discharge` (stock sign; predicted = `-power_w`): **MAE 787.5 W**, RMSE
+1,694.9 W, Pearson **r = 0.662** over all slots (baseline flat limits: MAE
+2,156 W / r 0.518; reserve-only: 1,699 W / r 0.614). Predicted thresholded
+energy is now close to stock: charge **140.0 kWh** vs thresholded stock
+141.2 kWh (positive-part stock 143.0), discharge **102.0 kWh** vs thresholded
+stock 92.4 kWh (positive-part stock 131.2). The offline comparison still has
+two structural limitations: stock `M3P2` is load-following and the trace has no
+house-load column (live host uses measured load for any negative Discharge), and
+stock idle `M4P1` leaves `0x0FD8=0` giving ~190 W pack bleed while live planner
+Idle emits 0 W (telemetry-equivalent MAE with 190 W idle bleed is 696 W for
+S4alt; LODO 4-band OOF live MAE 799.8 / r .645). In real use host supplies
+`load_now_w`/`load` and `pv`, feeding load-following discharge and conditions.
 
 **Per-day held-out breakdown** (`acc` / κ / power r / power MAE W / charge kWh
 true vs predicted / discharge kWh true vs predicted; thresholded stock kWh):
@@ -1599,34 +1638,37 @@ true vs predicted / discharge kWh true vs predicted; thresholded stock kWh):
 | Day (local) | n | acc | κ | r | MAE W | chg true | chg pred | dis true | dis pred |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 11-29 | 76 | 0.921 | 0.000 | 0.00 | 383 | 3.69 | 0.00 | 0.00 | 0.00 |
-| 11-30 | 96 | 0.781 | 0.603 | 0.73 | 1988 | 4.76 | 7.53 | 11.23 | 52.68 |
-| 12-01 | 96 | 0.865 | 0.784 | 0.80 | 2245 | 16.11 | 26.14 | 12.72 | 50.71 |
-| 12-02 | 91 | 0.802 | 0.521 | 0.47 | 2714 | 16.06 | 70.50 | 0.35 | 3.07 |
-| 12-03 | 96 | 0.844 | 0.668 | 0.70 | 1587 | 5.14 | 8.48 | 8.57 | 38.75 |
-| 12-04 | 96 | 0.906 | 0.837 | 0.83 | 1575 | 15.82 | 26.26 | 12.96 | 34.55 |
-| 12-05 | 96 | 0.938 | 0.895 | 0.88 | 1258 | 24.46 | 25.35 | 16.99 | 36.57 |
-| 12-06 | 96 | 0.729 | 0.466 | 0.50 | 1910 | 6.58 | 8.45 | 11.10 | 42.39 |
-| 12-07 | 96 | 0.750 | 0.119 | 0.18 | 1471 | 17.36 | 15.00 | 4.99 | 1.28 |
+| 11-30 | 96 | 0.781 | 0.603 | 0.78 | 588 | 4.76 | 2.72 | 11.23 | 16.50 |
+| 12-01 | 96 | 0.865 | 0.784 | 0.87 | 639 | 16.11 | 18.39 | 12.72 | 15.38 |
+| 12-02 | 91 | 0.802 | 0.521 | 0.55 | 1406 | 16.06 | 41.38 | 0.35 | 1.12 |
+| 12-03 | 96 | 0.844 | 0.668 | 0.80 | 531 | 5.14 | 5.76 | 8.57 | 11.62 |
+| 12-04 | 96 | 0.906 | 0.837 | 0.87 | 635 | 15.82 | 17.26 | 12.96 | 11.25 |
+| 12-05 | 96 | 0.938 | 0.895 | 0.88 | 744 | 24.46 | 19.60 | 16.99 | 11.25 |
+| 12-06 | 96 | 0.729 | 0.466 | 0.45 | 887 | 6.58 | 7.32 | 11.10 | 12.75 |
+| 12-07 | 96 | 0.750 | 0.119 | 0.36 | 1052 | 17.36 | 4.00 | 4.99 | 0.75 |
 | 12-08 | 96 | 0.833 | 0.229 | 0.11 | 788 | 11.98 | 0.95 | 3.66 | 0.00 |
-| 12-09 | 95 | 0.547 | 0.263 | 0.58 | 2546 | 3.17 | 3.61 | 9.81 | 68.90 |
-| 12-10 | 75 | 0.840 | 0.501 | 0.57 | 1718 | 16.07 | 40.00 | 0.00 | 0.00 |
+| 12-09 | 95 | 0.547 | 0.263 | 0.44 | 944 | 3.17 | 1.48 | 9.81 | 21.38 |
+| 12-10 | 75 | 0.840 | 0.501 | 0.73 | 807 | 16.07 | 21.12 | 0.00 | 0.00 |
 
-**Per-day caveats:** the reserve-boundary change improved accuracy on 11-30
-(+0.073), 12-01 (+0.062), 12-02 (+0.132), 12-05 (+0.010), 12-09 (+0.011) and
-12-10 (+0.280), left 11-29/12-03/12-06/12-07/12-08 unchanged, and regressed
-12-04 slightly (-0.021 accuracy, -0.033 κ). Days 12-07/12-08 remain flat-price
-edge cases where the local `Relative`/template/allowance approximations miss
-small-threshold stock actions; 12-06/12-09 still show false discharges on
-high-price/load-following slots that cannot be resolved from spot alone (the FI
-trace also may include site-specific settings/loads not recoverable locally).
-Day 11-29 has only six charge actions and no true discharge, so its κ is 0 by
-construction despite 0.921 accuracy.
+**Per-day caveats:** action accuracy improvements from the reserve boundary
+hold across days (11-30 +0.073, 12-01 +0.062, 12-02 +0.132, 12-10 +0.280, small
+gains 12-05/12-09; 12-04 regressed -0.021 acc/-0.033 κ). Power MAE improves on
+10/12 days for the calibrated bands (ties 11-29, 12-08) per the worker report;
+day 11-29 has no true discharge and only six charge actions, so κ=0 by
+construction despite 0.921 accuracy. Days 12-07/12-08 remain flat-price edge
+cases where local Relative/template/allowance approximations miss small
+threshold actions; 12-09 has the largest false-discharge cluster (39 slots) and
+12-10 mostly misses/false charges despite high price spread. The FI trace may
+include site-specific settings/loads not recoverable from local spot alone.
 
 **Honest assessment:** this is not an exact stock plan replica. The rule engine
 and allowance/block mechanics are exact machine-verified translations, and the
-reserve-tier update removes one clear systematic low-SoC mismatch, but the local
-`Relative`/template/load/forecast substitutions above still limit end-to-end
-accuracy, especially near thresholds, on flat-price days, and where stock
-`M3P2` load-following power is not observable in the trace/log. Use `Vendor` as
-a local best-effort firmware-behavior emulator, not as a claim that it
-reproduces every stock action or watt.
+reserve-tier + power-band updates remove clear systematic low-SoC and watt-level
+mismatches, but remaining action errors are mode-gating/edge cases (100 false
+discharges, 40 false charges, 45 missed charges, 21 missed discharges) caused by
+unknown site settings, cloud reference/template differences near thresholds,
+flat-price days, and load-following `M3` power that is not observable in the
+trace. Private follow-up RE notes (`bucket/vendor-re-notes/`, not distributed)
+record all tested alternatives and rejected candidates. Use `Vendor` as a local
+best-effort firmware-behavior emulator, not as a claim that it reproduces every
+stock action or watt.

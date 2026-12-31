@@ -351,6 +351,12 @@ impl api::Planner for SimplePlanner {
                     stored_cost = withdraw(stored, stored_cost, stored - after);
                     stored = after;
                 }
+                let beyond = -power - (load - pv).max(0.0);
+                let sell_w = if intent == Intent::Discharge && beyond > 50.0 {
+                    Some(beyond)
+                } else {
+                    Some(0.0)
+                };
                 slots.push(PlanSlot {
                     start,
                     price,
@@ -361,6 +367,7 @@ impl api::Planner for SimplePlanner {
                     reserved_up_w: None,
                     reserved_down_w: None,
                     balancing_revenue_eur: 0.0,
+                    sell_w,
                 });
             }
             Pass {

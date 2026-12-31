@@ -141,9 +141,11 @@ fn charge_power_cap_w(soc: f64) -> f64 {
 }
 
 // Fallback negative discharge power when the host has no load measurement or
-// forecast. On live hardware `policy.rs` follows measured house load whenever
-// Intent::Discharge has negative power; this prior only affects offline power
-// replay / plan display when load is unavailable.
+// forecast. `Vendor` marks all `Discharge` slots with `sell_w = Some(0.0)` so
+// the live host follows measured house load (stock M3P3 is
+// `fullEffortLoadWithoutSell`, which never exports battery power to the grid
+// even when host `sell_from_battery` is on); this prior only affects offline
+// power replay / plan display when load is unavailable.
 const STOCK_DISCHARGE_PRIOR_W: f64 = 1500.0;
 
 // Stock `Limp` mode values from the verified rule engine.
@@ -1566,6 +1568,13 @@ pub fn build_vendor_plan(
             reserved_up_w: None,
             reserved_down_w: None,
             balancing_revenue_eur: 0.0,
+            // Stock M3P3 (`fullEffortLoadWithoutSell`) discharges to follow
+            // house load, never to sell into the grid: mark house-covering.
+            sell_w: if intent == Intent::Discharge {
+                Some(0.0)
+            } else {
+                None
+            },
         });
     }
 
@@ -2607,5 +2616,36 @@ mod tests {
         assert!(log.stats().1 > before_off);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vendor_discharge_slots_are_marked_house_covering_through_planner_run() {
+        let mut inp = fixture_input(test_local_midnight() + 12 * 3600);
+        inp.sell_from_battery = true;
+        let plan = build_vendor_plan(&inp, &spot_mwh_of(&inp)).unwrap();
+        let dis = plan
+            .slots
+            .iter()
+            .filter(|s| s.intent == Intent::Discharge)
+            .count();
+        assert!(dis > 0, "fixture should contain discharge slots");
+        for s in &plan.slots {
+            if s.intent == Intent::Discharge {
+                assert_eq!(s.sell_w, Some(0.0));
+            } else {
+                assert_eq!(s.sell_w, None);
+            }
+        }
+
+        // Full host registry path (`run` -> `from_api_plan`) keeps the marker.
+        let (host_plan, used) = crate::planners::run(PLANNER_ID, &inp);
+        assert_eq!(used, PLANNER_ID);
+        for s in &host_plan.slots {
+            if s.intent == crate::optimizer::Intent::Discharge {
+                assert_eq!(s.sell_w, Some(0.0));
+            } else {
+                assert_eq!(s.sell_w, None);
+            }
+        }
     }
 }

@@ -2460,7 +2460,11 @@ Implemented modules (all pure Rust, no Unicorn dependency at runtime):
   Pre-0.40.1 `Vendor` mapped every `M3` to `Discharge` regardless of `policy`,
   which our independent Unicorn runs of 2.36.8 `psyche` handlers showed is
   **wrong** for `M3P1`/`M3P2` on houses with `ensureLoadPower == 0` (§2.10.1).
-  `PlanSlot.power_w` sign is positive=charge, negative=discharge; the band caps
+  `PlanSlot.power_w` sign is positive=charge, negative=discharge; all
+  `Vendor` `Discharge` slots carry `sell_w = Some(0.0)` so the host's
+  house-following zero-export dispatch runs even when host
+  `sell_from_battery` is `true` (stock M3P3 `fullEffortLoadWithoutSell`
+  follows load and never exports battery power to grid). The band caps
   and discharge power mapping remain calibrated local approximations (stock
   `LInControl` carries mode/policy while `psyche` or HP5000 MCU maps them to
   power setpoints). Host `forced_idle` and `ev_slots` suppress charge/discharge;

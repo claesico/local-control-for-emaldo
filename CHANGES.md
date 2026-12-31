@@ -1,4 +1,10 @@
-## Unreleased
+## v0.40.2 — 2026-12-31
+
+Patch release: persist server `C1..S2` price templates to disk and feed them
+to `Vendor` via an offline local cache bridge (plus planner debug logging),
+and ship the `psyche`-verified `M3P3` discharge gating, policy flag defaults
+and local 7-day load power forecast changes already on `main`.
+
 
 - **Server `C1..S2` price-template persistence, offline `Vendor` cached-template
   bridge and opt-in planner debug logging:**

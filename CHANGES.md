@@ -1,3 +1,45 @@
+## v0.40.3 — 2026-12-31
+
+Patch release: fix unintended battery export to the grid during house-covering
+discharge slots from `api::Planner` planners (`pendulum` and `Vendor`) when
+`policy.optimizer.sell_from_battery` is `true`.
+
+- **Root cause:** `policy.rs` only runs its measured-house-load following +
+  zero-grid-export feedback (`follow_house` + `zero_aim_range`) on a planned
+  `Discharge` slot when `covers_house` is true, which with `sell_from_battery`
+  `true` requires `PlanSlot.sell_w == Some(0)`. The plugin planner API type
+  `lce_planner_api::PlanSlot` had no `sell_w` field and `planners::from_api_plan`
+  hardcoded `sell_w: None`, so every `pendulum` discharge ran as fixed planned
+  setpoint power with no load following and no grid-zero feedback, exporting
+  surplus battery power above real house load to the grid.
+- **Fix:**
+  - Added optional `sell_w: Option<f64>` (`#[serde(default)]`) to
+    `lce_planner_api::PlanSlot` and mapped it in `planners::to_api_plan` and
+    `planners::from_api_plan` (previously hardcoded `None`). Semantics match
+    built-in `dp.rs`: `Some(0.0)` = house-covering, `Some(w > 0)` = intentional
+    grid sale, `None` = legacy unmarked behavior.
+  - Added host `PendulumAdapter` wrapping `pendulum-planner` that fills
+    `sell_w` from `pendulum`'s own optimal-path per-slot grid `export_wh`
+    (divided by slot hours, with the same `50 W` sale deadband as `dp.rs`), and
+    replicates `lce::annotate` balancing fields. All other plan fields are
+    identical to upstream `PendulumPlanner` (covered by test).
+  - `Vendor` marks every `Discharge` slot `sell_w = Some(0.0)` because stock
+    `M3P3` (`fullEffortLoadWithoutSell`) follows load and never sells to grid.
+  - `Simple` marks slots with the `dp.rs` `beyond > 50 W` formula; `Phone`
+    keeps `sell_w: None` (unchanged pre-existing schedule semantics).
+  - `sell_from_battery: true` itself is left unchanged on live configs:
+    genuine planned sales from `pendulum` (`export_w > 50 W`) still export as
+    planned, while house-covering slots no longer spill to grid.
+- **Verification on own battery (SE4, 2026-12-31 morning):** reconstructed the
+  exact `PlannerInput` at `08:45/09:00/09:15/09:30 UTC` (slot counts `249/248/
+  247/246` match `writes.log` exactly; setpoints `-552/-496/-505` W match
+  logged writes) and executed `pendulum-planner 0.1.1`: every morning
+  discharge slot had internal `export_wh == 0` (`any export > 1 Wh = 0` across
+  2 h and all capacity/bleed variants), proving `pendulum` planned house-
+  covering discharge while live battery exported `~0.21 kWh` to grid in that
+  window purely due to the missing `sell_w` marker. Live config `sell_from_battery`
+  and planner `pendulum` are untouched by `install.sh` updates.
+
 ## v0.40.2 — 2026-12-31
 
 Patch release: persist server `C1..S2` price templates to disk and feed them

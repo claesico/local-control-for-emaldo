@@ -3268,17 +3268,22 @@ not just one prior day).
 #### `Vendor` settings (`threshold_source`, `template_kind`, `debug_logging`)
 
 - `threshold_source` (`Choice`, advanced, default `"cached_template"`):
-  - `"cached_template"`: reads `vendor_cloud_price_template.json` from
+  - `"cached_template"` (UI label "Published by vendor (cached server
+    template)"): reads `vendor_cloud_price_template.json` from
     `prices::local_cache_dir()` (the local spot-cache/config directory; no
     network, no tokens). If missing, unreadable, non-JSON or incomplete in
     `c1,c2,s1,s2`, falls back to the `c1/c2/s1/s2` `Number` settings (`0/0/5/5`
     by default) and records `"manual settings (no readable cached template)"`
     in `plan.reason`.
-  - `"settings"`: never reads the file; always uses the `c1/c2/s1/s2` settings.
-  - Staleness: like stock `st_price_track` (which keeps using the last imported
-    template until the next import), a cached file is not expired on a short
-    TTL; its `fetched_at` age in seconds is reported in `plan.reason` and the
-    debug line so staleness is always visible.
+  - `"local_econ"` (UI label "Calculated locally (break-even + wear)"):
+    computes `C1..S2` locally each run from economics (formula and offline
+    validation in §2.14.1 below); never reads the server template cache file.
+  - `"settings"`: never reads any cache file; always uses the `c1/c2/s1/s2`
+    settings.
+  - Staleness (`cached_template` mode): like stock `st_price_track` (which keeps
+    using the last imported template until the next import), a cached file is
+    not expired on a short TTL; its `fetched_at` age in seconds is reported in
+    `plan.reason` and the debug line so staleness is always visible.
 - `template_kind` (`Choice`, advanced, default `"main"`):
   - `"main"`: top-level `PricesTemplate` (`TemplateType "Default"` in stock
     `ImportPricesTemplate` when `mppt.IsActive()` is true).
@@ -3330,3 +3335,116 @@ For March 2026 SE4 spot cross-checks we used `elprisetjustnu.se` daily JSON
 `0.00031 SEK/kWh` (rounding). Nordpool `updatedAt` on `version: 3` curves is
 last-revision time, not first-publication time, so it cannot reconstruct past
 publication timestamps.
+
+#### 2.14.1 Local economic `C1..S2` calculation (`local_econ`) and offline validation (2026-12-31)
+
+User-facing choice on `Vendor`: follow **vendor-published** thresholds (cached
+server template from the local file) or **our own local economic calculation**,
+selected with `threshold_source = "local_econ"`. Manual `c1..s2` settings remain
+available under `"settings"` and as fallback.
+
+**Inputs (all local, zero network/tokens in `Vendor`):**
+- Reference mean `M2` (`complete_window_mean` over `[today 13:30, tomorrow 24:00)`)
+  and the horizon slot price series (`abs_prices` for `ts >= t_1330`, in per-MWh
+  scale — spot-preferred with host-price fallback as elsewhere in `Vendor`).
+- `eta_rt = PlannerInput.round_trip_eff` (host `policy.optimizer.round_trip_eff`,
+  default `0.90` on our battery), clamped to `0.3..=1.0`.
+- `wear = PlannerInput.wear_eur_per_kwh` (host **existing battery wear cost**
+  setting `policy.optimizer.wear_eur_per_kwh`, default `0.013` EUR/kWh; user can
+  edit it to shift results). Assumes EUR-denominated spot (`prices.currency`
+  default `"EUR"`): wear converted to per-MWh via `wear * 1000.0` so
+  `wear_mwh / M2` is unit-free.
+
+**Exact formula (`local_econ_thresholds`):**
+1. Ratios `r_i = p_i / M2` over all `ts >= t_1330` window slots; require at least
+   10 finite slots and `M2 > 0` (otherwise return `None` -> manual `c1..s2`
+   settings fallback with `"manual settings (local econ reference mean not positive)"`).
+2. `r_c` = linear-interpolated quantile `ECON_CHARGE_QUANTILE = 0.20` (20th
+   percentile) of sorted `r_i`.
+3. `r_s = r_c / eta_rt + (wear_kwh * 1000.0) / M2` (round-trip break-even plus
+   throughput wear ratio; no extra arbitrary margin multiplier).
+4. `c = clamp(round(100*tanh(r_c - 1)), -95, 95)`, `s = clamp(round(100*tanh(r_s - 1)), -95, 95)`;
+   returns `[c, c, s, s]` (`C1=C2`, `S1=S2` rounded integers matching observed
+   integer server templates). `reason` records
+   `local econ (q0.20, eta=..., wear=.../kWh)` and `debug_logging` logs the same
+   parameters plus chosen values.
+
+**Live server-template observation during testing (2026-12-31, own SE4 unit):**
+Nordpool published tomorrow's (`2027-01-01`) day-ahead curve at `version: 1`,
+`updatedAt = 12:08:44 UTC` (`13:08:44` local CET). Background template checks at
+`12:12:21`, `12:27:22`, `12:42:22`, `12:57:23 UTC` (and all 31 checks since
+`07:06 UTC`) stayed at `-30,-30,0,-25,-25` with **0** threshold-change events
+(>52 min after Nordpool publication). SE4 server `C1..S2` on this day was **not**
+recomputed at Nordpool day-ahead publication time.
+
+**Offline validation of economic formulas (run in `/tmp` harness using exact
+repo `vendor_planner` code; harness sanity check `Fixed 0/5` on FI reproduced
+`0.8271` / k `0.6218` / `fd=64` exactly):**
+
+1. *Goal A — Mimicking server actions* on FI stock ground-truth trace (1,105
+   slots, 12 local days, formula updated daily at `13:30` causal on forward
+   prices):
+   - Fixed `0/5`: `acc=0.8271, k=0.6218, fd=64` (held-out 2nd-half `acc=0.7960`).
+   - Fixed FI Dec 10 `Non-PV` `35/40` constant across all 12 days: `0.7855`,
+     lowest `fd=26` (best on its specific Dec 10 segment, over-conservative
+     elsewhere); fixed SE4 Dec 5 `-18/-16`: `0.7548`; fixed SE4 today `-30/-25`:
+     `0.6914` (`fd=224`). Cross-area fixed templates do not transfer.
+   - Fixed Mar 24 SE4 `-8,-8,0,-3,10`: `0.8416 / k 0.6632` (best fixed on this
+     trace; both halves ~`0.840`/`0.843` — single-trace observation, not proof
+     of general cross-unit transfer).
+   - Best `Econ` variant overall (`q0.50, eta0.90, w0.013`): `0.7882 / k 0.4855`
+     (below `0/5`). `q0.20, eta0.90, w0.013`: `0.7403`.
+   - **Wear matters for avoiding runaway discharge:** `q0.20, eta0.90` with
+     `w=0` collapses to `acc=0.6100` with **`fd=308`** false discharges vs
+     `fd=86` with `w=0.013` (narrow spread makes far too many discharge
+     candidates without wear penalty).
+   - Plain quantile control `Quant q0.25/q0.75` selected on 1st half scored
+     `0.8235` overall and **`0.7888` on held-out 2nd half vs `0/5` `0.7960`**
+     (out-of-sample worse than fixed `0/5`).
+   - Formula `(C2,S1)` vs observed: SE4 Dec 31 `-33/-27` (`w=0`, anchor D 13:30)
+     vs observed `-30/-25` (close, ~3 pts); SE4 Dec 5 `-15/-1` (`w0.013` anchor
+     D 13:30) or `-28/-17` (prev-day anchor) vs observed `-18/-16`; FI Dec 10
+     `-37/-18` (`w0.013` D 13:30) vs observed `+35/+40` (misses `Non-PV` regime
+     by ~80 points on `C2` — spot-ratio break-even formulas do not explain the
+     `Non-PV` `35/40` preset).
+
+2. *Goal B — SE4 electricity bill savings* (closed-loop physical simulation
+   on our own SE4 recorded house load/PV and real Nordpool EUR spot):
+   - Continuous 22 days (`2026-12-09..12-30`; Dec 8 excluded with only 64/96
+     recorded slots), no daily SoC reset (identical start SoC `22.7%`, carried
+     across days), `15.8 kWh` capacity, floor `15%`, max SoC `95%`, `3 kW` limits,
+     `rt_eff=0.90`, `sell_from_battery=true` with `v0.40.3` `sell_w` (all
+     `Vendor` runs exported `0.000 kWh` to grid), SE tariff
+     `imp=(spot+0.0525+0.05*spot)*1.25`, `exp=max(0, spot-0.01)`, mean import
+     `0.245 EUR/kWh`, re-plans at `00:00` and `13:30` local (2/day). Because end
+     SoC differed (start `22.7%` vs end `60–92%`), comparison used
+     terminal-energy-adjusted bill crediting stored energy at
+     `eta_d * mean import = 0.233 EUR` per stored kWh.
+   - Adjusted bill (`EUR/day`): `Idle` (battery off) `4.212` (actual recorded
+     battery grid bill on same days `4.21`); `Vendor` fixed `0/5` `3.804`;
+     `Vendor` fixed `-30/-25` `3.800` (`8.5 kWh/d` throughput);
+     `Vendor` fixed `-18/-16` `3.713`; break-even `q0.20, eta0.90, w0.013`
+     `3.687` (`15.3 kWh/d` throughput); break-even `q0.20, eta0.90, w0`
+     `3.675` (`18.1 kWh/d`); `pendulum` (with adapter `sell_w`) `3.983`
+     (`2.7 kWh/d` throughput, ended `76.4%` SoC).
+   - Out-of-sample pick on 1st half (`Econ q0.20 eta0.90 w0`) beat `0/5` on
+     held-out 2nd half adjusted bill (`2.655` vs `2.769 EUR/d`, `Idle` `3.019`).
+   - **Cost is higher battery cycling**: economic thresholds cycle ~`15–18
+     kWh/day` (~1–1.1 full cycles/day) vs `~12.8` for `0/5`, `~8.5` for `-30/-25`
+     and `~2.7` for `pendulum`; deducting wear cash cost (`~0.013 EUR/kWh` =
+     `~0.20–0.23 EUR/day`) narrows or erases their net monetary advantage.
+   - 2027 export-fee sensitivity: all `Vendor` house-covering variants exported
+     `0.000 kWh`, so per-kWh export fees (`0.01..0.20 EUR/kWh`, with zero floor
+     or uncapped `spot-fee`) changed their simulated bills by **`0.00 EUR`**;
+     `pendulum` exported `3.72 kWh` over 22 days (bill change `+0.34` to `+0.71`
+     EUR at `0.10..0.20` fee). Unmarked fixed-power export (`22.6 kWh`/22d) was
+     already worse than house-covering before fees (`85.90` vs `83.60 EUR`) and
+     worsens with export fees.
+
+**Conclusion and default policy:** economic break-even + wear thresholds are a
+reasonable **local economic mode** (modestly competitive electricity bills in
+the offline backtest, directly tunable via the existing battery wear cost
+setting) and a clean experiment platform while collecting data — **not** a
+proven predictor of vendor server presets. Therefore `threshold_source`
+default stays `"cached_template"` (published server template when locally
+cached, manual `0/5` fallback); `"local_econ"` is strictly opt-in.

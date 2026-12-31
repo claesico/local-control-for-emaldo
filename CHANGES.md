@@ -1,3 +1,37 @@
+## Unreleased
+
+- **`Vendor` threshold source choice adds locally calculated `local_econ`
+  (`break-even + wear`):** `threshold_source` (`Choice`, advanced) now offers
+  three options:
+  - `"cached_template"` (default, label "Published by vendor (cached server
+    template)"): unchanged — uses the local on-disk server template cache file,
+    falling back to manual `c1..s2` settings when absent/corrupt.
+  - `"local_econ"` (label "Calculated locally (break-even + wear)"): computes
+    `C1=C2` and `S1=S2` locally on every run from the `M2`-window slot price
+    ratios (`r_i = p_i/M2`): charge reference ratio `r_c` is the fixed 20th
+    percentile (`ECON_CHARGE_QUANTILE = 0.20`), and discharge ratio is
+    `r_s = r_c/eta_rt + (wear*1000)/M2` (per-MWh scale so ratios are unit-free),
+    converted via `round(100*tanh(r - 1))` clamped to `[-95, 95]`. Efficiency
+    `eta_rt` comes from `PlannerInput.round_trip_eff` (`round_trip_eff` host
+    setting, clamped `0.3..=1.0`) and wear from `PlannerInput.wear_eur_per_kwh`
+    (`wear_eur_per_kwh` battery wear cost setting, EUR/kWh, default `0.013`) —
+    so **modifying the existing battery wear cost setting directly shifts the
+    calculated discharge thresholds (`S1`/`S2`), leaving `C2` unchanged**.
+    Completely offline (no network or tokens); falls back to manual `c1..s2`
+    settings if reference mean `M2 <= 0` or fewer than 10 horizon prices.
+  - `"settings"`: manual `c1/c2/s1/s2` numbers (unchanged).
+  Still twelve advanced settings total (`debug_logging` also logs the `local_econ`
+  parameters used via `thresholds_source_desc`).
+  - Honest offline validation recorded in `docs/VENDOR_PLANS.md` §2.14.1: on
+    the 1,105-slot FI stock trace, fixed `0/5` (`0.8271` acc / k `0.6218`) and
+    fixed `-8/-8/-3/10` (`0.8416` / `0.6632`) beat `local_econ` variants for
+    *mimicking* server actions, and 1st-half parameter selection did not beat
+    `0/5` out-of-sample; on a 22-day continuous SE4 bill simulation
+    (terminal-energy-adjusted), `local_econ`-style break-even thresholds
+    lowered electricity-only bill (`~3.69 EUR/d` vs `3.80` for `0/5` and `3.98`
+    for `pendulum`) at higher cycling throughput (`~15–18` vs `~12.8 kWh/d`),
+    which is why `local_econ` is an opt-in choice rather than a changed default.
+
 ## v0.40.3 — 2026-12-31
 
 Patch release: fix unintended battery export to the grid during house-covering

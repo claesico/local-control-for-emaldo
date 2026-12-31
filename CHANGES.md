@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Fix `cached_template` lookup directory mismatch from `v0.40.2`:** `vendor_cloud`
+  writes `vendor_cloud_price_template.json` into `store.dir()` (config-file parent,
+  e.g. `/root/emaldo-local`), whereas in driver role `prices::local_cache_dir()`
+  points at `state_dir` (`.../state`, where spot files live), so `"cached_template"`
+  mode in `v0.40.2`/`v0.40.3` looked in `state/` and silently fell back to manual
+  `0/5`. `Vendor` now resolves the template cache dir via a dedicated
+  `set_template_cache_dir(store.dir())` registered in `main` (pure precedence unit
+  test included).
+- **New live server-template sample (own SE4 unit):** server changed `C1..S2` from
+  `-30,-30,0,-25,-25` to **`-10,-10,0,0,0`** between `12:57:23` and `13:12:23 UTC`
+  (caught at the `13:12:23 UTC` 15-min poll with an `info` thresholds-changed event;
+  reserves unchanged at `76/98/15` main and `81/98/15` `Non-PV` — same threshold
+  tuple on both main and `Non-PV` this time). That is **~49–64 min after** Nordpool
+  published tomorrow's curve at `12:08:44 UTC` (`version: 1`), showing server
+  `C1..S2` updates lag Nordpool publication (not instantaneous, and not daily-fixed).
+
 - **`Vendor` threshold source choice adds locally calculated `local_econ`
   (`break-even + wear`):** `threshold_source` (`Choice`, advanced) now offers
   three options:

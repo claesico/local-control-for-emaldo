@@ -2571,6 +2571,7 @@ fn main() {
     // without a restart. Reads are answered from state, control writes are
     // gated behind `commands.control`, destructive vendor commands are
     // never answered, OTA is only ever acknowledged, never installed.
+    vendor_planner::set_template_cache_dir(store.dir());
     vendor_cloud::start(store.clone(), telem.clone(), ctrl.clone());
 
     // ---- Hardware ----

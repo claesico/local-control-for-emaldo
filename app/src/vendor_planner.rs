@@ -69,6 +69,17 @@ pub(crate) fn set_event_log(log: std::sync::Arc<crate::eventlog::EventLog>) {
     let _ = EVENT_LOG.set(log);
 }
 
+/// Directory where `vendor_cloud` writes `vendor_cloud_price_template.json`
+/// (`Store::dir()`, config-file parent). Registered from `main` with
+/// `store.dir()`: in driver role `prices::local_cache_dir()` points to
+/// `<config>/state` (spot cache files), whereas `vendor_cloud` writes to
+/// `store.dir()` — so template lookup must not rely on spot cache dir alone.
+static TEMPLATE_CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn set_template_cache_dir(dir: std::path::PathBuf) {
+    let _ = TEMPLATE_CACHE_DIR.set(dir);
+}
+
 // Stock iotVer != 1 `iostate.CalcOriginalSoc` (`0x55fca0`): input uint8 clamped
 // to <=100, then `athena.UnDecorateSOC` (`0x55c980`) with negative results
 // clamped to 0. Extracted by executing ELF `CalcOriginalSoc` in Unicorn for all
@@ -498,10 +509,24 @@ fn thresholds_from_cached_doc(
     })
 }
 
+fn pick_template_cache_dir(
+    registered: Option<std::path::PathBuf>,
+    spot_cache_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    registered.or(spot_cache_dir)
+}
+
+fn production_template_cache_dir() -> Option<std::path::PathBuf> {
+    pick_template_cache_dir(
+        TEMPLATE_CACHE_DIR.get().cloned(),
+        crate::prices::local_cache_dir(),
+    )
+}
+
 /// Read only the local on-disk cache file (never network, never tokens).
 #[cfg(not(test))]
 fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
-    let dir = crate::prices::local_cache_dir()?;
+    let dir = production_template_cache_dir()?;
     thresholds_from_cache_dir(&dir, template_kind, now)
 }
 
@@ -515,7 +540,7 @@ thread_local! {
 fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
     let dir = TEST_TEMPLATE_CACHE_DIR
         .with(|c| c.borrow().clone())
-        .or_else(crate::prices::local_cache_dir)?;
+        .or_else(production_template_cache_dir)?;
     thresholds_from_cache_dir(&dir, template_kind, now)
 }
 
@@ -2846,5 +2871,22 @@ mod tests {
             "{}",
             plan_man.reason
         );
+    }
+
+    #[test]
+    fn template_cache_dir_prefers_registered_store_dir_over_spot_state_dir() {
+        use std::path::PathBuf;
+        assert_eq!(
+            pick_template_cache_dir(
+                Some(PathBuf::from("/etc/lce-cfg")),
+                Some(PathBuf::from("/etc/lce-cfg/state")),
+            ),
+            Some(PathBuf::from("/etc/lce-cfg"))
+        );
+        assert_eq!(
+            pick_template_cache_dir(None, Some(PathBuf::from("/spot/state"))),
+            Some(PathBuf::from("/spot/state"))
+        );
+        assert_eq!(pick_template_cache_dir(None, None), None);
     }
 }

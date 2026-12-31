@@ -3269,8 +3269,11 @@ not just one prior day).
 
 - `threshold_source` (`Choice`, advanced, default `"cached_template"`):
   - `"cached_template"` (UI label "Published by vendor (cached server
-    template)"): reads `vendor_cloud_price_template.json` from
-    `prices::local_cache_dir()` (the local spot-cache/config directory; no
+    template)"): reads `vendor_cloud_price_template.json` from the template
+    cache directory registered by `main` as `store.dir()` (same directory
+    `vendor_cloud` writes to; `v0.40.2`/`v0.40.3` mistakenly used
+    `prices::local_cache_dir()` which is `state/` in driver role — fixed).
+    No
     network, no tokens). If missing, unreadable, non-JSON or incomplete in
     `c1,c2,s1,s2`, falls back to the `c1/c2/s1/s2` `Number` settings (`0/0/5/5`
     by default) and records `"manual settings (no readable cached template)"`
@@ -3448,3 +3451,32 @@ setting) and a clean experiment platform while collecting data — **not** a
 proven predictor of vendor server presets. Therefore `threshold_source`
 default stays `"cached_template"` (published server template when locally
 cached, manual `0/5` fallback); `"local_econ"` is strictly opt-in.
+
+
+#### 2.14.2 Live threshold-change capture on own SE4 unit and `cached_template` path fix (2026-12-31)
+
+- **First live change caught by our 15-min template logger:** on `2026-12-31`,
+  SE4 server `/bmt/get-default-price-percent` kept `-30,-30,0,-25,-25` through
+  `12:57:23 UTC` and served **`-10,-10,0,0,0`** (both main and `Non-PV`) from
+  `13:12:23 UTC` onward (`12:57:23` -> `13:12:23 UTC`, 15-min cadence). Reserves
+  did **not** change (`smart/plenty/emerg = 76/98/15` main, `81/98/15` `Non-PV`).
+  An `info` event `server price template thresholds changed: ...` was emitted
+  and persisted in `state/eventlog` at `13:12:23 UTC`.
+  - Timing vs Nordpool day-ahead publication: tomorrow's curve first appeared
+    as `version: 1` with `updatedAt = 2026-12-31T12:08:44Z` (`13:08:44` local CET).
+    The template change occurred **49–64 min after** Nordpool publication —
+    neither instantaneous on Nordpool publication nor tied to local `13:30`.
+  - Arithmetic curiosity: `C2 = -10` corresponds to price ratio `1 + atanh(-0.10) =
+    0.8997` (~`0.90`) and `S1 = 0` to ratio `1.00` — ratio spread `1.00/0.90 =
+    1.11`, matching an `~0.90` round-trip efficiency factor (`0/5` had `~0.95`
+    implied break-even efficiency). Consistent with one sample; more days will
+    tell whether `-10/0` repeats or varies.
+- **`cached_template` directory bug fix:** `prices::start(state_dir, ...)` in the
+  common startup path overwrote `LOCAL_CACHE_CTX` with `state_dir`, so
+  `prices::local_cache_dir()` returned `.../state` in driver role while
+  `vendor_cloud` persisted `vendor_cloud_price_template.json` to `store.dir()`
+  (config dir). `v0.40.2`/`v0.40.3` `Vendor` therefore looked in `state/` and
+  silently used manual fallback settings. Fixed via dedicated
+  `vendor_planner::set_template_cache_dir(store.dir())` called in `main` next to
+  `vendor_cloud::start` (with spot dir only as fallback when unregistered; pure
+  precedence unit test).

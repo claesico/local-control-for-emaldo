@@ -145,7 +145,7 @@ fn session(store: &Arc<Store>, telem: &Telem, _ctrl: &super::Ctrl) -> Result<(),
     );
     // Fetch the price template once per session (the reply to
     // `get_prices_setting` mirrors it).
-    if let Some(tpl) = price_template_cached(&ident) {
+    if let Some(tpl) = price_template_cached(&ident, &store.dir()) {
         *template.lock().unwrap() = Some(tpl);
     }
     telem.add_event(
@@ -251,13 +251,100 @@ pub(super) fn fetch_price_template(ident: &super::Identity) -> Result<serde_json
     )
 }
 
+/// File name (inside the config/local-cache directory) of the persisted latest
+/// server price template. Non-secret JSON: `{"fetched_at": <unix>, "template": {...}}`.
+/// Read offline by local planners; never contains tokens or device IDs added here.
+pub(crate) const PRICE_TEMPLATE_FILE: &str = "vendor_cloud_price_template.json";
+
+/// True when a decoded response carries real main `c1..s2` thresholds. The
+/// `gm=2` envelope decoder maps an empty `Result` to `{}`, which must never
+/// overwrite a valid cached template on disk.
+pub(super) fn is_valid_price_template(tpl: &serde_json::Value) -> bool {
+    let num = |k: &str| {
+        tpl.get(k)
+            .and_then(|v| v.as_f64())
+            .is_some_and(f64::is_finite)
+    };
+    num("c1") && num("c2") && num("s1") && num("s2")
+}
+
+/// Store a freshly fetched, validated template in `SHARED_TEMPLATE` and persist
+/// it atomically to `<dir>/vendor_cloud_price_template.json`. Returns the
+/// `fetched_at` unix timestamp recorded for this fetch.
+pub(super) fn store_fresh_template(tpl: &serde_json::Value, dir: &std::path::Path) -> u64 {
+    let now = unix_s();
+    let slot = SHARED_TEMPLATE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some((now, tpl.clone()));
+    }
+    let doc = json!({ "fetched_at": now, "template": tpl });
+    if let Ok(txt) = serde_json::to_string(&doc) {
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = dir.join(format!("{PRICE_TEMPLATE_FILE}.tmp.{}", std::process::id()));
+        let dst = dir.join(PRICE_TEMPLATE_FILE);
+        if std::fs::write(&tmp, txt.as_bytes()).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    now
+}
+
+fn i64_field(v: &serde_json::Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|x| x.as_i64()).or_else(|| {
+        v.get(key)
+            .and_then(|x| x.as_f64())
+            .map(|f| f.round() as i64)
+    })
+}
+
+fn fmt_template_entry(label: &str, t: &serde_json::Value) -> String {
+    let thresh: Vec<String> = ["c1", "c2", "c3", "s1", "s2"]
+        .iter()
+        .map(|k| {
+            i64_field(t, k)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into())
+        })
+        .collect();
+    let res: Vec<String> = ["smart_reserve", "plenty_reserve", "emergency_reserve"]
+        .iter()
+        .map(|k| {
+            i64_field(t, k)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into())
+        })
+        .collect();
+    format!(
+        "{label} C1/C2/C3/S1/S2={} smart/plenty/emerg={}",
+        thresh.join("/"),
+        res.join("/")
+    )
+}
+
+/// Compact, non-secret summary of main and sub-template thresholds for event
+/// log lines (no IDs, tokens or home identifiers).
+pub(crate) fn price_template_summary(tpl: &serde_json::Value) -> String {
+    let mut out = fmt_template_entry("main", tpl);
+    if let Some(arr) = tpl.get("sub_template").and_then(|v| v.as_array()) {
+        for s in arr {
+            let ty = s.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+            out.push_str(" | ");
+            out.push_str(&fmt_template_entry(ty, s));
+        }
+    }
+    out
+}
+
 static SHARED_TEMPLATE: std::sync::OnceLock<std::sync::Mutex<Option<(u64, serde_json::Value)>>> =
     std::sync::OnceLock::new();
 
 /// Cached device-plane price template (1 h TTL), shared by the MQTT and E2E
 /// `get_prices_setting` replies so both mirror the same settings. On a fetch
 /// error returns a previously cached copy if one exists.
-pub(super) fn price_template_cached(ident: &super::Identity) -> Option<serde_json::Value> {
+pub(super) fn price_template_cached(
+    ident: &super::Identity,
+    dir: &std::path::Path,
+) -> Option<serde_json::Value> {
     let slot = SHARED_TEMPLATE.get_or_init(|| std::sync::Mutex::new(None));
     let now = unix_s();
     if let Some((ts, tpl)) = slot.lock().unwrap().as_ref() {
@@ -265,7 +352,7 @@ pub(super) fn price_template_cached(ident: &super::Identity) -> Option<serde_jso
             return Some(tpl.clone());
         }
     }
-    fetch_and_cache_price_template(ident)
+    fetch_and_cache_price_template(ident, dir)
 }
 
 /// Non-blocking view of the cached price template (never does network I/O).
@@ -279,18 +366,19 @@ pub(super) fn peek_price_template() -> Option<serde_json::Value> {
 }
 
 /// Fetch the price template from the device plane and store it in the shared
-/// cache. Call off the E2E socket thread (network I/O). Falls back to a stale
-/// cached copy on error.
-pub(super) fn fetch_and_cache_price_template(ident: &super::Identity) -> Option<serde_json::Value> {
+/// cache and on disk. Call off the E2E socket thread (network I/O). Falls back
+/// to a stale cached copy on error or an empty/invalid response.
+pub(super) fn fetch_and_cache_price_template(
+    ident: &super::Identity,
+    dir: &std::path::Path,
+) -> Option<serde_json::Value> {
     let slot = SHARED_TEMPLATE.get_or_init(|| std::sync::Mutex::new(None));
     match fetch_price_template(ident) {
-        Ok(tpl) => {
-            if let Ok(mut g) = slot.lock() {
-                *g = Some((unix_s(), tpl.clone()));
-            }
+        Ok(tpl) if is_valid_price_template(&tpl) => {
+            store_fresh_template(&tpl, dir);
             Some(tpl)
         }
-        Err(_) => slot
+        Ok(_) | Err(_) => slot
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|(_, t)| t.clone())),
@@ -659,6 +747,44 @@ mod tests {
     fn temp_store(name: &str) -> Arc<Store> {
         let cfg = temp_dir(name);
         crate::config::Store::load(&cfg.join("config.json")).unwrap()
+    }
+
+    #[test]
+    fn price_template_persistence_validation_and_summary() {
+        assert!(is_valid_price_template(
+            &json!({"c1": 0, "c2": 0, "s1": 5, "s2": 5})
+        ));
+        assert!(!is_valid_price_template(&json!({})));
+        assert!(!is_valid_price_template(&json!({"c1": 0, "s1": 5})));
+
+        let dir = temp_dir("tpl-store");
+        let tpl = json!({
+            "c1": -30, "c2": -30, "c3": 0, "s1": -25, "s2": -25,
+            "smart_reserve": 76, "plenty_reserve": 98, "emergency_reserve": 15,
+            "name": "Sweden SE4", "token": "SECRET_TOKEN_NEVER_IN_SUMMARY",
+            "sub_template": [{
+                "type": "Non-PV", "c1": 35, "c2": 35, "c3": 0, "s1": 40, "s2": 40,
+                "smart_reserve": 81, "plenty_reserve": 98, "emergency_reserve": 15
+            }]
+        });
+        let ts = store_fresh_template(&tpl, &dir);
+        let raw = std::fs::read_to_string(dir.join(PRICE_TEMPLATE_FILE)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc.get("fetched_at").and_then(|v| v.as_u64()), Some(ts));
+        assert_eq!(doc["template"]["sub_template"][0]["s1"].as_i64(), Some(40));
+        assert_eq!(
+            peek_price_template().and_then(|v| v.get("c1").and_then(|c| c.as_i64())),
+            Some(-30)
+        );
+        let sum = price_template_summary(&tpl);
+        assert!(
+            sum.contains("main C1/C2/C3/S1/S2=-30/-30/0/-25/-25"),
+            "{sum}"
+        );
+        assert!(sum.contains("Non-PV C1/C2/C3/S1/S2=35/35/0/40/40"), "{sum}");
+        assert!(!sum.contains("SECRET_TOKEN_NEVER_IN_SUMMARY"), "{sum}");
+        assert!(sum.chars().count() < crate::eventlog::MAX_MSG_CHARS);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -6,7 +6,10 @@
 // segment reserve classification + block dispatch), using only local runtime
 // inputs (local spot cache with host-price fallback, clock, SoC, battery
 // limits, and host load/PV forecasts). It never contacts vendor servers and
-// never reads vendor tokens or cloud plans.
+// never reads vendor tokens or cloud plans. By default (`threshold_source` =
+// `cached_template`) it reads C1..S2 from the local on-disk server template
+// cache file (written by lce's optional vendor_cloud fetch) and falls back to
+// the c1..s2 number settings when no readable cache exists.
 //
 // The rule engine (`linrules`), ranked time-block allowance engine
 // (`allowance`), local relative-price formula (`vendor_prices`) and schedule
@@ -37,6 +40,24 @@ const SETTING_RESERVE_HYSTERESIS: &str = "reserve_hysteresis";
 const SETTING_HAS_ADDITIONAL_LOAD: &str = "has_additional_load";
 const SETTING_HAS_BUILT_IN_PV: &str = "has_built_in_pv";
 const SETTING_LOCAL_POWER_FORECAST: &str = "local_power_forecast";
+const SETTING_THRESHOLD_SOURCE: &str = "threshold_source";
+const SETTING_TEMPLATE_KIND: &str = "template_kind";
+const SETTING_DEBUG_LOGGING: &str = "debug_logging";
+
+const THRESHOLD_SOURCE_CACHED: &str = "cached_template";
+const THRESHOLD_SOURCE_SETTINGS: &str = "settings";
+const TEMPLATE_KIND_MAIN: &str = "main";
+const TEMPLATE_KIND_NON_PV: &str = "non_pv";
+
+static EVENT_LOG: std::sync::OnceLock<std::sync::Arc<crate::eventlog::EventLog>> =
+    std::sync::OnceLock::new();
+
+/// Register the process event log so `debug_logging` can write debug entries
+/// from inside planner runs (which receive no `Telem` handle). Optional: when
+/// not registered (e.g. sidecar builds) debug lines still go to stderr.
+pub(crate) fn set_event_log(log: std::sync::Arc<crate::eventlog::EventLog>) {
+    let _ = EVENT_LOG.set(log);
+}
 
 // Stock iotVer != 1 `iostate.CalcOriginalSoc` (`0x55fca0`): input uint8 clamped
 // to <=100, then `athena.UnDecorateSOC` (`0x55c980`) with negative results
@@ -251,6 +272,63 @@ impl Planner for VendorPlanner {
                 options: Vec::new(),
                 advanced: true,
             },
+            SettingSpec {
+                key: SETTING_THRESHOLD_SOURCE.into(),
+                label: "Threshold source (C1..S2)".into(),
+                help: "Cached server template file (default) reads vendor_cloud_price_template.json from the local spot-cache directory — a non-secret file persisted on disk by lce's optional vendor-cloud device-token template fetch (when the vendor servers connection is enabled). This planner itself never uses the network or tokens. Falls back to the manual c1/c2/s1/s2 numbers if no readable cache exists. Choose Manual C1..S2 settings to never read the cache file.".into(),
+                kind: SettingKind::Choice,
+                default: SettingValue::Text(THRESHOLD_SOURCE_CACHED.into()),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: vec![
+                    api::SettingOption {
+                        value: THRESHOLD_SOURCE_CACHED.into(),
+                        label: "Cached server template file".into(),
+                    },
+                    api::SettingOption {
+                        value: THRESHOLD_SOURCE_SETTINGS.into(),
+                        label: "Manual C1..S2 settings".into(),
+                    },
+                ],
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_TEMPLATE_KIND.into(),
+                label: "Server template variant".into(),
+                help: "Used when threshold source is 'Cached server template file'. Stock ImportPricesTemplate imports the main PricesTemplate (TemplateType Default) when mppt.IsActive() is true and the Non-PV sub-template when false. 'Default (main template)' uses top-level c1/c2/s1/s2. 'Non-PV (sub-template)' uses the sub_template entry with type 'Non-PV' (falls back to main if none or incomplete).".into(),
+                kind: SettingKind::Choice,
+                default: SettingValue::Text(TEMPLATE_KIND_MAIN.into()),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: vec![
+                    api::SettingOption {
+                        value: TEMPLATE_KIND_MAIN.into(),
+                        label: "Default (main template)".into(),
+                    },
+                    api::SettingOption {
+                        value: TEMPLATE_KIND_NON_PV.into(),
+                        label: "Non-PV (sub-template)".into(),
+                    },
+                ],
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_DEBUG_LOGGING.into(),
+                label: "Debug logging of planner thresholds and inputs".into(),
+                help: "Off by default. On emits one debug-level event-log line (category 'vendor') and one stderr line per planner run with the C1/C2/S1/S2 values used and their source (cached template variant and age in seconds, or manual settings), M1/M2 reference means and split clock time, reserve values, load-forecast hours, SoC and current intent. Never includes credentials.".into(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(false),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: Vec::new(),
+                advanced: true,
+            },
         ]
     }
 
@@ -278,6 +356,115 @@ fn bool_setting(input: &api::PlannerInput, key: &str, default: bool) -> bool {
         Some(SettingValue::Bool(b)) => *b,
         _ => default,
     }
+}
+
+fn text_setting(input: &api::PlannerInput, key: &str, default: &str) -> String {
+    match input.settings.get(key) {
+        Some(SettingValue::Text(t)) => t.clone(),
+        _ => default.to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedThresholds {
+    c1: f64,
+    c2: f64,
+    s1: f64,
+    s2: f64,
+    source: String,
+}
+
+fn tpl_four_thresholds(t: &serde_json::Value) -> Option<(f64, f64, f64, f64)> {
+    let g = |k: &str| {
+        t.get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite())
+            .map(|x| x.clamp(-100.0, 100.0))
+    };
+    Some((g("c1")?, g("c2")?, g("s1")?, g("s2")?))
+}
+
+/// Pure extraction from a persisted `vendor_cloud_price_template.json` file
+/// (`{"fetched_at": unix, "template": {...}}`, or a bare template object).
+/// Source strings deliberately avoid vendor brand words (`plan.reason` and
+/// setting strings are brand-neutral). Returns `None` when no complete
+/// `c1, c2, s1, s2` tuple is present so callers fall back to settings.
+fn thresholds_from_cached_doc(
+    doc: &serde_json::Value,
+    template_kind: &str,
+    now: i64,
+) -> Option<ResolvedThresholds> {
+    let age = match doc.get("fetched_at").and_then(|v| v.as_u64()) {
+        Some(ts) => format!(", age {}s", (now - ts as i64).max(0)),
+        None => ", age unknown".to_string(),
+    };
+    let tpl = doc.get("template").unwrap_or(doc);
+    if template_kind == TEMPLATE_KIND_NON_PV {
+        if let Some(arr) = tpl.get("sub_template").and_then(|v| v.as_array()) {
+            for s in arr {
+                if s.get("type").and_then(|v| v.as_str()) == Some("Non-PV") {
+                    if let Some((c1, c2, s1, s2)) = tpl_four_thresholds(s) {
+                        return Some(ResolvedThresholds {
+                            c1,
+                            c2,
+                            s1,
+                            s2,
+                            source: format!("server cache Non-PV{age}"),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((c1, c2, s1, s2)) = tpl_four_thresholds(tpl) {
+            return Some(ResolvedThresholds {
+                c1,
+                c2,
+                s1,
+                s2,
+                source: format!("server cache main (Non-PV unavailable){age}"),
+            });
+        }
+        return None;
+    }
+    tpl_four_thresholds(tpl).map(|(c1, c2, s1, s2)| ResolvedThresholds {
+        c1,
+        c2,
+        s1,
+        s2,
+        source: format!("server cache main{age}"),
+    })
+}
+
+/// Read only the local on-disk cache file (never network, never tokens).
+#[cfg(not(test))]
+fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
+    let dir = crate::prices::local_cache_dir()?;
+    thresholds_from_cache_dir(&dir, template_kind, now)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TEMPLATE_CACHE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
+    let dir = TEST_TEMPLATE_CACHE_DIR
+        .with(|c| c.borrow().clone())
+        .or_else(crate::prices::local_cache_dir)?;
+    thresholds_from_cache_dir(&dir, template_kind, now)
+}
+
+fn thresholds_from_cache_dir(
+    dir: &std::path::Path,
+    template_kind: &str,
+    now: i64,
+) -> Option<ResolvedThresholds> {
+    let path = dir.join(crate::vendor_cloud::mqtt_watch::PRICE_TEMPLATE_FILE);
+    let txt = std::fs::read_to_string(path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    thresholds_from_cached_doc(&doc, template_kind, now)
 }
 
 fn local_offset(ts: i64) -> i64 {
@@ -1080,10 +1267,30 @@ pub fn build_vendor_plan(
     // `TimeBlockers.Update(AllValues(), C2, S1)` with indices starting at local
     // midnight today. Days shorter/longer than 96 slots are still handled by
     // the same slot-index offsets.
-    let c1 = number_setting(input, SETTING_C1, STOCK_C1, -100.0, 100.0);
-    let c2 = number_setting(input, SETTING_C2, STOCK_C2, -100.0, 100.0);
-    let s1 = number_setting(input, SETTING_S1, STOCK_S1, -100.0, 100.0);
-    let s2 = number_setting(input, SETTING_S2, STOCK_S2, -100.0, 100.0);
+    let threshold_source = text_setting(input, SETTING_THRESHOLD_SOURCE, THRESHOLD_SOURCE_CACHED);
+    let template_kind = text_setting(input, SETTING_TEMPLATE_KIND, TEMPLATE_KIND_MAIN);
+    let cached_thresholds = if threshold_source == THRESHOLD_SOURCE_CACHED {
+        load_cached_template_thresholds(&template_kind, input.now)
+    } else {
+        None
+    };
+    let (c1, c2, s1, s2, thresholds_source_desc) = match cached_thresholds {
+        Some(rt) => (rt.c1, rt.c2, rt.s1, rt.s2, rt.source),
+        None => {
+            let desc = if threshold_source == THRESHOLD_SOURCE_CACHED {
+                "manual settings (no readable cached template)".to_string()
+            } else {
+                "manual settings".to_string()
+            };
+            (
+                number_setting(input, SETTING_C1, STOCK_C1, -100.0, 100.0),
+                number_setting(input, SETTING_C2, STOCK_C2, -100.0, 100.0),
+                number_setting(input, SETTING_S1, STOCK_S1, -100.0, 100.0),
+                number_setting(input, SETTING_S2, STOCK_S2, -100.0, 100.0),
+                desc,
+            )
+        }
+    };
     let smart_setting =
         number_setting(input, SETTING_SMART_RESERVE, STOCK_SMART_DEFAULT, 5.0, 99.0);
 
@@ -1373,12 +1580,13 @@ pub fn build_vendor_plan(
     let now_power_w = current.power_w.round() as i32;
     let now_intent = current.intent;
     let reason = format!(
-        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0}, peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, reserve mode {}, local spot cache on {} of {} slots, host prices on {}, local pf {}h, add-load {}, builtin-pv {}",
+        "Vendor: local stock on-battery price-tracking emulation, template C1/C2/C3/S1/S2={:.0}/{:.0}/{:.0}/{:.0}/{:.0} ({}), peak-shaving floor {:.0}%, reserve smart/emergency={:.0}/{:.0}%, reserve mode {}, local spot cache on {} of {} slots, host prices on {}, local pf {}h, add-load {}, builtin-pv {}",
         c1,
         c2,
         STOCK_C3,
         s1,
         s2,
+        thresholds_source_desc,
         peak_shaving_c,
         shown_smart,
         shown_emergency,
@@ -1394,6 +1602,34 @@ pub fn build_vendor_plan(
         has_additional_load,
         has_built_in_pv,
     );
+    if bool_setting(input, SETTING_DEBUG_LOGGING, false) {
+        let split_local = (t_1330 + local_offset(t_1330)).rem_euclid(86_400);
+        let dbg = format!(
+            "Vendor debug now={} C1/C2/S1/S2={:.0}/{:.0}/{:.0}/{:.0} ({}) M1={:.4} M2={:.4} split={}({:02}:{:02} loc) smart={:.0} emerg={:.0} hyst={} pf_h={} soc={:.1} intent={:?} W={}",
+            input.now,
+            c1,
+            c2,
+            s1,
+            s2,
+            thresholds_source_desc,
+            m1,
+            m2,
+            t_1330,
+            split_local / 3600,
+            (split_local % 3600) / 60,
+            smart,
+            emergency,
+            use_reserve_hyst,
+            pf_hour_count,
+            input.soc,
+            now_intent,
+            now_power_w,
+        );
+        if let Some(log) = EVENT_LOG.get() {
+            log.push("debug", "vendor", &dbg);
+        }
+        eprintln!("{dbg}");
+    }
     Ok(Plan {
         now_power_w,
         now_intent,
@@ -1485,11 +1721,20 @@ mod tests {
         assert_eq!(p.label(), "Vendor");
         assert!(!p.description().to_lowercase().contains("emaldo"));
         let specs = p.settings();
-        assert_eq!(specs.len(), 9);
+        assert_eq!(specs.len(), 12);
         for s in &specs {
             match (&s.kind, &s.default) {
                 (SettingKind::Number, SettingValue::Number(_)) => {}
                 (SettingKind::Bool, SettingValue::Bool(_)) => {}
+                (SettingKind::Choice, SettingValue::Text(t)) => {
+                    assert!(!s.options.is_empty(), "choice {} has no options", s.key);
+                    assert!(
+                        s.options.iter().any(|o| &o.value == t),
+                        "choice {} default {:?} not in options",
+                        s.key,
+                        t
+                    );
+                }
                 _ => panic!("setting {} kind/default mismatch", s.key),
             }
             assert!(s.advanced);
@@ -1497,6 +1742,15 @@ mod tests {
             assert!(!s.help.to_lowercase().contains("emaldo"));
             assert!(!s.key.to_lowercase().contains("emaldo"));
         }
+        let defaults = api::resolve_settings(&specs, None);
+        assert_eq!(
+            defaults.get(SETTING_THRESHOLD_SOURCE),
+            Some(&SettingValue::Text(THRESHOLD_SOURCE_CACHED.into()))
+        );
+        assert_eq!(
+            defaults.get(SETTING_DEBUG_LOGGING),
+            Some(&SettingValue::Bool(false))
+        );
         assert!(crate::planners::is_registered("vendor"));
         let reg = crate::planners::make_planner("vendor").unwrap();
         assert_eq!(reg.id(), "vendor");
@@ -2200,5 +2454,158 @@ mod tests {
         assert_eq!(scheduled_limp(-15, 10, &mut h2).mode, LIMP_MODE4_HOLD);
         // Zero target always holds.
         assert_eq!(scheduled_limp(0, 90, &mut h2).mode, LIMP_MODE4_HOLD);
+    }
+
+    #[test]
+    fn cached_template_threshold_extraction_pure() {
+        let doc = serde_json::json!({
+            "fetched_at": 1_000,
+            "template": {
+                "c1": -18, "c2": -18, "c3": 0, "s1": -16, "s2": -16,
+                "sub_template": [{
+                    "type": "Non-PV", "c1": 35, "c2": 35, "c3": 0, "s1": 40, "s2": 40
+                }]
+            }
+        });
+        let main_t = thresholds_from_cached_doc(&doc, TEMPLATE_KIND_MAIN, 1_060).unwrap();
+        assert_eq!(
+            (main_t.c1, main_t.c2, main_t.s1, main_t.s2),
+            (-18.0, -18.0, -16.0, -16.0)
+        );
+        assert!(main_t.source.contains("age 60s"), "{}", main_t.source);
+        assert!(!main_t.source.to_lowercase().contains("emaldo"));
+
+        let non_pv = thresholds_from_cached_doc(&doc, TEMPLATE_KIND_NON_PV, 1_060).unwrap();
+        assert_eq!(
+            (non_pv.c1, non_pv.c2, non_pv.s1, non_pv.s2),
+            (35.0, 35.0, 40.0, 40.0)
+        );
+        assert!(non_pv.source.contains("Non-PV"));
+
+        // Bare template object without wrapper is also accepted.
+        let bare = serde_json::json!({"c1": -8, "c2": -8, "s1": -3, "s2": 10});
+        let b = thresholds_from_cached_doc(&bare, TEMPLATE_KIND_MAIN, 50).unwrap();
+        assert_eq!((b.c1, b.c2, b.s1, b.s2), (-8.0, -8.0, -3.0, 10.0));
+
+        // Missing Non-PV sub-template falls back to main with explicit note.
+        let no_sub = serde_json::json!({"c1": 1, "c2": 2, "s1": 3, "s2": 4});
+        let fb = thresholds_from_cached_doc(&no_sub, TEMPLATE_KIND_NON_PV, 50).unwrap();
+        assert_eq!((fb.c1, fb.c2, fb.s1, fb.s2), (1.0, 2.0, 3.0, 4.0));
+        assert!(fb.source.contains("Non-PV unavailable"), "{}", fb.source);
+
+        // Incomplete main template never fabricates 0/5 defaults -> None.
+        let incomplete = serde_json::json!({"c1": -18, "c2": -18});
+        assert!(thresholds_from_cached_doc(&incomplete, TEMPLATE_KIND_MAIN, 50).is_none());
+        assert!(
+            thresholds_from_cached_doc(&serde_json::json!({}), TEMPLATE_KIND_NON_PV, 50).is_none()
+        );
+    }
+
+    #[test]
+    fn vendor_reads_local_cached_template_file_and_debug_logging() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("lce-vp-tpl-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_TEMPLATE_CACHE_DIR.with(|c| *c.borrow_mut() = Some(dir.clone()));
+        struct ThreadDirReset;
+        impl Drop for ThreadDirReset {
+            fn drop(&mut self) {
+                TEST_TEMPLATE_CACHE_DIR.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ThreadDirReset;
+
+        let now = test_local_midnight() + 12 * 3600;
+        let inp = fixture_input(now);
+        let spot = spot_mwh_of(&inp);
+        let file_path = dir.join(crate::vendor_cloud::mqtt_watch::PRICE_TEMPLATE_FILE);
+
+        // No cache file yet: default cached_template falls back to settings 0/5.
+        let p0 = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(
+            p0.reason.contains("C1/C2/C3/S1/S2=0/0/0/5/5"),
+            "{}",
+            p0.reason
+        );
+
+        let doc = serde_json::json!({
+            "fetched_at": now - 120,
+            "template": {
+                "c1": -18, "c2": -18, "c3": 0, "s1": -16, "s2": -16,
+                "sub_template": [{
+                    "type": "Non-PV", "c1": 35, "c2": 35, "c3": 0, "s1": 40, "s2": 40
+                }]
+            }
+        });
+        std::fs::write(&file_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let p_main = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(
+            p_main.reason.contains("C1/C2/C3/S1/S2=-18/-18/0/-16/-16"),
+            "{}",
+            p_main.reason
+        );
+        assert!(p_main.reason.contains("age 120s"), "{}", p_main.reason);
+        assert!(!p_main.reason.to_lowercase().contains("emaldo"));
+
+        let mut inp_non_pv = inp.clone();
+        inp_non_pv.settings.insert(
+            SETTING_TEMPLATE_KIND.into(),
+            SettingValue::Text(TEMPLATE_KIND_NON_PV.into()),
+        );
+        let p_np = build_vendor_plan(&inp_non_pv, &spot).unwrap();
+        assert!(
+            p_np.reason.contains("C1/C2/C3/S1/S2=35/35/0/40/40"),
+            "{}",
+            p_np.reason
+        );
+
+        // Manual settings mode ignores an existing cache file.
+        let mut inp_manual = inp.clone();
+        inp_manual.settings.insert(
+            SETTING_THRESHOLD_SOURCE.into(),
+            SettingValue::Text(THRESHOLD_SOURCE_SETTINGS.into()),
+        );
+        let p_man = build_vendor_plan(&inp_manual, &spot).unwrap();
+        assert!(
+            p_man.reason.contains("C1/C2/C3/S1/S2=0/0/0/5/5"),
+            "{}",
+            p_man.reason
+        );
+
+        // Corrupt cache file falls back cleanly to manual settings.
+        std::fs::write(&file_path, b"{not json").unwrap();
+        let p_bad = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(
+            p_bad.reason.contains("C1/C2/C3/S1/S2=0/0/0/5/5"),
+            "{}",
+            p_bad.reason
+        );
+        assert!(p_bad.reason.contains("no readable cached template"));
+
+        // Debug logging emits debug-level event log entries only when enabled.
+        std::fs::write(&file_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let log = EVENT_LOG
+            .get_or_init(|| std::sync::Arc::new(crate::eventlog::EventLog::default()))
+            .clone();
+        let before_off = log.stats().1;
+        let mut inp_off = inp.clone();
+        inp_off
+            .settings
+            .insert(SETTING_DEBUG_LOGGING.into(), SettingValue::Bool(false));
+        build_vendor_plan(&inp_off, &spot).unwrap();
+        assert_eq!(log.stats().1, before_off);
+
+        let mut inp_on = inp.clone();
+        inp_on
+            .settings
+            .insert(SETTING_DEBUG_LOGGING.into(), SettingValue::Bool(true));
+        build_vendor_plan(&inp_on, &spot).unwrap();
+        assert!(log.stats().1 > before_off);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

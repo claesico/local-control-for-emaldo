@@ -1,4 +1,9 @@
-## Unreleased
+## v0.40.4 — 2026-12-31
+
+Patch release: add `local_econ` locally calculated thresholds to `Vendor`
+(tunable via existing battery wear and round-trip settings) and fix cached
+server-template lookup directory mismatch from `v0.40.2`.
+
 
 - **Fix `cached_template` lookup directory mismatch from `v0.40.2`:** `vendor_cloud`
   writes `vendor_cloud_price_template.json` into `store.dir()` (config-file parent,

@@ -301,6 +301,9 @@ fn gate(
     if vendor_app {
         return Err("vendor app running, hardware is not ours".into());
     }
+    if st.can.water_since != 0 {
+        return Err("water in the battery cabinet".into());
+    }
     // [gridrewards] seam: auto EV charging yields while balancing is active
     // so the car's draw does not distort grid-meter balancing delivery.
     if for_auto_start && st.gridrewards.preempt_ev {
@@ -1449,6 +1452,17 @@ mod tests {
         assert!(gate(&f, &h, 0, &s, false, false)
             .unwrap_err()
             .contains("fuse"));
+    }
+
+    #[test]
+    fn gate_blocks_on_water_in_the_cabinet() {
+        let mut h = hw();
+        h.ev_require_inverters = false;
+        let mut s = st();
+        assert!(gate(&fuse(0, 100), &h, 0, &s, false, false).is_ok());
+        s.can.water_since = 1;
+        let err = gate(&fuse(0, 100), &h, 0, &s, false, false).unwrap_err();
+        assert_eq!(err, "water in the battery cabinet");
     }
 
     #[test]

@@ -251,6 +251,9 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
         }
     }
+    if !st.can.cabinets.is_empty() {
+        p("can/water_since", st.can.water_since.into());
+    }
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
         for (i, v) in st.mcu.inverter.iter().enumerate() {
@@ -334,16 +337,17 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
 /// engine, the meter and the price fetch have produced anything; the caller
 /// compares this value and announces again when it changes, so those entities
 /// appear (and pick up changed configs) without waiting for a reconnect.
-pub fn discovery_groups(st: &State) -> u8 {
-    (!st.policy.mode.is_empty()) as u8
-        | (st.ev.available as u8) << 1
-        | ((st.prices.enabled || !st.prices.today.is_empty()) as u8) << 2
-        | ((st.policy.mode == "optimize") as u8) << 3
-        | (st.meter.available as u8) << 4
-        | (st.solar.enabled as u8) << 5
+pub fn discovery_groups(st: &State) -> u16 {
+    (!st.policy.mode.is_empty()) as u16
+        | (st.ev.available as u16) << 1
+        | ((st.prices.enabled || !st.prices.today.is_empty()) as u16) << 2
+        | ((st.policy.mode == "optimize") as u16) << 3
+        | (st.meter.available as u16) << 4
+        | (st.solar.enabled as u16) << 5
         // Fan packs: how many inverters have reported one (0-3), so a pack
         // whose inverter answers later is still announced.
-        | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u8) << 6
+        | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u16) << 6
+        | (!st.can.cabinets.is_empty() as u16) << 8
 }
 
 pub fn publish_discovery(
@@ -621,6 +625,18 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": "true", "payload_off": "false",
         "dev_cla": "problem"}),
     );
+    if !st.can.cabinets.is_empty() {
+        add(
+            "binary_sensor",
+            "cabinet_water",
+            "Water in the battery cabinet",
+            serde_json::json!({
+            "stat_t": format!("{base}/can/water_since"),
+            "val_tpl": "{{ 'off' if value | int(0) == 0 else 'on' }}",
+            "payload_on": "on", "payload_off": "off",
+            "dev_cla": "moisture"}),
+        );
+    }
     add(
         "binary_sensor",
         "current_limiting",
@@ -789,7 +805,7 @@ pub fn publish_discovery(
     }
     // Every other snapshot value gets a diagnostic entity. Values that a
     // hand-written entity already reads are skipped, so nothing appears twice.
-    let covered: std::collections::HashSet<String> = ents
+    let mut covered: std::collections::HashSet<String> = ents
         .iter()
         .filter_map(|(_, obj)| {
             obj.get("stat_t")
@@ -797,6 +813,9 @@ pub fn publish_discovery(
                 .map(str::to_string)
         })
         .collect();
+    // Read by "Water in the battery cabinet", which is announced only once a
+    // cabinet has answered.
+    covered.insert(format!("{base}/can/water_since"));
     ents.extend(crate::mqtt_snapshot::discovery_entries(
         st,
         prefix,
@@ -1007,6 +1026,23 @@ mod fan_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         c.close();
         handle.join().unwrap()
+    }
+
+    #[test]
+    fn water_alarm_is_announced_once_a_cabinet_answered() {
+        let mut st = State::default();
+        let before = discovery_groups(&st);
+        let sent = capture_mqtt(&st);
+        assert!(!sent.contains("cabinet_water"));
+        assert!(!sent.contains("/can_water_since/config"));
+        st.can.cabinets = vec![crate::telemetry::CabinetStatus::default()];
+        assert_ne!(discovery_groups(&st), before, "re-announce");
+        let sent = capture_mqtt(&st);
+        assert!(sent.contains("binary_sensor/HMvTESTDEVICE1/cabinet_water/config"));
+        assert!(
+            !sent.contains("/can_water_since/config"),
+            "one entity, not a second one from the snapshot"
+        );
     }
 
     #[test]

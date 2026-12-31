@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Water in the battery cabinet switches the inverters off.** When a
+  cabinet's water sensor reads below 620, the vendor app's own limit, for 5
+  seconds, the driver stops the battery and a charge on the built-in EV
+  charger, and 10 seconds later switches the inverters off. They come back when
+  every cabinet has been dry for 10 minutes. Until now the driver did not react
+  to water at all. Home Assistant gets the binary sensor "Water in the battery
+  cabinet".
 - **Vendor cloud: battery modules, water sensor and fans show real values.** The
   per-module record (`0x06`) gave the direction of the current where the switch
   states belong, sent energy in Wh instead of charge in 0.01 Ah, repeated one

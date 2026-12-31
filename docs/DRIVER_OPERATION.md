@@ -604,6 +604,38 @@ back to looser defaults). Changing a limit takes the admin password twice
 plus a confirmation code (Setup → *Hard safety limits*); saves that
 would loosen a limit are refused with the reason.
 
+## Water in the battery cabinet
+
+Every cabinet has a water sensor in its status answer on the CAN bus (type 9,
+asked every 10 s): about 720 when dry, falling when wet. Below 620 is water,
+the limit the vendor app uses for its error 0400.
+
+- **Alarm:** water for 5 s (`WaterWatch` in `can_poll.rs`). A cabinet that
+  answers "wet" and then falls silent still counts as wet.
+- **At once:** the battery setpoint goes to 0, non-zero setpoints from any
+  source are refused, grid-rewards tasks deliver nothing, and a charge on the
+  built-in EV charger is stopped.
+- **10 s later:** the inverters are switched off and held off by the sleep
+  controller. Nothing overrides that: not a disabled sleep mode, a keep-awake
+  hold, a car on the rail or a silent policy. Everything fed by the inverters
+  loses power, the built-in EV charger included.
+- **End:** when every cabinet has been dry for 10 minutes. The inverters then
+  follow the plan again.
+- **Restart:** a driver that starts with the inverters off asks the cabinets
+  before it wakes them (at most 30 s if none answers).
+- **Not covered:** while the driver is stopped nobody holds the switches, and
+  the MCU turns them back on by itself after 15 to 20 s, at setpoint 0. The
+  driver switches them off again after its next start.
+
+Read-only mode (`control.writes_enabled = false`) only logs it. The alarm needs
+`hardware.can_poll`, and `hardware.inverter_switches` for the switches to reach
+the MCU, like sleep. It shows in the event log, on the Plan page, and in Home
+Assistant as the binary sensor "Water in the battery cabinet".
+
+For comparison, vendor app v2.35.3 in the emulator: 2 s of water does nothing,
+lasting water has the inverters off after 35 s, and they come back 10 s after
+the sensor is dry.
+
 ## Software update and accounts
 
 Updates & Logs → *Software update* (`app/src/update.rs`) installs newer

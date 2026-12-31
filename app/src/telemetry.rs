@@ -296,6 +296,11 @@ pub struct CanState {
     /// Last status answer of each cabinet (CAN type 9).
     #[serde(default)]
     pub cabinets: Vec<CabinetStatus>,
+    /// Water alarm: since when (unix) the driver treats a cabinet as wet, 0
+    /// when dry. While it is set the bank counts as unusable and the sleep
+    /// controller keeps the inverters off (`can_poll::WaterWatch`).
+    #[serde(default)]
+    pub water_since: u64,
     /// Seats discovery enumerated (present on the bus) but which have reported
     /// no basic data for several consecutive cycles — the "addressable but
     /// stuck" state the vendor treats with a module reset (`battery-restart`).
@@ -319,6 +324,14 @@ impl CabinetStatus {
 
     pub fn water(&self) -> bool {
         self.water_raw < Self::WATER_BELOW
+    }
+}
+
+impl CanState {
+    /// A cabinet's last answer said water. A cabinet that fell silent after
+    /// that still counts: water can be the reason for the silence.
+    pub fn last_answer_wet(&self) -> bool {
+        self.cabinets.iter().any(CabinetStatus::water)
     }
 }
 
@@ -979,6 +992,12 @@ impl Store {
                 can.expected_seats.push(*seat);
             }
         }
+    }
+
+    /// Raise (unix time) or end (0) the water alarm. Like `set_cabinets`, not a
+    /// bank measurement.
+    pub(crate) fn set_water_since(&self, since: u64) {
+        self.inner.lock().unwrap().state.can.water_since = since;
     }
 
     pub(crate) fn bank_ready(&self, active: bool) -> bool {

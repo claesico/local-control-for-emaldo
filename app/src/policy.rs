@@ -401,8 +401,10 @@ impl Engine {
 
         // A live meter, UI update or one responsive module must not
         // mask an incomplete active CAN bank. Use the existing stop path.
+        // Water in a cabinet counts as an unusable bank.
         if !crate::can_poll::bank_ready(&st.can, now) {
-            if !state.missing_bank {
+            let water = st.can.water_since != 0;
+            if !state.missing_bank && !water {
                 self.telem.add_event(
                     "error",
                     "policy",
@@ -426,7 +428,14 @@ impl Engine {
                         .last_result
                         .ends_with(" -> written+verified"))
             {
-                self.act.apply_safety(0, "watchdog: incomplete BAK bank");
+                self.act.apply_safety(
+                    0,
+                    if water {
+                        "watchdog: water in the battery cabinet"
+                    } else {
+                        "watchdog: incomplete BAK bank"
+                    },
+                );
             }
             state.export_wake.reset();
             state.missing_bank = true;
@@ -436,6 +445,14 @@ impl Engine {
             state.plan_cache = None;
             state.fuse_guard = Default::default();
             self.update_policy_state("watchdog", 0);
+            if water {
+                self.telem.update(|s| {
+                    s.policy.reason = "water in the battery cabinet".into();
+                    s.policy.summary = "WATER in the battery cabinet: the battery is stopped and \
+                                        the inverters are switched off. Check the cabinet."
+                        .into();
+                });
+            }
             return;
         }
         if state.missing_bank {
@@ -6782,6 +6799,41 @@ mod bank_tests {
         assert_eq!(st.calls.last().unwrap().0, 1500);
         assert!(!st.calls.last().unwrap().2);
         drop(st);
+        f.cleanup();
+    }
+
+    #[test]
+    fn water_in_the_cabinet_stops_the_battery_until_the_alarm_ends() {
+        let _guard = crate::acsolar::test_guard();
+        let mut f = Fixture::new("water", true);
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls[0].0, 1500);
+
+        f.telem.update(|s| s.can.water_since = 1);
+        f.tick();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 2);
+            assert_eq!((st.calls[1].0, st.calls[1].2), (0, true));
+            assert_eq!(st.calls[1].1, "watchdog: water in the battery cabinet");
+        }
+        let ps = f.telem.current().policy;
+        assert_eq!((ps.mode.as_str(), ps.setpoint_w), ("watchdog", 0));
+        assert!(ps.summary.starts_with("WATER"), "{}", ps.summary);
+        assert!(bank_events(&f.telem).is_empty(), "the bank itself is fine");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["0", "0", "0"]);
+
+        f.telem.update(|s| s.can.water_since = 0);
+        f.sleep.set_desired(false, "alarm over");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["1", "1", "1"]);
+        f.tick();
+        assert_eq!(
+            f.act.state.lock().unwrap().calls.last().unwrap().0,
+            1500,
+            "charging goes on"
+        );
         f.cleanup();
     }
 

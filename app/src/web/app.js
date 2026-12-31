@@ -1704,6 +1704,7 @@ function renderDriverState(st) {
   const dr = st.derate || {};
   $("soc-sub").innerHTML = kv([
     ["power", fmtkW(bat) + (bat > 50 ? " charging" : bat < -50 ? " discharging" : " idle")],
+    ["water", st.can && st.can.water_since ? "WATER IN THE CABINET — check it" : undefined],
     ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
     ["voltage", (st.battery.voltage_v || 0).toFixed(2) + " V"],
     ["current", (st.battery.current_a || 0).toFixed(1) + " A"],

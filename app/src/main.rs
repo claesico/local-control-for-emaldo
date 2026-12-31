@@ -2326,7 +2326,7 @@ fn main() {
     // The optional entity groups last announced to Home Assistant
     // (`discovery::discovery_groups`), so they are announced again when the
     // policy engine, meter or prices come up after the MQTT connect.
-    let discovery_groups = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let discovery_groups = Arc::new(std::sync::atomic::AtomicU16::new(0));
     // The closure that (re)starts MQTT. A config change restarts it, and the
     // web handlers call `start_mqtt` inline, so the wrapped version below runs
     // it on its own thread: a slow broker (connect can block for seconds) must

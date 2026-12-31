@@ -33,6 +33,12 @@ const TYPE_TUNNEL: u8 = 7;
 const TYPE_CABINET_STATUS: u8 = 9;
 /// How often the poller asks the cabinets for their status.
 const CABINET_STATUS_EVERY: Duration = Duration::from_secs(10);
+/// Water has to stay this long before it is an alarm. The vendor app ignores
+/// 2 s of it and has the inverters off after 35 s (v2.35.3 in the emulator).
+const WATER_CONFIRM: Duration = Duration::from_secs(5);
+/// The cabinets have to be dry this long before the alarm ends. The vendor app
+/// waits 10 s; a sensor near the limit would then toggle the inverters.
+const WATER_DRY: Duration = Duration::from_secs(600);
 /// CAN type 2 (`dinSetBatteryStatus` in `/root/bin/cabinet`): cabinet seat
 /// power switch. Sent to `dst = cab << 4` (seat 0 = cabinet) with a 2-byte
 /// `[a, b]` payload. Confirmed against `/root/bin/cabinet` (`dinSetBatteryStatus`
@@ -1172,6 +1178,9 @@ impl SeatWatch {
 
 /// Other sources update the global timestamp even when a BAK seat is silent.
 pub(crate) fn bank_ready(can: &crate::telemetry::CanState, now: u64) -> bool {
+    if can.water_since != 0 {
+        return false;
+    }
     if !can.active_poll {
         return true;
     }
@@ -1187,6 +1196,72 @@ pub(crate) fn bank_ready(can: &crate::telemetry::CanState, now: u64) -> bool {
             .all(|b| b.last_seen > 0 && b.last_seen <= now && now - b.last_seen <= PACK_STALE_SECS)
 }
 
+/// Turns the cabinets' water readings into an alarm.
+#[derive(Default)]
+struct WaterWatch {
+    wet_since: Option<Instant>,
+    dry_since: Option<Instant>,
+}
+
+impl WaterWatch {
+    /// Whether the alarm is on after this round. `wet`: a cabinet's last
+    /// answer said water. `answered`: a cabinet answered in this round.
+    fn step(&mut self, alarm: bool, wet: bool, answered: bool, now: Instant) -> bool {
+        if wet {
+            self.dry_since = None;
+            let since = *self.wet_since.get_or_insert(now);
+            return alarm || now - since >= WATER_CONFIRM;
+        }
+        if !answered {
+            return alarm;
+        }
+        self.wet_since = None;
+        let since = *self.dry_since.get_or_insert(now);
+        alarm && now - since < WATER_DRY
+    }
+
+    fn observe(&mut self, telem: &TelemStore, answered: bool, now: Instant) {
+        let can = telem.current().can;
+        let was = can.water_since != 0;
+        let alarm = self.step(was, can.last_answer_wet(), answered, now);
+        if alarm == was {
+            return;
+        }
+        // Not `update`: no pack was measured, the bank watchdog must not see
+        // a fresh reading.
+        telem.set_water_since(if alarm {
+            crate::telemetry::now_unix()
+        } else {
+            0
+        });
+        if alarm {
+            let wet: Vec<String> = can
+                .cabinets
+                .iter()
+                .filter(|c| c.water())
+                .map(|c| format!("cabinet {} (sensor {})", c.cabinet, c.water_raw))
+                .collect();
+            telem.add_event(
+                "error",
+                "battery",
+                format!(
+                    "WATER in {}: stopping the battery and switching the inverters off",
+                    wet.join(", ")
+                ),
+            );
+        } else {
+            telem.add_event(
+                "info",
+                "battery",
+                format!(
+                    "cabinets dry for {} min: water alarm over",
+                    WATER_DRY.as_secs() / 60
+                ),
+            );
+        }
+    }
+}
+
 fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Result<(), String> {
     let sock = CanSocket::open(iface)?;
     telem.update(|s| {
@@ -1199,6 +1274,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     let mut last_cabinets: Option<Instant> = None;
+    let mut water = WaterWatch::default();
     let mut mos_watch = ChargeMosWatch::default();
     let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
@@ -1222,10 +1298,15 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
-        if last_cabinets.is_none_or(|t| t.elapsed() >= CABINET_STATUS_EVERY) {
+        // A wet cabinet is asked again on every round.
+        if water.wet_since.is_some()
+            || last_cabinets.is_none_or(|t| t.elapsed() >= CABINET_STATUS_EVERY)
+        {
             last_cabinets = Some(Instant::now());
             let answers = poll_cabinets(&sock, &packs, Duration::from_millis(300));
+            let answered = !answers.is_empty();
             telem.set_cabinets(answers);
+            water.observe(telem, answered, Instant::now());
         }
         let stuck = watch.observe(telem, &packs, assumed, &got);
         if got.is_empty() {
@@ -1384,6 +1465,57 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_alarm_needs_lasting_water_and_ends_after_lasting_dryness() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let telem = TelemStore::new();
+        let mut w = WaterWatch::default();
+        let mut round = |cabinet: u8, raw: Option<u16>, s: u64| {
+            let answers: Vec<CabinetStatus> = raw
+                .map(|water_raw| CabinetStatus {
+                    cabinet,
+                    water_raw,
+                    last_seen: 1,
+                })
+                .into_iter()
+                .collect();
+            let answered = !answers.is_empty();
+            telem.set_cabinets(answers);
+            w.observe(&telem, answered, at(s));
+            telem.current().can.water_since != 0
+        };
+        assert!(!round(1, Some(720), 0));
+        assert!(!round(2, Some(720), 1));
+        // A short dip is not an alarm.
+        assert!(!round(1, Some(600), 10));
+        assert!(!round(1, Some(720), 13));
+        assert!(!round(1, Some(600), 16));
+        // Falling silent after a wet answer does not clear it.
+        assert!(!round(1, None, 19));
+        assert!(round(1, None, 21));
+        // The other cabinet being dry does not end the alarm.
+        assert!(round(2, Some(720), 700));
+        // Dry for ten minutes does; one wet answer starts the wait again.
+        assert!(round(1, Some(620), 1000));
+        assert!(round(1, Some(619), 1300));
+        assert!(round(1, Some(720), 1310));
+        assert!(round(1, Some(720), 1909));
+        assert!(!round(1, Some(720), 1910));
+        let log: Vec<String> = telem.events().into_iter().map(|e| e.message).collect();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].contains("WATER in cabinet 1 (sensor 600)"));
+
+        // A CAN restart in the middle of an alarm keeps it.
+        telem.set_water_since(1);
+        WaterWatch::default().observe(&telem, true, at(2000));
+        assert_ne!(telem.current().can.water_since, 0);
+        // While it is on, the bank is not usable, however fresh the packs are.
+        assert!(!telem.bank_ready(false));
+        telem.set_water_since(0);
+        assert!(telem.bank_ready(false));
+    }
 
     #[test]
     fn cabinet_status_reads_the_water_word() {

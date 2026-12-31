@@ -16,6 +16,10 @@
 // Safety: writes honour `control.writes_enabled` (read-only runs only log
 // what they would do), and a dead-man switch wakes the inverters when the
 // policy loop stops updating the desired state (30 s without an update).
+//
+// Water in a battery cabinet (`can.water_since`) overrides all of this except
+// read-only mode: the inverters go off and stay off until the alarm ends, also
+// with sleep disabled, a car on the rail, a keep-awake hold or a silent policy.
 
 use crate::config::Store as ConfigStore;
 use crate::telemetry::Store as TelemStore;
@@ -33,6 +37,13 @@ const WAKE_RETRY_AFTER_SECS: u64 = 45;
 /// The retry window closes this long after the wake: after that, a still
 /// degraded bank is accepted (one cycle per wake, never a loop).
 const WAKE_RETRY_WINDOW_SECS: u64 = 120;
+/// Time between a water alarm and the switches going off, for the policy to
+/// stop the battery and the EV controller to stop a charge first.
+const WATER_OFF_DELAY_SECS: u64 = 10;
+/// A driver that starts with the inverters off waits this long for the first
+/// cabinet status before it may wake them: they can be off because of water.
+const WATER_FIRST_ANSWER_SECS: u64 = 30;
+const WATER_REASON: &str = "water in the battery cabinet";
 
 struct Desired {
     sleep: bool,
@@ -62,6 +73,7 @@ pub struct SleepController {
     wake_cycled: Mutex<bool>,
     /// Last sleep/wake toggle (anti-pendling cooldown).
     last_toggle: Mutex<Option<Instant>>,
+    started: Instant,
 }
 
 impl SleepController {
@@ -106,6 +118,7 @@ impl SleepController {
             last_toggle: Mutex::new(None),
             awake_since: Mutex::new(initial_awake_since),
             wake_cycled: Mutex::new(false),
+            started: Instant::now(),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -161,12 +174,12 @@ impl SleepController {
     /// belongs on the sleep/poll threads, which have nothing better to do
     /// in that moment.
     pub fn power_cycle(&self) -> bool {
-        if self.sleeping() {
+        let st = self.telem.current();
+        if self.sleeping() || st.can.water_since != 0 {
             return false;
         }
         let cfg = self.cfg.get();
         let sc = &cfg.policy.sleep;
-        let st = self.telem.current();
         let s = st.ev.session.as_str();
         let ev_rail = st.ev.available
             && (s == "charging"
@@ -307,11 +320,22 @@ impl SleepController {
                 // could never become ready).
                 || st.ev.desired_current_a > 0);
         let hold = self.awake_hold_reason();
-        let want = want && !silent && !ev_busy && hold.is_none();
+        let water = st.can.water_since != 0
+            && crate::telemetry::now_unix().abs_diff(st.can.water_since) >= WATER_OFF_DELAY_SECS;
+        // Off already: do not wake into a wet cabinet, also not before the
+        // alarm is confirmed or, after a start, before the first answer.
+        let mut sleeping = self.sleeping.lock().unwrap();
+        let maybe_wet = *sleeping
+            && (st.can.water_since != 0
+                || st.can.last_answer_wet()
+                || (cfg.hardware.can_poll
+                    && st.can.cabinets.is_empty()
+                    && self.started.elapsed().as_secs() < WATER_FIRST_ANSWER_SECS));
+        let want = water || maybe_wet || (want && !silent && !ev_busy && hold.is_none());
         // The dead-man, the EV rail and an absolute-minimum battery bypass
         // the cooldown (Joel Agrell's exceptions, minus the wake-retry).
         let emergency = st.battery.soc_percent <= cfg.policy.absolute_min_percent;
-        let bypass = silent || ev_busy || emergency;
+        let bypass = water || silent || ev_busy || emergency;
         let now_ts = std::time::Instant::now();
         let toggle_allowed = toggle_allowed(
             *self.last_toggle.lock().unwrap(),
@@ -319,8 +343,9 @@ impl SleepController {
             bypass,
             sc.min_toggle_cooldown_secs,
         );
-        let mut sleeping = self.sleeping.lock().unwrap();
-        let reason = if silent {
+        let reason = if water {
+            WATER_REASON.to_string()
+        } else if silent {
             "dead-man: policy silent".to_string()
         } else if let Some(h) = &hold {
             format!("kept awake: {h}")
@@ -330,7 +355,7 @@ impl SleepController {
 
         match (want, *sleeping) {
             (true, false) => {
-                if !sc.enabled {
+                if !sc.enabled && !water {
                     return;
                 }
                 if !writes {
@@ -362,6 +387,10 @@ impl SleepController {
                 }
             }
             (true, true) => {
+                // Asleep already when the water came, or still asleep after it.
+                if water != (st.sleep.reason == WATER_REASON) {
+                    self.telem.update(|s| s.sleep.reason = reason.clone());
+                }
                 let due =
                     self.last_write.lock().unwrap().elapsed().as_secs() >= sc.reassert_secs.max(1);
                 if due {
@@ -472,6 +501,7 @@ impl SleepController {
             last_toggle: Mutex::new(None),
             awake_since: Mutex::new(initial_awake_since),
             wake_cycled: Mutex::new(false),
+            started: Instant::now(),
         })
     }
 
@@ -582,6 +612,131 @@ mod tests {
         assert!(!sc.power_cycle());
     }
 
+    fn cabinet(water_raw: u16) -> Vec<crate::telemetry::CabinetStatus> {
+        vec![crate::telemetry::CabinetStatus {
+            cabinet: 1,
+            water_raw,
+            last_seen: crate::telemetry::now_unix(),
+        }]
+    }
+
+    #[test]
+    fn water_switches_the_inverters_off_whatever_else_is_asked() {
+        let (dir, cfg, telem) = fixture("water");
+        let mcu = dir.join("mcu");
+        // Everything that normally keeps them on: sleep disabled, a cooldown,
+        // a keep-awake hold, a car on the rail, and no policy verdict.
+        let mut c = cfg.get();
+        c.policy.sleep.enabled = false;
+        c.policy.sleep.min_toggle_cooldown_secs = 3600;
+        cfg.save(&c).unwrap();
+        let sc = SleepController::new_detached(cfg.clone(), telem.clone());
+        *sc.last_toggle.lock().unwrap() = Some(Instant::now());
+        sc.desired.lock().unwrap().at = Instant::now() - Duration::from_secs(60);
+        sc.inhibit("grid rewards: preparing");
+        let now = crate::telemetry::now_unix();
+        telem.update(|s| {
+            s.ev.available = true;
+            s.ev.session = "charging".into();
+            s.can.cabinets = cabinet(500);
+            s.can.water_since = now;
+        });
+        // First the time to bring the power down.
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        assert!(!sc.power_cycle(), "no power-cycle during the alarm");
+
+        telem.update(|s| s.can.water_since = now - WATER_OFF_DELAY_SECS);
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+        let st = telem.current();
+        assert!(st.sleep.sleeping);
+        assert_eq!(st.sleep.reason, WATER_REASON);
+
+        // The MCU reverts the switches by itself: they are driven off again.
+        std::fs::write(mcu.join("inverter_1"), "1").unwrap();
+        sc.force_reassert_due_for_test();
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["0", "0", "0"]);
+
+        // Alarm over: the normal rules apply again.
+        telem.update(|s| {
+            s.can.water_since = 0;
+            s.can.cabinets = cabinet(720);
+        });
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn water_during_a_planned_sleep_shows_as_the_reason_and_goes_again() {
+        let (dir, cfg, telem) = fixture("water-asleep");
+        let sc = SleepController::new_detached(cfg, telem.clone());
+        sc.set_desired(true, "planned slot");
+        sc.tick_for_test();
+        assert_eq!(telem.current().sleep.reason, "planned slot");
+        telem.update(|s| s.can.water_since = 1);
+        sc.tick_for_test();
+        assert_eq!(telem.current().sleep.reason, WATER_REASON);
+        telem.update(|s| s.can.water_since = 0);
+        sc.tick_for_test();
+        assert_eq!(telem.current().sleep.reason, "planned slot");
+        assert!(sc.sleeping());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn water_in_read_only_mode_leaves_the_switches_alone() {
+        let (dir, cfg, telem) = fixture("water-read-only");
+        let mut c = cfg.get();
+        c.control.writes_enabled = false;
+        cfg.save(&c).unwrap();
+        let sc = SleepController::new_detached(cfg, telem.clone());
+        telem.update(|s| s.can.water_since = 1);
+        sc.tick_for_test();
+        assert_eq!(state(&dir.join("mcu")), ["1", "1", "1"]);
+        assert!(telem
+            .events()
+            .iter()
+            .any(|e| e.message.contains("DRY-RUN") && e.message.contains(WATER_REASON)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_start_with_the_inverters_off_waits_for_the_first_cabinet_status() {
+        let (dir, cfg, telem) = fixture("water-start");
+        let mcu = dir.join("mcu");
+        let switch_off = || {
+            for n in ["inverter_0", "inverter_1", "inverter_2"] {
+                std::fs::write(mcu.join(n), "0").unwrap();
+            }
+        };
+        switch_off();
+        let mut c = cfg.get();
+        c.hardware.can_poll = true;
+        cfg.save(&c).unwrap();
+        let sc = SleepController::new_detached(cfg.clone(), telem.clone());
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["0", "0", "0"], "nothing known yet");
+        telem.update(|s| s.can.cabinets = cabinet(619));
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["0", "0", "0"], "wet, alarm not confirmed");
+        telem.update(|s| s.can.cabinets = cabinet(620));
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["1", "1", "1"], "dry");
+
+        // Cabinets that never answer do not keep the inverters off for ever.
+        switch_off();
+        telem.update(|s| s.can.cabinets.clear());
+        let mut sc = SleepController::new_detached(cfg, telem);
+        Arc::get_mut(&mut sc).unwrap().started =
+            Instant::now() - Duration::from_secs(WATER_FIRST_ANSWER_SECS);
+        sc.tick_for_test();
+        assert_eq!(state(&mcu), ["1", "1", "1"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn startup_syncs_the_switch_state_from_sysfs() {
         let (_dir, cfg, telem) = fixture("startup-sync");
@@ -631,6 +786,7 @@ mod tests {
             last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
+            started: Instant::now(),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -739,6 +895,7 @@ mod tests {
             last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
+            started: Instant::now(),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);
@@ -768,6 +925,7 @@ mod tests {
             last_toggle: Mutex::new(None),
             awake_since: Mutex::new(None),
             wake_cycled: Mutex::new(false),
+            started: Instant::now(),
         };
         c.tick();
         assert_eq!(state(&mcu), ["1", "1", "1"]);

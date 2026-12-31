@@ -133,6 +133,12 @@ pub const EP_IS_SUPPORT_PRICE_TRACKING: &str = "/bmt/is-support-price-tracking/"
 const API_ORIGIN: &str = "https://api.emaldo.com";
 const PRICE_DATA_LOG: &str = "vendor_cloud_price_data.jsonl";
 const PRICE_DATA_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Time series of fetched server price templates (`C1..S2` and reserves) for
+/// offline analysis of how server thresholds evolve from day to day.
+const PRICE_TEMPLATE_HISTORY_FILE: &str = "vendor_cloud_price_template_history.jsonl";
+/// Background device-token price-template refresh period (15 min). Runs
+/// independently of `get_prices_setting` probes and of the active planner.
+const PRICE_TEMPLATE_REFRESH_SECS: u64 = 15 * 60;
 /// Metrics uplink on dp.emaldo.com; the vendor path carries the APP_ID
 /// suffix exactly like the api endpoints (`gm2_post` appends it).
 const EP_METRICS: &str = "/bmt/metrics/auth/submit-v2/";
@@ -1276,21 +1282,25 @@ fn local_ymd(now: u64) -> (i32, i32, i32) {
     }
 }
 
-fn append_price_data_log(store: &crate::config::Store, line: &serde_json::Value) {
+fn append_rotating_jsonl(path: &std::path::Path, max_bytes: u64, line: &serde_json::Value) {
     use std::io::Write;
-    let path = store.dir().join(PRICE_DATA_LOG);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > PRICE_DATA_LOG_MAX_BYTES {
-            let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > max_bytes {
+            let _ = std::fs::rename(path, path.with_extension("jsonl.1"));
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
         let _ = writeln!(f, "{}", line);
     }
+}
+
+fn append_price_data_log(store: &crate::config::Store, line: &serde_json::Value) {
+    let path = store.dir().join(PRICE_DATA_LOG);
+    append_rotating_jsonl(&path, PRICE_DATA_LOG_MAX_BYTES, line);
 }
 
 fn short_err(e: &str, max: usize) -> String {
@@ -1298,6 +1308,110 @@ fn short_err(e: &str, max: usize) -> String {
         e.to_string()
     } else {
         e.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+/// Background price-template refresh: fetches `/bmt/get-default-price-percent/`
+/// with the device token (no user OAuth), updates `SHARED_TEMPLATE`, persists
+/// the latest template atomically to `vendor_cloud_price_template.json` and
+/// appends every fetch to `vendor_cloud_price_template_history.jsonl`. Emits a
+/// `debug` event per refresh and an `info` event on first fetch and whenever
+/// the summary changes. Never blocks the REST tick thread on HTTPS.
+fn trigger_periodic_template_fetch(
+    store: Arc<crate::config::Store>,
+    telem: Telem,
+    ident: Identity,
+) {
+    use std::sync::atomic::AtomicBool;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static LAST_SUMMARY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    if RUNNING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("vc-tpl-fetch".into())
+        .spawn(move || {
+            let dir = store.dir();
+            match mqtt_watch::fetch_price_template(&ident) {
+                Ok(tpl) if mqtt_watch::is_valid_price_template(&tpl) => {
+                    let fetched_at = mqtt_watch::store_fresh_template(&tpl, &dir);
+                    append_rotating_jsonl(
+                        &dir.join(PRICE_TEMPLATE_HISTORY_FILE),
+                        PRICE_DATA_LOG_MAX_BYTES,
+                        &json!({
+                            "ts": fetched_at,
+                            "kind": "price_template",
+                            "ok": true,
+                            "data": tpl,
+                        }),
+                    );
+                    let summary = mqtt_watch::price_template_summary(&tpl);
+                    telem.add_event(
+                        "debug",
+                        SOURCE,
+                        format!("price template refresh fetched_at={fetched_at}: {summary}"),
+                    );
+                    let change = match LAST_SUMMARY.lock() {
+                        Ok(mut g) => {
+                            let prev_existed = g.is_some();
+                            let changed = g.as_deref() != Some(summary.as_str());
+                            if changed {
+                                *g = Some(summary.clone());
+                            }
+                            (changed, prev_existed)
+                        }
+                        Err(_) => (false, true),
+                    };
+                    if change.0 {
+                        let msg = if change.1 {
+                            format!("server price template thresholds changed: {summary}")
+                        } else {
+                            format!("server price template fetched (device token): {summary}")
+                        };
+                        telem.add_event("info", SOURCE, msg);
+                    }
+                }
+                Ok(_) => {
+                    append_rotating_jsonl(
+                        &dir.join(PRICE_TEMPLATE_HISTORY_FILE),
+                        PRICE_DATA_LOG_MAX_BYTES,
+                        &json!({
+                            "ts": unix_s(),
+                            "kind": "price_template",
+                            "ok": false,
+                            "error": "invalid template response",
+                        }),
+                    );
+                    telem.add_event(
+                        "debug",
+                        SOURCE,
+                        "price template refresh: empty/invalid response (keeping previous template)",
+                    );
+                }
+                Err(e) => {
+                    let msg = short_err(&e, 120);
+                    append_rotating_jsonl(
+                        &dir.join(PRICE_TEMPLATE_HISTORY_FILE),
+                        PRICE_DATA_LOG_MAX_BYTES,
+                        &json!({
+                            "ts": unix_s(),
+                            "kind": "price_template",
+                            "ok": false,
+                            "error": msg,
+                        }),
+                    );
+                    telem.add_event(
+                        "debug",
+                        SOURCE,
+                        format!("price template refresh failed (keeping previous template): {msg}"),
+                    );
+                }
+            }
+            RUNNING.store(false, Ordering::Relaxed);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1348,11 +1462,13 @@ fn run_price_data_fetch(store: &Arc<crate::config::Store>) -> String {
     let (year, month, day) = local_ymd(now);
 
     // Refresh the shared price template cache for future get_prices_setting replies.
-    let tpl = mqtt_watch::fetch_and_cache_price_template(&ident);
+    let tpl = mqtt_watch::fetch_and_cache_price_template(&ident, &store.dir());
     let tpl_note = match &tpl {
         Some(t) => {
             let sr = t.get("smart_reserve").and_then(|v| v.as_i64());
-            format!("template cached (smart_reserve={sr:?})")
+            let c1 = t.get("c1").and_then(|v| v.as_i64());
+            let s1 = t.get("s1").and_then(|v| v.as_i64());
+            format!("template cached (smart_reserve={sr:?}, c1={c1:?}, s1={s1:?})")
         }
         None => "template fetch failed".to_string(),
     };
@@ -2138,6 +2254,9 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     // leg starts.
     let mut last_sync = Instant::now() - Duration::from_secs(24 * 3600);
     let mut last_metrics = Instant::now() - Duration::from_secs(3600);
+    // Fire one price-template fetch shortly after the leg starts, then every
+    // PRICE_TEMPLATE_REFRESH_SECS (re-armed on disable/enable).
+    let mut last_tpl_fetch = Instant::now() - Duration::from_secs(PRICE_TEMPLATE_REFRESH_SECS + 1);
     let mut metrics_ok_logged = false;
     let mut metrics_err_logged = false;
     let mut ident: Option<Identity> = None;
@@ -2161,6 +2280,7 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
             ident_failed_logged = false;
             leg_started = None;
             last_login_ok = None;
+            last_tpl_fetch = Instant::now() - Duration::from_secs(PRICE_TEMPLATE_REFRESH_SECS + 1);
             last_rx.store(0, Ordering::Relaxed);
             continue;
         }
@@ -2190,6 +2310,10 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
             Some(i) => i.clone(),
             None => continue,
         };
+        if last_tpl_fetch.elapsed() >= Duration::from_secs(PRICE_TEMPLATE_REFRESH_SECS) {
+            last_tpl_fetch = Instant::now();
+            trigger_periodic_template_fetch(store.clone(), telem.clone(), ident.clone());
+        }
         let session = load_session(&state_dir);
         // Optional plan drop file (see plan::INPUT_FILE). This lets an operator
         // feed a plan fetched with the app's user session without giving the

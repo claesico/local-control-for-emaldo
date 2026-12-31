@@ -1,5 +1,32 @@
 ## Unreleased
 
+- **Server `C1..S2` price-template persistence, offline `Vendor` cached-template
+  bridge and opt-in planner debug logging:**
+  - `vendor_cloud` (when `vendor_cloud.enabled` is on; device token only, no
+    user OAuth login) now refreshes `/bmt/get-default-price-percent/` every
+    15 minutes on a background worker in addition to on-demand probes, instead
+    of keeping the result only in RAM until a `get_prices_setting` probe. Every
+    fresh, validated fetch updates the shared cache, atomically writes
+    `vendor_cloud_price_template.json` (`{"fetched_at", "template"}`) to the
+    config/local-cache directory and appends to
+    `vendor_cloud_price_template_history.jsonl` (size-rotated). Empty/invalid
+    responses never overwrite a valid cache. Emits a `debug` event per refresh
+    and an `info` event on first fetch and whenever template thresholds change.
+  - Three new `Vendor` advanced settings (twelve advanced settings total):
+    `threshold_source` (`Choice`, default `"cached_template"` — reads only that
+    local JSON file and uses server `c1/c2/s1/s2`, falling back to the
+    `c1..s2` number settings if missing/corrupt; `"settings"` forces pure manual
+    settings), `template_kind` (`Choice`, default `"main"`; `"non_pv"` selects
+    the `sub_template` `type == "Non-PV"` entry with main fallback, mirroring
+    stock `ImportPricesTemplate`'s two template types), and `debug_logging`
+    (`Bool`, default `false` — logs one `debug` event-log line in category
+    `vendor` plus one stderr line per planner run with `C1/C2/S1/S2` and source
+    + cache age, `M1`/`M2` and split time, reserve values, `pf` hours and
+    intent). `Vendor` itself still performs zero network I/O and never reads
+    tokens. See `docs/VENDOR_PLANS.md` §2.14.
+  - New dated sample from our own SE4 unit's live device-token template fetch on
+    2026-12-31: main and `Non-PV` both `-30/-30/0/-25/-25` (`smart/plenty/emerg`
+    `76/98/15` main, `81/98/15` `Non-PV`). `prices::local_cache_dir` helper added.
 - **`Vendor` planner: `psyche`-verified `M3` policy dispatch, local 7-day
   `power_forecast` allowance budget and stock-default policy flags** (prompted
   by follow-up data and analysis from a Finnish correspondent; independently
@@ -28,7 +55,8 @@
     stock's exact `100 W` fallback otherwise.
   - Three new advanced planner settings (all `Bool`): `has_additional_load`
     (default `true`), `has_built_in_pv` (default `true`), `local_power_forecast`
-    (default `true`) — nine advanced settings total. Setting
+    (default `true`) — nine advanced settings before the threshold-source
+    additions above (twelve total in this release). Setting
     `has_built_in_pv=false` and `local_power_forecast=false` (with
     `has_additional_load=true`) reproduces pre-change `M3` discharge behavior.
   - Measured on the FI stock trace (1,105 slots): current defaults with causal

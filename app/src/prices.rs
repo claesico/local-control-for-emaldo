@@ -168,6 +168,16 @@ pub fn set_local_cache_context(dir: PathBuf, area: String, currency: String) {
     }
 }
 
+/// Directory holding local price cache files (`prices-<area>-<date>.json` and
+/// non-secret local caches such as `vendor_cloud_price_template.json`).
+pub(crate) fn local_cache_dir() -> Option<PathBuf> {
+    LOCAL_CACHE_CTX.get().and_then(|cell| {
+        cell.lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(dir, _, _)| dir.clone()))
+    })
+}
+
 #[cfg(test)]
 static LOCAL_CACHE_CTX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

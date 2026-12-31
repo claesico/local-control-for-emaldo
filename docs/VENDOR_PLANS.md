@@ -2172,11 +2172,14 @@ LevelDB instances with colliding key names and must never be mixed):
 ### 2.10 Local `Vendor` planner implementation (`app/src/vendor_planner.rs`)
 
 The `Vendor` planner (registry id `"vendor"`, label `"Vendor"`, UI order 5,
-nine opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` (`Number`, default
+twelve opt-in **advanced** settings — `c1`, `c2`, `s1`, `s2` (`Number`, default
 `0/0/5/5`), `smart_reserve` (`Number`, default `76`), `reserve_hysteresis`
 (`Bool`, default `false`) for exact stock `SegmentBuffer` hysteresis bands,
 `has_additional_load` (`Bool`, default `true`), `has_built_in_pv` (`Bool`,
-default `true`) and `local_power_forecast` (`Bool`, default `true`)) is a local-only
+default `true`), `local_power_forecast` (`Bool`, default `true`),
+`threshold_source` (`Choice`, default `"cached_template"`, see §2.14),
+`template_kind` (`Choice`, default `"main"`, see §2.14) and `debug_logging`
+(`Bool`, default `false`, see §2.14)) is a local-only
 translation of the stock on-battery AI price-tracking path (`linpricetrack`,
 index 25 of the `lin` arbiter). **Intentional scope:** it models `linpricetrack`
 for units run in AI mode; it does **not** emulate `linscheduled` phone-app /
@@ -2185,7 +2188,8 @@ scheduling stock blocks). It uses
 **only local runtime inputs**: the local Nordpool spot cache (with host
 `PlannerInput::prices` fallback for unavailable slots), local clock/timezone,
 raw SoC, capacity, host charge/discharge limits, reserve/max-SoC settings, host
-load/PV forecasts and EV/forced-idle constraints. It never performs a network
+load/PV forecasts, EV/forced-idle constraints and (when `threshold_source` is
+`"cached_template"`) a read-only local JSON cache file. It never performs a network
 request, never reads a vendor token/login/cloud plan, and contains no vendor
 brand name in its user-visible label, description, help or reason text.
 
@@ -3206,3 +3210,119 @@ experiment ledger `TRIED_UNTRIED.md`. Key corrections are folded into §2.9–§
   emulate 2.35.7; the FI trace unit ran 2.35.x→2.36.8, so pre-update FI days are
   a known version mismatch in the held-out validation above. Detailed private
   comparison notes are in `bucket/vendor-re-notes/version_diff_*.md`.
+
+### 2.14 Cached server price-template bridge, periodic fetch and planner debug logging
+
+Goal: replace guessed `C1..S2` constants with the **exact** `C1..S2` values the
+vendor server currently serves for this unit — without putting network calls
+or credential access inside `Vendor` — and collect a dated series of `C1..S2`
+values so we can test how they relate to **multi-day** prior price statistics
+(unweighted and recency-weighted averages/quantiles over the prior 3/7/14 days,
+not just one prior day).
+
+#### Division of labor (`vendor_cloud` fetches/persists; `Vendor` only reads a local file)
+
+- **Fetcher (device token, no user OAuth login):** `vendor_cloud` already calls
+  `POST /bmt/get-default-price-percent/` with the module `cloud_token` via
+  `mqtt_watch::fetch_price_template`. Previously that fetch only ran reactively
+  on `get_prices_setting` probes (or once per MQTT session) and kept the result
+  only in RAM (`SHARED_TEMPLATE`).
+- **Now persisted to disk on every successful fresh fetch:**
+  `mqtt_watch::store_fresh_template` updates `SHARED_TEMPLATE` and atomically
+  writes `<config dir>/vendor_cloud_price_template.json` (temp file + `rename`):
+  ```json
+  {"fetched_at": 1798..., "template": { "c1": ..., "c2": ..., "c3": ..., "s1": ..., "s2": ..., "sub_template": [ ... ] }}
+  ```
+  Responses that decode to `{}` or lack finite `c1/c2/s1/s2` (the `gm=2` decoder
+  maps an empty `Result` string to `{}`) are rejected and **never** overwrite a
+  valid cache file or `SHARED_TEMPLATE`.
+- **Background 15-minute refresh:** `run_rest` (`vendor-rest` thread) now also
+  triggers `trigger_periodic_template_fetch` immediately after identity is
+  available on enable and then every `PRICE_TEMPLATE_REFRESH_SECS = 900 s`
+  (15 min), on a detached single-flight worker (`vc-tpl-fetch`) so HTTPS latency
+  never blocks the REST tick loop. This runs **regardless of which planner is
+  selected** (so even a unit left on `greedy` collects its own server
+  `C1..S2` series). Gated by the existing `vendor_cloud.enabled` switch (off by
+  default in stock lce).
+- **History JSONL:** every background fetch appends one line to
+  `<config dir>/vendor_cloud_price_template_history.jsonl` (rotated at
+  `PRICE_DATA_LOG_MAX_BYTES` = 2 MiB like `vendor_cloud_price_data.jsonl`):
+  `{"ts": ..., "kind": "price_template", "ok": true, "data": <full template JSON>}`
+  or `ok: false` with a short `error`. Fixed 15-minute sampling plus change
+  `info` events preserves both equal-weight and recency-weighted time series.
+- **Event-log lines:**
+  - `debug` event on every refresh with `fetched_at` and
+    `price_template_summary` (`main` and each sub-template's
+    `C1/C2/C3/S1/S2` + `smart/plenty/emerg`, no IDs or tokens; well under the
+    400-char event message limit).
+  - `info` event on the first fetch after process start and whenever the
+    template summary **changes** (`server price template thresholds changed:
+    ...`), so threshold changes are visible without turning on debug filtering.
+  - `mqtt_watch` session-start and `get_prices_setting`-probe fetches also
+    persist the latest JSON file via `fetch_and_cache_price_template(ident, dir)`.
+
+#### `Vendor` settings (`threshold_source`, `template_kind`, `debug_logging`)
+
+- `threshold_source` (`Choice`, advanced, default `"cached_template"`):
+  - `"cached_template"`: reads `vendor_cloud_price_template.json` from
+    `prices::local_cache_dir()` (the local spot-cache/config directory; no
+    network, no tokens). If missing, unreadable, non-JSON or incomplete in
+    `c1,c2,s1,s2`, falls back to the `c1/c2/s1/s2` `Number` settings (`0/0/5/5`
+    by default) and records `"manual settings (no readable cached template)"`
+    in `plan.reason`.
+  - `"settings"`: never reads the file; always uses the `c1/c2/s1/s2` settings.
+  - Staleness: like stock `st_price_track` (which keeps using the last imported
+    template until the next import), a cached file is not expired on a short
+    TTL; its `fetched_at` age in seconds is reported in `plan.reason` and the
+    debug line so staleness is always visible.
+- `template_kind` (`Choice`, advanced, default `"main"`):
+  - `"main"`: top-level `PricesTemplate` (`TemplateType "Default"` in stock
+    `ImportPricesTemplate` when `mppt.IsActive()` is true).
+  - `"non_pv"`: first entry of `sub_template` with `type == "Non-PV"` (stock's
+    branch when `mppt.IsActive()` is false); falls back to main with an explicit
+    note if no complete `Non-PV` entry exists. Explicit choice rather than a
+    guessed `mppt.IsActive()` proxy because FI Dec 10 had `mppt.IsActive() ==
+    false` despite built-in PV generation.
+- `debug_logging` (`Bool`, advanced, default `false`): on each
+  `build_vendor_plan` run, emits one `debug` event-log entry (`source =
+  "vendor"`, persisted by `EventLog` to `state/eventlog` and queryable via the
+  log API/UI with debug level selected; `Arc<EventLog>` registered via
+  `vendor_planner::set_event_log` in `main`) **and** one `eprintln!` line
+  (journal / `driver-stderr.log`). Includes `now`, `C1/C2/S1/S2` used, source +
+  cache age, `M1`/`M2`, split timestamp and local `HH:MM`, `smart`/`emerg`,
+  hysteresis flag, `pf` hours, SoC and current intent/power. All strings stay
+  free of vendor brand words.
+
+#### New dated server `C1..S2` sample (own SE4 unit, 2026-12-31)
+
+One read-only live fetch of `/bmt/get-default-price-percent/` for our own SE4
+battery (`c1..s2` fields verified against the live response) returned:
+
+| Date (local) | Source | Type | `C1/C2/C3/S1/S2` | `smart/plenty/emerg` reserve |
+|---|---|---|---|---|
+| 2026-03-24 | SE4 log `buy_price_kind` | `Default` | `-8/-8/0/-3/10` | (from earlier log) |
+| 2026-12-05 | SE4 DB `st_price_track` | `Default` | `-18/-18/0/-16/-16` | `76/98/15` |
+| 2026-12-10 | FI correspondent DB | `Non-PV` | `35/35/0/40/40` | `81/98/15` |
+| 2026-12-31 | Own SE4 unit live `/bmt/get-default-price-percent/` | `Default` (main) and `Non-PV` sub | `-30/-30/0/-25/-25` (both main and `Non-PV` today) | main `76/98/15`, `Non-PV` `81/98/15` |
+
+Observations relevant to future formula fitting once ~15–20 dated points exist:
+- Both main and `Non-PV` shared `-30/-25` on 2026-12-31, whereas on FI Dec 10
+  `Non-PV` had `35/40` — `TemplateType` and thresholds can vary independently.
+- Prior parameter-free tests ruled out fixed percentiles of the day's own
+  `Relative` distribution, prior `1/3/7/14`-day raw spot quantiles mapped via
+  `tanh`, and prior-day `mean ± k·std` bands. **Not yet tested** (awaiting the
+  collected daily series): recency-weighted multi-day features (linear or
+  exponential decay weights over the last `N` days) of spread, volatility,
+  quantiles or daily-relative score distributions, and weighted averages of
+  per-day threshold-like quantities. The new history JSONL + debug logs supply
+  the dated target series for exactly that analysis.
+
+#### Prior-price API note for retrospective analysis
+
+Nordpool's keyless `dataportal-api` endpoint returns `401` for delivery dates
+older than ~3 months (observed for 2026-03-08..25 when queried in Dec 2026).
+For March 2026 SE4 spot cross-checks we used `elprisetjustnu.se` daily JSON
+(`SEK_per_kWh`), which matched SE4 `Absolute` on 2026-12-05 to within
+`0.00031 SEK/kWh` (rounding). Nordpool `updatedAt` on `version: 3` curves is
+last-revision time, not first-publication time, so it cannot reconstruct past
+publication timestamps.

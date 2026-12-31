@@ -2267,6 +2267,7 @@ fn main() {
     // every 15 min (at once on a critical line); loading the old days runs on
     // its own thread.
     eventlog::start_persistence(telem.log().clone(), state_dir.join("eventlog"));
+    vendor_planner::set_event_log(telem.log().clone());
     let dev_id = util::device_id(&state_dir);
     // Remote log shipping (OTLP); idle while logging.otlp_url is empty.
     {

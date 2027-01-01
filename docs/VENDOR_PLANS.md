@@ -274,13 +274,30 @@ Let `p[i]` be `user_prices[i]` (`i = 0..191`; `market_prices` is identical to
      the cheap band `rpn <= -0.30` **charge only on slots that are not falling
      into the next slot** — troughs and rising slots — and idle on falling cheap
      slots.)
-   - **Threshold origin:** `-0.30` and `-0.25` match the vendor's `c1` / `s1`
-     percent convention. The phone app (`b.java` lines 1858–1869) compares `rpn`
-     against `c1/100`, `c2/100`, `c3/100` and `s1/100`, `s2/100`; on the `base`
-     endpoint `c1 = -30` and `s1 = -25` were literally present in metadata. On the
-     `smart = 0` `v2-minute` response the metadata fields `c1..s2` were returned
-     as `0`, but the server-side `hcd` computation provably used `-0.30` and `-0.25`
-     (verified 240/240; e.g. `-0.31` breaks exactness on `rpn = -0.3098` slot 92).
+   - **Threshold origin (updated 2027-01-01 — cutoffs follow server template,
+     NOT a fixed phone constant):** `-0.30` and `-0.25` match `c2/100` and `s1/100`
+     of the vendor's server price template at the December observation time. The
+     phone app (`b.java` lines 1858–1869) compares `rpn` against `c1/100`, `c2/100`,
+     `c3/100` and `s1/100`, `s2/100`; on the `base` endpoint `c1 = -30` and `s1 = -25`
+     were literally present in metadata in December. On `smart = 0` `v2-minute` and
+     `v3` responses the metadata fields `c1..s2` are returned as `0`, but the
+     server-side `hcd` computation used `-0.30` and `-0.25` in December (verified
+     240/240; e.g. `-0.31` broke exactness on `rpn = -0.3098` slot 92).
+   - **2027-01-01 live re-pull (cutoffs moved to `-0.10` / `0.0`):** after the
+     battery `/bmt/get-default-price-percent/` template changed to
+     `C1..S2 = [-10,-10,0,0,0]` on Dec 31 (`12:57–13:12 UTC`), fresh `2027-01-01`
+     pulls (covering Jan 1–2) showed `smart = 0` `v2-minute` cutoffs at
+     **`rpn <= -0.10` / `rpn > 0.0`** — **`192/192` `hcd` and `192/192` `plans`
+     exact** (old `-0.30/-0.25` drops to `132/192` `hcd`, `170/192` `plans`), and
+     `v3` hourly **`48/48` exact** with `-0.10/0.0` (vs `34/48` old). Exact
+     feasible intervals: `r_c` in `[-0.100154, -0.098200]` (`-10` unique integer
+     percent), `r_s` in `[-0.026410, +0.002500]` (contains `0.00`). Metadata
+     `c1..s2` on `v2`/`v3` remained `[0,0,0,0,0]` (zeros again ≠ effective rule
+     cutoffs). `base` (`smart = 76`) metadata moved to `[-10,-10,0,0,0]` (exactly
+     matching battery `C1..S2`) with `epp` rule `lo = c2 = -10, hi = s1 = 0`
+     matching `48/48`. Meanwhile `is_master: true` clustering still matched
+     `rpn > 0.1 -> -18` at `192/192` — clustering cutoffs did NOT follow the
+     template. Full cross-product analysis: `docs/VENDOR_PRICE_THRESHOLDS.md`.
    - Inputs present in payload that are **not needed** for `hcd` or `plans` under
      `smart = 0`: `conditions`, `forecast_solars`, `sunrises`, `sunsets`. Removing
      them still gives 240/240 exact.
@@ -314,6 +331,9 @@ fully characterized as well:
   plans_master[i] = 1  if rpn[i] < -0.1   else 0
   hcd_master[i]   = -18 if rpn[i] > 0.1   else 0     (single rpn threshold; no plans mask)
   ```
+  Re-verified unchanged on `2027-01-01` (`192/192` exact on `hcd_master`), even
+  though default `smart = 0` cutoffs changed from `-0.30/-0.25` to `-0.10/0.0`
+  the same day.
 - **Relation to default on the reference day (192 slots):**
   - Master never charges: its only codes were `0` (113 slots) and `-18` (79 slots).
   - All 79 master discharge (`-18`) slots are a **subset** of default's 103
@@ -354,13 +374,18 @@ Formula:
    p_next = spot at (s_i + 15 min)   (if i is the last slot of tomorrow and next
             slot is unknown/unpublished, use p_i so falling = false)
 
-   plans_hat[i] = 2  if (rpn_hat[i] <= -0.30 and p_next < p_i) else 0
+   plans_hat[i] = 2  if (rpn_hat[i] <= rc and p_next < p_i) else 0
 
-   hcd_hat[i] = -15  if rpn_hat[i] > -0.25
+   hcd_hat[i] = -15  if rpn_hat[i] > rs
                 0    if plans_hat[i] == 2
-                100  if rpn_hat[i] <= -0.30
+                100  if rpn_hat[i] <= rc
                 0    otherwise
    ```
+   where `(rc, rs)` are the resolved `rpn` cutoffs from the `threshold_source`
+   setting below (default follows cached server template `c2/100` and `s1/100`,
+   falling back to `-0.30/-0.25` when no cached template exists). When fixed
+   December reference cutoffs `rc = -0.30`, `rs = -0.25` are used, the golden
+   reference-day fixture still reproduces `192/192` `hcd` exactly.
 3. Mapping to driver slots (`lce` `PlanSlot`):
    - Codes map with target-SoC semantics: `100` → charge toward `min(100, max_soc)`
      percent, `-15` → discharge toward `max(15, floor)` percent, `0` → idle,
@@ -379,6 +404,35 @@ Formula:
      **and** the driver's global Sleep switch (`policy.sleep.enabled`) is on, it
      overlays planned `Sleep` on quiet idle runs of at least `sleep.min_slots`
      (`pv_w < 50 W`). Without this opt-in `Phone` emits plain `Idle` on `0` slots.
+   - **Threshold source (`threshold_source`, default `"cached_template"`):**
+     three user-selectable options, rendered as **radio buttons** in the web UI
+     when `Phone` is selected:
+     - `"cached_template"` (**Published by vendor (server template)** — default):
+       reads `c2` and `s1` from the locally cached server price template file
+       (`vendor_cloud_price_template.json` in the store dir, populated by the
+       background `vendor_cloud` template fetcher — `Phone` itself makes **no**
+       network calls and uses no tokens) and divides by `100` onto the `rpn`
+       fraction scale (`rpn = Relative/100`, so percent cutoffs `-10/0` become
+       `rpn <= -0.10` and `rpn > 0.0`). `c1`/`c2` and `s1`/`s2` are identical in
+       all observed templates, so choosing `c2` and `s1` is not distinguishable
+       from `c1`/`s2` yet. If no readable cached template exists (e.g. before
+       first fetch or in driver role without cache), falls back to the manual
+       cutoffs below — **`-30` / `-25` (`rpn -0.30 / -0.25`) by default**.
+     - `"local_econ"` (**Calculated locally (optimal break-even + wear)**):
+       computes break-even + battery-wear cutoffs from the `M2`-window slot
+       prices and mean `m2`, round-trip efficiency (`round_trip_eff`, default
+       `0.9`) and battery wear cost (`wear_eur_per_kwh`, default `0.013` EUR/kWh)
+       using the exact same formula as `Vendor`'s `"local_econ"` mode
+       (`20%` quantile charge ratio, discharge ratio = `r_c/eta + wear/m2`,
+       mapped through `round(100*tanh(r - 1))`), then divides `C2`/`100` and
+       `S1`/`100` onto `rpn`. Higher `wear_eur_per_kwh` raises the discharge
+       cutoff `rs`. If unavailable (degenerate prices), falls back to manual.
+     - `"settings"` (**Manual thresholds**): always uses the manual numbers
+       `charge_threshold` (default `-30`, range `-100..100`, unit `%`) and
+       `discharge_threshold` (default `-25`, range `-100..100`, unit `%`), which
+       are divided by `100` to get `rc` and `rs`. These two manual numbers are
+       `advanced` settings and also serve as the fallback in `"cached_template"`
+       and `"local_econ"` modes.
    - Driver safety layers still apply on top: reserve/absolute-minimum SoC, fuse
      guard, derating, hard battery limits, EV no-discharge slots, forced overrides,
      and active grid-balancing directives.

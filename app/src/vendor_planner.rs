@@ -432,6 +432,25 @@ fn local_econ_thresholds(
     Some([c, c, s, s])
 }
 
+/// Shared cached server template `(c2, s1)` in relative-score percent units plus
+/// source label, for other local planners (e.g. `Phone`) following published
+/// template values. Reads only the local on-disk cache file.
+pub(crate) fn cached_template_c2_s1(template_kind: &str, now: i64) -> Option<(f64, f64, String)> {
+    load_cached_template_thresholds(template_kind, now).map(|rt| (rt.c2, rt.s1, rt.source))
+}
+
+/// Shared `local_econ` `(C2, S1)` in relative-score percent units (rounded
+/// integers), computed from M2-window slot prices and reference mean `m2` in
+/// matching scale. Used by both `Vendor` and `Phone` so one formula is shared.
+pub(crate) fn local_econ_c2_s1(
+    prices: &[f64],
+    m2: f64,
+    eta_rt: f64,
+    wear_eur_kwh: f64,
+) -> Option<(f64, f64)> {
+    local_econ_thresholds(prices, m2, eta_rt, wear_eur_kwh).map(|t| (t[1], t[2]))
+}
+
 fn text_setting(input: &api::PlannerInput, key: &str, default: &str) -> String {
     match input.settings.get(key) {
         Some(SettingValue::Text(t)) => t.clone(),
@@ -534,6 +553,11 @@ fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<Reso
 thread_local! {
     static TEST_TEMPLATE_CACHE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_template_cache_dir(dir: Option<std::path::PathBuf>) {
+    TEST_TEMPLATE_CACHE_DIR.with(|c| *c.borrow_mut() = dir);
 }
 
 #[cfg(test)]

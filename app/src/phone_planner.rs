@@ -28,6 +28,12 @@ const RPN_DISCHARGE_MIN: f64 = -0.25;
 pub const DEFAULT_THROUGHPUT_KWH: f64 = 25.0;
 pub const MIN_THROUGHPUT_KWH: f64 = 3.0;
 
+const SETTING_THRESHOLD_SOURCE: &str = "threshold_source";
+const SETTING_CHARGE_THRESHOLD: &str = "charge_threshold";
+const SETTING_DISCHARGE_THRESHOLD: &str = "discharge_threshold";
+const PHONE_SRC_TEMPLATE: &str = "cached_template";
+const PHONE_SRC_ECON: &str = "local_econ";
+
 pub struct PhonePlanner;
 
 impl Planner for PhonePlanner {
@@ -70,6 +76,58 @@ impl Planner for PhonePlanner {
                 step: None,
                 options: Vec::new(),
                 advanced: false,
+            },
+            SettingSpec {
+                key: SETTING_THRESHOLD_SOURCE.into(),
+                label: "Threshold source (charge/discharge cutoffs)".into(),
+                help: "Published by vendor (default) follows the local cached server template c2/s1 (divided by 100 onto the rpn score) with fallback to the manual cutoffs (-30/-25 by default) if no cache exists. Calculated locally computes C2/S1 break-even thresholds from horizon price ratios, round-trip efficiency and battery wear cost (wear_eur_per_kwh). Manual thresholds always uses the manual numbers below. This planner never uses network or tokens.".into(),
+                kind: SettingKind::Choice,
+                default: SettingValue::Text(PHONE_SRC_TEMPLATE.into()),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: vec![
+                    api::SettingOption {
+                        value: PHONE_SRC_TEMPLATE.into(),
+                        label: "Published by vendor (server template)".into(),
+                    },
+                    api::SettingOption {
+                        value: PHONE_SRC_ECON.into(),
+                        label: "Calculated locally (optimal break-even + wear)".into(),
+                    },
+                    api::SettingOption {
+                        value: "settings".into(),
+                        label: "Manual thresholds".into(),
+                    },
+                ],
+                advanced: false,
+            },
+            SettingSpec {
+                key: SETTING_CHARGE_THRESHOLD.into(),
+                label: "Manual charge cutoff (relative %)".into(),
+                help: "Charge cutoff C in percent of tanh relative price score (rpn <= C/100 is cheap band). Default -30 (i.e. rpn -0.30). Used in Manual thresholds mode and as fallback in Published-by-vendor mode if no cached server template exists.".into(),
+                kind: SettingKind::Number,
+                default: SettingValue::Number(-30.0),
+                unit: "%".into(),
+                min: Some(-100.0),
+                max: Some(100.0),
+                step: Some(1.0),
+                options: Vec::new(),
+                advanced: true,
+            },
+            SettingSpec {
+                key: SETTING_DISCHARGE_THRESHOLD.into(),
+                label: "Manual discharge cutoff (relative %)".into(),
+                help: "Discharge cutoff S in percent of tanh relative price score (rpn > S/100 is discharge). Default -25 (i.e. rpn -0.25). Used in Manual thresholds mode and as fallback in Published-by-vendor mode if no cached server template exists.".into(),
+                kind: SettingKind::Number,
+                default: SettingValue::Number(-25.0),
+                unit: "%".into(),
+                min: Some(-100.0),
+                max: Some(100.0),
+                step: Some(1.0),
+                options: Vec::new(),
+                advanced: true,
             },
         ]
     }
@@ -137,6 +195,75 @@ struct CodeTable {
     m_today: i64,
     host_fallback_count: usize,
     m1_used_fallback: bool,
+    rc: f64,
+    rs: f64,
+    cutoff_note: String,
+}
+
+fn num_setting(input: &api::PlannerInput, key: &str, default: f64) -> f64 {
+    match input.settings.get(key) {
+        Some(SettingValue::Number(x)) if x.is_finite() => *x,
+        _ => default,
+    }
+}
+
+/// Resolve `(rc, rs)` on the `rpn` fraction scale (`tanh(p/M - 1)`).
+fn resolve_phone_cutoffs(
+    input: &api::PlannerInput,
+    m2_prices: &[f64],
+    m2: f64,
+) -> (f64, f64, String) {
+    let src = match input.settings.get(SETTING_THRESHOLD_SOURCE) {
+        Some(SettingValue::Text(t)) => t.as_str(),
+        _ => PHONE_SRC_TEMPLATE,
+    };
+    let manual_c = num_setting(input, SETTING_CHARGE_THRESHOLD, -30.0).clamp(-99.0, 99.0);
+    let manual_s = num_setting(input, SETTING_DISCHARGE_THRESHOLD, -25.0).clamp(-99.0, 99.0);
+    if src == PHONE_SRC_ECON {
+        let wear = if input.wear_eur_per_kwh.is_finite() {
+            input.wear_eur_per_kwh.max(0.0)
+        } else {
+            0.0
+        };
+        if let Some((c_pct, s_pct)) =
+            crate::vendor_planner::local_econ_c2_s1(m2_prices, m2, input.round_trip_eff, wear)
+        {
+            return (
+                c_pct / 100.0,
+                s_pct / 100.0,
+                format!(
+                    "local econ C2/S1={c_pct:.0}/{s_pct:.0}, eta={:.2}, wear={wear:.4}",
+                    input.round_trip_eff.clamp(0.3, 1.0)
+                ),
+            );
+        }
+        return (
+            manual_c / 100.0,
+            manual_s / 100.0,
+            "manual cutoffs (local econ unavailable)".into(),
+        );
+    }
+    if src == PHONE_SRC_TEMPLATE {
+        if let Some((c_pct, s_pct, src_note)) =
+            crate::vendor_planner::cached_template_c2_s1("main", input.now)
+        {
+            if c_pct.is_finite() && s_pct.is_finite() {
+                let rc = (c_pct / 100.0).clamp(-0.99, 0.99);
+                let rs = (s_pct / 100.0).clamp(-0.99, 0.99);
+                return (
+                    rc,
+                    rs,
+                    format!("server template c2/s1={c_pct:.0}/{s_pct:.0} ({src_note})"),
+                );
+            }
+        }
+        return (
+            manual_c / 100.0,
+            manual_s / 100.0,
+            "manual cutoffs (no cached server template)".into(),
+        );
+    }
+    (manual_c / 100.0, manual_s / 100.0, "manual settings".into())
 }
 
 /// Compute the local-day anchors for `now` in the process timezone.
@@ -152,6 +279,7 @@ fn local_anchors(now: i64) -> (i64, i64, i64, i64) {
 /// Compute the phone code table from spot prices `(start_unix, price)` for the
 /// local-midnight-to-local-midnight 48h window `[m_today, m_day2)` with segment
 /// split at `t_1330` and segment-1 window `[t_1330 - 24h, m_tomorrow)`.
+#[cfg(test)]
 fn compute_code_table(
     spot: &[(i64, f64)],
     host_series: &[(i64, f64)],
@@ -159,6 +287,18 @@ fn compute_code_table(
     m_tomorrow: i64,
     m_day2: i64,
     t_1330: i64,
+) -> Result<CodeTable, PlannerError> {
+    compute_code_table_inner(spot, host_series, m_today, m_tomorrow, m_day2, t_1330, None)
+}
+
+fn compute_code_table_inner(
+    spot: &[(i64, f64)],
+    host_series: &[(i64, f64)],
+    m_today: i64,
+    m_tomorrow: i64,
+    m_day2: i64,
+    t_1330: i64,
+    input: Option<&api::PlannerInput>,
 ) -> Result<CodeTable, PlannerError> {
     let mut s_sorted: Vec<(i64, f64)> = spot
         .iter()
@@ -185,6 +325,7 @@ fn compute_code_table(
     // (exact server formula). Every slot on this window must have a price.
     let mut m2_sum = 0.0;
     let mut m2_cnt = 0usize;
+    let mut m2_prices: Vec<f64> = Vec::new();
     let mut t = t_1330;
     while t < m_day2 {
         let Some((p, _)) = price_for_ts(t) else {
@@ -194,12 +335,17 @@ fn compute_code_table(
         };
         m2_sum += p;
         m2_cnt += 1;
+        m2_prices.push(p);
         t += SLOT_SECS;
     }
     if m2_cnt == 0 {
         return Err(PlannerError("Phone: empty segment-2 window".into()));
     }
     let m2 = m2_sum / m2_cnt as f64;
+    let (rc, rs, cutoff_note) = match input {
+        Some(inp) => resolve_phone_cutoffs(inp, &m2_prices, m2),
+        None => (RPN_CHEAP_MAX, RPN_DISCHARGE_MIN, "reference cutoffs".into()),
+    };
 
     // Segment 1 reference mean M1 window: [today 13:30 - 24h, tonight 24:00 local).
     let w1_start = t_1330 - 86_400;
@@ -266,12 +412,12 @@ fn compute_code_table(
             0.0
         };
         let falling = p_next < p;
-        let plans_idle = r <= RPN_CHEAP_MAX && falling;
-        let code = if r > RPN_DISCHARGE_MIN {
+        let plans_idle = r <= rc && falling;
+        let code = if r > rs {
             -15
         } else if plans_idle {
             0
-        } else if r <= RPN_CHEAP_MAX {
+        } else if r <= rc {
             100
         } else {
             0
@@ -284,6 +430,9 @@ fn compute_code_table(
         m_today,
         host_fallback_count,
         m1_used_fallback,
+        rc,
+        rs,
+        cutoff_note,
     })
 }
 
@@ -310,7 +459,15 @@ pub fn build_phone_plan_opts(
     host_series.sort_by_key(|s| s.0);
 
     let (m_today, m_tomorrow, m_day2, t_1330) = local_anchors(input.now);
-    let ct = compute_code_table(spot, &host_series, m_today, m_tomorrow, m_day2, t_1330)?;
+    let ct = compute_code_table_inner(
+        spot,
+        &host_series,
+        m_today,
+        m_tomorrow,
+        m_day2,
+        t_1330,
+        Some(input),
+    )?;
 
     // Map slot codes into driver PlanSlots using charge-to-% / discharge-to-%
     // semantics, with linear throughput scaling (scale = 1 at 25 kWh/day).
@@ -414,11 +571,14 @@ pub fn build_phone_plan_opts(
     };
     let n_slots = ct.codes.len();
     let reason = format!(
-        "Phone: local price-only phone-app emulation, throughput {t_target:.1} kWh/day (full at 25), local spot cache on {} of {} slots, host prices on {}{}",
+        "Phone: local price-only phone-app emulation, throughput {t_target:.1} kWh/day (full at 25), local spot cache on {} of {} slots, host prices on {}{}, rpn cutoffs <= {:.4} / > {:.4} ({})",
         n_slots - ct.host_fallback_count,
         n_slots,
         ct.host_fallback_count,
-        m1_note
+        m1_note,
+        ct.rc,
+        ct.rs,
+        ct.cutoff_note
     );
 
     Ok(Plan {
@@ -630,7 +790,15 @@ mod tests {
     #[test]
     fn settings_spec_has_bounded_25_kwh_slider() {
         let specs = PhonePlanner.settings();
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 5);
+        for sp in &specs {
+            assert!(!sp.help.contains("Emaldo"), "brand word in help {}", sp.key);
+            assert!(
+                !sp.label.contains("Emaldo"),
+                "brand word in label {}",
+                sp.key
+            );
+        }
         let s = &specs[0];
         assert_eq!(s.key, "throughput_kwh");
         assert_eq!(s.kind, SettingKind::Number);
@@ -771,5 +939,146 @@ mod tests {
         let p = crate::planners::make_planner("phone").unwrap();
         assert_eq!(p.id(), "phone");
         assert_eq!(p.label(), "Phone");
+    }
+
+    struct TestDirGuard;
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            crate::vendor_planner::set_test_template_cache_dir(None);
+        }
+    }
+
+    #[test]
+    fn phone_threshold_source_modes_fallback_and_manual() {
+        let _guard = TestDirGuard;
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
+
+        let mut inp = fixture_input(m_today, &spot);
+        let (m0, mt, m2d, t1330) = (
+            m_today,
+            m_today + 86_400,
+            m_today + 2 * 86_400,
+            m_today + 13 * 3600 + 1800,
+        );
+        let ct_default =
+            compute_code_table_inner(&spot, &[], m0, mt, m2d, t1330, Some(&inp)).unwrap();
+        assert!((ct_default.rc - -0.30).abs() < 1e-12 && (ct_default.rs - -0.25).abs() < 1e-12);
+        let plan_default = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(api::validate(&plan_default, &inp).is_ok());
+        assert!(plan_default
+            .reason
+            .contains("manual cutoffs (no cached server template)"));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("lce-phone-tpl-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::vendor_planner::set_test_template_cache_dir(Some(dir.clone()));
+        let doc = serde_json::json!({"fetched_at": m_today, "template": {"c1": -10, "c2": -10, "c3": 0, "s1": 0, "s2": 0}});
+        let path = dir.join("vendor_cloud_price_template.json");
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let plan_cached = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(api::validate(&plan_cached, &inp).is_ok());
+        assert!(
+            plan_cached
+                .reason
+                .contains("rpn cutoffs <= -0.1000 / > 0.0000"),
+            "{}",
+            plan_cached.reason
+        );
+        assert!(
+            plan_cached.reason.contains("server template c2/s1=-10/0"),
+            "{}",
+            plan_cached.reason
+        );
+
+        let doc2 = serde_json::json!({"fetched_at": m_today, "template": {"c1": -18, "c2": -18, "c3": 0, "s1": -16, "s2": -16}});
+        std::fs::write(&path, serde_json::to_vec(&doc2).unwrap()).unwrap();
+        let plan_cached2 = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(
+            plan_cached2
+                .reason
+                .contains("rpn cutoffs <= -0.1800 / > -0.1600"),
+            "{}",
+            plan_cached2.reason
+        );
+
+        std::fs::write(&path, b"{bad").unwrap();
+        inp.settings
+            .insert(SETTING_CHARGE_THRESHOLD.into(), SettingValue::Number(-12.0));
+        inp.settings.insert(
+            SETTING_DISCHARGE_THRESHOLD.into(),
+            SettingValue::Number(-8.0),
+        );
+        let plan_fb = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(
+            plan_fb
+                .reason
+                .contains("rpn cutoffs <= -0.1200 / > -0.0800"),
+            "{}",
+            plan_fb.reason
+        );
+        assert!(api::validate(&plan_fb, &inp).is_ok());
+
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        inp.settings.insert(
+            SETTING_THRESHOLD_SOURCE.into(),
+            SettingValue::Text("settings".into()),
+        );
+        let plan_man = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(
+            plan_man
+                .reason
+                .contains("rpn cutoffs <= -0.1200 / > -0.0800 (manual settings)"),
+            "{}",
+            plan_man.reason
+        );
+
+        crate::vendor_planner::set_test_template_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_local_econ_thresholds_use_wear_setting() {
+        let _guard = TestDirGuard;
+        let m_today = test_local_midnight();
+        let spot = fixture_spot_at(m_today);
+        fn rs_from(reason: &str) -> f64 {
+            let part = reason.split("rpn cutoffs <= ").nth(1).unwrap();
+            let rhs = part
+                .split(" / > ")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            rhs.parse().unwrap()
+        }
+        let mut inp = fixture_input(m_today, &spot);
+        inp.settings.insert(
+            SETTING_THRESHOLD_SOURCE.into(),
+            SettingValue::Text(PHONE_SRC_ECON.into()),
+        );
+        inp.round_trip_eff = 0.90;
+        inp.wear_eur_per_kwh = 0.0;
+        let plan_w0 = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        inp.wear_eur_per_kwh = 0.04;
+        let plan_w1 = build_phone_plan_opts(&inp, &spot, 25.0, false).unwrap();
+        assert!(plan_w0.reason.contains("local econ"), "{}", plan_w0.reason);
+        assert!(
+            !plan_w1.reason.to_lowercase().contains("emaldo"),
+            "{}",
+            plan_w1.reason
+        );
+        assert!(api::validate(&plan_w1, &inp).is_ok());
+        assert!(
+            rs_from(&plan_w1.reason) > rs_from(&plan_w0.reason),
+            "higher wear must raise discharge cutoff"
+        );
     }
 }

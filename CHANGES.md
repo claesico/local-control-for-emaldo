@@ -1,5 +1,26 @@
 ## Unreleased
 
+- **`Phone` planner threshold source is now adjustable (three options, radio buttons in web UI).**
+  Live phone-table pulls on Jan 1 showed that the phone `smart=0` `rpn` cutoffs
+  moved from `-0.30/-0.25` to `-0.10/0.0` alongside the server price template
+  (`c2`/`s1`), rather than being fixed constants (old fixed `-0.30/-0.25` matches
+  only `132/192` slots on the new phone table vs `192/192` at `-0.10/0.0`).
+  `Phone` settings gain:
+  - `threshold_source` (default `cached_template`), shown as **radio buttons**
+    when `Phone` is selected in the planner settings UI:
+    - `cached_template` — follows cached server template `c2/100` and `s1/100`
+      from local disk (no network or token use by `Phone`), falling back to the
+      manual cutoffs (`-30` / `-25` by default) if no cached template is available.
+    - `local_econ` — break-even + battery-wear cutoffs using `round_trip_eff` and
+      `wear_eur_per_kwh` (same shared formula as `Vendor` `local_econ`), divided
+      by 100 onto the `rpn` scale.
+    - `settings` — manual cutoffs `charge_threshold` (default `-30`) and
+      `discharge_threshold` (default `-25`) in relative-score percent.
+  - Theories and formula-testing log `docs/VENDOR_PRICE_THRESHOLDS.md` updated
+    with the cross-product phone-table linkage evidence (phone `smart=0` and
+    `base` metadata `c1..s2` track server template `c2`/`s1`, while `is_master`
+    clustering stays at `+10`).
+
 - **Water in the battery cabinet switches the inverters off (PR #87, with safety review hardening).**
   When any expected cabinet's water sensor reads below 620 for 5 seconds (the
   vendor app's error-0400 limit), the driver raises a water alarm: it holds a

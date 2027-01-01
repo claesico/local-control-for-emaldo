@@ -5016,7 +5016,8 @@ function collectPlannerBox(box) {
   const vals = {};
   if (!box) return vals;
   box.querySelectorAll("[data-key]").forEach((el) => {
-    if (el.type === "checkbox") vals[el.dataset.key] = el.checked;
+    if (el.type === "radio") { if (el.checked) vals[el.dataset.key] = el.value; }
+    else if (el.type === "checkbox") vals[el.dataset.key] = el.checked;
     else if (el.type === "number" || el.type === "range") { const v = parseFloat(el.value); if (!isNaN(v)) vals[el.dataset.key] = v; }
     else vals[el.dataset.key] = el.value;
   });
@@ -5040,6 +5041,40 @@ function fillPlannerBox(box, id, stored, onChange) {
     lab.textContent = s.label + (s.unit ? " (" + s.unit + ")" : "");
     const f = document.createElement("div");
     f.className = "f";
+    if (s.kind === "choice" && id === "phone") {
+      // Phone planner choices (notably the 3-way threshold source) render as
+      // radio buttons so all options are directly visible when Phone is selected.
+      // Uses existing .sgrid .f label.cb radio CSS (full-row labels, native radios).
+      const options = s.options || [];
+      const curVal = options.some((o) => o.value === v) ? v : s.default;
+      options.forEach((o, idx) => {
+        const lbl = document.createElement("label");
+        lbl.className = "cb";
+        const r = document.createElement("input");
+        r.type = "radio";
+        r.name = "p_planner_" + s.key;
+        r.id = "p_planner_" + s.key + "_" + idx;
+        r.dataset.key = s.key;
+        r.value = o.value;
+        r.checked = (o.value === curVal);
+        if (onChange) {
+          r.addEventListener("change", () => onChange(id, collectPlannerBox(box)));
+        }
+        const txt = document.createElement("span");
+        txt.textContent = o.label;
+        lbl.append(r, txt);
+        f.append(lbl);
+      });
+      row.append(lab, f);
+      if (s.help) {
+        const help = document.createElement("div");
+        help.className = "help";
+        help.textContent = s.help;
+        row.append(help);
+      }
+      box.append(row);
+      continue;
+    }
     let input;
     let readout = null;
     if (s.kind === "bool") {

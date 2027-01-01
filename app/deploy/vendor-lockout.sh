@@ -25,7 +25,14 @@ STATE_FILE=/root/emaldo-local/state/vendor-lockout
 NOOP_MARK='# lce vendor-lockout: disabled maintainer script'
 
 VENDOR_BINS="/root/bin/app /root/bin/monitor /root/bin/monitor-dog /root/bin/ota"
-ROOTFSD_FILES="/etc/cron.daily/rootfsd-upgrade /opt/emaldo/release/rootfsd-upgrade /opt/emaldo/release/rootfsd-downgrade /opt/emaldo/release/rootfsd-check /opt/emaldo/release/rootfsd-common /usr/bin/rootfs-manager /etc/opkg/opkg.conf"
+# iot-v2-release postinst installs standalone copies into /usr/bin outside dpkg
+# .list manifests and links cron.daily/rootfsd-upgrade -> /usr/bin/rootfsd-upgrade.
+ROOTFSD_FILES="/etc/cron.daily/rootfsd-upgrade /usr/bin/rootfsd-upgrade /usr/bin/rootfsd-downgrade /usr/bin/rootfsd-check /usr/bin/rootfsd-common /opt/emaldo/release/rootfsd-upgrade /opt/emaldo/release/rootfsd-downgrade /opt/emaldo/release/rootfsd-check /opt/emaldo/release/rootfsd-common /usr/bin/rootfs-manager /etc/opkg/opkg.conf"
+# Older local takeovers renamed (rather than deleted) vendor supervisor
+# binaries to *.disabled; still executable files that must not come back.
+# Backed up in config-backup.tar (not deleted-files.txt, since a pre-takeover
+# full rootfs archive contains monitor, not monitor.disabled).
+STAGED_VENDOR_FILES="/root/bin/monitor.disabled /root/bin/monitor-dog.disabled"
 
 # OTA/package download names: safe to pin even when vendor_cloud stays enabled
 # (vendor_cloud uses api/dp/ems/mqtt1 and E2E relay, never files.*).
@@ -481,7 +488,7 @@ build_config_backup() {
         /etc/apt/sources.list /etc/hosts /etc/crontab /etc/resolv.conf /etc/rc.local \
         /etc/passwd /etc/shadow /root/.ssh/authorized_keys \
         /etc/ssh/sshd_config "$SSHD_DROPIN" "$STATE_FILE" \
-        $ROOTFSD_FILES
+        $ROOTFSD_FILES $STAGED_VENDOR_FILES
     do
         add_candidate "$abs"
     done
@@ -584,7 +591,7 @@ build_config_backup() {
 
 # Internal helper used by restore and by the pre-destruction sshd rollback.
 restore_config_backup() {
-    local dir IFS full
+    local dir IFS full rel parent_abs
     dir=$1
     [ -f "$dir/config-backup.tar" ] || die "missing $dir/config-backup.tar"
     [ -f "$dir/config-rels.txt" ] || die "missing $dir/config-rels.txt"
@@ -598,8 +605,10 @@ restore_config_backup() {
     done < "$dir/config-rels.txt"
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
+        parent_abs=$(dirname "/$rel")
         full=$(target "/$rel")
         mkdir -p "$(dirname "$full")"
+        clear_immutable "$parent_abs"
         clear_immutable "/$rel"
         rm -f "$full"
         cp -a "$STAGE_DIR/$rel" "$full"
@@ -607,6 +616,8 @@ restore_config_backup() {
     if [ -f "$dir/config-missing.txt" ]; then
         while IFS= read -r rel; do
             [ -n "$rel" ] || continue
+            parent_abs=$(dirname "/$rel")
+            clear_immutable "$parent_abs"
             clear_immutable "/$rel"
             rm -f "$(target "/$rel")"
         done < "$dir/config-missing.txt"
@@ -718,7 +729,7 @@ stop_running_rootfsd() {
         [ -r "$d/cmdline" ] || continue
         args=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null || true)
         case "$args" in
-            *"/opt/emaldo/release/rootfsd-"*|*"/etc/cron.daily/rootfsd-upgrade"*)
+            *"/opt/emaldo/release/rootfsd-"*|*"/usr/bin/rootfsd-"*|*rootfsd-upgrade*|*rootfsd-downgrade*)
                 printf '%s\n' "$pid" >> "$TMP_WORK/rootfsd-pids"
                 ;;
         esac
@@ -898,7 +909,7 @@ check_status() {
 
     # 2. Updater scripts and cron entries gone.
     upd_found=0
-    for rel in $ROOTFSD_FILES; do
+    for rel in $ROOTFSD_FILES $STAGED_VENDOR_FILES; do
         full=$(target "$rel")
         if [ -e "$full" ] || [ -L "$full" ]; then upd_found=1; fi
     done
@@ -1267,7 +1278,7 @@ EOF
     note "apt: switched to official Debian $CODENAME sources signed only by debian-archive-keyring.gpg; removed Emaldo sources and Emaldo signing keys"
 
     # Phase 4: rootfsd scripts, extra vendor cron, unit files and symlinks.
-    for rel in $ROOTFSD_FILES $(cat "$TMP_WORK/extra-cron-abs.txt"); do
+    for rel in $ROOTFSD_FILES $STAGED_VENDOR_FILES $(cat "$TMP_WORK/extra-cron-abs.txt"); do
         [ -n "$rel" ] || continue
         unlink_abs "$rel"
     done

@@ -597,14 +597,22 @@ Options reference (`apply`):
      APT's signature or expiry checks.
 5. **Stops `rootfsd` directly and deletes dangerous vendor executables and units
    — without `/dev/null` masks:**
-   - Deletes `/etc/cron.daily/rootfsd-upgrade`, all four
+   - Deletes `/etc/cron.daily/rootfsd-upgrade` (on stock it is a symlink to
+     `/usr/bin/rootfsd-upgrade`), the standalone `iot-v2-release` `postinst`
+     copies `/usr/bin/rootfsd-{check,downgrade,upgrade}` (and any
+     `/usr/bin/rootfsd-common` — those copies are not in `dpkg -L`), all four
      `/opt/emaldo/release/rootfsd-{check,common,upgrade,downgrade}` scripts, any
      other cron files referencing `rootfsd-` or `files.emaldo.com` (and matching
      lines in `/etc/crontab`), and the legacy opkg rootfs updater
-     `/usr/bin/rootfs-manager` and `/etc/opkg/opkg.conf`. Non-executable version
-     and metadata files under `/opt/emaldo` (`info/`, `device_type`,
-     `version_rootfs`, `release.info`, local manifests/mirror archives) are
-     left alone.
+     `/usr/bin/rootfs-manager` and `/etc/opkg/opkg.conf`. Also deletes the old
+     renamed supervisor binaries `/root/bin/monitor.disabled` and
+     `/root/bin/monitor-dog.disabled` (backed up in `config-backup.tar` and
+     restored from there by `restore`). All `rootfsd` and `.disabled` files
+     are backed up in `config-backup.tar`, so `restore` restores them from
+     there. Non-executable version and metadata files under `/opt/emaldo`
+     (`info/`, `device_type`, `version_rootfs`, `release.info`, package
+     manifests) are left alone; stock Debian `/etc/cron.daily/dpkg` and
+     `logrotate` are kept.
    - Replaces every `iot-v2-*` package's (and any package owning a `rootfsd`
      script's) `dpkg` maintainer scripts — `.preinst`, `.postinst`, `.prerm`,
      `.postrm` in `/var/lib/dpkg/info/` — with a marked `#!/bin/sh … exit 0`

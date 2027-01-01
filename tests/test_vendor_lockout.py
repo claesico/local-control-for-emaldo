@@ -96,13 +96,17 @@ class VendorLockoutTests(unittest.TestCase):
         wfile(self.root, "etc/apt/trusted.gpg.d/emaldo.gpg", b"trusted-emaldo")
 
         wfile(self.root, "etc/crontab", "SHELL=/bin/sh\n25 6 * * * root test -x /usr/sbin/cron && run-parts /etc/cron.daily\n")
-        wfile(
-            self.root,
-            "etc/cron.daily/rootfsd-upgrade",
-            "#!/bin/sh\n/opt/emaldo/release/rootfsd-upgrade \"$@\"\n",
-            0o755,
-        )
+        for name in ["upgrade", "downgrade", "check"]:
+            wfile(
+                self.root,
+                f"usr/bin/rootfsd-{name}",
+                f"#!/bin/bash\n# /usr/bin/rootfsd-{name}\nexit 0\n",
+                0o755,
+            )
+        (self.root / "etc/cron.daily").mkdir(parents=True, exist_ok=True)
+        (self.root / "etc/cron.daily/rootfsd-upgrade").symlink_to("/usr/bin/rootfsd-upgrade")
         wfile(self.root, "etc/cron.daily/logrotate", "#!/bin/sh\n/usr/sbin/logrotate /etc/logrotate.conf\n", 0o755)
+        wfile(self.root, "etc/cron.daily/dpkg", "#!/bin/sh\n# stock dpkg backup\ncp /var/lib/dpkg/status /var/backups/dpkg.status.0\n", 0o755)
         wfile(self.root, "etc/cron.d/vendor-extra", "# custom job\n/usr/bin/run-parts-rootfsd --rootfsd-upgrade-now\n", 0o755)
         wfile(self.root, "etc/cron.d/keep-cron", "17 3 * * * root /usr/local/sbin/custom-backup\n")
         for name in ["check", "common", "upgrade", "downgrade"]:
@@ -119,6 +123,8 @@ class VendorLockoutTests(unittest.TestCase):
 
         for b in ["app", "monitor", "monitor-dog", "ota"]:
             wfile(self.root, f"root/bin/{b}", f"#!/bin/sh\n# vendor {b} ELF placeholder\nexit 0\n", 0o755)
+        wfile(self.root, "root/bin/monitor.disabled", "#!/bin/sh\n# old renamed monitor\n", 0o755)
+        wfile(self.root, "root/bin/monitor-dog.disabled", "#!/bin/sh\n# old renamed dog\n", 0o755)
         for keep in ["networks", "mcu_driver.ko", "cabinet", "invdatatracker"]:
             wfile(self.root, f"root/bin/{keep}", f"KEEP-{keep}\n", 0o755 if keep != "mcu_driver.ko" else 0o644)
 
@@ -325,6 +331,11 @@ class VendorLockoutTests(unittest.TestCase):
         # Updater scripts and dangerous binaries deleted; non-dangerous kept.
         for rel in [
             "etc/cron.daily/rootfsd-upgrade",
+            "usr/bin/rootfsd-upgrade",
+            "usr/bin/rootfsd-downgrade",
+            "usr/bin/rootfsd-check",
+            "root/bin/monitor.disabled",
+            "root/bin/monitor-dog.disabled",
             "opt/emaldo/release/rootfsd-upgrade",
             "opt/emaldo/release/rootfsd-downgrade",
             "opt/emaldo/release/rootfsd-check",
@@ -338,8 +349,12 @@ class VendorLockoutTests(unittest.TestCase):
             "root/bin/ota",
         ]:
             self.assertFalse((self.root / rel).exists(), rel)
+        self.assertFalse((self.root / "etc/cron.daily/rootfsd-upgrade").is_symlink())
         self.assertTrue((self.root / "etc/cron.daily/logrotate").exists())
+        self.assertTrue((self.root / "etc/cron.daily/dpkg").exists())
         self.assertTrue((self.root / "etc/cron.d/keep-cron").exists())
+        wfile(self.root, "root/bin/monitor.disabled", "#!/bin/sh\n# old renamed monitor\n", 0o755)
+        wfile(self.root, "root/bin/monitor-dog.disabled", "#!/bin/sh\n# old renamed dog\n", 0o755)
         for keep in ["networks", "mcu_driver.ko", "cabinet", "invdatatracker"]:
             self.assertTrue((self.root / f"root/bin/{keep}").exists(), keep)
         self.assertTrue((self.root / "opt/emaldo/release/version_rootfs").exists())
@@ -511,7 +526,10 @@ class VendorLockoutTests(unittest.TestCase):
         # Config-only restore brings back small config/scripts/units, not big ELFs.
         self.run_script("restore", "--from", bdir, "--yes")
         self.assertTrue((self.root / "etc/systemd/system/monitor.service").exists())
-        self.assertTrue((self.root / "etc/cron.daily/rootfsd-upgrade").exists())
+        self.assertTrue((self.root / "etc/cron.daily/rootfsd-upgrade").is_symlink())
+        self.assertEqual(os.readlink(self.root / "etc/cron.daily/rootfsd-upgrade"), "/usr/bin/rootfsd-upgrade")
+        self.assertTrue((self.root / "usr/bin/rootfsd-upgrade").exists())
+        self.assertTrue((self.root / "root/bin/monitor.disabled").exists())
         self.assertFalse((self.root / "root/bin/app").exists())
         self.assertEqual((self.root / "root/.ssh/authorized_keys").read_text(), before["root/.ssh/authorized_keys"][1].decode())
         self.assertFalse((self.root / "etc/ssh/sshd_config.d/00-lce-takeover.conf").exists())
@@ -666,6 +684,30 @@ class VendorLockoutTests(unittest.TestCase):
         self.assertEqual(sorted(out), ["iot-v2-mcu:armhf", "iot-v2-release"])
 
 
+
+    def test_restore_accepts_archive_members_without_dot_slash_prefix(self):
+        import tarfile
+        before = self.non_backup_files()
+        vendor_rel = ["root/bin/app", "root/bin/monitor", "root/bin/monitor-dog", "root/bin/ota"]
+        # Build a tar containing ONLY the deleted executables, arcnames like
+        # NAS device-rootfs.tar ("root/bin/app", no leading ./ or /).
+        archive = self.tmp / "nas-members-only.tar"
+        with tarfile.open(archive, "w") as tf:
+            for rel in vendor_rel:
+                kind, data, mode = before[rel]
+                self.assertEqual(kind, "file")
+                info = tarfile.TarInfo(rel)
+                info.size = len(data)
+                info.mode = mode
+                import io
+                tf.addfile(info, io.BytesIO(data))
+        bdir = self.apply()
+        for rel in vendor_rel:
+            self.assertFalse((self.root / rel).exists())
+        self.run_script("restore", "--from", bdir, "--yes", "--archive", archive)
+        for rel in vendor_rel:
+            self.assertEqual((self.root / rel).read_bytes(), before[rel][1])
+            self.assertEqual(rmode(self.root / rel), before[rel][2])
 
     def _online_harness(self, body: str, pre_hold: str = "iot-v2-release\n"):
         # Run body with ROOT=fake root and OFFLINE=0 and all OS tools stubbed.

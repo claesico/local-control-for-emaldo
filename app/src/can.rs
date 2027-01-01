@@ -285,6 +285,10 @@ impl BakData {
     pub fn charge_mos_open(&self) -> bool {
         self.state.get(2).map(|b| b & 0x10 != 0).unwrap_or(false)
     }
+    /// Discharge path open: the pack gives no current.
+    pub fn discharge_mos_open(&self) -> bool {
+        self.state.get(2).map(|b| b & 0x20 != 0).unwrap_or(false)
+    }
     pub fn charging(&self) -> bool {
         self.state.get(2).map(|b| b & 0x40 != 0).unwrap_or(false)
     }
@@ -464,6 +468,7 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         mos_clear: false,
         reassert_data: false,
         charge_mos_open: bak.charge_mos_open(),
+        discharge_mos_open: bak.discharge_mos_open(),
         charging: bak.charging(),
         current_limiting: bak.current_limiting().unwrap_or(false),
         heat_film_heating: bak.heat_film_heating(),

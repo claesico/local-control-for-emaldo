@@ -22,12 +22,17 @@
 // `control.writes_enabled`; no heat-film/current-limit commands are sent.
 
 use crate::can::{Assembler, CanSocket, DinFrame, CAN_EFF_FLAG};
-use crate::telemetry::{CanBattery, Store as TelemStore};
+use crate::telemetry::{CabinetStatus, CanBattery, Store as TelemStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TYPE_DISCOVERY: u8 = 5;
 const TYPE_TUNNEL: u8 = 7;
+/// Cabinet status request (`dinAskStatus` in `/root/bin/cabinet`): one zero
+/// byte to `dst = cab << 4`. The vendor app asks about twice a second.
+const TYPE_CABINET_STATUS: u8 = 9;
+/// How often the poller asks the cabinets for their status.
+const CABINET_STATUS_EVERY: Duration = Duration::from_secs(10);
 /// CAN type 2 (`dinSetBatteryStatus` in `/root/bin/cabinet`): cabinet seat
 /// power switch. Sent to `dst = cab << 4` (seat 0 = cabinet) with a 2-byte
 /// `[a, b]` payload. Confirmed against `/root/bin/cabinet` (`dinSetBatteryStatus`
@@ -374,6 +379,7 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                     && bak.has_current
                     && bak.state.get(2).is_some_and(|v| v & 0x20 == 0),
                 charge_mos_open: bak.charge_mos_open(),
+                discharge_mos_open: bak.discharge_mos_open(),
                 charging: bak.charging(),
                 current_limiting: bak.current_limiting().unwrap_or(false),
                 heat_film_heating: bak.heat_film_heating(),
@@ -580,6 +586,51 @@ pub fn poll_once(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec
             Ok(Some((id, data))) => {
                 if let Some(f) = crate::can::parse_din(id, &data) {
                     collect(f, &mut asm, &mut out);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Status answer: `[state, b1, mask, water_hi, water_lo, temp_hi, temp_lo, ..]`
+/// from `src = cab << 4`.
+fn parse_cabinet_status(m: &crate::can::DinMessage) -> Option<CabinetStatus> {
+    if m.typ != TYPE_CABINET_STATUS || m.src & 0x0F != 0 || m.data.len() < 7 {
+        return None;
+    }
+    Some(CabinetStatus {
+        cabinet: m.src >> 4,
+        water_raw: u16::from_be_bytes([m.data[3], m.data[4]]),
+        last_seen: crate::telemetry::now_unix(),
+    })
+}
+
+/// Ask every cabinet for its status. Read-only. Returns as soon as all have
+/// answered, or after `timeout`.
+fn poll_cabinets(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec<CabinetStatus> {
+    let mut cabinets: Vec<u8> = packs.iter().map(|(cab, _)| *cab).collect();
+    cabinets.sort_unstable();
+    cabinets.dedup();
+    for cab in &cabinets {
+        let _ = send_paged(sock, TYPE_CABINET_STATUS, 0x00, cab << 4, &[0x00]);
+    }
+    let mut asm = Assembler::new();
+    let mut out: Vec<CabinetStatus> = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while out.len() < cabinets.len() && Instant::now() < deadline {
+        match sock.recv(Duration::from_millis(50)) {
+            Ok(Some((id, data))) => {
+                let status = crate::can::parse_din(id, &data)
+                    .filter(|f| f.typ == TYPE_CABINET_STATUS)
+                    .and_then(|f| asm.push(f))
+                    .and_then(|m| parse_cabinet_status(&m));
+                if let Some(s) = status {
+                    if !out.iter().any(|o| o.cabinet == s.cabinet) {
+                        out.push(s);
+                    }
                 }
             }
             Ok(None) => {}
@@ -1147,6 +1198,7 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let (mut packs, mut assumed) = poll_targets(discover(&sock, Duration::from_secs(3)));
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
+    let mut last_cabinets: Option<Instant> = None;
     let mut mos_watch = ChargeMosWatch::default();
     let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
@@ -1170,6 +1222,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         }
         let got = poll_once(&sock, &packs, Duration::from_millis(2500));
         frames += got.len() as u64;
+        if last_cabinets.is_none_or(|t| t.elapsed() >= CABINET_STATUS_EVERY) {
+            last_cabinets = Some(Instant::now());
+            let answers = poll_cabinets(&sock, &packs, Duration::from_millis(300));
+            telem.set_cabinets(answers);
+        }
         let stuck = watch.observe(telem, &packs, assumed, &got);
         if got.is_empty() {
             climit.below_release_since = None;
@@ -1327,6 +1384,32 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cabinet_status_reads_the_water_word() {
+        let msg = |src, data: &[u8]| crate::can::DinMessage {
+            typ: TYPE_CABINET_STATUS,
+            src,
+            dst: 0,
+            data: data.to_vec(),
+        };
+        // Live answer of a dry cabinet 1.
+        let live = [0x02, 0xF8, 0x00, 0x02, 0xD4, 0x00, 0x00, 0x00];
+        let s = parse_cabinet_status(&msg(0x10, &live)).unwrap();
+        assert_eq!((s.cabinet, s.water_raw, s.water()), (1, 724, false));
+        let mut wet = live;
+        wet[3..5].copy_from_slice(&619u16.to_be_bytes());
+        assert!(parse_cabinet_status(&msg(0x10, &wet)).unwrap().water());
+        assert!(parse_cabinet_status(&msg(0x10, &live[..6])).is_none());
+        assert!(parse_cabinet_status(&msg(0x11, &live)).is_none(), "a pack");
+
+        // A silent cabinet keeps its last answer.
+        let t = TelemStore::new();
+        t.set_cabinets(vec![s.clone()]);
+        t.set_cabinets(vec![]);
+        assert_eq!(t.current().can.cabinets, [s]);
+        assert_eq!(t.current().updated_at, 0);
+    }
 
     #[test]
     fn bank_tracks_real_seats_across_shorter_discovery_and_silence() {

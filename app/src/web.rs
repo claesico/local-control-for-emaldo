@@ -432,8 +432,14 @@ impl WebServer {
             }
             ("GET", "/api/v1/role") => {
                 let user = self.current_user(&headers);
-                let vendor_protection = serde_json::to_value(crate::vendor_protection::current())
-                    .unwrap_or(serde_json::Value::Null);
+                // Only expose host file/module details to authenticated sessions;
+                // /api/v1/role itself is intentionally public pre-login.
+                let vendor_protection = if user.is_some() {
+                    serde_json::to_value(crate::vendor_protection::current())
+                        .unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Null
+                };
                 let body = serde_json::json!({
                     "role": "driver",
                     "brand": self.cfg.get().web.brand_name,

@@ -1139,6 +1139,15 @@ function vendorProtectionWarning(protection) {
   const unprotected = protection.protected === false;
   const mcuDrift = protection.mcu_module_on_disk_different === true;
   if (!unprotected && !mcuDrift) return "";
+  const details = Array.isArray(protection.warnings)
+    ? protection.warnings.filter((w) => typeof w === "string" && w.trim()).slice(0, 3)
+    : [];
+  if (details.length) {
+    const body = details.join(" ");
+    return /lockout/i.test(body)
+      ? body
+      : body + " See the lockout instructions for backup, lockout and restore steps.";
+  }
   const summary = [];
   if (unprotected) {
     summary.push("Vendor app/update files are still present; lockout not applied or has been undone.");
@@ -1148,10 +1157,7 @@ function vendorProtectionWarning(protection) {
     const disk = protection.disk_mcu_module_version || "unknown";
     summary.push("MCU module mismatch (loaded " + loaded + ", on disk " + disk + "); the on-disk module loads on next reboot.");
   }
-  const details = Array.isArray(protection.warnings)
-    ? protection.warnings.filter((w) => typeof w === "string" && w.trim()).slice(0, 3)
-    : [];
-  return summary.concat(details).join(" ");
+  return summary.join(" ");
 }
 
 function renderVendorProtectionBanner(roleData) {
@@ -1159,7 +1165,7 @@ function renderVendorProtectionBanner(roleData) {
   if (!banner) return;
   const text = ROLE === "driver" && roleData ? vendorProtectionWarning(roleData.vendor_protection) : "";
   const textEl = $("vendor_protection_text");
-  if (textEl) textEl.textContent = text;
+  if (textEl && textEl.textContent !== text) textEl.textContent = text;
   banner.hidden = !text;
 }
 

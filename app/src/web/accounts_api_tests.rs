@@ -270,7 +270,14 @@ fn the_savings_card_is_computed_only_when_switched_on() {
 #[test]
 fn role_response_includes_vendor_protection_status() {
     let server = server("vendor-protection");
-    let (status, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    // Unauthenticated role probe must not disclose host file/module details.
+    let (status, pub_role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(status, 200, "{pub_role}");
+    assert_eq!(pub_role["role"], json!("driver"));
+    assert!(pub_role["vendor_protection"].is_null(), "{pub_role}");
+
+    let admin = login(&server, "", ADMIN_PW);
+    let (status, role) = send(&server, "GET", "/api/v1/role", &admin, Value::Null);
     assert_eq!(status, 200, "{role}");
     assert_eq!(role["role"], json!("driver"));
     let vp = &role["vendor_protection"];

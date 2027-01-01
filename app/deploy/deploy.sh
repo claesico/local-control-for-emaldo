@@ -30,8 +30,8 @@ BIN=target/armv7-unknown-linux-gnueabihf/release/local-control-for-emaldo
 
 ssh "$TARGET" 'mkdir -p /root/emaldo-local/state /root/emaldo-local/logs /root/emaldo-local/backups'
 scp -q "$BIN" "$TARGET:/root/emaldo-local/lce.new"
-scp -q deploy/install.sh deploy/uninstall.sh deploy/lce.service deploy/lce-driver.service "$TARGET:/root/emaldo-local/"
-ssh "$TARGET" 'chmod 700 /root/emaldo-local/lce.new /root/emaldo-local/install.sh /root/emaldo-local/uninstall.sh'
+scp -q deploy/install.sh deploy/uninstall.sh deploy/vendor-lockout.sh deploy/lce.service deploy/lce-driver.service "$TARGET:/root/emaldo-local/"
+ssh "$TARGET" 'chmod 700 /root/emaldo-local/lce.new /root/emaldo-local/install.sh /root/emaldo-local/uninstall.sh /root/emaldo-local/vendor-lockout.sh'
 echo "pushed $(ls -l "$BIN" | awk '{print $5}') bytes to $TARGET"
 
 if [ "$INSTALL" = 1 ]; then

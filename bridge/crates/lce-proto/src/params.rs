@@ -37,11 +37,13 @@ pub const VENDOR_E2E_HOST: &str = "e2e2.emaldo.com";
 /// bypass the hosts pin (see docs/FINDINGS.md); pinning it too stops that
 /// path at the name layer, and the bridge's TLS cert covers it so the app's
 /// DoH attempt is answered locally instead of reaching the vendor.
+/// `files.emaldo.com` hosts the vendor APT/opkg repositories (issue #88).
 pub const VENDOR_API_HOSTS: &[&str] = &[
     "api.emaldo.com",
     "dp.emaldo.com",
     "e2e2.emaldo.com",
     "files.digi.iot.emaldo.com",
+    "files.emaldo.com",
     "doh.emaldo.com",
 ];
 

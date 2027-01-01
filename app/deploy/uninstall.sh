@@ -7,9 +7,10 @@
 #                           (lce) and the pre-0.6.0 (emaldo-local) unit names.
 #   uninstall.sh --purge    also delete /root/emaldo-local.
 #
-# The vendor app, its supervisor units and /root/db are never touched here;
-# mode vendor restores /etc/hosts and leaves the app pointing at the vendor
-# path it used before.
+# /root/db is never touched. Stops lce-driver first, then asks lce mode vendor
+# to restore the vendor/bridge path; vendor supervisor unit files are not deleted.
+# Refuses to run if vendor-lockout.sh deleted /root/bin/app until vendor files are
+# restored from backup (protects against leaving neither controller running).
 set -eu
 
 BIN=/root/emaldo-local/lce
@@ -17,12 +18,27 @@ BIN=/root/emaldo-local/lce
 CONF=/root/emaldo-local/config.json
 CA=/usr/local/share/ca-certificates/emaldo-local.crt
 
+# Never uninstall/remove the driver while vendor-lockout.sh has deleted the
+# vendor controller and left nothing to take over the battery; and never let
+# --purge wipe the lockout backups needed for reversal.
+if [ -f /root/emaldo-local/state/vendor-lockout ] && [ ! -e /root/bin/app ]; then
+    echo "refusing uninstall: vendor lockout is active and /root/bin/app is deleted." >&2
+    echo "First run vendor-lockout.sh restore --from <backup-dir> --yes --archive <device-rootfs.tar> and verify the vendor stack (or another controller) is running; see docs/takeover/INSTALL.md Step 7." >&2
+    exit 1
+fi
+
+# Stop lce-driver BEFORE any mode vendor call: lce mode vendor restarts monitor
+# units, and lce-driver's Conflicts= would otherwise race with them.
+if [ -e /etc/systemd/system/lce-driver.service ] || [ -L /etc/systemd/system/lce-driver.service ]; then
+    systemctl stop lce-driver.service >/dev/null 2>&1 || true
+fi
+
 if [ -x "$BIN" ]; then
     "$BIN" --config "$CONF" mode vendor || true
 fi
 
 for u in lce-driver.service lce.service emaldo-local-driver.service emaldo-local.service; do
-    if [ -f "/etc/systemd/system/$u" ]; then
+    if [ -e "/etc/systemd/system/$u" ] || [ -L "/etc/systemd/system/$u" ]; then
         systemctl stop "$u" || true
         systemctl disable "$u" || true
         rm -f "/etc/systemd/system/$u"

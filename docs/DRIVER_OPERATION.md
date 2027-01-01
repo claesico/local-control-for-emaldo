@@ -52,19 +52,34 @@ not here — see
 
 ## Switching back to the vendor stack
 
-    emaldo-mode vendor
+> **If you ran `vendor-lockout.sh apply` (takeover Step 5a), vendor executables
+> were deleted.** `emaldo-mode vendor`, `lce mode vendor` and plain
+> `systemctl start monitor` cannot work until vendor files and config are
+> restored from backup. Follow [takeover/INSTALL.md Step 7 Case B](takeover/INSTALL.md#step-7--how-to-switch-back-to-the-vendor-app-reversal)
+> (`vendor-lockout.sh restore --from … --yes --archive …`) first.
 
-stops + disables the driver, then starts the bridge first (it holds the
-vendor REST/e2e ports so the app's first login stays on the box), then
-`monitor`, then `monitor-dog`. The manual sequence:
+If lockout was **not** run and `/root/bin/app` and the monitor units still exist:
 
-    systemctl stop  lce-driver
-    systemctl reset-failed monitor
-    systemctl start lce     # bridge, before the app
-    systemctl start monitor
-    systemctl start monitor-dog
+1. **Stop and disable `lce-driver` first** (`systemctl disable --now lce-driver`).
+   It runs `--zero-setpoint` on stop (`TimeoutStopSec=120`) so no nonzero
+   setpoint stays latched. Never run `lce mode vendor` or `emaldo-mode vendor`
+   while `lce-driver` is still active: those paths restart `monitor` units, and
+   `lce-driver`'s `Conflicts=` would stop the driver mid-conflict.
+2. Choose the target: pure stock vendor (keep `lce.service` disabled and remove
+   bridge local-mode `/etc/hosts`/`/root/config.toml`/DNS pins deliberately), or
+   vendor + bridge local mode (start `lce.service` bridge first so it holds
+   ports 443/1050/1051 before vendor app login).
 
-`emaldo-mode status` prints the enabled/active state of all four units.
+Pure stock vendor manual sequence after `lce-driver` is stopped/disabled:
+
+    systemctl enable  monitor.service monitor-dog.service
+    systemctl reset-failed monitor.service monitor-dog.service 2>/dev/null || true
+    systemctl start   monitor.service          # app first ...
+    systemctl start   monitor-dog.service      # ... then chain loader
+
+On units with a hand-installed `/usr/local/bin/emaldo-mode` script, `emaldo-mode
+status` prints the enabled/active state of the units (`emaldo-mode` itself is
+not shipped in this repo's bundles).
 
 `monitor-dog` is a chain loader: it re-reads `monitor` each cycle, so starting
 `monitor` before `monitor-dog` avoids a race where the dog sees a dead chain.
@@ -122,7 +137,23 @@ The `Conflicts=`/`Before=monitor.service` lines in our units are harmless
 with the unit absent. To restore the vendor stack, move the two unit
 files back into `/etc/systemd/system/`, rename the binaries back to
 `monitor`/`monitor-dog`, `systemctl daemon-reload`, then `emaldo-mode
-vendor`.
+vendor` (or `systemctl start monitor.service` then `monitor-dog.service` after
+stopping `lce-driver` first).
+
+> **Warning (issue #88): that old `.disabled` / unit-move workaround is not
+> protection against vendor package updates, and unit removal can trip
+> `/etc/rc.local`.** `iot-v2-monitor` package maintainer scripts recreate the
+> unit files and binaries and re-enable both units. And on firmware whose
+> `/etc/rc.local` has a monitor fallback testing `-f` on a unit file path,
+> removing or `/dev/null`-masking that unit file makes `test -f` false — so
+> `rc.local` can start vendor monitor **directly outside systemd** (bypassing
+> `lce-driver`'s `Conflicts=` and fighting over `/dev/mcu1`, CAN and GPIO 27,
+> where long-press factory-reset collides with our EV-hold button). Do not rely
+> on unit moves or `/dev/null` symlinks. Use the tested
+> [`vendor-lockout.sh`](takeover/INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources)
+> flow, which deletes the vendor binaries and surgically neutralizes direct
+> vendor monitor/app command lines in `rc.local` (`sh -n` checked, `insmod
+> mcu_driver.ko` preserved) while keeping `lce-driver` running.
 
 **Reuse for the EV charger.** Because line 27 is free and readable, the
 driver now listens on it (`app/src/iot_button.rs`, sysfs + `poll(2)`):

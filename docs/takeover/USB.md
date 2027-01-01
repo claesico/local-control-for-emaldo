@@ -237,7 +237,7 @@ Look for a new `sdX` with two partitions:
 > Plugging a computer or DHCP server into Ethernet does **not** trigger network
 > boot on a healthy unit. (The `netboot` fallback only exists for units that
 > *already* cannot load `zImage` — see
-> [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#network-boot-fallback-bootp--tftp--nfs).)
+> [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#1b-what-stock-u-boot-netboot-bootp--dhcp--tftp--nfs-actually-does).)
 
 > **One load per power session.** If `imx_usb` prints `do_command err=-7` on a
 > second attempt, the chip needs a power-cycle before it will accept an image
@@ -356,13 +356,40 @@ sudo chmod 644 /mnt/emaldo-root/etc/ssh/sshd_config
 > The vendor stack has also been seen to **stop the ssh service** after the
 > fact. The watchdog installed in step 5b already covers this: it is a second
 > `sshd` under a different unit name with `Restart=always`, so stopping
-> `ssh.service` does not take the port down. ([INSTALL.md]
-> (INSTALL.md#keep-ssh-alive--the-watchdog-service) installs the same unit
-> from the shell if you are already logged in.)
+> `ssh.service` does not take the port down. ([INSTALL.md](INSTALL.md#keep-ssh-alive--the-watchdog-service)
+> installs the same unit from the shell if you are already logged in.)
 
 > If you are unsure whether a file is immutable, run `lsattr` on it. A capital
 > `i` in the attribute list means it is; clear it with `chattr -i` before
 > editing.
+
+**c2. Optional, strongly recommended: full rootfs backup to your laptop.**
+
+Before you unmount (and before the destructive vendor lockout in
+[INSTALL.md](INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources)), you can
+save the whole root filesystem to your **laptop**. It is **optional**, but it is
+what makes it possible to put deleted vendor files back later without
+contacting Emaldo. Keep it private (`0600`) — it contains SSH host private keys
+and tokens:
+
+```sh
+# on your Linux laptop, root partition still mounted at /mnt/emaldo-root
+umask 077
+mkdir -p ~/emaldo-backups
+backup="$HOME/emaldo-backups/device-rootfs-$(date +%Y%m%d-%H%M%S).tar"
+sudo tar --numeric-owner --acls --xattrs --one-file-system \
+    -cpf "$backup" -C /mnt/emaldo-root .
+
+sudo chmod 600 "$backup"
+tar -tf "$backup" | grep -E '^\./(root/bin/app|etc/rc\.local)$'   # both must appear
+sha256sum "$backup" > "$backup.sha256"
+```
+
+Store the `.tar` and `.sha256` somewhere safe off the battery (laptop/NAS), and
+note their path — [INSTALL.md Step 7](INSTALL.md#step-7--how-to-switch-back-to-the-vendor-app-reversal)
+takes that `.tar` as `--archive` if you ever switch back to vendor mode. (A plain
+tar does not preserve `chattr +i` flags; for a bit-exact eMMC image see
+[../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md#what-the-backups-contain).)
 
 **d. Flush and unmount.**
 
@@ -382,7 +409,12 @@ USB-C, `SW2` both OFF — replaces items 1–4 here.)
 2. Set **`SW1`** back to take power **from the battery** (its normal setting).
 3. Move **both** positions of the **`SW2`** boot switch back to **OFF** (normal
    eMMC boot).
-4. Unplug the USB-C cable, close the cabinet, and power the battery back on
+4. **Optional: remove the SIM card now** if you want Emaldo to have no cellular
+   backup uplink at all (strongest, boot-proof cellular block — the vendor app is
+   deleted in [INSTALL.md Step 5a](INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources),
+   which also stops it from dialing the modem). Only touch the modem with the
+   module powered off, and never short adjacent contacts.
+5. Unplug the USB-C cable, close the cabinet, and power the battery back on
    normally.
 
 **Power-cycle twice** before trusting any change — one successful boot is not
@@ -398,8 +430,9 @@ ssh -p 59282 root@<battery-lan-ip>
 
 If your key and the `sshd_config` are right, you land in a root shell. If not,
 see "If it does not work" below. You have now reached the shared finish line:
-continue with **[INSTALL.md](INSTALL.md)** to stop the vendor app and install
-(and start) our driver.
+continue with **[INSTALL.md](INSTALL.md)** to install and verify our driver,
+then run **Step 5a** to switch APT to official Debian sources and lock out
+Emaldo's automatic updates and remote access paths.
 
 ## If it does not work
 

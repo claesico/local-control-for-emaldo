@@ -75,8 +75,11 @@ The module has, along one edge:
 ## The finish line
 
 The USB method gets you **SSH access** to the module. From there the last part
-is written once in **[INSTALL.md](INSTALL.md)**: install your SSH key for good,
-stop the vendor app, install and start our driver.
+is written once in **[INSTALL.md](INSTALL.md)**: install and prove your SSH key,
+stop the vendor app, install and verify our driver, then run **Step 5a** to
+switch APT from Emaldo's mirror to official Debian sources and delete/disable
+Emaldo's automatic updater, reverse SSH tunnel and diagnostic login paths
+([issue #88](https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/88)).
 
 ## Reading order
 
@@ -91,5 +94,8 @@ stop the vendor app, install and start our driver.
   [../RECOVERY_HARDWARE.md](../RECOVERY_HARDWARE.md).
 - You want the detailed engineering background: everything in [../](../)
   (start with [../ACCESS.md](../ACCESS.md) and [../DRIVER_OPERATION.md](../DRIVER_OPERATION.md)).
-- You want to undo a change: every section below names its reversal, and
-  [INSTALL.md](INSTALL.md) ends with "switching back to the vendor app".
+- You want to undo a change: every section names its reversal.
+  [INSTALL.md](INSTALL.md) has an **optional (strongly recommended)** full rootfs
+  backup step before the destructive lockout, and ends with Step 7 covering both
+  simple role switching and full restoration from backup once vendor files have
+  been deleted.

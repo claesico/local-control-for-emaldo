@@ -102,7 +102,7 @@ pub fn registry() -> Vec<Entry> {
         id: pendulum_planner::lce::ID,
         label: "Pendulum (DP + sleep)",
         order: 10,
-        make: || Arc::new(pendulum_planner::lce::PendulumPlanner),
+        make: || Arc::new(PendulumAdapter),
     });
     // ----------------------------------------------------------------------
     #[cfg(test)]
@@ -382,6 +382,83 @@ fn http_post_json(url: &str, body: &[u8]) -> Result<String, String> {
     Ok(payload.to_string())
 }
 
+/// Host adapter around `pendulum_planner` that fills `PlanSlot::sell_w` from
+/// `pendulum`'s own optimal-path grid-export flows (`pendulum-planner` 0.1.1's
+/// `lce` bridge uses `api::PlanSlot { ..Default::default() }`, leaving
+/// `sell_w` at `None`, which makes the host treat every discharge as fixed
+/// grid-sale power whenever `sell_from_battery` is true — spilling surplus
+/// onto the grid instead of covering the house).
+///
+/// Mirrors `src/dp.rs`'s convention: a discharge is house-covering (`Some(0.0)`)
+/// unless its planned grid export exceeds the `50 W` deadband, in which case
+/// `Some(export_w)` marks a real planned sale. Every other plan field is
+/// identical to `pendulum_planner::lce::PendulumPlanner`.
+#[cfg(feature = "pendulum")]
+struct PendulumAdapter;
+
+#[cfg(feature = "pendulum")]
+impl api::Planner for PendulumAdapter {
+    fn id(&self) -> &'static str {
+        pendulum_planner::lce::PendulumPlanner.id()
+    }
+
+    fn label(&self) -> &'static str {
+        pendulum_planner::lce::PendulumPlanner.label()
+    }
+
+    fn description(&self) -> &'static str {
+        pendulum_planner::lce::PendulumPlanner.description()
+    }
+
+    fn plan(&self, input: &api::PlannerInput) -> Result<api::Plan, api::PlannerError> {
+        let inputs = pendulum_planner::lce::inputs(input);
+        let slot_secs = inputs.slot_secs.max(1);
+        let slot_h = slot_secs as f64 / 3600.0;
+        let internal = pendulum_planner::plan(&inputs).ok_or_else(|| {
+            api::PlannerError("pendulum: no plan (no prices for the horizon)".into())
+        })?;
+        let sell_w_per_slot: Vec<Option<f64>> = internal
+            .slots
+            .iter()
+            .map(|s| {
+                if s.intent == pendulum_planner::Intent::Discharge && s.power_w < 0.0 {
+                    let export_w = s.export_wh.max(0.0) / slot_h;
+                    Some(if export_w > 50.0 { export_w } else { 0.0 })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut out = pendulum_planner::lce::to_api(internal);
+        // Same balancing annotation as `pendulum_planner::lce::annotate`.
+        for s in &mut out.slots {
+            for w in input
+                .balancing
+                .iter()
+                .filter(|w| w.start < s.start + slot_secs && s.start < w.end)
+            {
+                let hours = (w.end.min(s.start + slot_secs) - w.start.max(s.start)) as f64 / 3600.0;
+                let (up, down) = (w.up_power_w.max(0.0), w.down_power_w.max(0.0));
+                s.reserved_up_w = Some(s.reserved_up_w.unwrap_or(0.0).max(up));
+                s.reserved_down_w = Some(s.reserved_down_w.unwrap_or(0.0).max(down));
+                let fixed_kw = w.fixed_power_w.map_or(0.0, |f| f64::from(f).abs() / 1000.0);
+                s.balancing_revenue_eur += hours
+                    * (up.max(down) / 1000.0 * w.capacity_eur_per_kw_h.max(0.0)
+                        + fixed_kw * w.energy_eur_per_kwh.max(0.0));
+            }
+        }
+        out.balancing_revenue_eur = out.slots.iter().map(|s| s.balancing_revenue_eur).sum();
+        for (slot, sw) in out.slots.iter_mut().zip(sell_w_per_slot) {
+            slot.sell_w = sw;
+        }
+        Ok(out)
+    }
+
+    fn settings(&self) -> Vec<api::SettingSpec> {
+        pendulum_planner::lce::PendulumPlanner.settings()
+    }
+}
+
 // --- conversions between the host's internal types and the API -----------
 
 fn to_api_plan(p: crate::optimizer::Plan) -> api::Plan {
@@ -399,6 +476,7 @@ fn to_api_plan(p: crate::optimizer::Plan) -> api::Plan {
                 reserved_up_w: s.reserved_up_w,
                 reserved_down_w: s.reserved_down_w,
                 balancing_revenue_eur: s.balancing_revenue_eur,
+                sell_w: s.sell_w,
             })
             .collect(),
         now_power_w: p.now_power_w,
@@ -421,7 +499,7 @@ fn from_api_plan(p: api::Plan) -> crate::optimizer::Plan {
                 intent: from_api_intent(s.intent),
                 power_w: s.power_w,
                 estimated: s.estimated,
-                sell_w: None,
+                sell_w: s.sell_w,
                 soc_end: None,
                 reserved_up_w: s.reserved_up_w,
                 reserved_down_w: s.reserved_down_w,
@@ -563,6 +641,105 @@ fn run_locked(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn api_plan_conversions_preserve_sell_w() {
+        let mut api_p = GreedyPlanner.plan(&input()).unwrap();
+        api_p.slots.truncate(3);
+        api_p.slots[0].sell_w = Some(0.0);
+        api_p.slots[1].sell_w = Some(600.0);
+        api_p.slots[2].sell_w = None;
+        let host_p = from_api_plan(api_p.clone());
+        assert_eq!(host_p.slots[0].sell_w, Some(0.0));
+        assert_eq!(host_p.slots[1].sell_w, Some(600.0));
+        assert_eq!(host_p.slots[2].sell_w, None);
+        let round_trip = to_api_plan(host_p);
+        for (a, b) in round_trip.slots.iter().zip(api_p.slots.iter()) {
+            assert_eq!(a.sell_w, b.sell_w);
+        }
+    }
+
+    #[cfg(feature = "pendulum")]
+    #[test]
+    fn pendulum_adapter_marks_house_slots_and_preserves_plan() {
+        // Case 1: sell_from_battery off and explicit load/PV=0 -> every discharge
+        // is house-covering; every other plan field matches upstream PendulumPlanner.
+        let mut inp = input();
+        inp.now = inp.prices[0].0;
+        inp.sell_from_battery = false;
+        inp.pv = vec![];
+        inp.load = inp.prices.iter().map(|(t, _, _)| (*t, 400.0)).collect();
+        let orig = pendulum_planner::lce::PendulumPlanner.plan(&inp).unwrap();
+        let got = PendulumAdapter.plan(&inp).unwrap();
+        assert_eq!(got.slots.len(), orig.slots.len());
+        assert_eq!(got.now_power_w, orig.now_power_w);
+        assert_eq!(got.now_intent, orig.now_intent);
+        assert_eq!(got.reason, orig.reason);
+        assert_eq!(got.balancing_revenue_eur, orig.balancing_revenue_eur);
+        assert!(
+            got.slots.iter().any(|s| s.intent == api::Intent::Discharge),
+            "fixture should contain discharge slots"
+        );
+        for (g, o) in got.slots.iter().zip(orig.slots.iter()) {
+            assert_eq!(g.start, o.start);
+            assert_eq!(g.intent, o.intent);
+            assert_eq!(g.power_w, o.power_w);
+            assert_eq!(g.price, o.price);
+            assert_eq!(g.pv_w, o.pv_w);
+            assert_eq!(g.estimated, o.estimated);
+            if g.intent == api::Intent::Discharge {
+                assert_eq!(g.sell_w, Some(0.0));
+            } else {
+                assert_eq!(g.sell_w, None);
+            }
+        }
+
+        // Case 2: sell_from_battery on, tiny house load and rich peak export
+        // prices with plenty of SoC -> intentional sales are kept marked, and
+        // sell_w always matches pendulum's own per-slot export flow.
+        let mut sale_inp = input();
+        sale_inp.now = sale_inp.prices[0].0;
+        sale_inp.sell_from_battery = true;
+        sale_inp.soc = 90.0;
+        sale_inp.reserve_percent = 10.0;
+        sale_inp.reserve_margin_percent = 0.0;
+        sale_inp.prices = sale_inp
+            .prices
+            .iter()
+            .enumerate()
+            .map(|(i, (t, _, _))| {
+                if i < 16 {
+                    (*t, 0.50, 0.50)
+                } else {
+                    (*t, 0.02, 0.02)
+                }
+            })
+            .collect();
+        sale_inp.load = sale_inp.prices.iter().map(|(t, _, _)| (*t, 50.0)).collect();
+        let inputs = pendulum_planner::lce::inputs(&sale_inp);
+        let internal = pendulum_planner::plan(&inputs).unwrap();
+        let slot_h = inputs.slot_secs.max(1) as f64 / 3600.0;
+        let got_sale = PendulumAdapter.plan(&sale_inp).unwrap();
+        assert_eq!(got_sale.slots.len(), internal.slots.len());
+        let mut sales_marked = 0usize;
+        for (g, int_s) in got_sale.slots.iter().zip(internal.slots.iter()) {
+            if g.intent == api::Intent::Discharge {
+                let ew = int_s.export_wh.max(0.0) / slot_h;
+                if ew > 50.0 {
+                    assert_eq!(g.sell_w, Some(ew));
+                    sales_marked += 1;
+                } else {
+                    assert_eq!(g.sell_w, Some(0.0));
+                }
+            } else {
+                assert_eq!(g.sell_w, None);
+            }
+        }
+        assert!(
+            sales_marked > 0,
+            "fixture should produce planned grid sales"
+        );
+    }
 
     pub(super) struct PanicPlanner;
     impl api::Planner for PanicPlanner {

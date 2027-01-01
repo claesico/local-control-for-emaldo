@@ -89,6 +89,11 @@ pub struct Updater {
     status: Mutex<Status>,
     /// Held while installing, so two clicks cannot run two installs.
     installing: Mutex<()>,
+    /// Optional telemetry link for the cabinet water interlock: software
+    /// updates stop and restart the driver, and while the driver is stopped
+    /// nothing holds inverter switches off (the MCU auto-wakes them in
+    /// 15–20 s). Updates are therefore refused during any water hold.
+    water_telem: std::sync::OnceLock<std::sync::Arc<crate::telemetry::Store>>,
 }
 
 impl Updater {
@@ -101,7 +106,31 @@ impl Updater {
             dir,
             status: Mutex::new(status),
             installing: Mutex::new(()),
+            water_telem: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach live telemetry so `install` can refuse during water holds.
+    pub fn set_telem(&self, telem: std::sync::Arc<crate::telemetry::Store>) {
+        let _ = self.water_telem.set(telem);
+    }
+
+    /// Refuse software update install/restart while a water hold is active.
+    fn check_water_allowed(&self) -> Result<(), String> {
+        if let Some(telem) = self.water_telem.get() {
+            let can = telem.current().can;
+            if can.water_hold() {
+                let kind = if can.water_since != 0 {
+                    "active water-leak alarm"
+                } else {
+                    "cabinet water protection hold (wet sensor or unconfirmed dry status)"
+                };
+                return Err(format!(
+                    "software update deferred: {kind} — restarting the driver would leave switches unheld and the MCU auto-wakes them in 15–20 s; retry once the water alarm has fully cleared"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> Status {
@@ -255,6 +284,8 @@ impl Updater {
             .installing
             .try_lock()
             .map_err(|_| "an update is already running")?;
+        // Refuse before any download/network work while water protection is holding.
+        self.check_water_allowed()?;
         let target = self.install_target()?;
         let release = self.latest_release()?;
         let current = self.status.lock().unwrap().current.clone();
@@ -286,6 +317,12 @@ impl Updater {
         std::fs::copy(&target, &previous)
             .map_err(|e| format!("cannot back up the program: {e}"))?;
 
+        // Re-check after downloads and binary test-run, immediately BEFORE
+        // arming the rollback timer: water could have started while fetching
+        // or staging. Once `arm_rollback` succeeds there are no fallible
+        // checks before swap + scheduled restart — otherwise an armed timer
+        // could restart the service in 6 min after `install` returned Err.
+        self.check_water_allowed()?;
         let _ = std::fs::remove_file(self.dir.join(HEALTHY_FILE));
         self.arm_rollback(&previous, &target, &release.tag)?;
         std::fs::rename(&staged, &target)
@@ -878,5 +915,53 @@ mod tests {
         .unwrap();
         assert_eq!(file.status, 200);
         assert_eq!(file.body.len() as u64, asset["size"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn water_hold_defers_software_update_before_network_or_service_checks() {
+        let dir = std::env::temp_dir().join(format!("emaldo-update-water-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let telem = crate::telemetry::Store::new();
+        let updater = Updater::new(dir.clone(), "0.40.7");
+        updater.set_telem(telem.clone());
+
+        // No water hold: guard passes (install would fail later on service check, not water).
+        assert!(updater.check_water_allowed().is_ok());
+
+        // All three hold layers defer updates; `install` returns the water error
+        // immediately without network downloads or service checks.
+        for kind in 0..3 {
+            telem.update_can(|c| {
+                c.water_since = 0;
+                c.water_wet_hold = false;
+                c.water_startup_hold = false;
+            });
+            telem.update_can(|c| match kind {
+                0 => c.water_since = crate::telemetry::now_unix(),
+                1 => c.water_wet_hold = true,
+                _ => c.water_startup_hold = true,
+            });
+            assert!(
+                updater.check_water_allowed().is_err(),
+                "guard blocks kind {kind}"
+            );
+            let t0 = std::time::Instant::now();
+            let err = updater.install("v99.99.99").unwrap_err();
+            assert!(err.contains("water"), "install error mentions water: {err}");
+            assert!(err.contains("deferred"), "explains deferral: {err}");
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "no network attempted: {t0:?}"
+            );
+        }
+
+        // Cleared alarm releases guard.
+        telem.update_can(|c| {
+            c.water_since = 0;
+            c.water_wet_hold = false;
+            c.water_startup_hold = false;
+        });
+        assert!(updater.check_water_allowed().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

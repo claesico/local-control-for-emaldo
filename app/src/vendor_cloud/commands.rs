@@ -292,12 +292,21 @@ fn lp_string(s: &str) -> Vec<u8> {
 /// seats are `(cabinet, position)` with positions starting at 1; the app
 /// indexes cabinets from 0 and its main cabinet has three slots (positions
 /// 0–2), so the reply builder maps them down when answering app reads.
-fn live_packs(st: &State) -> Vec<&crate::telemetry::CanBattery> {
+/// Only fresh, clock-sane samples count (`0 < last_seen <= now` and age at
+/// most `PACK_STALE_SECS`) with meaningful pack telemetry — stale packs from
+/// a removed cabinet or a future-dated sample after an NTP step must not be
+/// presented to the app as live modules.
+fn live_packs(st: &State, now: u64) -> Vec<&crate::telemetry::CanBattery> {
     let mut v: Vec<&crate::telemetry::CanBattery> = st
         .can
         .batteries
         .iter()
-        .filter(|p| p.last_seen > 0 || p.voltage_mv > 0 || p.soc_percent > 0)
+        .filter(|p| {
+            p.last_seen > 0
+                && p.last_seen <= now
+                && now.saturating_sub(p.last_seen) <= crate::can_poll::PACK_STALE_SECS
+                && (p.voltage_mv > 0 || p.soc_percent > 0)
+        })
         .collect();
     v.sort_by_key(|p| (p.cabinet, p.position));
     v
@@ -324,8 +333,8 @@ fn pack_capacity_wh(p: &crate::telemetry::CanBattery) -> u16 {
 ///   24 remainTime(u16), 26 chargeTime(u16), 28 count(u8).
 /// Temperatures are deci-Kelvin (`convertTempK` divides by 10, the app's
 /// `getTemperature` then converts K→°C).
-pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
-    let packs = live_packs(st);
+pub fn battery_allinfo_payload(st: &State, now: u64) -> Vec<u8> {
+    let packs = live_packs(st, now);
     let b = &st.battery;
     let high_mv = packs
         .iter()
@@ -455,9 +464,11 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
 ///
 /// The first two bits say whether the pack's discharge and charge switches are
 /// on (`dischargeSwitchOn`, `chargeSwitchOn`), not which way current flows: a
-/// healthy pack always sends 3, and the ha-emaldo integration drops a record
-/// that starts with anything else. `cur_charge` and `full_charge` are in
-/// 0.01 Ah (the app divides by 100).
+/// pack with both switches closed sends 3 (`03 00`, the common healthy header
+/// signature), and stock also emits 1, 2 or 0 when BAK reports an open MOS.
+/// We never fake `03 00` on an open switch; see `docs/PROTOCOL.md` §7.3 for how
+/// external `ha-emaldo` treats non-`03 00` records. `cur_charge` and
+/// `full_charge` are in 0.01 Ah (the app divides by 100).
 #[allow(clippy::too_many_arguments)]
 pub fn battery_payload(
     voltage_mv: u32,
@@ -527,6 +538,12 @@ pub fn battery_info_payload(
     } else {
         (p.temp_min_c + p.temp_max_c) / 2.0
     };
+    // Switch state comes from BAK state block 6 byte[2]: 0x10 = charge MOS
+    // open, 0x20 = discharge MOS open. When byte 2 was not reported we do
+    // not know the switches are closed, so never assert both on (flags 3).
+    let (charge_on, discharge_on) = p
+        .state_byte2
+        .map_or((false, false), |b| (b & 0x10 == 0, b & 0x20 == 0));
     // The vendor app reports the pack's fifth sensor as the BMS and the first
     // two as electrodes A and B (checked with six different temperatures).
     let sensor = |i: usize| p.temps_c.get(i).copied().filter(|t| t.is_finite());
@@ -537,10 +554,10 @@ pub fn battery_info_payload(
         full_charge * soc_hundredths / 10_000,
         full_charge,
         u32::from(p.discharges),
-        u32::from(p.health_percent),
+        u32::from(p.health_percent.min(100)),
         [4, 0, 1].map(|i| sensor(i).unwrap_or(temp_c)),
-        !p.charge_mos_open,
-        !p.discharge_mos_open,
+        charge_on,
+        discharge_on,
         &format!("{}-{}", p.cabinet, p.position),
         cabinet_index,
         position_index,
@@ -551,9 +568,10 @@ pub fn battery_info_payload(
 
 /// `0x0E` mode `0x10` cabinet-all-info: the app's cabinet page takes byte 0
 /// as the number of cabinets and builds that many pages (main cabinet has 3
-/// pack slots, expansion cabinets 5).
-pub fn cabinet_allinfo_payload(st: &State) -> Vec<u8> {
-    vec![live_cabinets(st).len().clamp(1, 255) as u8]
+/// pack slots, expansion cabinets 5). Byte 0 keeps its pre-existing clamp to
+/// at least 1; `0x0D` never uses that clamped byte to bound presence.
+pub fn cabinet_allinfo_payload(st: &State, now: u64) -> Vec<u8> {
+    vec![fresh_cabinets(st, now).len().clamp(1, 255) as u8]
 }
 
 /// `0x0C` mode `0x10` battery accessory state: `[availability, index]`,
@@ -562,25 +580,49 @@ pub fn battery_accessory_payload(index: u8, heating: bool) -> Vec<u8> {
     vec![if heating { 2 } else { 1 }, index]
 }
 
-/// Distinct cabinets holding packs, in the order the app indexes them.
-fn live_cabinets(st: &State) -> Vec<u8> {
-    let mut cabs: Vec<u8> = live_packs(st).iter().map(|p| p.cabinet).collect();
+/// A cabinet status answer older than this no longer counts as a reading.
+const CABINET_STATUS_MAX_AGE_S: u64 = 120;
+
+/// Canonical fresh cabinet roster: sorted, deduplicated physical cabinet IDs
+/// that have either a fresh CAN type-9 status (`0 < last_seen <= now` and age
+/// `<= 120` s) or a live (fresh, clock-sane) BAK pack. Shared by the `0x0E`
+/// count, `0x0D` dense lookup and `0x06` `cabinet_index` mapping so a cabinet
+/// with fresh water status (wet or dry) but silent BAK packs still reports
+/// water, and removed/stale packs do not keep ghost cabinets forever.
+fn fresh_cabinets(st: &State, now: u64) -> Vec<u8> {
+    let mut cabs: Vec<u8> = st
+        .can
+        .cabinets
+        .iter()
+        .filter(|c| {
+            c.cabinet != 0
+                && c.last_seen > 0
+                && c.last_seen <= now
+                && now.saturating_sub(c.last_seen) <= CABINET_STATUS_MAX_AGE_S
+        })
+        .map(|c| c.cabinet)
+        .chain(live_packs(st, now).iter().map(|p| p.cabinet))
+        .filter(|cab| *cab != 0)
+        .collect();
     cabs.sort_unstable();
     cabs.dedup();
     cabs
 }
 
-/// A cabinet status answer older than this no longer counts as a reading.
-const CABINET_STATUS_MAX_AGE_S: u64 = 120;
-
-/// Whether the cabinet's sensor sees water, or `None` without a recent reading.
+/// Whether the cabinet's sensor sees water, or `None` without a recent,
+/// clock-sane reading (future `last_seen` after a backward clock step is
+/// unknown, never age 0).
 fn cabinet_water(st: &State, index: u8, now: u64) -> Option<bool> {
-    let cabinet = *live_cabinets(st).get(usize::from(index))?;
+    let cabinet = *fresh_cabinets(st, now).get(usize::from(index))?;
     st.can
         .cabinets
         .iter()
         .find(|c| c.cabinet == cabinet)
-        .filter(|c| now.saturating_sub(c.last_seen) <= CABINET_STATUS_MAX_AGE_S)
+        .filter(|c| {
+            c.last_seen > 0
+                && c.last_seen <= now
+                && now.saturating_sub(c.last_seen) <= CABINET_STATUS_MAX_AGE_S
+        })
         .map(crate::telemetry::CabinetStatus::water)
 }
 
@@ -595,15 +637,38 @@ pub fn cabinet_state_payload(index: u8, water: Option<bool>) -> Vec<u8> {
     p
 }
 
+/// Stock-shaped phantom reply for an absent `0x0D` cabinet index: stock sends
+/// NUL-version replies for absent indices rather than staying silent
+/// (`docs/PROTOCOL.md` §14 phantom guard). Header bytes `00 00 00 00` pass
+/// client water/smoke/fan validators (`p[0]` water = 0 safe), while the
+/// non-zero-length all-NUL firmware version is rejected immediately by
+/// `lce-proto::parse_cabinet_state`, `e2e.py` and `ha-emaldo` phantom guards —
+/// avoiding the ~2 s timeout per absent index a bare silence costs.
+fn absent_cabinet_state_payload(index: u8) -> Vec<u8> {
+    let n = format!("lce {}", crate::VERSION).len();
+    let mut p = vec![0u8, 0, 0, 0];
+    p.extend_from_slice(&lp_string(&"\0".repeat(n)));
+    p.push(index);
+    p
+}
+
 /// `0x04` inverter info (no exceptions, running and fan state from telemetry).
-pub fn inverter_payload(index: u8, running: bool, fan_on: bool) -> Vec<u8> {
+/// Fan byte: `Some(0)` -> 0 (stopped), `Some(1)` -> 1 (running); `None` or any
+/// other raw value -> `0xFF` unknown (`-1` / `"unknown"` in app, Python and
+/// ha-emaldo), never inventing "stopped" when the fan state is unknown.
+pub fn inverter_payload(index: u8, running: bool, fan_raw: Option<u8>) -> Vec<u8> {
+    let fan = match fan_raw {
+        Some(0) => 0,
+        Some(1) => 1,
+        _ => 0xFF,
+    };
     let mut p = vec![u8::from(running)];
     for _ in 0..7 {
         p.extend_from_slice(&0u16.to_le_bytes()); // exception words
     }
     p.extend_from_slice(&lp_string(""));
     p.extend_from_slice(&lp_string(&format!("lce {}", crate::VERSION)));
-    p.push(u8::from(fan_on)); // 0 = stopped, 1 = running
+    p.push(fan);
     p.push(index);
     p
 }
@@ -775,58 +840,32 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             };
             Some(emergency_charge_payload(on, start, end))
         }
-        [0x05, 0x10] => Some(battery_allinfo_payload(st)),
+        [0x05, 0x10] => Some(battery_allinfo_payload(st, ctx.now)),
         [0x06, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
-            let packs = live_packs(st);
-            let cabs = live_cabinets(st);
-            match packs.get(idx as usize) {
-                Some(p) => {
-                    let cabinet_index =
-                        cabs.iter().position(|c| *c == p.cabinet).unwrap_or(0) as u8;
-                    let max_pos = if cabinet_index == 0 { 2 } else { 4 };
-                    let position_index = p.position.saturating_sub(1).min(max_pos);
-                    Some(battery_info_payload(p, cabinet_index, position_index, idx))
-                }
-                None if idx == 0 && packs.is_empty() => {
-                    // No per-pack CAN data: report the bank aggregate once.
-                    let b = &st.battery;
-                    let volts = if b.voltage_v > 0.0 { b.voltage_v } else { 51.2 };
-                    let full = (b.capacity_wh / volts * 100.0).clamp(0.0, 65_535.0);
-                    let soc = b.soc_percent.clamp(0.0, 100.0);
-                    Some(battery_payload(
-                        (b.voltage_v * 1000.0) as u32,
-                        (b.current_a * 1000.0) as i32,
-                        soc as u32,
-                        (full * soc / 100.0) as u32,
-                        full as u32,
-                        b.cycle_count,
-                        b.soh_percent.clamp(0.0, 100.0) as u32,
-                        [b.temp_c; 3],
-                        true,
-                        true,
-                        "1-1",
-                        0,
-                        0,
-                        0,
-                        b.capacity_wh.round().clamp(0.0, u16::MAX as f64) as u16,
-                    ))
-                }
-                None => None,
-            }
+            let packs = live_packs(st, ctx.now);
+            let cabs = fresh_cabinets(st, ctx.now);
+            // Only answer from a fresh CAN pack for this slot. The old
+            // bank-aggregate fallback minted a synthetic `03 00` "1-1" module
+            // with whole-bank capacity/current that poisoned ha-emaldo's
+            // initial discovery into one fake module; stay silent instead,
+            // like stock for an empty pack slot.
+            let p = packs.get(idx as usize)?;
+            let cabinet_index = cabs.iter().position(|c| *c == p.cabinet).unwrap_or(0) as u8;
+            let max_pos = if cabinet_index == 0 { 2 } else { 4 };
+            let position_index = p.position.saturating_sub(1).min(max_pos);
+            Some(battery_info_payload(p, cabinet_index, position_index, idx))
         }
         [0x04, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
-            let inv = st.inverters.get(idx as usize);
-            Some(inverter_payload(
-                idx,
-                inv.is_some_and(|i| i.running),
-                inv.is_some_and(|i| i.fan_raw == Some(1)),
-            ))
+            // Absent inverter indices stay silent like stock — fabricating a
+            // ShutDown state-0 record would make clients parse a ghost entry.
+            let inv = st.inverters.get(idx as usize)?;
+            Some(inverter_payload(idx, inv.running, inv.fan_raw))
         }
         [0x0C, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
-            let heating = live_packs(st)
+            let heating = live_packs(st, ctx.now)
                 .get(idx as usize)
                 .map(|p| p.heat_film_heating)
                 .unwrap_or(false);
@@ -834,11 +873,16 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
         }
         [0x0D, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
-            // An absent cabinet stays silent, like an empty pack slot.
-            (idx < cabinet_allinfo_payload(st)[0])
-                .then(|| cabinet_state_payload(idx, cabinet_water(st, idx, ctx.now)))
+            // Absent cabinet indices get stock's NUL-version phantom reply
+            // (not the clamped 0x0E count byte), rejected at once by version
+            // guards instead of timing out the probe. Never bare silence here.
+            if usize::from(idx) >= fresh_cabinets(st, ctx.now).len() {
+                Some(absent_cabinet_state_payload(idx))
+            } else {
+                Some(cabinet_state_payload(idx, cabinet_water(st, idx, ctx.now)))
+            }
         }
-        [0x0E, 0x10] => Some(cabinet_allinfo_payload(st)),
+        [0x0E, 0x10] => Some(cabinet_allinfo_payload(st, ctx.now)),
         [0x16, 0xA0] | [0x71, 0xA0] => Some(reserve_mode_payload(ctx.reserve_wire_mode, true)),
         [0x17, 0xA0] | [0x93, 0xA0] => Some(price_track_payload(
             ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
@@ -1032,6 +1076,44 @@ mod tests {
         Policy::default()
     }
 
+    fn tail_offset(p: &[u8]) -> usize {
+        let mut i = 24usize;
+        for _ in 0..3 {
+            let n = p[i] as usize;
+            i += 1 + n;
+        }
+        i
+    }
+
+    fn read_ctx(st: &State, now: u64) -> ReadCtx<'_> {
+        ReadCtx {
+            state: st,
+            override_active: false,
+            override_slots: &[],
+            reserve_percent: 20.0,
+            absolute_min_percent: 10.0,
+            vpp_on: false,
+            selling: (false, 0),
+            boost_window: None,
+            reserve_wire_mode: 2,
+            now,
+        }
+    }
+
+    fn can_pack(cabinet: u8, position: u8, last_seen: u64) -> crate::telemetry::CanBattery {
+        crate::telemetry::CanBattery {
+            cabinet,
+            position,
+            voltage_mv: 52_000,
+            soc_percent: 50,
+            full_charge: 9855,
+            health_percent: 98,
+            state_byte2: Some(0),
+            last_seen,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn power_flow_roundtrips_through_the_vendor_parser() {
         let p = power_flow_payload(2500.0, 1200.0, -800.0, 900.0, 0.0, 110.0, true, true, true);
@@ -1092,13 +1174,13 @@ mod tests {
         st.can.batteries = vec![crate::telemetry::CanBattery {
             voltage_mv: 52_000,
             soc_percent: 14,
-            last_seen: 1,
+            last_seen: 1_000,
             cell_min_mv: 3310,
             cell_max_mv: 3340,
             temps_c: vec![18.0, 22.0],
             ..Default::default()
         }];
-        let p = battery_allinfo_payload(&st);
+        let p = battery_allinfo_payload(&st, 1_000);
         assert_eq!(p.len(), 29);
         let u16_at = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as u32;
         assert_eq!(u16_at(0), 3340);
@@ -1129,9 +1211,10 @@ mod tests {
             temp_min_c: 17.0,
             temp_max_c: 23.0,
             charging: false,
+            state_byte2: Some(0),
             ..Default::default()
         };
-        let p = battery_info_payload(&pack, 0, 1, 1);
+        let p = battery_info_payload(&pack, 2, 1, 1);
         let b = parse_battery_info(&p).expect("a plausible pack record");
         assert_eq!(b.soc, 61);
         assert_eq!(b.soh, 98);
@@ -1140,8 +1223,18 @@ mod tests {
         assert_eq!(b.cycle_count, 213);
         assert_eq!(b.voltage_mv, 52400);
         assert_eq!(b.current_ma, -4200);
+        assert!(b.discharge_switch_on && b.charge_switch_on);
         // Both switches are on in a healthy pack, whatever the current does.
         assert_eq!(p[..2], [3, 0]);
+        // Raw tail bytes after barcode: cabinet_index, position_index, index,
+        // capacity_wh LE.
+        let tail = tail_offset(&p);
+        assert_eq!(p.len(), tail + 5);
+        assert_eq!(&p[tail..tail + 3], &[2, 1, 1]);
+        assert_eq!(
+            u16::from_le_bytes([p[tail + 3], p[tail + 4]]),
+            pack_capacity_wh(&pack)
+        );
         // Stock order of the six sensors.
         let warm = crate::telemetry::CanBattery {
             temps_c: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
@@ -1160,14 +1253,33 @@ mod tests {
         assert_eq!(u16::from_le_bytes([p[16], p[17]]), 6011);
         let open = crate::telemetry::CanBattery {
             charge_mos_open: true,
+            state_byte2: Some(0x10),
             ..pack.clone()
         };
         assert_eq!(battery_info_payload(&open, 0, 1, 1)[0], 1);
         let open = crate::telemetry::CanBattery {
             discharge_mos_open: true,
-            ..pack
+            state_byte2: Some(0x20),
+            ..pack.clone()
         };
         assert_eq!(battery_info_payload(&open, 0, 1, 1)[0], 2);
+        // SOH clamped to <= 100 so `lce-proto` plausibility gate keeps it.
+        let hi_soh = crate::telemetry::CanBattery {
+            health_percent: 137,
+            ..pack.clone()
+        };
+        let hp = battery_info_payload(&hi_soh, 0, 1, 1);
+        assert_eq!(u16::from_le_bytes([hp[22], hp[23]]), 100);
+        assert_eq!(parse_battery_info(&hp).unwrap().soh, 100);
+        // Missing state byte 2: switches unknown -> flags 0, never 3.
+        let unknown_sw = crate::telemetry::CanBattery {
+            state_byte2: None,
+            ..pack
+        };
+        let up = battery_info_payload(&unknown_sw, 0, 1, 1);
+        assert_eq!(up[..2], [0, 0]);
+        let ub = parse_battery_info(&up).unwrap();
+        assert!(!ub.discharge_switch_on && !ub.charge_switch_on);
         // 20 degC in deci-Kelvin round-trip.
         assert!((b.bms_temp_c - 20.0).abs() < 0.2);
     }
@@ -1185,28 +1297,19 @@ mod tests {
             health_percent: 97,
             temp_min_c: 18.0,
             temp_max_c: 22.0,
-            last_seen: 1,
+            last_seen: 1_000,
             heat_film_heating: heating,
+            state_byte2: Some(0),
             ..Default::default()
         };
         let mut st = State::default();
         st.can.batteries = vec![pack(1, 22, false), pack(2, 27, true), pack(3, 14, false)];
-        let ctx = ReadCtx {
-            state: &st,
-            override_active: false,
-            override_slots: &[],
-            reserve_percent: 20.0,
-            absolute_min_percent: 10.0,
-            vpp_on: false,
-            selling: (false, 0),
-            boost_window: None,
-            reserve_wire_mode: 2,
-            now: 1,
-        };
+        let ctx = read_ctx(&st, 1_000);
         // Cabinet count: one main cabinet holding the three packs.
-        assert_eq!(cabinet_allinfo_payload(&st), vec![1u8]);
+        assert_eq!(cabinet_allinfo_payload(&st, 1_000), vec![1u8]);
         // Pack count from 0x05 must match the number of 0x06 indexes.
-        assert_eq!(battery_allinfo_payload(&st)[28], 3);
+        assert_eq!(battery_allinfo_payload(&st, 1_000)[28], 3);
+        assert!(read_payload([0x06, 0x10], &[3], &ctx).is_none());
         // GET_BATTERY_INFO index 1 -> middle pack, app coordinates (0, 1, 1).
         let reply = read_payload([0x06, 0x10], &[1], &ctx).expect("pack 1 answered");
         let b = parse_battery_info(&reply).expect("pack record parses");
@@ -1246,7 +1349,8 @@ mod tests {
             soc_percent: 12,
             soc_hundredths: Some(1284),
             full_charge: 9724,
-            last_seen: 1,
+            last_seen: 1000,
+            state_byte2: Some(0),
             ..Default::default()
         };
         let mut st = State::default();
@@ -1258,39 +1362,45 @@ mod tests {
                 last_seen: 1000,
             })
             .to_vec();
-        let ask = |cmd: [u8; 2], idx: u8, now: u64| {
-            let ctx = ReadCtx {
-                state: &st,
-                override_active: false,
-                override_slots: &[],
-                reserve_percent: 20.0,
-                absolute_min_percent: 10.0,
-                vpp_on: false,
-                selling: (false, 0),
-                boost_window: None,
-                reserve_wire_mode: 2,
-                now,
-            };
-            read_payload(cmd, &[idx], &ctx)
+        let ask = |st: &State, cmd: [u8; 2], idx: u8, now: u64| {
+            read_payload(cmd, &[idx], &read_ctx(st, now))
         };
         // Readers drop a pack whose label they have already seen.
         let labels: Vec<String> = (0..3)
             .map(|i| {
-                parse_battery_info(&ask([0x06, 0x10], i, 1000).unwrap())
+                parse_battery_info(&ask(&st, [0x06, 0x10], i, 1000).unwrap())
                     .unwrap()
                     .barcode
             })
             .collect();
         assert_eq!(labels, ["1-1", "1-2", "2-1"]);
         // 12.84 % of 97.24 Ah.
-        let p = ask([0x06, 0x10], 0, 1000).unwrap();
+        let p = ask(&st, [0x06, 0x10], 0, 1000).unwrap();
         assert_eq!(u16::from_le_bytes([p[16], p[17]]), 1248);
 
-        let water = |idx, now| ask([0x0D, 0x10], idx, now).map(|p| p[0]);
-        assert_eq!(water(0, 1000), Some(0), "dry");
-        assert_eq!(water(1, 1000), Some(1), "water");
-        assert_eq!(water(0, 1121), Some(0xFF), "too old to call it dry");
-        assert_eq!(water(2, 1000), None, "no third cabinet");
+        let water = |st: &State, idx, now| ask(st, [0x0D, 0x10], idx, now).map(|p| p[0]);
+        assert_eq!(water(&st, 0, 1000), Some(0), "dry");
+        assert_eq!(water(&st, 1, 1000), Some(1), "water");
+        // Age 120 s is still valid, 121 s is unknown (packs keep both cabinets
+        // in fresh_cabinets at age 120/121 s by giving them fresh last_seen).
+        st.can.cabinets[0].last_seen = 1000 - 120;
+        assert_eq!(water(&st, 0, 1000), Some(0), "age 120 still valid");
+        st.can.cabinets[0].last_seen = 1000 - 121;
+        assert_eq!(
+            water(&st, 0, 1000),
+            Some(0xFF),
+            "age 121 unknown, never dry"
+        );
+        st.can.cabinets[0].last_seen = 1000 + 5; // future last_seen (NTP step)
+        assert_eq!(water(&st, 0, 1000), Some(0xFF), "future last_seen unknown");
+        // Absent third cabinet index answers with stock's NUL-version phantom
+        // reply (p[0] = 0 safe byte, all-zero version -> parse_cabinet_state None).
+        let phantom = ask(&st, [0x0D, 0x10], 2, 1000).expect("NUL-version phantom reply");
+        assert_eq!(phantom[0], 0);
+        assert!(
+            parse_cabinet_state(&phantom).is_none(),
+            "phantom rejected by version guard"
+        );
     }
 
     #[test]
@@ -1300,9 +1410,9 @@ mod tests {
         assert_eq!(cs.water_state, 0);
         assert!(cs.firmware_version.starts_with("lce "));
 
-        let inv = inverter_payload(1, true, false);
+        let inv = inverter_payload(1, true, Some(0));
         assert_eq!(inv[inv.len() - 2], 0, "fan stopped");
-        let inv = inverter_payload(1, true, true);
+        let inv = inverter_payload(1, true, Some(1));
         assert_eq!(inv[inv.len() - 2], 1, "fan running");
         let ii = parse_inverter_info(&inv).expect("inverter parses");
         assert_eq!(ii.state, 1);
@@ -1315,6 +1425,409 @@ mod tests {
         assert_eq!(os.enabled, 1);
         assert_eq!(os.slot_count, 96);
         assert_eq!(os.slots.len(), 96);
+    }
+
+    #[test]
+    fn live_packs_and_0x06_respect_freshness_and_clock_guards() {
+        let now = 10_000u64;
+        let max_age = crate::can_poll::PACK_STALE_SECS;
+        let mut st = State::default();
+        st.can.batteries = vec![
+            can_pack(2, 1, now),               // fresh, sorted after cab 1
+            can_pack(1, 1, now - max_age),     // exact boundary age 30 s: fresh
+            can_pack(1, 2, now - max_age - 1), // age 31 s: stale
+            can_pack(1, 3, now + 1),           // future last_seen (clock step)
+            can_pack(1, 4, 0),                 // never seen (last_seen == 0)
+        ];
+        // Meaningful-pack check: fresh timestamp but no voltage/SoC is skipped.
+        st.can.batteries.push(crate::telemetry::CanBattery {
+            cabinet: 3,
+            position: 1,
+            voltage_mv: 0,
+            soc_percent: 0,
+            last_seen: now,
+            ..Default::default()
+        });
+        let live = live_packs(&st, now);
+        assert_eq!(
+            live.iter()
+                .map(|p| (p.cabinet, p.position))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 1)]
+        );
+        let ctx = read_ctx(&st, now);
+        assert_eq!(read_payload([0x05, 0x10], &[], &ctx).unwrap()[28], 2);
+        let b0 = parse_battery_info(&read_payload([0x06, 0x10], &[0], &ctx).unwrap()).unwrap();
+        assert_eq!(b0.barcode, "1-1");
+        let b1 = parse_battery_info(&read_payload([0x06, 0x10], &[1], &ctx).unwrap()).unwrap();
+        assert_eq!(b1.barcode, "2-1", "stale 1-2 skipped, not reported as live");
+        assert!(read_payload([0x06, 0x10], &[2], &ctx).is_none());
+    }
+
+    #[test]
+    fn no_pack_0x06_returns_none_instead_of_synthetic_module() {
+        // Bank aggregate populated exactly like a running unit with no CAN
+        // per-pack data. The old fallback minted a fake `03 00` "1-1" module
+        // with whole-bank capacity/current here, which poisoned ha-emaldo's
+        // initial discovery into a single fake module. Must stay silent.
+        let mut st = State::default();
+        st.battery.capacity_wh = 15_000.0;
+        st.battery.voltage_v = 52.0;
+        st.battery.soc_percent = 80.0;
+        st.battery.power_w = 1200.0;
+        st.battery.current_a = -20.0;
+        st.battery.soh_percent = 99.0;
+        st.battery.temp_c = 22.0;
+        {
+            let ctx = read_ctx(&st, 10_000);
+            assert!(read_payload([0x06, 0x10], &[0], &ctx).is_none());
+            assert!(read_payload([0x06, 0x10], &[1], &ctx).is_none());
+            assert_eq!(read_payload([0x05, 0x10], &[], &ctx).unwrap()[28], 0);
+        }
+        // Stale packs (older than PACK_STALE_SECS) are no better than none.
+        st.can.batteries = vec![can_pack(
+            1,
+            1,
+            10_000 - crate::can_poll::PACK_STALE_SECS - 1,
+        )];
+        assert!(read_payload([0x06, 0x10], &[0], &read_ctx(&st, 10_000)).is_none());
+    }
+
+    #[test]
+    fn fresh_cabinet_roster_drives_0x0e_0x0d_and_0x06_dense_indices() {
+        let now = 5_000u64;
+        let mut st = State::default();
+        // Cabinet 2 has fresh BAK packs and dry water. Cabinet 5 has ONLY a
+        // fresh wet water reading (its BAK pack is stale/silent). Cabinet 7
+        // has only a stale pack and stale status -> ghost, must not appear.
+        st.can.batteries = vec![
+            can_pack(5, 1, now - crate::can_poll::PACK_STALE_SECS - 5), // stale cab 5 pack
+            can_pack(2, 2, now),
+            can_pack(7, 1, now - 90), // stale cab 7 pack
+            can_pack(2, 1, now),
+        ];
+        st.can.cabinets = vec![
+            crate::telemetry::CabinetStatus {
+                cabinet: 5,
+                water_raw: 300,
+                last_seen: now,
+            },
+            crate::telemetry::CabinetStatus {
+                cabinet: 2,
+                water_raw: 700,
+                last_seen: now,
+            },
+            // Duplicate cabinet 5 status entry must be deduped in roster.
+            crate::telemetry::CabinetStatus {
+                cabinet: 5,
+                water_raw: 300,
+                last_seen: now,
+            },
+            crate::telemetry::CabinetStatus {
+                cabinet: 7,
+                water_raw: 500,
+                last_seen: now - 121,
+            },
+        ];
+        assert_eq!(fresh_cabinets(&st, now), vec![2, 5]);
+        let ctx = read_ctx(&st, now);
+        assert_eq!(read_payload([0x0E, 0x10], &[], &ctx).unwrap(), vec![2u8]);
+
+        // 0x0D dense index 0 -> physical cabinet 2 (dry), index 1 -> cabinet 5 (wet).
+        let d0 = read_payload([0x0D, 0x10], &[0], &ctx).unwrap();
+        assert_eq!(d0[0], 0);
+        assert_eq!(parse_cabinet_state(&d0).unwrap().water_state, 0);
+        let d1 = read_payload([0x0D, 0x10], &[1], &ctx).unwrap();
+        assert_eq!(
+            d1[0], 1,
+            "fresh wet water on cab 5 reported without fresh BAK packs"
+        );
+        assert_eq!(parse_cabinet_state(&d1).unwrap().water_state, 1);
+        // Absent index 2 -> NUL-version phantom, not cabinet 7 or ghost data.
+        let d2 = read_payload([0x0D, 0x10], &[2], &ctx).unwrap();
+        assert!(parse_cabinet_state(&d2).is_none());
+
+        // 0x06 cabinet_index uses the same dense mapping [2 -> 0, 5 -> 1].
+        // Only 2 packs are fresh (both in cabinet 2 -> cabinet_index 0).
+        let p0 = read_payload([0x06, 0x10], &[0], &ctx).unwrap();
+        let t0 = tail_offset(&p0);
+        assert_eq!((p0[t0], p0[t0 + 1]), (0, 0));
+        let p1 = read_payload([0x06, 0x10], &[1], &ctx).unwrap();
+        assert_eq!(parse_battery_info(&p1).unwrap().barcode, "2-2");
+        assert_eq!(p1[tail_offset(&p1)], 0);
+        assert!(read_payload([0x06, 0x10], &[2], &ctx).is_none());
+
+        // Now give cabinet 5 a fresh pack: it gets dense cabinet_index 1.
+        st.can.batteries.push(can_pack(5, 2, now));
+        let ctx = read_ctx(&st, now);
+        let c5_pack = (0..3)
+            .filter_map(|i| read_payload([0x06, 0x10], &[i], &ctx))
+            .find(|p| parse_battery_info(p).unwrap().barcode == "5-2")
+            .expect("cab 5 fresh pack answered");
+        assert_eq!(
+            c5_pack[tail_offset(&c5_pack)],
+            1,
+            "dense cabinet_index for physical cab 5"
+        );
+    }
+
+    #[test]
+    fn cabinet_water_threshold_and_clock_boundaries() {
+        let now = 50_000u64;
+        let mut st = State::default();
+        // Fresh pack keeps cabinet 4 in fresh_cabinets even when its status
+        // is stale or future-dated, isolating cabinet_water clock logic.
+        st.can.batteries = vec![can_pack(4, 1, now)];
+        for (raw, wire) in [(619u16, 1u8), (620, 0), (0, 1)] {
+            st.can.cabinets = vec![crate::telemetry::CabinetStatus {
+                cabinet: 4,
+                water_raw: raw,
+                last_seen: now,
+            }];
+            let p = read_payload([0x0D, 0x10], &[0], &read_ctx(&st, now)).unwrap();
+            assert_eq!(p[0], wire, "raw {raw} water byte");
+        }
+        for (last_seen, wire_byte, want_water, label) in [
+            (now - 120, 0u8, Some(false), "age 120 valid"),
+            (now - 121, 0xFF, None, "age 121 unknown"),
+            (now + 1, 0xFF, None, "future last_seen unknown"),
+            (0u64, 0xFF, None, "never-seen status unknown"),
+        ] {
+            st.can.cabinets = vec![crate::telemetry::CabinetStatus {
+                cabinet: 4,
+                water_raw: 724, // dry when valid
+                last_seen,
+            }];
+            assert_eq!(cabinet_water(&st, 0, now), want_water, "{label}");
+            let p = read_payload([0x0D, 0x10], &[0], &read_ctx(&st, now)).unwrap();
+            assert_eq!(p[0], wire_byte, "{label}");
+            assert_eq!(parse_cabinet_state(&p).unwrap().water_state, wire_byte);
+        }
+    }
+
+    #[test]
+    fn absent_0x0d_indices_return_nul_version_phantom() {
+        // No cabinets at all: 0x0E byte is clamped to 1, but 0x0D idx 0 must
+        // still be the NUL-version phantom (not a fake cabinet 0 and not silent).
+        let st = State::default();
+        let ctx = read_ctx(&st, 1_000);
+        assert_eq!(read_payload([0x0E, 0x10], &[], &ctx).unwrap(), vec![1]);
+        for idx in [0u8, 1, 3, 255] {
+            let p = read_payload([0x0D, 0x10], &[idx], &ctx)
+                .expect("stock answers absent 0x0D with NUL-version phantom");
+            assert_eq!(&p[..4], &[0, 0, 0, 0], "safe water/smoke/fan header bytes");
+            let n = p[4] as usize;
+            assert!(n > 0, "non-zero version length so NUL guard triggers");
+            assert_eq!(p.len(), 5 + n + 1);
+            assert!(
+                p[5..5 + n].iter().all(|&b| b == 0),
+                "all-zero version bytes"
+            );
+            assert_eq!(p[5 + n], idx, "echoes probed index");
+            assert!(
+                parse_cabinet_state(&p).is_none(),
+                "lce-proto rejects phantom"
+            );
+        }
+
+        // Present cabinet has non-NUL version; next index is phantom.
+        let mut st = State::default();
+        st.can.cabinets = vec![crate::telemetry::CabinetStatus {
+            cabinet: 2,
+            water_raw: 730,
+            last_seen: 1_000,
+        }];
+        let ctx = read_ctx(&st, 1_000);
+        let present = read_payload([0x0D, 0x10], &[0], &ctx).unwrap();
+        let cs = parse_cabinet_state(&present).expect("present cabinet parses");
+        assert!(!cs.firmware_version.is_empty());
+        assert!(!cs.firmware_version.bytes().all(|b| b == 0));
+        assert!(cs.firmware_version.starts_with("lce "));
+        let absent = read_payload([0x0D, 0x10], &[1], &ctx).unwrap();
+        assert!(parse_cabinet_state(&absent).is_none());
+    }
+
+    #[test]
+    fn fan_byte_and_absent_inverter_are_honest_in_0x04() {
+        for (raw, want) in [
+            (None, 0xFFu8),
+            (Some(2), 0xFF),
+            (Some(255), 0xFF),
+            (Some(0), 0),
+            (Some(1), 1),
+        ] {
+            let p = inverter_payload(0, true, raw);
+            assert_eq!(p[p.len() - 2], want, "fan_raw {raw:?}");
+            assert_eq!(parse_inverter_info(&p).unwrap().fan_state, want);
+        }
+
+        let inv = |running, fan_raw| crate::telemetry::InverterState {
+            running,
+            fan_raw,
+            ..Default::default()
+        };
+        let st = State {
+            inverters: vec![
+                inv(true, None),
+                inv(true, Some(2)),
+                inv(false, Some(0)),
+                inv(true, Some(1)),
+            ],
+            ..Default::default()
+        };
+        let ctx = read_ctx(&st, 1_000);
+        for (idx, want_fan) in [(0u8, 0xFFu8), (1, 0xFF), (2, 0), (3, 1)] {
+            let parsed =
+                read_payload([0x04, 0x10], &[idx], &ctx).and_then(|p| parse_inverter_info(&p));
+            let ii = parsed.expect("present inverter answered and parsed");
+            assert_eq!(ii.fan_state, want_fan, "inverter {idx}");
+            assert_eq!(ii.index, idx);
+        }
+        // Absent inverter indices return None -> never produce a parsed entry.
+        assert!(read_payload([0x04, 0x10], &[4], &ctx).is_none());
+        assert!(read_payload([0x04, 0x10], &[4], &ctx)
+            .and_then(|p| parse_inverter_info(&p))
+            .is_none());
+        let empty = State::default();
+        assert!(read_payload([0x04, 0x10], &[0], &read_ctx(&empty, 1_000)).is_none());
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0);
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn hex_encode(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn battery_0x06_golden_vectors_match_shared_fixture() {
+        // Shared fixture with Python tests/test_protocol_parity.py: header_hex
+        // and tail_hex are fixed golden bytes, not produced by the encoder.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/battery_0x06_vectors.json"
+        )))
+        .expect("valid fixture JSON");
+        let vectors = fixture["vectors"].as_array().unwrap();
+        assert!(vectors.len() >= 3, "at least 3 golden vectors");
+        let mut seen_flags = std::collections::BTreeSet::new();
+        for v in vectors {
+            let name = v["name"].as_str().unwrap();
+            let p = &v["pack"];
+            let u = |k: &str| p[k].as_u64().unwrap();
+            let b = |k: &str| p[k].as_bool().unwrap();
+            let pack = crate::telemetry::CanBattery {
+                cabinet: u("cabinet") as u8,
+                position: u("position") as u8,
+                voltage_mv: u("voltage_mv") as u16,
+                current_ma: p["current_ma"].as_i64().unwrap() as i32,
+                soc_percent: u("soc_percent") as u16,
+                soc_hundredths: Some(u("soc_hundredths") as u16),
+                full_charge: u("full_charge") as u16,
+                discharges: u("discharges") as u16,
+                health_percent: u("health_percent") as u16,
+                temp_min_c: p["temp_min_c"].as_f64().unwrap(),
+                temp_max_c: p["temp_max_c"].as_f64().unwrap(),
+                temps_c: p["temps_c"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.as_f64().unwrap())
+                    .collect(),
+                charge_mos_open: b("charge_mos_open"),
+                discharge_mos_open: b("discharge_mos_open"),
+                state_byte2: p["state_byte2"].as_u64().map(|x| x as u8),
+                ..Default::default()
+            };
+            let cab_idx = v["cabinet_index"].as_u64().unwrap() as u8;
+            let pos_idx = v["position_index"].as_u64().unwrap() as u8;
+            let idx = v["index"].as_u64().unwrap() as u8;
+            let got = battery_info_payload(&pack, cab_idx, pos_idx, idx);
+
+            // Compare against fixed golden hex + exact strings independently.
+            let exp = &v["expected"];
+            let id_info = exp["id_info"].as_str().unwrap();
+            let barcode = exp["barcode"].as_str().unwrap();
+            let version = format!("lce {}", crate::VERSION);
+            let mut want_bytes = hex_decode(v["header_hex"].as_str().unwrap());
+            assert_eq!(want_bytes.len(), 24);
+            for s in [id_info.to_string(), version.clone(), barcode.to_string()] {
+                want_bytes.push(s.len() as u8);
+                want_bytes.extend_from_slice(s.as_bytes());
+            }
+            want_bytes.extend_from_slice(&hex_decode(v["tail_hex"].as_str().unwrap()));
+
+            assert_eq!(
+                hex_encode(&got),
+                hex_encode(&want_bytes),
+                "encoder bytes differ from golden vector {name}"
+            );
+            assert_eq!(
+                &got[24..25],
+                &[id_info.len() as u8],
+                "{name} non-empty id_info"
+            );
+
+            // lce-proto decoder parity on switch booleans, energy Wh and tail.
+            let bi = parse_battery_info(&got).expect("plausible golden record");
+            assert_eq!(
+                u64::from(bi.state_flags),
+                exp["switch_flags"].as_u64().unwrap()
+            );
+            assert_eq!(
+                bi.discharge_switch_on,
+                exp["discharge_switch_on"].as_bool().unwrap()
+            );
+            assert_eq!(
+                bi.charge_switch_on,
+                exp["charge_switch_on"].as_bool().unwrap()
+            );
+            assert_eq!(bi.soc, exp["soc"].as_u64().unwrap() as u32);
+            assert_eq!(bi.soh, exp["soh"].as_u64().unwrap() as u32);
+            assert_eq!(bi.voltage_mv, exp["voltage_mv"].as_u64().unwrap() as u32);
+            assert_eq!(bi.current_ma, exp["current_ma"].as_i64().unwrap() as i32);
+            assert_eq!(bi.cycle_count, exp["cycle_count"].as_u64().unwrap() as u32);
+            assert_eq!(
+                bi.current_energy_wh,
+                exp["current_energy_wh"].as_u64().unwrap() as u32
+            );
+            assert_eq!(
+                bi.full_energy_wh,
+                exp["full_energy_wh"].as_u64().unwrap() as u32
+            );
+            assert_eq!(bi.faults, 0);
+            assert_eq!(bi.id_info, id_info);
+            assert_eq!(bi.version, version);
+            assert_eq!(bi.barcode, barcode);
+            assert_eq!(
+                u16::from_le_bytes([got[2], got[3]]) as u64,
+                exp["bms_temp_dk"].as_u64().unwrap()
+            );
+            assert_eq!(
+                u16::from_le_bytes([got[4], got[5]]) as u64,
+                exp["electrode_a_temp_dk"].as_u64().unwrap()
+            );
+            assert_eq!(
+                u16::from_le_bytes([got[6], got[7]]) as u64,
+                exp["electrode_b_temp_dk"].as_u64().unwrap()
+            );
+            let t = tail_offset(&got);
+            assert_eq!(t + 5, got.len());
+            assert_eq!(got[t], exp["cabinet_index"].as_u64().unwrap() as u8);
+            assert_eq!(got[t + 1], exp["position_index"].as_u64().unwrap() as u8);
+            assert_eq!(got[t + 2], exp["index"].as_u64().unwrap() as u8);
+            assert_eq!(
+                u16::from_le_bytes([got[t + 3], got[t + 4]]) as u64,
+                exp["capacity_wh"].as_u64().unwrap()
+            );
+            seen_flags.insert(exp["switch_flags"].as_u64().unwrap());
+        }
+        assert_eq!(seen_flags, std::collections::BTreeSet::from([0, 1, 2, 3]));
     }
 
     #[test]

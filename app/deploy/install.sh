@@ -13,7 +13,8 @@
 # driver); a fresh install defaults to the DRIVER role (direct hardware
 # control, no vendor app). The two units do not Conflict= (a role switch goes
 # through /api/v1/role, which stops one and starts the other), so this script
-# explicitly enables exactly one after an update: the one that is running, or
+# explicitly enables exactly one after an update (note lce-driver also has
+# Conflicts= with lce.service): the one that is running, or
 # the driver when neither is (a stopped bridge was left over from a test, not
 # a request for the bridge role — on this box the bridge is opt-in, EV only).
 set -eu
@@ -147,6 +148,20 @@ cp "$UNIT_SRC" "$UNIT"
 if [ -n "$DRIVER_UNIT_SRC" ] && [ -f "$DRIVER_UNIT_SRC" ]; then
     cp "$DRIVER_UNIT_SRC" "$DRIVER_UNIT"
 fi
+# Ship vendor-lockout.sh alongside the driver scripts when available (never
+# run it automatically: deletion of vendor files requires explicit --yes and
+# operator key selection).
+LOCKOUT_DST=/root/emaldo-local/vendor-lockout.sh
+LOCKOUT_SRC=$(dirname "$NEW")/vendor-lockout.sh
+if [ ! -f "$LOCKOUT_SRC" ]; then
+    LOCKOUT_SRC=$(dirname "$0")/vendor-lockout.sh
+fi
+if [ -f "$LOCKOUT_SRC" ] && [ "$(dirname "$LOCKOUT_SRC")/vendor-lockout.sh" != "$LOCKOUT_DST" ]; then
+    cp -f "$LOCKOUT_SRC" "$LOCKOUT_DST.tmp"
+    chmod 700 "$LOCKOUT_DST.tmp"
+    mv -f "$LOCKOUT_DST.tmp" "$LOCKOUT_DST"
+fi
+[ -f "$LOCKOUT_DST" ] && chmod 700 "$LOCKOUT_DST" || true
 systemctl daemon-reload
 
 # In the driver role the vendor app must not own the hardware. Conflicts= in
@@ -211,6 +226,11 @@ printf 'listening:'
 ss -lntu 2>/dev/null | awk '$5 ~ /:(443|1050|1051|4443)$/ {printf " %s", $5} END {print ""}'
 printf 'vendor:   monitor=%s monitor-dog=%s\n' "$(systemctl is-active monitor.service 2>/dev/null || echo n/a)" "$(systemctl is-active monitor-dog.service 2>/dev/null || echo n/a)"
 printf 'ssh:      stock=%s watchdog=%s\n' "$(systemctl is-active ssh.service 2>/dev/null || systemctl is-active sshd.service 2>/dev/null || echo n/a)" "$(systemctl is-active net-helper.service 2>/dev/null || echo n/a)"
+if [ -f "$CONF" ] && [ -f /root/emaldo-local/state/vendor-lockout ]; then
+    echo "lockout:  vendor-lockout.sh has been applied - run /root/emaldo-local/vendor-lockout.sh restore before switching to bridge/vendor role"
+elif [ "$ROLE" = driver ] && { [ -e /etc/cron.daily/rootfsd-upgrade ] || [ -e /root/bin/app ] || [ -e /etc/apt/sources.list.d/emaldo.list ]; }; then
+    echo "warning:  Emaldo app/update/apt paths are still present (issue #88: vendor packages can re-enable monitor units and stop lce-driver). See docs/takeover/INSTALL.md Step 5a (/root/emaldo-local/vendor-lockout.sh)."
+fi
 
 cat <<EOF
 

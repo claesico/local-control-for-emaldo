@@ -1,21 +1,497 @@
 ## Unreleased
 
-- **Water in the battery cabinet switches the inverters off.** When a
-  cabinet's water sensor reads below 620, the vendor app's own limit, for 5
-  seconds, the driver stops the battery and a charge on the built-in EV
-  charger, and 10 seconds later switches the inverters off. They come back when
-  every cabinet has been dry for 10 minutes. Until now the driver did not react
-  to water at all. Home Assistant gets the binary sensor "Water in the battery
-  cabinet".
-- **Vendor cloud: battery modules, water sensor and fans show real values.** The
-  per-module record (`0x06`) gave the direction of the current where the switch
-  states belong, sent energy in Wh instead of charge in 0.01 Ah, repeated one
-  average for all three temperatures, and left the module label empty, so the
-  ha-emaldo integration refused every module and kept showing old values. The
-  label is the seat ("1-2"); serial numbers are not sent. The cabinet record (`0x0D`) always said "dry": the driver now asks the
-  cabinets for their status every 10 seconds (the vendor app's own read-only
-  request) and passes on the water sensor, or "unknown" when there is no recent
-  reading. Inverter records (`0x04`) carry the fan state.
+- **Water in the battery cabinet switches the inverters off (PR #87, with safety review hardening).**
+  When any expected cabinet's water sensor reads below 620 for 5 seconds (the
+  vendor app's error-0400 limit), the driver raises a water alarm: it holds a
+  verified family-correct 0 W setpoint (`0x0FD8` on HiSolar, `0xFE1D` on BST) and
+  refuses non-zero setpoints from every source (including `rollback`), stops
+  and blocks starts on the built-in EV charger, and 10 monotonic seconds later
+  switches the inverters off over the MCU and keeps them off — only reporting
+  them off after switch-node read-back confirms every switch reads `0`. While
+  switch-off is unverified (or unavailable, e.g. no MCU switch nodes on Power
+  Store/BST), family-correct verified 0 W is kept enforced independently of
+  `sleep.sleeping` and nothing beats the setpoint dead-man.
+  - **Dry clear and roster:** the alarm ends only after 10 continuous minutes of
+    fresh dry answers from every expected cabinet (configured
+    `expected_bak_seats`, type-5 discovery including `mask == 0`, non-fallback
+    discovered packs, and every cabinet that ever answered type-9). Silence or a
+    CAN blackout resets the dry timer; a cabinet that last said "wet" and went
+    silent still counts as wet. A persistent polling roster keeps asking cabinets
+    that dropped out of rediscovery. Explicit operator overrides for a
+    permanently absent cabinet or unmonitored wake live in `policy.water`
+    (`allow_absent_cabinets`, `allow_unmonitored_wake`). Configured
+    `expected_bak_seats` are also merged into type-7 BMS `packs` poll targets
+    as their config doc promises.
+  - **Startup and restart:** with active CAN polling on (`hardware.can_poll`,
+    required to read sensors; default on for Power Store, off for Power Core),
+    waking switches that were off at startup and writing non-zero setpoints are
+    held fail-closed until every expected cabinet has reported fresh dry (no
+    30 s blind-wake timeout). An active water alarm is persisted in
+    `water_hold.json` and restored across restarts with switch-off due
+    immediately (switches can auto-wake during downtime). Software updates via
+    `Updater::install` are refused while a water hold is active, checked again
+    after download/test-run right before arming rollback and swapping the binary.
+  - **EV, power-cycle, CAN poller and dead-man hardening:** EV `ev_enable_sysfs`
+    never writes switches `1` or `0x0FD3=1` during a water/wet/startup hold,
+    aborts `Waking` immediately on water, gates active-session current changes,
+    checks water before serial reads and non-urgent command floods (bounded
+    command-loop slices and bounded water-stop serial/lock timeouts), and never
+    sends `0x0FD3` on BST. Power-cycling is non-blocking in the sleep tick and
+    re-checks water before turning switches back on. During water the CAN poller
+    inhibits charge-MOS closing, current-limit changes and heat-film ON, and the
+    MCU poller yields `assert_inverters_on` and sidecar control bursts while
+    holding the `/dev/mcu1` gate open when possible. Rejected or failed
+    Controller writes no longer beat the setpoint dead-man; `rollback` enforces
+    `writes_enabled` and water/sleep/bank gates and updates controller caches.
+  - **Coverage, read-only and UI/HA honesty:** water protection needs
+    `hardware.can_poll` for sensor reads; loud startup warnings state when
+    `can_poll` is off (Power Core default), read-only mode is active, Modbus bus
+    writes are off, or MCU inverter switches are unavailable (Power Store/BST
+    stops via verified `0xFE1D = 0` setpoint only, not physical switch
+    isolation). `sleep.sleeping` during water, `can.water_switches_off`,
+    `can.water_status`, `policy.summary` and the web page report verified state
+    (never claiming switches off in read-only or on failed/unverified switch
+    writes). Home Assistant gets "Water in the battery cabinet" plus diagnostic
+    water switch-off/status entities. Emulator `fake_bms.py` supports per-cabinet
+    `BMS_WATER` maps and `BMS_WATER_SILENT` for mixed wet/dry/silent testing.
+- **New living public doc `docs/VENDOR_PRICE_THRESHOLDS.md`:** brainstorm,
+  components inventory and formula-testing log for Emaldo server `C1..S2`
+  thresholds — general invariants tested on all samples seen (`C3=0`, `C1=C2`,
+  range `-30..+40`, divisibility-by-5 and `S1==S2` already falsified as universal),
+  9 hypothesis/formula families (`F1`–`F9` including break-even/wear, quantiles,
+  affine/ridge fits, discrete presets, recency-weighted multi-day fits, clean-ratio
+  targets, weekday schedule and Danish manual/preset curation `F9a`/`F9b`) with
+  script-computed MAE/CV and strict pre-`O7` forward tests on the new `2027-01-01`
+  non-change observation, price-change sensitivity squeeze checks, falsification
+  criteria, master scoreboard and a tested stdlib-only Python checker script for
+  contributors. Cross-linked from `docs/VENDOR_PLANS.md` §2.14.
+
+## v0.40.7 — 2027-01-01
+
+Patch release superseding `v0.40.6` (published shortly earlier; its driver
+binary Rust code is identical to `v0.40.7`, but its bundled
+`vendor-lockout.sh` had a shell `set -e` status bug that aborted online
+`apply` early — use `v0.40.7` for the lockout script). Everything in the
+`v0.40.5`/`v0.40.6` notes below is included on `main` in `v0.40.7` (merged
+PRs **#84, #85, #86** with review fixes, issue #88 vendor lockout and takeover
+guide, protection banner, `files.emaldo.com` host list, missing-slot 0 W hold;
+**PR #87 NOT merged**). `v0.40.5` was never published as a GitHub release.
+
+- **Lockout online `set -e` abort fixed and tested on real hardware:**
+  - `kill_vendor_binary_processes` ended its `for sig in TERM KILL` loop with
+    `[ "$sig" = TERM ] && sleep 1`, which returns status `1` on the `KILL`
+    iteration; as the function's last command under `set -e`, it aborted
+    `apply` during Phase 2 — **after** writing the filtered root key and
+    validated sshd drop-in, and **before** stopping vendor units or deleting
+    any vendor files. Replaced that and all other loop-final `[ ] &&`
+    assignments/unlinks (`check_status` enablement-link counters, extra cron
+    checks, `bins_gone`, `cleanup`, restore staging removal) with `if` blocks
+    that return `0`, and made `cleanup` explicitly `return 0`.
+  - Test coverage gap closed: previous online tests stubbed out the process
+    functions and/or called `do_apply`/`check_status` in contexts where `set -e`
+    behavior differed. Added `PROC_ROOT` (default `/proc`) so tests run the
+    **real, unstubbed** `apt_dpkg_busy`, `stop_running_rootfsd` and
+    `kill_vendor_binary_processes` against synthetic process entries with the
+    shell `kill` builtin shadowed by a logging-only function (zero real
+    signals possible), and run `do_apply`/`check_status` directly under
+    `set -e` via `sh -s`. All 15 lockout tests pass.
+  - **Verified on a live Power Core:** applying this exact script completed
+    lockout and `vendor-lockout.sh status` returned `OK` with zero deleted
+    vendor remnants, `emaldo-access.service` removed, all 8 installed
+    `iot-v2-*` packages held and maintainer scripts no-op'd, while the
+    running `lce-driver` PID and a long-running `tail`/`awk`/`grep` logging
+    pipeline all kept their original PIDs and never stopped.
+- **APT `_apt` DNS and soft-failure reporting:**
+  - A root-only `0600` `/etc/resolv.conf` (left over from earlier bridge setup)
+    let root `getent` resolve while APT's unprivileged `_apt` worker failed
+    with `Temporary failure resolving`. `apply` now restores standard Debian
+    `0644` permissions when world-read is missing (nameservers unchanged;
+    original mode saved in `config-backup.tar` and restored by `restore`).
+  - `apt-get update` can exit `0` while printing `Err:` / `Failed to fetch` and
+    ignoring missing indexes; script now checks both exit status and output
+    and prints a clear `WARNING:` on either. With `resolv.conf` at `0644`,
+    normal unmodified `apt-get update` with default `_apt` sandbox passed on
+    the live unit, and `apt-cache policy` showed `iot-v2-*` with only
+    `/var/lib/dpkg/status` versions. Docs corrected accordingly.
+
+## v0.40.6 — 2027-01-01
+
+Patch release superseding `v0.40.5` (whose tag was pushed minutes earlier, had
+its release workflow **cancelled before any GitHub Release or asset was
+published**, and had its unreleased tag removed so the corrected lockout script
+is never distributed under the old tag). Everything in the `v0.40.5` notes
+below (merged PRs **#84, #85, #86** with review fixes, issue #88 vendor-lockout
+script and docs, web/driver protection banner, `files.emaldo.com` host list,
+0 W missing-slot hold; **PR #87 NOT merged**) is part of `v0.40.6` on `main`.
+
+- **Live-unit fixes to `vendor-lockout.sh` (found by read-only inspection of a
+  real Power Core before applying the lockout on it):**
+  - `iot-v2-release` `postinst` installs standalone copies
+    `/usr/bin/rootfsd-upgrade`, `/usr/bin/rootfsd-downgrade` and
+    `/usr/bin/rootfsd-check` **outside `dpkg -L` manifests**, and creates
+    `/etc/cron.daily/rootfsd-upgrade` as a symlink to `/usr/bin/rootfsd-upgrade`.
+    These `/usr/bin` script copies (and `/usr/bin/rootfsd-common` if present)
+    are now included in `config-backup.tar`, deleted by `apply` and verified
+    absent by `status`, and restored from `config-backup.tar` by `restore`
+    (they are small scripts in config backup, not `deleted-files.txt` ELF
+    payloads required from a full rootfs archive).
+  - Older takeovers that used the rename workaround still leave executable
+    `/root/bin/monitor.disabled` and `/root/bin/monitor-dog.disabled` files;
+    these are now backed up in `config-backup.tar` and deleted by `apply` (and
+    restored by `restore` from config backup), while `deleted-files.txt` still
+    tracks only the four `/root/bin` ELF payloads expected in a pre-takeover
+    rootfs archive (so pre-rename archives still pass completeness checks).
+  - `stop_running_rootfsd` also matches running `/usr/bin/rootfsd-*` and
+    relative `rootfsd-upgrade`/`rootfsd-downgrade` invocations (never signals
+    dpkg/apt mid-transaction).
+  - `restore_config_backup` (and `config-missing` removal) now clears immutable
+    flags on **parent directories** as well as target files before unlinking
+    (needed when `/root/bin` itself has `chattr +i`), re-applying original
+    flags afterwards.
+  - New tests mirror the symlinked cron entry and `.disabled` binaries, verify
+    stock `dpkg`/`logrotate` cron jobs survive, test immutable parent dirs in
+    `restore`, and verify restore from NAS-style tar member names
+    (`root/bin/...` without `./` or `/` prefix, even with only the four
+    deleted executables present).
+
+## v0.40.5 — 2027-01-01
+
+Patch release: merges reviewed PRs **#84** (Finland/Baltics local hour after
+midnight + running-quarter history price), **#85** (real module, water and fan
+values for vendor cloud, with review fixes) and **#86** (Home Assistant MQTT
+entities no longer stuck `unknown`, with command and state review fixes);
+adds explicit, reversible **vendor lockout + official Debian APT sources**
+tooling and takeover instructions for [issue #88] plus driver/web warnings
+for open vendor-update paths and MCU kernel-module version drift.
+
+**PR #87 (water-leak switch-off) is intentionally NOT in this release.** Its
+CAN wire decode and `< 620` threshold are correct, but safety review found
+reachable interlock failures (unverified switch-off suppressing both 0 W
+retries and the setpoint deadman, wrong HiSolar register on BST/Power Store,
+EV `Waking`/`power_cycle` re-energizing switches, partial-silence/blackout dry
+clear, `rollback` and `policy.enabled=false` bypasses). It stays open with a
+detailed `CHANGES_REQUESTED` review rather than shipping an unsafe guard.
+
+- **Security: vendor lockout, official Debian APT sources and takeover guide
+  (issue #88, PR-level follow-up work):**
+  - New `app/deploy/vendor-lockout.sh` ships in both release tarballs and is
+    pushed by `deploy.sh` and copied alongside `install.sh`. It is **never run
+    automatically**: `apply` requires `--yes`, explicit `--keep-pubkey` (each
+    proven key must already be in `/root/.ssh/authorized_keys`) or
+    `--keep-all-root-keys`, an active `lce-driver.service`, bridge role stopped,
+    and `debian-archive-keyring.gpg` present.
+  - APT switch: writes official Debian `<codename>` and `<codename>-updates`
+    on `deb.debian.org` plus `<codename>-security` on `security.debian.org`,
+    each pinned with `signed-by=/usr/share/keyrings/debian-archive-keyring.gpg`
+    (`main contrib non-free`, plus `non-free-firmware` on Debian ≥12), removes
+    active Emaldo `.list`/`.sources` and all other `.list`/`.sources` files in
+    `sources.list.d` (all backed up for restore), removes Emaldo keyring/
+    preference/auth files, and `apt-mark hold`s installed `iot-v2-*` packages.
+    Best-effort `apt-get update` never runs upgrade/autoremove/`install -f`/
+    `dpkg -i` and never relaxes signature or expiry checks. Honest docs note
+    Debian 11 bullseye is past active LTS support (frozen official Release
+    files verified for armhf with no `Valid-Until` and zero `iot-v2`/Emaldo
+    packages; ongoing new Debian security fixes are not implied).
+  - Stops Emaldo `rootfsd-upgrade` **directly**: deletes `/etc/cron.daily/
+    rootfsd-upgrade` and `/opt/emaldo/release/rootfsd-{check,common,upgrade,
+    downgrade}` (plus rootfsd cron references and legacy opkg rootfs-manager/
+    config), replaces `iot-v2-*` and rootfsd-owning packages' `dpkg` maintainer
+    scripts with marked `exit 0` no-ops and clears `.triggers` (never runs
+    `dpkg --remove`/`--purge` or iterates `.list` to delete files).
+  - Deletes `/root/bin/{app,monitor,monitor-dog,ota}`, vendor monitor/tunnel
+    unit files and matching unit `ExecStart` units plus `.wants`/`.requires`
+    links, and default `emaldo-access.service` (`--keep-access-tunnel` opt-out
+    after inspecting `ExecStart`). Uses **no `/dev/null` masks**; `/etc/rc.local`
+    is surgically stripped only of direct vendor monitor/app/ota command lines
+    (`sh -n` verified both sides, `insmod /root/bin/mcu_driver.ko` and all other
+    lines kept verbatim, original backed up), removing the `-f` fallback
+    target. Never touches `watchdog.service`, `netctl`, Wi-Fi/AIC modules,
+    `/etc/hps` or `/root/bin/mcu_driver.ko`.
+  - SSH and accounts: validates `sshd -t` and effective `sshd -T` **before**
+    destructive deletion and rolls back original keys/config on failure;
+    top-of-file `Include` plus `00-lce-takeover.conf` enforces
+    `PermitRootLogin prohibit-password`, pubkey-only auth and no password/
+    challenge-response auth without changing port 59282. Locks uid ≥ 1000
+    `diagchan`/`emaldodiag` accounts (`!` hash, `/usr/sbin/nologin`, no
+    `diagchan-*` sudoers or `authorized_keys`).
+  - Network/hosts and `vendor_cloud`: separate managed `/etc/hosts` block pins
+    `files.emaldo.com`, `files.oms.emaldo.com`, `files.digi.iot.emaldo.com`,
+    `doh.emaldo.com` and (by default) Emaldo cloud API/relay/MQTT hosts to
+    `0.0.0.0`/`::`, never touching `api.dinsafer.com`, bridge host blocks or
+    `dhclient.conf`. Refuses if `vendor_cloud` is enabled unless
+    `--keep-vendor-cloud` is given (which keeps cloud API endpoints and only
+    blocks package/OTA download hosts). Runtime cellular cut uses `pkill -x
+    pppd` and USB `1-1.3` unbind; docs state USB unbind is runtime-only and
+    physical SIM removal is the persistent cellular cut. Repairs a dead
+    leftover `127.0.0.1` bridge resolver pin only when no UDP :53 listener is
+    running and `state/resolv.conf.bak` has a non-loopback nameserver.
+  - Reversible and tamper-checked: small config/unit/script/maintainer-script
+    state saved in a root-only `config-backup.tar` (immutable flags recorded);
+    `vendor-lockout.sh status` checks all lockout invariants and exits non-zero
+    on tamper/drift and warns about loaded-vs-disk `mcu_driver` versions;
+    `restore --from DIR --yes [--archive ROOTFS_TAR]` restores configs/scripts/
+    units from `config-backup.tar` and deleted vendor executables from the
+    full rootfs archive after pre-extracting and verifying **all** recorded
+    deleted files exist. Online `restore` requires `lce-driver` already stopped
+    and disables `lce-driver` boot autostart for handover without starting any
+    vendor service itself.
+  - `install.sh` and `uninstall.sh`: `install.sh` copies `vendor-lockout.sh` if
+    shipped and prints an issue #88 warning when vendor app/update paths are
+    still present in driver role (or a lockout-restore notice once locked).
+    `uninstall.sh` refuses to run while lockout deleted `/root/bin/app` (also
+    protecting backups from `--purge`), stops `lce-driver` before any
+    `mode vendor` call, and handles unit symlinks safely.
+  - Takeover docs (`docs/takeover/INSTALL.md`, `USB.md`, `README.md`) add an
+    **optional, strongly recommended full rootfs backup** step (offline
+    mounted-root tar or SSH-streamed tar with verification and privacy
+    warnings), required post-driver-verification Step 5a lockout procedure,
+    official Debian/bullseye reality notes, MCU `.ko` on-disk mismatch restore
+    steps (never hot-swap), and two-case Step 7 reversal including full
+    archive restore and offline mounted-root restore. `ACCESS.md` and
+    `DRIVER_OPERATION.md` updated for `files.emaldo.com`, safe stop/start
+    ordering and why old `.disabled` unit moves or `/dev/null` masks are unsafe
+    with `rc.local` `-f` fallbacks and `iot-v2` packages. Fixed a broken
+    netboot recovery link in `USB.md`.
+- **Driver/web issue #88 warning banner:** `vendor_protection` read-only
+  checker (pure `std::fs`, no subprocesses under the driver's memory/task
+  limits, 60 s cache) inspects Emaldo APT sources, `rootfsd-upgrade` presence,
+  `/root/bin/app`, monitor unit enablement symlinks and loaded `/sys/module/
+  mcu_driver/{version,srcversion}` vs `.modinfo` in `/root/bin/mcu_driver.ko`.
+  Exposed on `GET /api/v1/role` **for authenticated sessions only** (`null`
+  pre-login) and rendered as a driver-only web warning banner linking to Step
+  5a instructions; module mismatch warns about what loads on next reboot.
+- **Bridge vendor host list includes `files.emaldo.com`:** added to
+  `VENDOR_API_HOSTS`, and `bridge::Config` merges it into persisted `dns_hosts`
+  and `vendor_hosts` on load (preserving custom hosts and avoiding duplicates),
+  so bridge local DNS and TLS SANs cover the APT host on existing configs too.
+- **Price and planner fixes (PR #84 + review hardening):**
+  - Finland/Baltics: local `00:00–01:00` slots from the previous CET delivery
+    day are kept in `Prices.slots`, so the running quarter has a real price at
+    local midnight and planners no longer hand out 01:00's action at 00:xx.
+    Tomorrow's estimated slots start after the last published slot without
+    overlap, `range` fills a missing local-midnight head hour from the prior
+    delivery day, and local daily mean covers all 96 local quarters (100/92
+    on DST days via per-slot offsets).
+  - History `price` now uses the running quarter's `spot_now` instead of the
+    next quarter (`now + 900`), fixing savings/backtest pricing by 15 minutes;
+    already-recorded samples are unchanged.
+  - Additional hardening from review: `policy::current_action` now holds
+    **0 W** (and resets `HouseFollower`) whenever no plan slot covers `now`,
+    instead of executing `plan.now_power_w`/`slots[0]` early for any residual
+    price gap. Also fixed `day_summary` (`price_now_eur_kwh` on `/api/v1/day`)
+    which used the same `now + 900` last-slot lookup and returned the next
+    quarter's price.
+- **Vendor cloud real module/water/fan records (PR #85 + review fixes):**
+  - `0x06` records use switch bits (`bit0` discharge switch ON, `bit1` charge
+    switch ON), real `0.01 Ah` charge scaled by voltage in `lce-proto` to Wh,
+    stock temperature order `[4, 0, 1]`, and unique seat barcode labels
+    (`"cab-pos"`, no pack serial numbers). Fan bytes carry real fan state
+    (`0`/`1`, `0xFF` unknown when unread/other; absent inverter returns no
+    record). Cabinet water (`0x0D`) comes from periodic read-only CAN type-9
+    `dinAskStatus` polling, reporting `0`/`1` or `0xFF` unknown when older
+    than 120 s, future-dated (`last_seen > now`) or absent.
+  - Review fixes on #85:
+    - `push_cabinet_reply` filters type-9 replies by requested nonzero cabinet
+      ID, `src` seat nibble 0, and `dst` in `{0, 0xFF}` **before** assembler
+      reassembly; early exit counts only requested cabinets. Dedicated
+      `known_cabinets` roster merges configured `expected_bak_seats` and all
+      discovered cabinet IDs (even `mask == 0` discovery replies) and never
+      drops a previously seen cabinet from type-9 polling on partial
+      rediscovery, without altering BMS type-7 `packs` targets. Type-7 frames
+      seen during `poll_cabinets` are preserved into pack processing and
+      `collect` rejects `position == 0`.
+    - Freshness gating: `live_packs` requires fresh `last_seen` within
+      `PACK_STALE_SECS` and `last_seen <= now`, so stale packs are never
+      reported as live modules; one canonical fresh cabinet roster drives
+      `0x0E`/`0x0D`/`0x06` so fresh water is reported even when that cabinet's
+      BAK packs are silent. Removed the no-pack synthetic `03 00` `"1-1"`
+      fallback module that could poison initial HA module discovery to one
+      fake module. Missing BAK MOS state byte never claims switches closed;
+      SOH clamped to ≤100 %; added `state_byte2` (`#[serde(skip)]`) and raw
+      BAK `0x20` discharge-MOS byte tests on active and passive decode paths.
+    - Absent `0x0D` cabinets get a stock-shaped NUL-version reply (echoed
+      index, water byte `0`) that official/Python/Rust phantom guards reject
+      immediately without multi-second probe timeouts. Python
+      `parse_cabinet_state` also rejects all-NUL version strings, matching
+      `lce-proto`.
+    - Python `emaldo_re/e2e.py` now accepts switch flags `0..3` (`BATTERY_
+      SWITCH_FLAGS`), computes Wh as `(raw * voltage_mv + 50000) // 100000`
+      (`0.01 Ah` units; exact half-up ties matching Rust), exposes switch
+      booleans, accepts `0xFF` unknown water in `0x0D` probes immediately,
+      and maps fan `0xFF` to unknown; `emaldo_re/cli.py` updated to match.
+    - Cross-language golden vectors (`tests/fixtures/battery_0x06_vectors.json`)
+      are asserted byte-for-byte against Rust `battery_info_payload` in Rust
+      tests and decoded with Python `parse_battery_data` in
+      `tests/test_protocol_parity.py` (flags 3/1/2/0, non-50 V Wh math, tail
+      bytes, `0x0D` water and phantom vectors).
+  - `lce-proto::BatteryInfo` field renames: `discharging`/`charging` are now
+    `discharge_switch_on`/`charge_switch_on` (they always were switch bits on
+    the wire; bridge JSON `battery.items` keys change accordingly so healthy
+    packs no longer report both current directions true).
+  - Documented residual **external `ha-emaldo` client limitations** in
+    `docs/PROTOCOL.md` §7.12: upstream `ha-emaldo` still checks strict `03 00`
+    on `0x06` and `p[0] in (0,1)` on water probes, so external HA can drop
+    open-MOS flag values and `0xFF` water until updated (it may retain cached
+    module values when it drops open-MOS frames). Wire flags are never faked
+    to `03 00` on open MOS. `docs/PROTOCOL.md` field-order/unit/fan/NUL-version
+    docs corrected with CRLF preserved.
+- **Home Assistant MQTT fixes (PR #86 + review bug and safety fixes):**
+  - Original PR #86 fixed discovery templates for `true`/`false` vs `ON`/`OFF`,
+    JSON-quoted strings, numeric `ev/state` vs full record, charge/discharge
+    `max` (`MAX_BATTERY_POWER_W` = 10,000 W bank ceiling rather than per-inverter
+    3,400 W), charger current display `min` 0 and 255-char text cap, with
+    unchanged topics and payloads for other MQTT readers.
+  - Review fixes before merging:
+    - **Bare string commands actually work now:** MQTT ingress used
+      `serde_json::from_slice(...).unwrap_or(Null)`, so HA `cmd_t` payloads
+      without `cmd_tpl` (`start`, `stop`, `auto`, `manual`, `on`, `off` for
+      EV switch, EV mode, heat-film and work-mode selects) became `Null` and
+      failed — making PR #86's `ev_charging` switch look repaired while
+      **even EV stop failed**. New `commands::parse_mqtt_args` tries JSON
+      first (so `"true"`/`"false"` stay booleans for `gridrewards_pause`) and
+      falls back to trimmed non-empty UTF-8 strings; empty/non-UTF-8 still
+      maps to `Null`. Raw-byte tests cover all HA command payload shapes.
+      (`mqtt.command_token` auth is unchanged and intentionally not bypassed.)
+    - **Charge/discharge limit commands respect hard limits:** `set_charge_
+      limit`/`set_discharge_limit` now accept only `0..=MAX_BATTERY_POWER_W`
+      and enforce `HardLimits::new_violation` (refuse like web settings)
+      instead of silently clamping/storing limits above the admin hard
+      ceiling and reporting success. HA number names state `(0 = no limit)`;
+      backend `0` semantics unchanged.
+    - **No stuck-`on` generated binary sensors:** `mqtt_snapshot::leaves`
+      explicitly includes `gridrewards` `enabled`/`paused`/`preempt_ev`/
+      `fast`/`fast_active` and `uplink/enabled` (when `uplink` is `Some`)
+      even when `false` (bypassing `skip_serializing_if` omission), and all
+      generated discovery configs set `expire_after: 180` s so vanished
+      `Option` leaves or disappearing values become `unavailable` instead of
+      sticking forever. `ON_OFF` template is 3-way: `true`/`on` → `on`,
+      `false`/`off` → `off`, anything unrecognized → `None` (HA unknown),
+      trimming outer whitespace/quotes and case.
+    - **Other #86 bugs fixed:** shared `UNQUOTE` decodes `value_json` when it
+      is a string (handles embedded quotes/backslashes/newlines/unicode
+      escapes, falls back to raw `value` for bare strings); shared `TEXT`
+      uses `value_json` + `[:255]` and now also covers hand-written
+      `derate_limit` so long protection summaries do not exceed HA's
+      255-character state limit. Fixed `ev_mode` select reading simplified
+      `ev/auto_mode` (`auto`/`manual`) while command `auto` mapped to
+      `pv_excess`: select now reads `{base}/ev/mode` with options
+      `manual`/`pv_excess`/`cheapest`/`scheduled` (published on fast state
+      too; `ev/auto_mode` still published for existing MQTT consumers; old
+      retained diagnostic sensor on `ev/mode` kept covered so it is not
+      orphaned). Fixed `ev_charging` switch showing `off` during `waking`
+      (now `waking`/`starting`/`charging` → `charging`, `stopping`/`idle` →
+      `idle`). Removed unnecessary `ev_set_current` `amps == 0` pre-check so
+      HA `min: 0` idle value `0` works via `ev_ctrl`'s safe existing behavior
+      (sets default current for next session, never starts idle charging;
+      `1..5` A still refused).
+    - **MQTT command logging panic fixed:** `commands::truncate` sliced bytes
+      at byte 120 and panicked mid-UTF-8-character, killing the MQTT thread
+      (dropping retained `online` will status and all HA MQTT entities until
+      process restart). Now slices by characters with regression tests.
+- **Scope/history note:** existing pre-driver `rootfsd` cron/apt leftovers and
+  optional bridge mode are documented; this release does not auto-delete
+  anything on web-UI binary upgrade. Users updating only through the web UI
+  get the warning banner, and must unpack `vendor-lockout.sh` from the release
+  bundle (or run `deploy.sh`) to apply Step 5a.
+
+[issue #88]: https://github.com/local-control-for-emaldo/local-control-for-emaldo/issues/88
+
+## v0.40.4 — 2026-12-31
+
+Patch release: add `local_econ` locally calculated thresholds to `Vendor`
+(tunable via existing battery wear and round-trip settings) and fix cached
+server-template lookup directory mismatch from `v0.40.2`.
+
+
+- **Fix `cached_template` lookup directory mismatch from `v0.40.2`:** `vendor_cloud`
+  writes `vendor_cloud_price_template.json` into `store.dir()` (config-file parent,
+  e.g. `/root/emaldo-local`), whereas in driver role `prices::local_cache_dir()`
+  points at `state_dir` (`.../state`, where spot files live), so `"cached_template"`
+  mode in `v0.40.2`/`v0.40.3` looked in `state/` and silently fell back to manual
+  `0/5`. `Vendor` now resolves the template cache dir via a dedicated
+  `set_template_cache_dir(store.dir())` registered in `main` (pure precedence unit
+  test included).
+- **New live server-template sample (own SE4 unit):** server changed `C1..S2` from
+  `-30,-30,0,-25,-25` to **`-10,-10,0,0,0`** between `12:57:23` and `13:12:23 UTC`
+  (caught at the `13:12:23 UTC` 15-min poll with an `info` thresholds-changed event;
+  reserves unchanged at `76/98/15` main and `81/98/15` `Non-PV` — same threshold
+  tuple on both main and `Non-PV` this time). That is **~49–64 min after** Nordpool
+  published tomorrow's curve at `12:08:44 UTC` (`version: 1`), showing server
+  `C1..S2` updates lag Nordpool publication (not instantaneous, and not daily-fixed).
+
+- **`Vendor` threshold source choice adds locally calculated `local_econ`
+  (`break-even + wear`):** `threshold_source` (`Choice`, advanced) now offers
+  three options:
+  - `"cached_template"` (default, label "Published by vendor (cached server
+    template)"): unchanged — uses the local on-disk server template cache file,
+    falling back to manual `c1..s2` settings when absent/corrupt.
+  - `"local_econ"` (label "Calculated locally (break-even + wear)"): computes
+    `C1=C2` and `S1=S2` locally on every run from the `M2`-window slot price
+    ratios (`r_i = p_i/M2`): charge reference ratio `r_c` is the fixed 20th
+    percentile (`ECON_CHARGE_QUANTILE = 0.20`), and discharge ratio is
+    `r_s = r_c/eta_rt + (wear*1000)/M2` (per-MWh scale so ratios are unit-free),
+    converted via `round(100*tanh(r - 1))` clamped to `[-95, 95]`. Efficiency
+    `eta_rt` comes from `PlannerInput.round_trip_eff` (`round_trip_eff` host
+    setting, clamped `0.3..=1.0`) and wear from `PlannerInput.wear_eur_per_kwh`
+    (`wear_eur_per_kwh` battery wear cost setting, EUR/kWh, default `0.013`) —
+    so **modifying the existing battery wear cost setting directly shifts the
+    calculated discharge thresholds (`S1`/`S2`), leaving `C2` unchanged**.
+    Completely offline (no network or tokens); falls back to manual `c1..s2`
+    settings if reference mean `M2 <= 0` or fewer than 10 horizon prices.
+  - `"settings"`: manual `c1/c2/s1/s2` numbers (unchanged).
+  Still twelve advanced settings total (`debug_logging` also logs the `local_econ`
+  parameters used via `thresholds_source_desc`).
+  - Honest offline validation recorded in `docs/VENDOR_PLANS.md` §2.14.1: on
+    the 1,105-slot FI stock trace, fixed `0/5` (`0.8271` acc / k `0.6218`) and
+    fixed `-8/-8/-3/10` (`0.8416` / `0.6632`) beat `local_econ` variants for
+    *mimicking* server actions, and 1st-half parameter selection did not beat
+    `0/5` out-of-sample; on a 22-day continuous SE4 bill simulation
+    (terminal-energy-adjusted), `local_econ`-style break-even thresholds
+    lowered electricity-only bill (`~3.69 EUR/d` vs `3.80` for `0/5` and `3.98`
+    for `pendulum`) at higher cycling throughput (`~15–18` vs `~12.8 kWh/d`),
+    which is why `local_econ` is an opt-in choice rather than a changed default.
+
+## v0.40.3 — 2026-12-31
+
+Patch release: fix unintended battery export to the grid during house-covering
+discharge slots from `api::Planner` planners (`pendulum` and `Vendor`) when
+`policy.optimizer.sell_from_battery` is `true`.
+
+- **Root cause:** `policy.rs` only runs its measured-house-load following +
+  zero-grid-export feedback (`follow_house` + `zero_aim_range`) on a planned
+  `Discharge` slot when `covers_house` is true, which with `sell_from_battery`
+  `true` requires `PlanSlot.sell_w == Some(0)`. The plugin planner API type
+  `lce_planner_api::PlanSlot` had no `sell_w` field and `planners::from_api_plan`
+  hardcoded `sell_w: None`, so every `pendulum` discharge ran as fixed planned
+  setpoint power with no load following and no grid-zero feedback, exporting
+  surplus battery power above real house load to the grid.
+- **Fix:**
+  - Added optional `sell_w: Option<f64>` (`#[serde(default)]`) to
+    `lce_planner_api::PlanSlot` and mapped it in `planners::to_api_plan` and
+    `planners::from_api_plan` (previously hardcoded `None`). Semantics match
+    built-in `dp.rs`: `Some(0.0)` = house-covering, `Some(w > 0)` = intentional
+    grid sale, `None` = legacy unmarked behavior.
+  - Added host `PendulumAdapter` wrapping `pendulum-planner` that fills
+    `sell_w` from `pendulum`'s own optimal-path per-slot grid `export_wh`
+    (divided by slot hours, with the same `50 W` sale deadband as `dp.rs`), and
+    replicates `lce::annotate` balancing fields. All other plan fields are
+    identical to upstream `PendulumPlanner` (covered by test).
+  - `Vendor` marks every `Discharge` slot `sell_w = Some(0.0)` because stock
+    `M3P3` (`fullEffortLoadWithoutSell`) follows load and never sells to grid.
+  - `Simple` marks slots with the `dp.rs` `beyond > 50 W` formula; `Phone`
+    keeps `sell_w: None` (unchanged pre-existing schedule semantics).
+  - `sell_from_battery: true` itself is left unchanged on live configs:
+    genuine planned sales from `pendulum` (`export_w > 50 W`) still export as
+    planned, while house-covering slots no longer spill to grid.
+- **Verification on own battery (SE4, 2026-12-31 morning):** reconstructed the
+  exact `PlannerInput` at `08:45/09:00/09:15/09:30 UTC` (slot counts `249/248/
+  247/246` match `writes.log` exactly; setpoints `-552/-496/-505` W match
+  logged writes) and executed `pendulum-planner 0.1.1`: every morning
+  discharge slot had internal `export_wh == 0` (`any export > 1 Wh = 0` across
+  2 h and all capacity/bleed variants), proving `pendulum` planned house-
+  covering discharge while live battery exported `~0.21 kWh` to grid in that
+  window purely due to the missing `sell_w` marker. Live config `sell_from_battery`
+  and planner `pendulum` are untouched by `install.sh` updates.
 
 ## v0.40.2 — 2026-12-31
 

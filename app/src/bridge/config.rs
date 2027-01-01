@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use lce_proto::codec::{rand_alnum, rand_hex};
 use lce_proto::params::*;
@@ -40,6 +40,27 @@ pub enum CloudMode {
     Bridge,
     /// Vendor answers the module verbatim (diagnostics / rollback aid).
     Passthrough,
+}
+
+fn default_vendor_hosts() -> Vec<String> {
+    VENDOR_API_HOSTS.iter().map(|s| s.to_string()).collect()
+}
+
+/// Persisted configs from before `files.emaldo.com` was added keep their saved
+/// `dns_hosts`/`vendor_hosts` arrays under `#[serde(default)]`. Merge the new
+/// vendor apt/files host in on load (without dropping custom operator hosts or
+/// duplicating entries), so bridge local DNS and TLS SANs cover it too.
+fn deserialize_vendor_hosts<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut hosts = Vec::<String>::deserialize(deserializer)?;
+    for required in ["files.emaldo.com"] {
+        if !hosts.iter().any(|h| h == required) {
+            hosts.push(required.to_string());
+        }
+    }
+    Ok(hosts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +126,10 @@ pub struct Config {
     /// `/etc/resolv.conf` when the local resolver is first installed.
     pub dns_upstream: String,
     /// Names answered with the bridge address. Defaults to the vendor hosts.
+    #[serde(
+        default = "default_vendor_hosts",
+        deserialize_with = "deserialize_vendor_hosts"
+    )]
     pub dns_hosts: Vec<String>,
     pub resolv_file: String,
     /// dhclient hook that regenerates `/etc/resolv.conf`; the local resolver is
@@ -117,6 +142,10 @@ pub struct Config {
     /// leaves a window and a lot of log lines. Vendor mode clears the attribute
     /// again before restoring the file.
     pub resolv_immutable: bool,
+    #[serde(
+        default = "default_vendor_hosts",
+        deserialize_with = "deserialize_vendor_hosts"
+    )]
     pub vendor_hosts: Vec<String>,
     /// Extra SANs for the generated certificate (e.g. a takeover domain).
     pub cert_dns_names: Vec<String>,
@@ -623,6 +652,56 @@ mod tests {
         assert!(store.conflict(), "the outside edit has to surface");
         assert!(!store.conflict(), "and is reported once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_vendor_host_lists_gain_files_host_without_losing_custom_entries() {
+        let old_hosts = serde_json::json!([
+            "api.emaldo.com",
+            "dp.emaldo.com",
+            "e2e2.emaldo.com",
+            "files.digi.iot.emaldo.com",
+            "doh.emaldo.com"
+        ]);
+        let custom_dns = {
+            let mut v = old_hosts.as_array().unwrap().clone();
+            v.push(serde_json::json!("custom-internal.example"));
+            serde_json::Value::Array(v)
+        };
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "dns_hosts": custom_dns,
+            "vendor_hosts": old_hosts,
+        }))
+        .unwrap();
+        assert_eq!(
+            cfg.dns_hosts
+                .iter()
+                .filter(|h| *h == "files.emaldo.com")
+                .count(),
+            1
+        );
+        assert_eq!(
+            cfg.vendor_hosts
+                .iter()
+                .filter(|h| *h == "files.emaldo.com")
+                .count(),
+            1
+        );
+        assert!(cfg.dns_hosts.iter().any(|h| h == "custom-internal.example"));
+        assert!(cfg.vendor_hosts.iter().any(|h| h == "api.emaldo.com"));
+
+        // Round-trip stays single-entry; absent fields still get full defaults.
+        let again: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(again.dns_hosts, cfg.dns_hosts);
+        let default_cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(default_cfg
+            .dns_hosts
+            .iter()
+            .any(|h| h == "files.emaldo.com"));
+        assert!(default_cfg
+            .vendor_hosts
+            .iter()
+            .any(|h| h == "files.emaldo.com"));
     }
 
     #[test]

@@ -199,6 +199,53 @@ pub struct ExternalDirective {
 /// even if the producing controller failed to expire it itself.
 pub const EXTERNAL_DIRECTIVE_TTL_SECS: u64 = 15;
 
+/// Honest plain-language water summary. Never says the battery is stopped or
+/// the inverters are off unless physical switch-off was verified by read-back
+/// (or explicitly describes the verified 0 W setpoint state).
+pub(crate) fn water_policy_summary(
+    alarm: bool,
+    writes_enabled: bool,
+    switches_off: bool,
+    confirmed_zero_w: bool,
+    can: &crate::telemetry::CanState,
+) -> String {
+    if !writes_enabled {
+        return if alarm {
+            "WATER in the battery cabinet (read-only): control.writes_enabled is false — 0 W and switch-off were NOT sent. Check the cabinet.".into()
+        } else {
+            "Water protection hold (read-only): control.writes_enabled is false — setpoints and switches were NOT written.".into()
+        };
+    }
+    if switches_off {
+        return if alarm {
+            "WATER in the battery cabinet: inverters switched off and held off (all switch nodes read back 0). Check the cabinet.".into()
+        } else {
+            "Water protection hold: inverters verified switched off and kept off until all expected cabinets report dry.".into()
+        };
+    }
+    let zero_txt = if confirmed_zero_w {
+        "0 W setpoint written and verified"
+    } else {
+        "holding/driving 0 W setpoint (not yet confirmed)"
+    };
+    let detail = if !can.water_status.is_empty() {
+        can.water_status.as_str()
+    } else if !alarm
+        || can
+            .water_switch_after
+            .is_some_and(|t| t > std::time::Instant::now())
+    {
+        "inverter switch-off pending (10 s grace or waiting for dry roster)"
+    } else {
+        "inverter switch-off pending or unavailable on this unit"
+    };
+    if alarm {
+        format!("WATER in the battery cabinet: {zero_txt}; {detail}. Check the cabinet.")
+    } else {
+        format!("Water protection hold: {zero_txt}; {detail}.")
+    }
+}
+
 pub struct Engine {
     src: Arc<dyn PolicySource>,
     telem: Arc<TelemStore>,
@@ -296,11 +343,21 @@ impl Engine {
         if let Some(limits) = limits {
             limits.current().apply_to_policy(&mut cfg);
         }
+        let st = self.telem.current();
+        let now = crate::telemetry::now_unix();
+        // Water-leak interlock sits ABOVE `policy.enabled`: disabling the
+        // planner must never disable water 0 W enforcement or status updates.
+        // Also covers pre-alarm wet hold and fail-closed startup water hold.
+        if st.can.water_hold() {
+            self.water_tick(state, &st, &control);
+            return;
+        }
+        state.water_hold_logged = false;
+        state.water_zero_sent_at = None;
+        state.water_prev_switches_off = false;
         if !cfg.enabled {
             return;
         }
-        let st = self.telem.current();
-        let now = crate::telemetry::now_unix();
         if let Some(level) = state.loop_level.step(st.inverters.len()) {
             // The plant changed (an inverter dropped out or came back): the
             // setpoint worked out for the old bank no longer fits.
@@ -1060,6 +1117,113 @@ impl Engine {
         }
     }
 
+    /// Water-leak safety interlock tick (runs on alarm, pre-alarm wet hold and
+    /// fail-closed startup water hold, even when `policy.enabled == false`).
+    ///
+    ///   * Never calls `act.poke()` (Controller::poke also refuses during water),
+    ///     so a failed/rejected 0 W write can never keep the setpoint dead-man quiet.
+    ///   * While physical switch-off is NOT verified (`can.water_switches_off`
+    ///     false, which requires every `inverter_*` node to read back `0`), keeps
+    ///     enforcing family-correct verified 0 W via `apply_safety(0)` regardless
+    ///     of `sleep.sleeping`. Once switches ARE verified physically off, stops
+    ///     spamming Modbus writes to powered-down inverters, but immediately
+    ///     resumes 0 W enforcement if any switch stops reading `0`.
+    ///   * Honours `writes_enabled`: read-only mode writes nothing and reports
+    ///     that nothing was written (never claims battery stopped or switches off).
+    fn water_tick(
+        &self,
+        state: &mut EngineState,
+        st: &crate::telemetry::State,
+        control: &crate::config::ControlConfig,
+    ) {
+        let alarm = st.can.water_since != 0;
+        let act = self.act.status();
+        let writes = control.writes_enabled && act.writes_enabled;
+        let switches_off = st.can.water_switches_off;
+
+        state.last_sent = None;
+        state.ticks_since_send = 0;
+        state.last_split = None;
+        state.follower.reset();
+        state.plan_cache = None;
+        state.export_wake.reset();
+        state.fuse_guard = Default::default();
+        state.missing_bank = false;
+
+        if let Some(sc) = &self.sleep {
+            sc.set_desired(
+                true,
+                if alarm {
+                    "water in the battery cabinet"
+                } else {
+                    "water protection hold"
+                },
+            );
+        }
+
+        if writes && !switches_off {
+            const ZERO_RETRY_SECS: u64 = 2;
+            const ZERO_REASSERT_SECS: u64 = 5;
+            let now_mono = std::time::Instant::now();
+            let confirmed_zero = act.confirmed_w == Some(0);
+            let came_back_on = state.water_prev_switches_off && !switches_off;
+            let due = match state.water_zero_sent_at {
+                None => true,
+                Some(last) if act.pending_power == 0 => {
+                    let age = now_mono.saturating_duration_since(last).as_secs();
+                    if !confirmed_zero {
+                        age >= ZERO_RETRY_SECS
+                    } else {
+                        age >= ZERO_REASSERT_SECS
+                    }
+                }
+                Some(_) => false,
+            };
+            let first = state.water_zero_sent_at.is_none();
+            if first || (act.pending_power == 0 && (came_back_on || due)) {
+                self.act.apply_safety(
+                    0,
+                    if alarm {
+                        "watchdog: water in the battery cabinet"
+                    } else {
+                        "watchdog: cabinet water protection hold"
+                    },
+                );
+                state.water_zero_sent_at = Some(now_mono);
+            }
+        }
+        state.water_prev_switches_off = switches_off;
+
+        let reason = if alarm {
+            "water in the battery cabinet"
+        } else {
+            "cabinet water protection hold"
+        };
+        let summary = water_policy_summary(
+            alarm,
+            writes,
+            switches_off,
+            act.confirmed_w == Some(0),
+            &st.can,
+        );
+        if !state.water_hold_logged {
+            state.water_hold_logged = true;
+            self.telem.add_event(
+                if alarm { "error" } else { "warn" },
+                "policy",
+                summary.clone(),
+            );
+        }
+        self.telem.update_no_ts(|s| {
+            s.policy.mode = "watchdog".into();
+            s.policy.setpoint_w = 0;
+            s.policy.reason = reason.into();
+            s.policy.summary = summary;
+            s.policy.boost_until = 0;
+            s.control.writes_enabled = act.writes_enabled;
+        });
+    }
+
     fn update_policy_state(&self, mode: &str, setpoint: i32) {
         self.telem.update(|s| {
             s.policy.mode = mode.into();
@@ -1116,6 +1280,10 @@ struct EngineState {
     /// written.
     phases: crate::phasebal::PhaseBalancer,
     last_split: Option<[i32; 3]>,
+    /// Water interlock bookkeeping (monotonic last 0 W attempt and edge flags).
+    water_zero_sent_at: Option<std::time::Instant>,
+    water_prev_switches_off: bool,
+    water_hold_logged: bool,
 }
 
 impl EngineState {
@@ -1140,6 +1308,9 @@ impl EngineState {
             last_split: None,
             loop_level: LoopLevel::default(),
             period_ms: 5000,
+            water_zero_sent_at: None,
+            water_prev_switches_off: false,
+            water_hold_logged: false,
         }
     }
 }
@@ -1733,10 +1904,19 @@ fn current_action(
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let (w, intent, sell_w) = match cur {
-        Some(s) => (s.power_w as i32, s.intent, s.sell_w),
-        None => (plan.now_power_w, plan.now_intent, None),
+    let Some(slot) = cur else {
+        // Fail safe: never execute a future or stale slot's planned action when
+        // no plan slot covers "now" (e.g. a missing price file at local
+        // midnight or a cache gap). Rest at 0 W rather than following the house
+        // or running plan.now_power_w / slots[0] early.
+        follower.reset();
+        return (
+            0,
+            format!("{} (no current slot: holding 0 W)", plan.reason),
+            Balance::default(),
+        );
     };
+    let (w, intent, sell_w) = (slot.power_w as i32, slot.intent, slot.sell_w);
     let range = zero_aim_range(intent, w, sell_w, policy, st);
     let mut w = follow_house(intent, w, sell_w, policy, st);
     // Where the slot follows the house, approach it in damped steps.
@@ -1764,6 +1944,105 @@ fn current_action(
         w = 0;
     }
     (w, plan.reason.clone(), balance)
+}
+
+#[cfg(test)]
+mod current_slot_tests {
+    use super::*;
+
+    fn slot_at(
+        start: i64,
+        power_w: f64,
+        intent: crate::optimizer::Intent,
+    ) -> crate::optimizer::PlanSlot {
+        crate::optimizer::PlanSlot {
+            start,
+            price: 0.1,
+            pv_w: 0.0,
+            intent,
+            power_w,
+            estimated: false,
+            sell_w: None,
+            soc_end: None,
+            reserved_up_w: None,
+            reserved_down_w: None,
+            balancing_revenue_eur: 0.0,
+        }
+    }
+
+    #[test]
+    fn no_slot_covering_now_holds_zero_instead_of_future_or_stale_slot() {
+        let now = crate::telemetry::now_unix() as i64;
+        let mut policy = crate::config::PolicyConfig::default();
+        policy.optimizer.sell_from_battery = true;
+        let mut st = crate::telemetry::State::default();
+        st.grid.net_w = 2500.0; // would invite house-following if not held at 0
+        st.meter.available = true;
+        st.meter.updated_at = crate::telemetry::now_unix();
+
+        // Future first slot (the FI 00:10 -> 01:00 failure mode).
+        let future = crate::optimizer::Plan {
+            slots: vec![slot_at(
+                now + 600,
+                -2279.0,
+                crate::optimizer::Intent::Discharge,
+            )],
+            now_power_w: -2279,
+            now_intent: crate::optimizer::Intent::Discharge,
+            reason: "test plan".into(),
+            ..Default::default()
+        };
+        let mut follower = HouseFollower::default();
+        let (w, why, bal) = current_action(&future, &policy, &st, &mut follower);
+        assert_eq!(w, 0);
+        assert!(why.contains("no current slot"), "{why}");
+        assert!(!bal.aim);
+
+        // Stale plan whose last slot already ended, also holds 0.
+        let stale = crate::optimizer::Plan {
+            slots: vec![slot_at(
+                now - 3600,
+                -1800.0,
+                crate::optimizer::Intent::Discharge,
+            )],
+            now_power_w: -1800,
+            now_intent: crate::optimizer::Intent::Discharge,
+            reason: "stale".into(),
+            ..Default::default()
+        };
+        assert_eq!(current_action(&stale, &policy, &st, &mut follower).0, 0);
+
+        // Empty plan slots likewise hold 0.
+        let empty = crate::optimizer::Plan {
+            now_power_w: 2000,
+            reason: "empty".into(),
+            ..Default::default()
+        };
+        assert_eq!(current_action(&empty, &policy, &st, &mut follower).0, 0);
+    }
+
+    #[test]
+    fn slot_covering_now_still_uses_that_slot() {
+        let now = crate::telemetry::now_unix() as i64;
+        let start = now - (now % 900);
+        let plan = crate::optimizer::Plan {
+            slots: vec![
+                slot_at(start - 900, 1500.0, crate::optimizer::Intent::Charge),
+                slot_at(start, 800.0, crate::optimizer::Intent::Charge),
+            ],
+            now_power_w: 1500,
+            reason: "ok".into(),
+            ..Default::default()
+        };
+        let mut follower = HouseFollower::default();
+        let (w, _, _) = current_action(
+            &plan,
+            &crate::config::PolicyConfig::default(),
+            &crate::telemetry::State::default(),
+            &mut follower,
+        );
+        assert_eq!(w, 800);
+    }
 }
 
 /// What the within-slot balancing did to a setpoint.
@@ -6809,7 +7088,9 @@ mod bank_tests {
         f.tick();
         assert_eq!(f.act.state.lock().unwrap().calls[0].0, 1500);
 
-        f.telem.update(|s| s.can.water_since = 1);
+        let pokes_before_water = f.act.state.lock().unwrap().pokes;
+        f.telem
+            .set_water_alarm_for_test(true, Some(std::time::Instant::now()));
         f.tick();
         {
             let st = f.act.state.lock().unwrap();
@@ -6824,7 +7105,12 @@ mod bank_tests {
         f.sleep.tick_for_test();
         assert_eq!(f.switch_states(), ["0", "0", "0"]);
 
-        f.telem.update(|s| s.can.water_since = 0);
+        assert_eq!(
+            f.act.state.lock().unwrap().pokes,
+            pokes_before_water,
+            "water path never pokes the setpoint dead-man"
+        );
+        f.telem.set_water_alarm_for_test(false, None);
         f.sleep.set_desired(false, "alarm over");
         f.sleep.tick_for_test();
         assert_eq!(f.switch_states(), ["1", "1", "1"]);

@@ -268,6 +268,38 @@ fn the_savings_card_is_computed_only_when_switched_on() {
 }
 
 #[test]
+fn role_response_includes_vendor_protection_status() {
+    let server = server("vendor-protection");
+    // Unauthenticated role probe must not disclose host file/module details.
+    let (status, pub_role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(status, 200, "{pub_role}");
+    assert_eq!(pub_role["role"], json!("driver"));
+    assert!(pub_role["vendor_protection"].is_null(), "{pub_role}");
+
+    let admin = login(&server, "", ADMIN_PW);
+    let (status, role) = send(&server, "GET", "/api/v1/role", &admin, Value::Null);
+    assert_eq!(status, 200, "{role}");
+    assert_eq!(role["role"], json!("driver"));
+    let vp = &role["vendor_protection"];
+    assert!(vp.is_object(), "{vp}");
+    for key in [
+        "protected",
+        "emaldo_apt_source",
+        "rootfsd_update_present",
+        "vendor_app_present",
+        "monitor_units_enabled",
+        "mcu_module_on_disk_different",
+    ] {
+        assert!(vp[key].is_boolean(), "missing boolean {key}: {vp}");
+    }
+    assert!(
+        vp["loaded_mcu_module_version"].is_string() || vp["loaded_mcu_module_version"].is_null()
+    );
+    assert!(vp["disk_mcu_module_version"].is_string() || vp["disk_mcu_module_version"].is_null());
+    assert!(vp["warnings"].is_array(), "{vp}");
+}
+
+#[test]
 fn grid_rewards_tab_follows_the_single_emaldo_switch() {
     let server = server("grui");
     assert!(!server.cfg.get().vendor_cloud.enabled);

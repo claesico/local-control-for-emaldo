@@ -67,6 +67,14 @@ pub struct PlanSlot {
     /// Expected balancing revenue in this slot, EUR.
     #[serde(default)]
     pub balancing_revenue_eur: f64,
+    /// Planned grid-sale power in W for a `Discharge` slot, mirroring the host
+    /// `PlanSlot::sell_w` marker: `Some(0.0)` marks a house-covering discharge
+    /// (host follows measured house load and aims for zero grid export even
+    /// when `sell_from_battery` is true); `Some(w > 0)` marks intentional
+    /// export above the house; `None` keeps legacy unmarked behavior (fixed
+    /// planned power when `sell_from_battery` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sell_w: Option<f64>,
 }
 
 /// A complete plan. This is the sole output of a planner.

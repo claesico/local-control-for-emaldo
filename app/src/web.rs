@@ -92,15 +92,14 @@ impl WebServer {
                 eprintln!("user import: {name}: {e}");
             }
         }
+        let updater = crate::update::Updater::new(cfg.dir(), env!("CARGO_PKG_VERSION"));
+        updater.set_telem(telem.clone());
         Arc::new(WebServer {
             cfg: cfg.clone(),
             telem,
             sessions: auth::Sessions::default(),
             accounts,
-            updater: std::sync::Arc::new(crate::update::Updater::new(
-                cfg.dir(),
-                env!("CARGO_PKG_VERSION"),
-            )),
+            updater: std::sync::Arc::new(updater),
             started: Instant::now(),
             on_config_change: Mutex::new(None),
             on_cmd: Mutex::new(None),
@@ -432,6 +431,14 @@ impl WebServer {
             }
             ("GET", "/api/v1/role") => {
                 let user = self.current_user(&headers);
+                // Only expose host file/module details to authenticated sessions;
+                // /api/v1/role itself is intentionally public pre-login.
+                let vendor_protection = if user.is_some() {
+                    serde_json::to_value(crate::vendor_protection::current())
+                        .unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Null
+                };
                 let body = serde_json::json!({
                     "role": "driver",
                     "brand": self.cfg.get().web.brand_name,
@@ -445,6 +452,7 @@ impl WebServer {
                     "user": user.as_ref().map(|u| &u.name),
                     "access": user.as_ref().map(|u| u.access),
                     "emaldo_enabled": self.emaldo_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                    "vendor_protection": vendor_protection,
                 });
                 let _ = respond_json(stream, 200, &body);
             }
@@ -1841,12 +1849,7 @@ impl WebServer {
         let planner = self.cfg.get().policy.optimizer.planner;
         // Current-quarter-hour price (EUR/kWh) and next few.
         let now = crate::telemetry::now_unix() as i64;
-        let cur_price = st
-            .prices
-            .next_slots
-            .iter()
-            .rfind(|s| (s.start as i64) <= now + 900)
-            .map(|s| s.eur_kwh);
+        let cur_price = spot_price_covering(&st.prices.next_slots, now);
         serde_json::json!({
             "timestamp": now,
             "soc_percent": st.battery.soc_percent,
@@ -2196,9 +2199,35 @@ fn respond_json(
     respond(stream, code, "application/json", &body)
 }
 
+/// Spot price for the quarter-hour containing `now` (same predicate as
+/// `history::spot_now` and `policy::current_action`), `None` when uncovered.
+fn spot_price_covering(slots: &[crate::telemetry::PriceSlot], now: i64) -> Option<f64> {
+    slots
+        .iter()
+        .find(|s| (s.start as i64) <= now && now < s.start as i64 + 900)
+        .map(|s| s.eur_kwh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_summary_price_is_running_quarter_not_next_quarter() {
+        let slot = |start: u64, eur_kwh: f64| crate::telemetry::PriceSlot {
+            start,
+            local_hhmm: "00:00".into(),
+            eur_kwh,
+            estimated: false,
+        };
+        // Real FI sample from PR #84: running quarter 0.10191, next 0.08708.
+        let slots = vec![slot(10_000, 0.10191), slot(10_900, 0.08708)];
+        assert_eq!(spot_price_covering(&slots, 10_000), Some(0.10191));
+        assert_eq!(spot_price_covering(&slots, 10_899), Some(0.10191));
+        assert_eq!(spot_price_covering(&slots, 10_900), Some(0.08708));
+        assert_eq!(spot_price_covering(&slots, 9_999), None);
+        assert_eq!(spot_price_covering(&slots, 11_800), None);
+    }
 
     #[test]
     fn http_redirect_targets() {

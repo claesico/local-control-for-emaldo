@@ -90,7 +90,8 @@ jobs:
           mkdir -p "$out"
           cp "app/target/${{ matrix.target }}/release/local-control-for-emaldo" "$out/lce"
           cp app/deploy/install.sh app/deploy/uninstall.sh \
-             app/deploy/lce.service app/deploy/lce-driver.service "$out/"
+             app/deploy/lce.service app/deploy/lce-driver.service \
+             app/deploy/vendor-lockout.sh "$out/"
           ( cd "$out" && sha256sum lce > SHA256SUMS )
           tar -czf "local-control-for-emaldo-${{ matrix.name }}.tar.gz" "$out"
           ls -l local-control-for-emaldo-${{ matrix.name }}.tar.gz

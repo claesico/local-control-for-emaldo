@@ -379,6 +379,8 @@ pub fn build_phone_plan_opts(
             reserved_up_w: None,
             reserved_down_w: None,
             balancing_revenue_eur: 0.0,
+            // Phone schedule slots keep their pre-existing dispatch semantics.
+            sell_w: None,
         });
     }
 

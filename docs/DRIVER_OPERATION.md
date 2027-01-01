@@ -52,19 +52,34 @@ not here — see
 
 ## Switching back to the vendor stack
 
-    emaldo-mode vendor
+> **If you ran `vendor-lockout.sh apply` (takeover Step 5a), vendor executables
+> were deleted.** `emaldo-mode vendor`, `lce mode vendor` and plain
+> `systemctl start monitor` cannot work until vendor files and config are
+> restored from backup. Follow [takeover/INSTALL.md Step 7 Case B](takeover/INSTALL.md#step-7--how-to-switch-back-to-the-vendor-app-reversal)
+> (`vendor-lockout.sh restore --from … --yes --archive …`) first.
 
-stops + disables the driver, then starts the bridge first (it holds the
-vendor REST/e2e ports so the app's first login stays on the box), then
-`monitor`, then `monitor-dog`. The manual sequence:
+If lockout was **not** run and `/root/bin/app` and the monitor units still exist:
 
-    systemctl stop  lce-driver
-    systemctl reset-failed monitor
-    systemctl start lce     # bridge, before the app
-    systemctl start monitor
-    systemctl start monitor-dog
+1. **Stop and disable `lce-driver` first** (`systemctl disable --now lce-driver`).
+   It runs `--zero-setpoint` on stop (`TimeoutStopSec=120`) so no nonzero
+   setpoint stays latched. Never run `lce mode vendor` or `emaldo-mode vendor`
+   while `lce-driver` is still active: those paths restart `monitor` units, and
+   `lce-driver`'s `Conflicts=` would stop the driver mid-conflict.
+2. Choose the target: pure stock vendor (keep `lce.service` disabled and remove
+   bridge local-mode `/etc/hosts`/`/root/config.toml`/DNS pins deliberately), or
+   vendor + bridge local mode (start `lce.service` bridge first so it holds
+   ports 443/1050/1051 before vendor app login).
 
-`emaldo-mode status` prints the enabled/active state of all four units.
+Pure stock vendor manual sequence after `lce-driver` is stopped/disabled:
+
+    systemctl enable  monitor.service monitor-dog.service
+    systemctl reset-failed monitor.service monitor-dog.service 2>/dev/null || true
+    systemctl start   monitor.service          # app first ...
+    systemctl start   monitor-dog.service      # ... then chain loader
+
+On units with a hand-installed `/usr/local/bin/emaldo-mode` script, `emaldo-mode
+status` prints the enabled/active state of the units (`emaldo-mode` itself is
+not shipped in this repo's bundles).
 
 `monitor-dog` is a chain loader: it re-reads `monitor` each cycle, so starting
 `monitor` before `monitor-dog` avoids a race where the dog sees a dead chain.
@@ -122,7 +137,23 @@ The `Conflicts=`/`Before=monitor.service` lines in our units are harmless
 with the unit absent. To restore the vendor stack, move the two unit
 files back into `/etc/systemd/system/`, rename the binaries back to
 `monitor`/`monitor-dog`, `systemctl daemon-reload`, then `emaldo-mode
-vendor`.
+vendor` (or `systemctl start monitor.service` then `monitor-dog.service` after
+stopping `lce-driver` first).
+
+> **Warning (issue #88): that old `.disabled` / unit-move workaround is not
+> protection against vendor package updates, and unit removal can trip
+> `/etc/rc.local`.** `iot-v2-monitor` package maintainer scripts recreate the
+> unit files and binaries and re-enable both units. And on firmware whose
+> `/etc/rc.local` has a monitor fallback testing `-f` on a unit file path,
+> removing or `/dev/null`-masking that unit file makes `test -f` false — so
+> `rc.local` can start vendor monitor **directly outside systemd** (bypassing
+> `lce-driver`'s `Conflicts=` and fighting over `/dev/mcu1`, CAN and GPIO 27,
+> where long-press factory-reset collides with our EV-hold button). Do not rely
+> on unit moves or `/dev/null` symlinks. Use the tested
+> [`vendor-lockout.sh`](takeover/INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources)
+> flow, which deletes the vendor binaries and surgically neutralizes direct
+> vendor monitor/app command lines in `rc.local` (`sh -n` checked, `insmod
+> mcu_driver.ko` preserved) while keeping `lce-driver` running.
 
 **Reuse for the EV charger.** Because line 27 is free and readable, the
 driver now listens on it (`app/src/iot_button.rs`, sysfs + `poll(2)`):
@@ -606,35 +637,243 @@ would loosen a limit are refused with the reason.
 
 ## Water in the battery cabinet
 
-Every cabinet has a water sensor in its status answer on the CAN bus (type 9,
-asked every 10 s): about 720 when dry, falling when wet. Below 620 is water,
-the limit the vendor app uses for its error 0400.
+Every cabinet has a water sensor in its status answer on the CAN bus (type 9).
+Dry units read about 717–724; **below 620** is water — the same limit the vendor
+app uses for error `0400` (`Cabinet.ProcessWaterSensorStatus`, v2.35.3 and
+v2.36.8).
 
-- **Alarm:** water for 5 s (`WaterWatch` in `can_poll.rs`). A cabinet that
-  answers "wet" and then falls silent still counts as wet.
-- **At once:** the battery setpoint goes to 0, non-zero setpoints from any
-  source are refused, grid-rewards tasks deliver nothing, and a charge on the
-  built-in EV charger is stopped.
-- **10 s later:** the inverters are switched off and held off by the sleep
-  controller. Nothing overrides that: not a disabled sleep mode, a keep-awake
-  hold, a car on the rail or a silent policy. Everything fed by the inverters
-  loses power, the built-in EV charger included.
-- **End:** when every cabinet has been dry for 10 minutes. The inverters then
-  follow the plan again.
-- **Restart:** a driver that starts with the inverters off asks the cabinets
-  before it wakes them (at most 30 s if none answers).
-- **Not covered:** while the driver is stopped nobody holds the switches, and
-  the MCU turns them back on by itself after 15 to 20 s, at setpoint 0. The
-  driver switches them off again after its next start.
+### Prerequisites and defaults (what is actually protected)
 
-Read-only mode (`control.writes_enabled = false`) only logs it. The alarm needs
-`hardware.can_poll`, and `hardware.inverter_switches` for the switches to reach
-the MCU, like sleep. It shows in the event log, on the Plan page, and in Home
-Assistant as the binary sensor "Water in the battery cabinet".
+- **Sensor reads need active CAN polling (`hardware.can_poll = true`).** Type-9
+  polling runs inside the active CAN poller (`can_poll.rs`). Power Store
+  (`profile = "powerstore"`) has `can_poll = true` by default; **Power Core 2
+  (`powercore2`, the default profile) has `can_poll = false` by default**, so
+  out of the box a default Power Core config does **not** poll water sensors.
+  Enable `hardware.can_poll` in exclusive-CAN takeover mode to enable water
+  sensing. `policy.water.enabled` (default `true`) can turn water monitoring
+  off explicitly.
+- **Writes honour `control.writes_enabled`.** In read-only mode
+  (`writes_enabled = false`) the driver still raises and displays/logs the
+  water alarm, but **never writes setpoints, inverter switches, EV stop frames
+  or CAN pack control** and never claims the battery was stopped or switches
+  switched off.
+- **Startup warnings:** the driver logs loud startup warnings (stderr + event
+  ring) when water monitoring is disabled, `can_poll` is off, read-only mode is
+  on, Modbus bus writes are off (`bus_enabled = false` / `simulate`), or no MCU
+  inverter switch nodes exist / BST family is configured.
+
+### Three layers of water state (all timing monotonic)
+
+All confirm, grace, freshness and dry timers use `std::time::Instant`
+(monotonic), never wall-clock `now_unix`, so NTP/RTC jumps cannot skip the
+switch-off grace or reset freshness. `water_since` (unix seconds) is only the
+human/HA timestamp of a confirmed alarm (`0` = no alarm).
+
+1. **Pre-alarm wet hold (`can.water_wet_hold`):** immediately when any
+   non-ignored expected cabinet's last type-9 answer says water (`< 620`),
+   before the 5 s alarm confirm. Blocks waking switches, blocks non-zero
+   setpoints at `Controller` and holds 0 W, and stops/blocks EV charging.
+2. **Confirmed water alarm (`can.water_since != 0`):** after **5 s** of
+   continuous water (a cabinet that said "wet" and then fell silent still
+   counts as wet until it answers dry itself).
+   - **At once (including the first 10 s grace):** `can.water_hold()` makes
+     `bank_ready` false and `policy` runs a water interlock branch **above
+     `policy.enabled`** (so `policy.enabled = false` never disables it) that
+     holds **verified family setpoint 0 W** (`0x0FD8` on HiSolar via FC16,
+     `0xFE1D` on BST via FC06, both with read-back verify) using `safety`
+     writes that bypass planner rate limits. `Controller::process` itself
+     refuses all non-zero setpoints (including `value = 0` requests with
+     non-zero `phase_offsets`) and, during a confirmed alarm, all non-setpoint
+     writable registers (AC toggle `0x0FD3`, boost, voltages, caps) from every
+     source (policy, REST, MQTT raw `write_register`, fast lanes). `rollback`
+     is refused outright. Nothing calls `poke()`, and rejected or failed
+     Controller writes never beat the setpoint dead-man (`worker` only beats
+     on verified system setpoint writes).
+   - **EV charger at once:** the built-in EV controller stops any active or
+     waking session with a bounded stop (port-lock wait ≤ 800 ms, serial
+     timeout ≤ 800 ms) and aborts `Waking` immediately. Water is checked
+     before serial `read_once`, before `ev_enable_sysfs`, before active-session
+     current changes and before draining non-urgent commands (200 ms loop
+     slices in normal mode; bounded 32-command refusal batches during water,
+     so even a command flood or a long `ev_poll_interval_secs` — clamped to
+     `1..=30` — cannot delay the stop, including during the 20 s startup
+     `settle_until`). `ev_enable_sysfs` never writes `inverter_* = 1` during
+     any water hold and re-checks water immediately before `0x0FD3 = 1`; on
+     BST it never sends `0x0FD3` at all. Sidecar `mcu_control` bursts that
+     re-enable the EV gun are also paused during water holds.
+   - **10 s monotonic grace later — physical switch-off where hardware allows:**
+     `SleepController` drives `inverter_*` switches to `0` and **verifies by
+     reading every node back as `0`**. Only then are `sleep.sleeping` and
+     `can.water_switches_off` set `true`. The off state is re-asserted at
+     `policy.sleep.reassert_secs` capped to **1..=5 s** (`WATER_REASSERT_MAX_SECS`)
+     during water, comfortably below the MCU's ~15–20 s auto-on, and any switch
+     reading non-zero is immediately re-driven. Nothing overrides this: not
+     `sleep.enabled = false`, toggle cooldown, keep-awake `inhibit`, a car on
+     the rail or policy silence (dead-man). `power_cycle` is non-blocking in
+     the sleep tick (5 s off window handled by `tick`), refuses to start during
+     water and re-checks water on fresh state right before driving switches on.
+   - **0 W enforcement independent of `sleep.sleeping`:** while physical
+     switch-off is not verified (pending grace, silent kernel write drop,
+     failed read-back, missing nodes), `policy` keeps enforcing family-correct
+     verified 0 W on every unverified write and periodic re-assert regardless
+     of `sleep.sleeping`, and resumes immediately if verified switches revert
+     on and fail re-assertion. Once switches ARE verified off, it stops spamming
+     Modbus writes to powered-down inverters but never pokes dead-man.
+   - **Dead-man stays armed:** `Controller::poke()` is a no-op during any water
+     hold, so if policy/sleep callers wedge or keep failing, the setpoint
+     dead-man still fires on its configured `deadman_secs` cadence and zeroes
+     the family setpoint register (`0x0FD8` or `0xFE1D`).
+3. **MCU open gate and poller yielding:** `poll.rs` holds `/dev/mcu1` open in
+   `mcu_gate` for the whole water hold (not only when `inverter_switches` is
+   true — also when Bmtp runs on a separate tty), so the kernel
+   `mcu_driver` does not silently drop switch writes with `sport->users == 0`.
+   Holding `/dev/mcu1` open has the same kernel keep-live watchdog side-effect
+   as sleep switching (see [Open gate, concurrent-open bugs and keep-alive
+   auto-reset watchdog](#open-gate-concurrent-open-bugs-and-keep-alive-auto-reset-watchdog)).
+   `poll_mcu` skips `assert_inverters_on` during any water hold even if
+   `sleep.sleeping` is still false. The active CAN poller also inhibits
+   charge-MOS closing (`7E D3 01 05`), proactive current-limit changes and
+   heat-film frames while `water_hold` is active.
+
+### Dry clear and expected cabinet roster
+
+- The alarm ends **only after 10 continuous minutes (`WATER_DRY = 600 s`) of
+  fresh dry readings from every expected cabinet** (fresh = monotonic age
+  ≤ `CABINET_FRESH = 25 s`, `>= 620`).
+- **Any CAN blackout or expected-cabinet silence > 25 s resets `dry_since` to
+  None** — a dry reading from before a blackout or one dry reply after it
+  never counts unobserved time. One cabinet staying silent after a single dry
+  reading never clears the alarm on other cabinets' dry answers. The vendor
+  app's 10 s dry clear would toggle inverters near the threshold.
+- **Expected water roster** (persistent, union — never shrunk by partial
+  rediscovery):
+  - nonzero cabinets from `hardware.expected_bak_seats` (also merged into the
+    type-7 BMS `packs` poll targets);
+  - every cabinet seen in type-5 discovery, including `mask == 0` cabinets;
+  - non-fallback discovered pack cabinets (guessed fallback `(1,1..3)` probes
+    are polled type-9 but only become *expected* once they actually answer
+    type-9 or discovery, so a guessed address cannot deadlock startup);
+  - every cabinet that has answered a valid requested type-9 status;
+  - `expected_cabinets` persisted in `water_hold.json` from previous runs.
+- **Reply filtering:** `push_cabinet_reply` filters `typ == 9`, `cabinet != 0`,
+  seat nibble `src & 0x0F == 0`, `dst` in `{0x00, 0xFF}` and `src` cabinet in
+  the current requested `poll_roster` **before** the assembler, in both the
+  pack-poll window (type-9 replies heard during pack polling are cached, not
+  dropped, and type-7 frames heard during cabinet polls are kept and shared
+  assembler state preserved) and the dedicated type-9 poll window. Early exit
+  counts only requested cabinets. Type-7 `position == 0` frames are never
+  decoded as packs.
+- **CAN socket errors:** `CanSocket::recv` retries on `EINTR`; receive errors
+  propagate out of `run_loop` to `start`, which sleeps **5 s** before
+  reopening the socket (and throttles reconnect error events to once/min).
+  `can.active_poll` stays true across reconnects so `bank_ready` fails closed
+  on stale/missing packs rather than turning optimistic on socket failure.
+- **Permanently absent cabinet (`policy.water.allow_absent_cabinets`):**
+  default is fail closed — silence alone never drops a cabinet. For a cabinet
+  physically removed or permanently broken, the operator can list its ID(s)
+  in `policy.water.allow_absent_cabinets` (JSON config `policy.water`). Those
+  cabinets are then excluded from type-9 `poll_roster`, pruned from
+  `can.cabinets` telemetry by `set_cabinets`, and excluded from wet and dry
+  expectations. All remaining expected cabinets must still satisfy every
+  wet/dry/startup rule. (Note `water_wet_hold` and `water_startup_hold` are
+  computed from validated answers and ignore `allow_absent` cabinets; an old
+  `last_answer` on an absent cabinet no longer drives the interlock.)
+
+### Startup and restart interlock
+
+- **Fail-closed startup hold (`can.water_startup_hold`):** on a `can_poll` unit
+  with water monitoring enabled (and unless `policy.water.allow_unmonitored_wake`
+  is set), `can_poll::init_water_boot` sets `water_startup_hold = true`
+  synchronously at boot **before** sleep, CAN, Controller and policy threads
+  start (and `can_poll::start` also calls it idempotently). While it is true:
+  - `SleepController` never wakes switches that are off — **there is no 30 s
+    blind-wake timeout** (it holds off indefinitely through CAN failure);
+  - `policy` holds 0 W and `Controller` refuses non-zero setpoints from any
+    source, even if MCU auto-turned switches ON during downtime and packs
+    answer before water is known.
+  - It releases only once every expected cabinet has reported fresh dry since
+    startup (`startup_known` latches true once, so a later mid-run CAN drop
+    does not re-latch the startup flag; an active alarm's dry timer still
+    resets on silence). Operator overrides:
+    `policy.water.allow_unmonitored_wake = true` (skip fail-closed startup
+    gate explicitly) or `allow_absent_cabinets` for specific absent cabinets.
+- **Persisted water hold (`water_hold.json`, next to `config.json`):** written
+  atomically (temp + rename) on alarm raise, roster change and clear. On
+  startup with water monitoring enabled, a persisted `active: true` hold
+  restores `water_since` immediately with `water_switch_after` set to now
+  (switch-off due **immediately**, because MCU auto-wakes switches 15–20 s
+  after the driver's last off write during downtime) and still requires full
+  10 min continuous fresh dry from every expected cabinet to clear. While the
+  driver is stopped nobody holds switches off (they can come on at setpoint 0);
+  the restored driver switches them off and holds 0 W again.
+- **Software update deferral:** `Updater` holds telemetry and
+  `Updater::install` refuses (before any network download, and again after
+  downloads/test-run immediately before arming rollback and swapping the
+  binary) whenever `can.water_hold()` is active — restarting the service
+  mid-alarm would leave switches unheld while the MCU auto-wakes them.
+
+### Power Store / BST stop strategy (no MCU switch isolation)
+
+Power Store (`powerstore` profile, BST family) has `can_poll` on by default,
+`inverter_switches` false and **no MCU `inverter_*` switch nodes** (`mcu_sysfs`
+default is unused on that unit); BST also has no `0x0FD3` writable AC toggle in
+its Gate 1 table (`BST_WRITABLE` is only `0xFE1D`). On BST or any unit without
+MCU `inverter_*` nodes:
+
+- `SleepController` does not claim switches off (`sleep.sleeping` and
+  `water_switches_off` remain `false` unless switches genuinely read `0`),
+  does not spam missing-node errors, and logs one clear note per water hold.
+- The water stop is **continuous verified family setpoint `0xFE1D = 0`**
+  (plus `Controller` refusing all non-zero setpoints from every source,
+  `deadman` zeroing `0xFE1D` if policy wedges, and EV stop). `RegisterActuator`
+  (`apply`, `apply_fast`, `apply_split`, `apply_safety`), API `write_register`
+  derate routing, override-clear stop, benchmark and `rollback` all use the
+  family setpoint register — nothing hardcodes `0x0FD8` for control on BST.
+- **Limitation:** `0xFE1D = 0` is setpoint zero, **not galvanic/contactor power
+  isolation**. This is stated in startup warnings and UI status.
+
+### Status surfaces (UI, event log, MQTT / Home Assistant)
+
+- **Web:** Overview battery "water" row shows the water alarm/hold with
+  `can.water_status` detail (e.g. `"inverters switched off (all switch nodes
+  read back 0)"`, `"switch-off NOT confirmed by read-back — retrying..."`,
+  `"no MCU inverter switch nodes on this unit — family 0 W setpoint stop only..."`).
+  Plan page summary (`policy.summary`) and `policy.reason` state the real
+  state (`0 W setpoint written and verified`, read-only NOT sent, or switches
+  verified off). Event log records water raise/clear, switch-off verified or
+  failure (throttled), and software-update refusals.
+- **MQTT / Home Assistant:**
+  - `binary_sensor` **Water in the battery cabinet** (`can/water_since`,
+    moisture device class) — `on` while the confirmed water alarm is active,
+    `off` once 10 dry minutes complete. `can/water_since` is published on the
+    fast state pass even if `can.cabinets` later becomes empty, and the entity
+    stays announced while `water_since != 0`, so it can never stick stale.
+  - `binary_sensor` **Water protection: inverters switched off**
+    (`can/water_switches_off`) — `on` **only** when physical switch-off was
+    verified by reading every switch node back `0`.
+  - `sensor` **Water protection status** (`can/water_status`) — diagnostic
+    text detail.
+  - `sleep/sleeping` / **Inverter sleep** (`sleep.sleeping`) also reflects
+    verified switch state during water and is `off` on failed/unverified
+    switch-off and (when switches are on) in read-only mode. Other `can` water
+    fields (`water_wet_hold`, `water_startup_hold`) are also in the 60 s
+    `mqtt_snapshot` with auto-generated diagnostic entities.
+  - Water discovery group announcement is bit 8 of `discovery_groups` (fan
+    packs use bits 6–7).
 
 For comparison, vendor app v2.35.3 in the emulator: 2 s of water does nothing,
-lasting water has the inverters off after 35 s, and they come back 10 s after
-the sensor is dry.
+lasting water has the inverters off after ~35 s, and back on 10 s after the
+sensor is dry (the driver uses 5 s confirm, 10 s post-confirm switch-off grace
+and 10 continuous observed-dry minutes to avoid contactor chatter near the
+threshold). Protection with real water on hardware is still untested by the
+driver authors — err on the side of fail-safe behavior.
+
+Emulator support (`emulator/fake_bms.py`): `BMS_WATER` accepts one value
+(`"600"`) or per-cabinet map (`"default:720,2:600"`), `BMS_WATER_SILENT` lists
+cabinets silent on type-9 only (still answering type-5/type-7), and
+`BMS_WATER_FILE` points at a JSON file (`{"default":720,"water":{"1":600},"silent":[3]}`)
+re-read on every type-9 poll so mixed wet/dry/silent scenarios can be driven
+live in the QEMU emulator without restarting `fake_bms`.
 
 ## Software update and accounts
 
@@ -928,21 +1167,23 @@ interpret logs from older binaries:
 
 ### Reads, writes and telemetry during sleep and wake (operator guide)
 
-- **Sleep switch writes need the `/dev/mcu1` open-gate (and
-  `inverter_switches`).** The kernel `mcu_driver` drops `inverter_*` sysfs
-  stores with `no user open driver` unless some process holds `/dev/mcu1`
-  open. With the vendor app stopped, our driver holds that open gate fd
-  (`mcu_gate` in `poll.rs`) only when **`hardware.inverter_switches =
-  true` and `mcu_protocol = false`**. If `inverter_switches` is `false`
-  (and vendor app is off), nothing holds the gate: kernel sysfs stores
-  can still return success to userspace (`std::fs::write` in
-  `SleepController::drive` sees no error) while never reaching the MCU —
-  so `sleep` can log `inverters off` and report `sleep.sleeping = true`
-  while switches physically stay ON (`inverter_*` read `1`, inverters
-  still answer Modbus). Always keep `inverter_switches = true` on a
-  driver-controlled Power Core and check actual `inverter_0..2` reads
-  and pack CAN bleed (`0.00 A` per pack) to confirm sleep physically
-  engaged.
+- **Switch writes need the `/dev/mcu1` open-gate — and are read-back verified.**
+  The kernel `mcu_driver` drops `inverter_*` sysfs stores with
+  `"no user open driver"` unless some process holds `/dev/mcu1` open
+  (`sport->users > 0`). With the vendor app stopped, our driver holds that
+  open gate fd (`mcu_gate` in `poll.rs`) when `hardware.inverter_switches =
+  true` and `mcu_protocol` is off — **and also during any water hold**
+  (`can.water_hold()`), even with `inverter_switches = false` (and on
+  `/dev/mcu1` directly when Bmtp uses a separate tty). `SleepController::drive`
+  reads every `inverter_*` node back after writing and only reports
+  `sleep.sleeping = true` / `water_switches_off = true` when every node reads
+  the requested value — silent kernel drops can no longer fake `sleeping`.
+  For non-water sleep with `inverter_switches = false` and nothing else
+  holding `/dev/mcu1` open, switch writes still do not reach the MCU and
+  `drive` fails verification (so `sleep.sleeping` is not set true from a
+  failed off write). Keep `inverter_switches = true` on a driver-controlled
+  Power Core for planned sleep/doze and check `inverter_0..2` reads and pack
+  CAN bleed (`0.00 A`) to confirm physical sleep.
   **Watchdog side-effect:** holding `mcu_gate` open also keeps the kernel
   keep-alive timer active, which schedules a hardware `mcu_rst()` pulse
   after >7 s of UART2 RX silence (`keep live failed mcu rst` in dmesg) —

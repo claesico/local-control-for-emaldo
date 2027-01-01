@@ -20,6 +20,19 @@ pub struct CmdCtx {
     pub source: &'static str,
 }
 
+/// Decode an MQTT command payload. JSON is preferred so booleans, numbers and
+/// objects keep their types; Home Assistant also sends bare command strings
+/// (`start`, `auto`, `on`) when `cmd_tpl` is unset, which become strings.
+pub fn parse_mqtt_args(payload: &[u8]) -> serde_json::Value {
+    if let Ok(value) = serde_json::from_slice(payload) {
+        return value;
+    }
+    match std::str::from_utf8(payload) {
+        Ok(text) if !text.trim().is_empty() => serde_json::Value::String(text.trim().to_string()),
+        _ => serde_json::Value::Null,
+    }
+}
+
 /// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
 /// command handlers read a named field. Wrap a scalar into the field that
 /// command expects so both callers work unchanged.
@@ -177,21 +190,33 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             };
             Ok(format!("mode set to {label}"))
         }
-        "set_charge_limit" => {
+        "set_charge_limit" | "set_discharge_limit" => {
             let w = args["watts"].as_i64().ok_or("missing watts")?;
-            if !(0..=36000).contains(&w) {
-                return Err("watts out of range 0..36000".into());
+            let max_w = i64::from(crate::config::MAX_BATTERY_POWER_W);
+            if !(0..=max_w).contains(&w) {
+                return Err(format!("watts out of range 0..{max_w} (0 = no limit)"));
             }
-            update_config(ctx, |c| c.policy.charge_limit_w = w as i32)?;
-            Ok(format!("charge limit set to {w} W"))
-        }
-        "set_discharge_limit" => {
-            let w = args["watts"].as_i64().ok_or("missing watts")?;
-            if !(0..=36000).contains(&w) {
-                return Err("watts out of range 0..36000".into());
-            }
-            update_config(ctx, |c| c.policy.discharge_limit_w = w as i32)?;
-            Ok(format!("discharge limit set to {w} W"))
+            let mut cfg = ctx.cfg.get();
+            let current = cfg.policy.clone();
+            let which = if cmd == "set_charge_limit" {
+                cfg.policy.charge_limit_w = w as i32;
+                BatteryPowerLimit::Charge
+            } else {
+                cfg.policy.discharge_limit_w = w as i32;
+                BatteryPowerLimit::Discharge
+            };
+            validate_battery_power_limit(
+                &current,
+                &cfg.policy,
+                which,
+                &ctx.cfg.limits().current(),
+            )?;
+            ctx.cfg.save(&cfg)?;
+            let label = match which {
+                BatteryPowerLimit::Charge => "charge",
+                BatteryPowerLimit::Discharge => "discharge",
+            };
+            Ok(format!("{label} limit set to {w} W"))
         }
         "set_reserve" => {
             let pct = args["percent"].as_f64().ok_or("missing percent")?;
@@ -212,13 +237,13 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 "ev_charge_now" => crate::ev_ctrl::Action::ChargeNow,
                 _ => crate::ev_ctrl::Action::SetCurrent,
             };
+            // 0 A on ev_set_current means "default current for next start"
+            // (idle) in ev_ctrl, matching the HA number's min: 0.
             let amps = match args["amps"].as_u64() {
                 Some(a) => a as u8,
+                None if cmd == "ev_set_current" => return Err("missing amps".into()),
                 None => 0,
             };
-            if cmd == "ev_set_current" && amps == 0 {
-                return Err("missing amps".into());
-            }
             let wait = std::time::Duration::from_millis(
                 ctx.cfg
                     .get()
@@ -378,7 +403,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 let pol = ctx.cfg.get().policy;
                 if pol.mode == "auto" && pol.override_default == 0x80 {
                     ctx.ctrl.request_system(
-                        crate::regs::hs_control::MAX_POWER,
+                        ctx.ctrl.setpoint_register(),
                         0,
                         "cmd",
                         "set_override clear: stop setpoint",
@@ -412,9 +437,12 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "write_register" => {
             let reg = parse_u16(&args["register"])?;
             let value = args["value"].as_i64().ok_or("missing value")? as i32;
-            // A setpoint write to 0x0FD8 also passes the protection derating
+            // A setpoint write to the family steering register (HiSolar
+            // 0x0FD8, BST 0xFE1D) also passes protection derating
             // (temperature/cell-voltage/SOC), like any policy setpoint.
-            if reg == crate::regs::hs_control::MAX_POWER {
+            // The other family's MAX_POWER address is not a setpoint here and
+            // goes to `request` where Gate 1 refuses it cleanly.
+            if reg == ctx.ctrl.setpoint_register() {
                 let v = ctx
                     .ctrl
                     .request_system_derated(value, "api", "api write_register");
@@ -456,6 +484,37 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatteryPowerLimit {
+    Charge,
+    Discharge,
+}
+
+/// Refuse an out-of-range or hard-limit-breaking power limit rather than letting
+/// `Store::save` clamp it silently. `0` keeps its backend meaning ("no limit").
+fn validate_battery_power_limit(
+    current: &crate::config::PolicyConfig,
+    candidate: &crate::config::PolicyConfig,
+    which: BatteryPowerLimit,
+    limits: &crate::hardlimits::HardLimits,
+) -> Result<(), String> {
+    let max_w = crate::config::MAX_BATTERY_POWER_W;
+    let (label, watts) = match which {
+        BatteryPowerLimit::Charge => ("charge", candidate.charge_limit_w),
+        BatteryPowerLimit::Discharge => ("discharge", candidate.discharge_limit_w),
+    };
+    if !(0..=max_w).contains(&watts) {
+        return Err(format!("{label} limit must be 0..{max_w} W (0 = no limit)"));
+    }
+    if !candidate.power_limits_valid() {
+        return Err(format!("max charge and discharge must be 0..{max_w} W"));
+    }
+    if let Some(why) = limits.new_violation(current, candidate) {
+        return Err(why);
+    }
+    Ok(())
+}
+
 fn update_config(ctx: &CmdCtx, f: impl FnOnce(&mut crate::config::Config)) -> Result<(), String> {
     let mut cfg = ctx.cfg.get();
     f(&mut cfg);
@@ -473,16 +532,19 @@ fn parse_u16(v: &serde_json::Value) -> Result<u16, String> {
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        s.to_string()
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(n).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
     } else {
-        format!("{}…", &s[..n])
+        prefix
     }
 }
 
 #[cfg(test)]
 mod scalar_payload {
-    use super::scalar_arg;
+    use super::{parse_mqtt_args, scalar_arg, truncate};
+    use serde_json::{json, Value};
 
     // HA writes a bare value on cmd_t; the handlers read a named field.
     #[test]
@@ -507,6 +569,308 @@ mod scalar_payload {
     fn objects_pass_through() {
         let o = serde_json::json!({"percent": 15});
         assert_eq!(scalar_arg("set_reserve", &o), o);
+    }
+
+    #[test]
+    fn mqtt_payloads_parse_json_then_bare_strings() {
+        let cases: &[(&[u8], serde_json::Value)] = &[
+            (b"start", json!("start")),
+            (b"stop", json!("stop")),
+            (b"auto", json!("auto")),
+            (b"manual", json!("manual")),
+            (b"on", json!("on")),
+            (b"off", json!("off")),
+            (b"true", json!(true)),
+            (b"false", json!(false)),
+            (b"  stop \n", json!("stop")),
+            (b"1500", json!(1500)),
+            (b"\"quoted\"", json!("quoted")),
+            (b"\"start\"", json!("start")),
+            (b"{\"mode\":\"auto\"}", json!({"mode": "auto"})),
+            (b"null", json!(null)),
+            (b"", json!(null)),
+            (b" \t\r\n ", json!(null)),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(&parse_mqtt_args(raw), expected, "{raw:?}");
+        }
+        assert_eq!(parse_mqtt_args(&[0xff, 0xfe, b'a']), Value::Null);
+    }
+
+    #[test]
+    fn bare_strings_wrap_into_command_fields() {
+        let cases: &[(&str, &[u8], &str, &str)] = &[
+            ("ev_switch", b"start", "action", "start"),
+            ("ev_switch", b"stop", "action", "stop"),
+            ("ev_mode", b"auto", "mode", "auto"),
+            ("ev_mode", b"manual", "mode", "manual"),
+            ("heat_film", b"on", "mode", "on"),
+            ("heat_film", b"off", "mode", "off"),
+            ("set_mode", b"quick", "mode", "quick"),
+        ];
+        for (cmd, raw, key, expected) in cases {
+            let wrapped = scalar_arg(cmd, &parse_mqtt_args(raw));
+            assert_eq!(wrapped[key].as_str(), Some(*expected), "{cmd} {raw:?}");
+        }
+        assert_eq!(
+            scalar_arg("ev_set_current", &parse_mqtt_args(b"0")),
+            json!({"amps": 0})
+        );
+        assert_eq!(
+            scalar_arg("gridrewards_pause", &parse_mqtt_args(b"true")),
+            json!({"paused": true})
+        );
+        assert_eq!(
+            scalar_arg("gridrewards_pause", &parse_mqtt_args(b"false")),
+            json!({"paused": false})
+        );
+    }
+
+    #[test]
+    fn truncate_is_utf8_safe_and_counts_chars() {
+        assert_eq!(truncate("short", 5), "short");
+        assert_eq!(truncate("exact", 5), "exact");
+        // `é` occupies bytes 119..121, straddling byte 120.
+        let s = format!("{}é{}", "a".repeat(119), "b".repeat(10));
+        let t = truncate(&s, 120);
+        assert_eq!(t, format!("{}é…", "a".repeat(119)));
+        assert_eq!(t.chars().count(), 121);
+        let emoji = format!("{}🚀", "a".repeat(120));
+        assert_eq!(truncate(&emoji, 120), format!("{}…", "a".repeat(120)));
+        assert_eq!(truncate(&emoji, 121), emoji);
+    }
+}
+
+#[cfg(test)]
+mod command_validation {
+    use super::{
+        dispatch, parse_mqtt_args, validate_battery_power_limit, BatteryPowerLimit, CmdCtx,
+    };
+    use crate::config::{PolicyConfig, Store as ConfigStore, MAX_BATTERY_POWER_W};
+    use crate::hardlimits::HardLimits;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn fixture(tag: &str, hard_max_w: Option<i32>) -> (std::path::PathBuf, CmdCtx) {
+        let dir = std::env::temp_dir().join(format!("emaldo-cmd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(max_power_w) = hard_max_w {
+            let limits = HardLimits {
+                max_power_w,
+                ..Default::default()
+            };
+            std::fs::write(
+                dir.join(crate::hardlimits::FILE_NAME),
+                serde_json::to_vec(&limits).unwrap(),
+            )
+            .unwrap();
+        }
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let telem = crate::telemetry::Store::new();
+        let ctrl = crate::control::Controller::new(
+            cfg.clone(),
+            telem.clone(),
+            crate::bus::Bus::new(),
+            dir.clone(),
+        );
+        let ctx = CmdCtx {
+            cfg,
+            telem,
+            ctrl,
+            walk: None,
+            ev: None,
+            source: "test",
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn pure_power_limit_validation_refuses_instead_of_clamping() {
+        let current = PolicyConfig::default();
+        let hard = HardLimits {
+            max_power_w: 6000,
+            ..Default::default()
+        };
+        let mut cand = current.clone();
+        cand.charge_limit_w = 6001;
+        assert!(
+            validate_battery_power_limit(&current, &cand, BatteryPowerLimit::Charge, &hard)
+                .is_err()
+        );
+        cand.charge_limit_w = 6000;
+        assert!(
+            validate_battery_power_limit(&current, &cand, BatteryPowerLimit::Charge, &hard).is_ok()
+        );
+
+        cand.charge_limit_w = MAX_BATTERY_POWER_W;
+        assert!(validate_battery_power_limit(
+            &current,
+            &cand,
+            BatteryPowerLimit::Charge,
+            &HardLimits::default()
+        )
+        .is_ok());
+        cand.charge_limit_w = MAX_BATTERY_POWER_W + 1;
+        assert!(validate_battery_power_limit(
+            &current,
+            &cand,
+            BatteryPowerLimit::Charge,
+            &HardLimits::default()
+        )
+        .is_err());
+
+        cand = current.clone();
+        cand.discharge_limit_w = 6001;
+        assert!(
+            validate_battery_power_limit(&current, &cand, BatteryPowerLimit::Discharge, &hard)
+                .is_err()
+        );
+        cand.discharge_limit_w = -1;
+        assert!(
+            validate_battery_power_limit(&current, &cand, BatteryPowerLimit::Discharge, &hard)
+                .is_err()
+        );
+        cand.discharge_limit_w = 0;
+        assert!(
+            validate_battery_power_limit(&current, &cand, BatteryPowerLimit::Discharge, &hard)
+                .is_ok()
+        );
+        assert_eq!(cand.discharge_limit(), MAX_BATTERY_POWER_W);
+    }
+
+    #[test]
+    fn power_limit_commands_enforce_ranges_and_hard_limits() {
+        let (dir, ctx) = fixture("limits-default", None);
+        for cmd in ["set_charge_limit", "set_discharge_limit"] {
+            dispatch(cmd, &parse_mqtt_args(b"10000"), &ctx).unwrap();
+        }
+        assert_eq!(ctx.cfg.get().policy.charge_limit_w, 10_000);
+        assert_eq!(ctx.cfg.get().policy.discharge_limit_w, 10_000);
+        for raw in [&b"10001"[..], b"36000", b"-1", b"2147483648"] {
+            for cmd in ["set_charge_limit", "set_discharge_limit"] {
+                assert!(
+                    dispatch(cmd, &parse_mqtt_args(raw), &ctx).is_err(),
+                    "{cmd} {raw:?}"
+                );
+            }
+        }
+        assert_eq!(ctx.cfg.get().policy.charge_limit_w, 10_000);
+        assert_eq!(ctx.cfg.get().policy.discharge_limit_w, 10_000);
+
+        for cmd in ["set_charge_limit", "set_discharge_limit"] {
+            dispatch(cmd, &parse_mqtt_args(b"0"), &ctx).unwrap();
+        }
+        let pol = ctx.cfg.get().policy;
+        assert_eq!((pol.charge_limit_w, pol.discharge_limit_w), (0, 0));
+        assert_eq!(pol.charge_limit(), MAX_BATTERY_POWER_W);
+        assert_eq!(pol.discharge_limit(), MAX_BATTERY_POWER_W);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, ctx) = fixture("limits-hard", Some(4500));
+        assert_eq!(ctx.cfg.limits().current().max_power_w, 4500);
+        for cmd in ["set_charge_limit", "set_discharge_limit"] {
+            let before = ctx.cfg.get().policy;
+            let err = dispatch(cmd, &parse_mqtt_args(b"6000"), &ctx).unwrap_err();
+            assert!(err.contains("hard limit"), "{err}");
+            assert_eq!(ctx.cfg.get().policy.charge_limit_w, before.charge_limit_w);
+            assert_eq!(
+                ctx.cfg.get().policy.discharge_limit_w,
+                before.discharge_limit_w
+            );
+        }
+        for cmd in ["set_charge_limit", "set_discharge_limit"] {
+            dispatch(cmd, &parse_mqtt_args(b"4500"), &ctx).unwrap();
+        }
+        assert_eq!(ctx.cfg.get().policy.charge_limit_w, 4500);
+        assert_eq!(ctx.cfg.get().policy.discharge_limit_w, 4500);
+        let stored = ConfigStore::load(&dir.join("config.json")).unwrap();
+        assert_eq!(stored.get().policy.charge_limit_w, 4500);
+        drop(stored);
+        for cmd in ["set_charge_limit", "set_discharge_limit"] {
+            dispatch(cmd, &parse_mqtt_args(b"0"), &ctx).unwrap();
+        }
+        assert_eq!(ctx.cfg.get().policy.charge_limit_w, 0);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_string_commands_and_pause_reach_command_handlers() {
+        let (dir, mut ctx) = fixture("ha-strings", None);
+        let (hub, rx) = crate::ev_ctrl::Hub::new();
+        ctx.ev = Some(hub);
+        let responder = std::thread::spawn(move || {
+            for (expected, reply) in [
+                (crate::ev_ctrl::Action::Start, "started"),
+                (crate::ev_ctrl::Action::Stop, "stopped"),
+            ] {
+                let cmd = rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("ev hub command");
+                assert_eq!(cmd.action, expected);
+                cmd.reply.send(Ok(reply.to_string())).unwrap();
+            }
+        });
+        let r1 = dispatch("ev_switch", &parse_mqtt_args(b"start"), &ctx);
+        let r2 = dispatch("ev_switch", &parse_mqtt_args(b"  stop \n"), &ctx);
+        responder.join().unwrap();
+        assert_eq!(r1.unwrap(), "started");
+        assert_eq!(r2.unwrap(), "stopped");
+
+        for (raw, expected) in [
+            ("auto", "pv_excess"),
+            ("manual", "manual"),
+            ("pv_excess", "pv_excess"),
+            ("cheapest", "cheapest"),
+            ("scheduled", "scheduled"),
+        ] {
+            dispatch("ev_mode", &parse_mqtt_args(raw.as_bytes()), &ctx).unwrap();
+            assert_eq!(ctx.cfg.get().hardware.ev_charge_mode, expected);
+        }
+        for mode in ["on", "off", "auto"] {
+            dispatch("heat_film", &parse_mqtt_args(mode.as_bytes()), &ctx).unwrap();
+            assert_eq!(ctx.cfg.get().policy.heat_film.mode, mode);
+        }
+        for mode in ["auto", "quick", "optimal", "idle"] {
+            dispatch("set_mode", &parse_mqtt_args(mode.as_bytes()), &ctx).unwrap();
+        }
+        assert_eq!(ctx.cfg.get().policy.mode, "idle");
+        dispatch("set_mode", &parse_mqtt_args(b"quick"), &ctx).unwrap();
+        assert_eq!(ctx.cfg.get().policy.mode, "optimize");
+        assert_eq!(ctx.cfg.get().policy.optimizer.planner, "greedy");
+
+        dispatch("gridrewards_pause", &parse_mqtt_args(b"true"), &ctx).unwrap();
+        assert!(ctx.cfg.get().gridrewards.paused);
+        dispatch("gridrewards_pause", &parse_mqtt_args(b"false"), &ctx).unwrap();
+        assert!(!ctx.cfg.get().gridrewards.paused);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ev_set_current_zero_reaches_the_ev_hub() {
+        let (dir, mut ctx) = fixture("ev-current-zero", None);
+        let (hub, rx) = crate::ev_ctrl::Hub::new();
+        ctx.ev = Some(hub);
+        let responder = std::thread::spawn(move || {
+            let cmd = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("ev hub current command");
+            assert_eq!(cmd.action, crate::ev_ctrl::Action::SetCurrent);
+            assert_eq!(cmd.amps, 0);
+            cmd.reply
+                .send(Ok("idle default current set".into()))
+                .unwrap();
+        });
+        let res = dispatch("ev_set_current", &parse_mqtt_args(b"0"), &ctx);
+        responder.join().unwrap();
+        assert_eq!(res.unwrap(), "idle default current set");
+        // Missing `amps` entirely is still refused before reaching the hub.
+        assert!(dispatch("ev_set_current", &json!({}), &ctx).is_err());
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

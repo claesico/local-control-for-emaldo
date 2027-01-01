@@ -301,6 +301,35 @@ pub struct CanState {
     /// controller keeps the inverters off (`can_poll::WaterWatch`).
     #[serde(default)]
     pub water_since: u64,
+    /// Pre-alarm wet hold: a non-ignored expected cabinet's last type-9 answer
+    /// said water (< 620), even before the 5 s alarm confirmation. Blocks EV
+    /// rail enable and inverter switch wake immediately (`can_poll::WaterWatch`).
+    #[serde(default)]
+    pub water_wet_hold: bool,
+    /// Fail-closed startup hold: cabinet water status on a `can_poll` unit has
+    /// not yet been confirmed fresh-dry from every expected cabinet. Blocks
+    /// waking switches that are off and blocks non-zero setpoints.
+    #[serde(default)]
+    pub water_startup_hold: bool,
+    /// Physical inverter switch-off during water, verified by reading back
+    /// every `inverter_*` node as `0` (maintained by `SleepController`). False
+    /// while switch-off is pending, unconfirmed, read-only with switches on,
+    /// or unavailable on this unit (e.g. no MCU switches on Power Store/BST).
+    #[serde(default)]
+    pub water_switches_off: bool,
+    /// Human-readable, honest water-protection action/coverage detail from
+    /// `SleepController` (switch-off verified / pending / failed / read-only /
+    /// no MCU switch nodes). Shown on the web page and published to HA.
+    #[serde(default)]
+    pub water_status: String,
+    /// Monotonic instant when the post-alarm switch-off grace (10 s) expires.
+    /// Never wall-clock: NTP/RTC jumps cannot skip or restart the delay.
+    /// None when no alarm is active (or not set by `WaterWatch`).
+    #[serde(skip)]
+    pub water_switch_after: Option<std::time::Instant>,
+    /// Set once startup water boot state was initialised (`can_poll::init_water_boot`).
+    #[serde(skip)]
+    pub water_boot_init: bool,
     /// Seats discovery enumerated (present on the bus) but which have reported
     /// no basic data for several consecutive cycles — the "addressable but
     /// stuck" state the vendor treats with a module reset (`battery-restart`).
@@ -328,10 +357,19 @@ impl CabinetStatus {
 }
 
 impl CanState {
-    /// A cabinet's last answer said water. A cabinet that fell silent after
-    /// that still counts: water can be the reason for the silence.
+    /// A cabinet's last answer said water (used by unit tests; production
+    /// interlock reads `water_wet_hold` maintained by `WaterWatch`).
+    #[cfg(test)]
     pub fn last_answer_wet(&self) -> bool {
         self.cabinets.iter().any(CabinetStatus::water)
+    }
+
+    /// Any water-leak interlock currently active: confirmed water alarm,
+    /// pre-alarm wet hold, or fail-closed startup water-status hold.
+    /// Single predicate shared by policy, Controller gates, sleep switch
+    /// control, EV charger control, MCU poller and software-update guard.
+    pub fn water_hold(&self) -> bool {
+        self.water_since != 0 || self.water_wet_hold || self.water_startup_hold
     }
 }
 
@@ -359,6 +397,11 @@ pub struct CanBattery {
     /// Keep the BAK resolution internally without changing the pack API or MQTT keys.
     #[serde(skip)]
     pub soc_hundredths: Option<u16>,
+    /// BAK state block 6 byte[2] (switch/MOS status bits). `None` when the
+    /// report had no state block (or it was shorter than 3 bytes), in which
+    /// case switch positions are unknown — never assumed closed.
+    #[serde(skip)]
+    pub state_byte2: Option<u8>,
     pub full_charge: u16,
     pub discharges: u16,
     pub health_percent: u16,
@@ -969,17 +1012,28 @@ impl Store {
         self.inner.lock().unwrap().state.can.stuck = seats;
     }
 
-    /// Store the cabinets' status answers; a silent cabinet keeps its last one,
-    /// with its age. Not a bank measurement, so `updated_at` stays as it is.
-    pub(crate) fn set_cabinets(&self, answers: Vec<CabinetStatus>) {
+    /// Store the cabinets' status answers, limited to the currently requested
+    /// roster `keep`; a silent but still-requested cabinet keeps its last one
+    /// with its original `last_seen`. Not a bank measurement, so `updated_at`
+    /// stays as it is.
+    pub(crate) fn set_cabinets(
+        &self,
+        answers: Vec<CabinetStatus>,
+        keep: &std::collections::BTreeSet<u8>,
+    ) {
         let mut g = self.inner.lock().unwrap();
         let known = &mut g.state.can.cabinets;
+        known.retain(|c| keep.contains(&c.cabinet));
         for a in answers {
+            if !keep.contains(&a.cabinet) {
+                continue;
+            }
             match known.iter_mut().find(|c| c.cabinet == a.cabinet) {
                 Some(old) => *old = a,
                 None => known.push(a),
             }
         }
+        known.sort_by_key(|c| c.cabinet);
     }
 
     // Discovery is not a measurement. Do not refresh updated_at here.
@@ -994,10 +1048,50 @@ impl Store {
         }
     }
 
-    /// Raise (unix time) or end (0) the water alarm. Like `set_cabinets`, not a
-    /// bank measurement.
+    /// Raise (unix time) or end (0) the water alarm in tests.
+    #[cfg(test)]
     pub(crate) fn set_water_since(&self, since: u64) {
         self.inner.lock().unwrap().state.can.water_since = since;
+    }
+
+    /// Update state fields without dating old battery samples as new
+    /// (`updated_at` stays as it is). Subscribers are notified so MQTT/web
+    /// consumers see alarm/switch-status transitions promptly.
+    pub(crate) fn update_no_ts(&self, f: impl FnOnce(&mut State)) {
+        let (st, subs) = {
+            let mut g = self.inner.lock().unwrap();
+            f(&mut g.state);
+            if g.subs.is_empty() {
+                return;
+            }
+            (g.state.clone(), g.subs.clone())
+        };
+        for s in subs {
+            let _ = s.try_send(st.clone());
+        }
+    }
+
+    /// Like [`Self::update_no_ts`], restricted to `can` fields.
+    pub(crate) fn update_can(&self, f: impl FnOnce(&mut CanState)) {
+        self.update_no_ts(|s| f(&mut s.can));
+    }
+
+    /// Test helper: set a realistic active water alarm with an explicit
+    /// monotonic switch-off due instant (never `water_since = 1` in 1970).
+    #[cfg(test)]
+    pub(crate) fn set_water_alarm_for_test(
+        &self,
+        active: bool,
+        switch_after: Option<std::time::Instant>,
+    ) {
+        self.update_can(|c| {
+            c.water_since = if active {
+                crate::telemetry::now_unix().max(1)
+            } else {
+                0
+            };
+            c.water_switch_after = switch_after;
+        });
     }
 
     pub(crate) fn bank_ready(&self, active: bool) -> bool {

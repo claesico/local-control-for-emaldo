@@ -194,7 +194,26 @@ systemctl is-active emaldo-access.service
 
 ## 6. Shutting the vendor out
 
-### a. Via the bridge — `mode local` (the reproducible way)
+> **Driver role vs bridge role — read first.** Section 6a (`lce mode local`)
+> belongs to the **bridge** role: it rewrites `/etc/resolv.conf`, `/root/config.toml`
+> and routes and **restarts `monitor.service` and `monitor-dog.service`**. Never
+> run it while `lce-driver.service` is active (`Conflicts=` stops the driver).
+> The pure driver role installs no DNS cut of its own, and web-UI binary updates
+> do not run `install.sh`. For **Driver mode** use the tested script and steps
+> in [takeover/INSTALL.md Step 5a](takeover/INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources):
+> it switches APT to official Debian suites (`signed-by` Debian archive keyring),
+> deletes `rootfsd` updater scripts and vendor executables, neutralizes vendor
+> `dpkg` maintainer scripts and holds the packages, removes vendor unit files and
+> `emaldo-access` (unless `--keep-access-tunnel`), locks `diagchan` accounts,
+> pins `files.emaldo.com` (and cloud hosts unless `--keep-vendor-cloud`), and is
+> reversible via `restore` from a full rootfs backup. Issue #88 showed that
+> blocking a hostname alone is **not** enough because `rootfsd-upgrade`
+> processes its local package manifest even when the remote version check
+> fails, and `rootfsd-downgrade` installs local mirror `.deb` files with
+> `dpkg -i` without repo signature checks. Also never confuse Emaldo's services
+> with our old `emaldo-netguard.service` (see `NETWORK_BOOT_FAULTS.md`).
+
+### a. Via the bridge — `mode local` (the bridge's reproducible local mode)
 
 The bridge implements the full cut reversibly. Use it if you have the bridge
 installed; the detailed behaviour lives in
@@ -232,7 +251,7 @@ The relevant `config.json` keys (defaults shown; this is the whole cut):
 | `pin_dns` | `true` | run the local resolver |
 | `dns_bind` / `dns_port` | `127.0.0.1` / `53` | resolver socket |
 | `dns_upstream` | `""` | forwarded for non-vendor names |
-| `dns_hosts` | the five vendor names (incl. `doh.emaldo.com`, the vendor's DNS-over-HTTPS server — it must not resolve or the app can bypass the pin) | names answered locally |
+| `dns_hosts` | the six vendor names (incl. `doh.emaldo.com`, the vendor's DNS-over-HTTPS server — it must not resolve or the app can bypass the pin — and `files.emaldo.com`, the vendor APT/opkg repo host; added to existing saved configs on load) | names answered locally |
 | `relay_bind` / `relay_port` | `0.0.0.0` / `1050` | E2E relay |
 | `relay_advertise_host` | detected | address handed to the module |
 
@@ -251,8 +270,9 @@ implementation; the manual path uses the same primitives.
 #    Keep this shell open until you are done.
 
 # 1. stop the vendor app stack
-systemctl stop monitor-dog.service monitor.service
-pkill -x app                       # verify with: ps -C app   -> empty
+systemctl disable --now monitor-dog.service   # supervisor first (Restart=always)
+systemctl disable --now monitor.service      # then vendor app
+pkill -x app                       # exact comm only; verify: pgrep -x app -> empty
 
 # 2. disable the vendor's inbound tunnel
 systemctl disable --now emaldo-access.service
@@ -268,7 +288,7 @@ HOSTS=/etc/hosts
 sed -i '/# >>> emaldo-local (managed) >>>/,/# <<< emaldo-local (managed) <<</d' "$HOSTS"
 printf '%s\n%s\n%s\n' \
   '# >>> emaldo-local (managed) >>>' \
-  '0.0.0.0  api.emaldo.com dp.emaldo.com e2e2.emaldo.com files.digi.iot.emaldo.com doh.emaldo.com' \
+  '0.0.0.0  api.emaldo.com dp.emaldo.com e2e2.emaldo.com files.digi.iot.emaldo.com files.emaldo.com doh.emaldo.com' \
   '# <<< emaldo-local (managed) <<<' >> "$HOSTS"
 ```
 
@@ -321,7 +341,9 @@ path — only run it deliberately.
 ```sh
 systemctl enable --now emaldo-access.service            # vendor tunnel back
 echo 1-1.3 > /sys/bus/usb/drivers/usb/bind              # modem back
-systemctl start monitor.service monitor-dog.service     # app back
+systemctl enable monitor.service monitor-dog.service
+systemctl start monitor.service     # app first ...
+systemctl start monitor-dog.service # ... then supervisor (requires /root/bin/app present)
 ```
 
 `/etc/hosts`: delete only the managed block (never hand-edit lines outside it):

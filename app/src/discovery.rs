@@ -27,10 +27,26 @@ pub fn mode_label(st: &State) -> String {
     }
 }
 
-/// Value template for text states. `publish_state` sends every value as JSON,
-/// so a string arrives with its quotes ("sleep") and Home Assistant showed
-/// them; `policy/mode` is also sent bare (retained). This reads both.
-const UNQUOTE: &str = "{{ value | trim('\"') }}";
+/// Value template for text states. JSON strings are decoded through
+/// `value_json` (unescaping `\"`, `\n`, `\\`, unicode escapes); bare strings
+/// fall back to `value` (`value_json` is then Undefined or not a string).
+pub(crate) const UNQUOTE: &str = "{{ value_json if value_json is string else value }}";
+/// Text states within the 255 characters Home Assistant accepts as a state.
+pub(crate) const TEXT: &str = "{{ (value_json if value_json is string else value)[:255] }}";
+/// On/off values reach the same topic as `"on"`, `"true"` or `true`. Anything
+/// else renders `None` (Home Assistant's `PAYLOAD_NONE` -> state unknown).
+pub(crate) const ON_OFF: &str = concat!(
+    "{{ 'on' if (value | trim | trim('\"') | trim | lower) in ['true', 'on'] ",
+    "else 'off' if (value | trim | trim('\"') | trim | lower) in ['false', 'off'] else None }}"
+);
+
+/// Switch state label for an EV controller session (`Phase::label`).
+pub(crate) fn ev_switch_state(session: &str) -> &'static str {
+    match session {
+        "waking" | "starting" | "charging" => "charging",
+        _ => "idle",
+    }
+}
 
 /// The topic the Home Assistant mode select reads. Its payload is the bare
 /// label ("simple", not "\"simple\""), because the select matches the text
@@ -96,17 +112,12 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         "ev/state",
         serde_json::to_value(&st.ev).unwrap_or(serde_json::json!({})),
     );
-    p(
-        "ev/switch_state",
-        if st.ev.session == "charging" || st.ev.session == "starting" {
-            "charging".into()
-        } else {
-            "idle".into()
-        },
-    );
+    p("ev/switch_state", ev_switch_state(&st.ev.session).into());
     p("ev/charging_w", st.ev.charging_w.into());
     p("ev/fuse_headroom_a", st.ev.fuse_headroom_a.into());
     p("ev/target_current_a", st.ev.target_current_a.into());
+    p("ev/mode", st.ev.mode.clone().into());
+    // Kept for external MQTT readers; the HA select reads ev/mode.
     p(
         "ev/auto_mode",
         serde_json::Value::String(if st.ev.auto {
@@ -251,9 +262,19 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
         }
     }
-    if !st.can.cabinets.is_empty() {
-        p("can/water_since", st.can.water_since.into());
-    }
+    // Always published (not only when `cabinets` is non-empty) so an active
+    // water alarm or cleared switches-off flag never goes stale on HA if all
+    // cabinets drop out of telemetry while the hold is still on.
+    p("can/water_since", st.can.water_since.into());
+    p(
+        "can/water_switches_off",
+        if st.can.water_switches_off {
+            serde_json::Value::String("on".into())
+        } else {
+            serde_json::Value::String("off".into())
+        },
+    );
+    p("can/water_status", st.can.water_status.clone().into());
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
         for (i, v) in st.mcu.inverter.iter().enumerate() {
@@ -347,7 +368,7 @@ pub fn discovery_groups(st: &State) -> u16 {
         // Fan packs: how many inverters have reported one (0-3), so a pack
         // whose inverter answers later is still announced.
         | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u16) << 6
-        | (!st.can.cabinets.is_empty() as u16) << 8
+        | ((!st.can.cabinets.is_empty() || st.can.water_since != 0 || st.can.water_hold()) as u16) << 8
 }
 
 pub fn publish_discovery(
@@ -420,7 +441,7 @@ pub fn publish_discovery(
             serde_json::json!({
                 "cmd_t": format!("{base}/cmd/gridrewards_pause"),
                 "stat_t": format!("{base}/gridrewards/paused"),
-                "val_tpl": UNQUOTE,
+                "val_tpl": ON_OFF,
                 "payload_on": "true", "payload_off": "false",
                 "state_on": "on", "state_off": "off",
                 "icon": "mdi:pause-circle-outline",
@@ -458,7 +479,7 @@ pub fn publish_discovery(
             "Inverter sleep",
             serde_json::json!({
             "stat_t": format!("{base}/sleep/sleeping"),
-            "val_tpl": UNQUOTE, "payload_on": "on", "payload_off": "off",
+            "val_tpl": ON_OFF, "payload_on": "on", "payload_off": "off",
             "icon": "mdi:sleep"}),
         );
     }
@@ -478,21 +499,21 @@ pub fn publish_discovery(
     add(
         "number",
         "charge_limit",
-        "Max charge power",
+        "Max charge power (0 = no limit)",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": crate::config::MAX_BATTERY_POWER_W, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
         "number",
         "discharge_limit",
-        "Max discharge power",
+        "Max discharge power (0 = no limit)",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
-        "unit_of_meas": "W", "min": 0, "max": 3400, "step": 50,
+        "unit_of_meas": "W", "min": 0, "max": crate::config::MAX_BATTERY_POWER_W, "step": 50,
         "mode": "box", "entity_category": "config"}),
     );
     add(
@@ -531,6 +552,7 @@ pub fn publish_discovery(
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_switch"),
             "stat_t": format!("{base}/ev/switch_state"),
+            "val_tpl": UNQUOTE,
             "payload_on": "start", "payload_off": "stop",
             "state_on": "charging", "state_off": "idle",
             "device_class": "outlet"}),
@@ -542,7 +564,7 @@ pub fn publish_discovery(
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_set_current"),
             "stat_t": format!("{base}/ev/target_current_a"),
-            "unit_of_meas": "A", "min": 6, "max": 16, "step": 1,
+            "unit_of_meas": "A", "min": 0, "max": 16, "step": 1,
             "mode": "box", "entity_category": "config"}),
         );
         add(
@@ -551,8 +573,9 @@ pub fn publish_discovery(
             "EV mode",
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_mode"),
-            "stat_t": format!("{base}/ev/auto_mode"),
-            "options": ["auto", "manual"],
+            "stat_t": format!("{base}/ev/mode"),
+            "val_tpl": UNQUOTE,
+            "options": ["manual", "pv_excess", "cheapest", "scheduled"],
             "entity_category": "config"}),
         );
     }
@@ -607,7 +630,7 @@ pub fn publish_discovery(
         "derate_limit",
         "Battery limit reason",
         serde_json::json!({
-        "stat_t": format!("{base}/derate/limit"), "val_tpl": UNQUOTE, "icon": "mdi:shield-alert-outline"}),
+        "stat_t": format!("{base}/derate/limit"), "val_tpl": TEXT, "icon": "mdi:shield-alert-outline"}),
     );
     add(
         "binary_sensor",
@@ -625,7 +648,7 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": "true", "payload_off": "false",
         "dev_cla": "problem"}),
     );
-    if !st.can.cabinets.is_empty() {
+    if !st.can.cabinets.is_empty() || st.can.water_since != 0 || st.can.water_hold() {
         add(
             "binary_sensor",
             "cabinet_water",
@@ -637,6 +660,26 @@ pub fn publish_discovery(
             "dev_cla": "moisture"}),
         );
     }
+    // Honest switch-off verification + detail (distinct from the moisture
+    // alarm itself: the alarm stays on until 10 dry minutes, while this says
+    // whether the switches are actually verified off right now).
+    add(
+        "binary_sensor",
+        "water_switches_off",
+        "Water protection: inverters switched off",
+        serde_json::json!({
+        "stat_t": format!("{base}/can/water_switches_off"),
+        "val_tpl": ON_OFF, "payload_on": "on", "payload_off": "off",
+        "icon": "mdi:electric-switch", "entity_category": "diagnostic"}),
+    );
+    add(
+        "sensor",
+        "water_status",
+        "Water protection status",
+        serde_json::json!({
+        "stat_t": format!("{base}/can/water_status"),
+        "val_tpl": TEXT, "entity_category": "diagnostic"}),
+    );
     add(
         "binary_sensor",
         "current_limiting",
@@ -659,6 +702,7 @@ pub fn publish_discovery(
         "Battery heating mode",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/heat_film"), "stat_t": format!("{base}/battery/heat_film_mode"),
+        "val_tpl": UNQUOTE,
         "options": ["auto", "on", "off"], "icon": "mdi:thermometer", "entity_category": "config"}),
     );
     add(
@@ -814,8 +858,14 @@ pub fn publish_discovery(
         })
         .collect();
     // Read by "Water in the battery cabinet", which is announced only once a
-    // cabinet has answered.
+    // cabinet has answered (or while its alarm is still active).
     covered.insert(format!("{base}/can/water_since"));
+    covered.insert(format!("{base}/can/water_switches_off"));
+    covered.insert(format!("{base}/can/water_status"));
+    // The EV mode select used to read `ev/auto_mode`, so a generated diagnostic
+    // sensor on `ev/mode` may already be retained on brokers. Keep announcing it
+    // rather than orphaning that retained config.
+    covered.remove(&format!("{base}/ev/mode"));
     ents.extend(crate::mqtt_snapshot::discovery_entries(
         st,
         prefix,
@@ -864,6 +914,20 @@ mod tests {
         assert_eq!(mode_label(&st), "optimal");
         st.policy.mode = "idle".into();
         assert_eq!(mode_label(&st), "idle");
+    }
+
+    #[test]
+    fn ev_switch_state_matches_ev_controller_phases() {
+        for (phase, expected) in [
+            ("idle", "idle"),
+            ("waking", "charging"),
+            ("starting", "charging"),
+            ("charging", "charging"),
+            ("stopping", "idle"),
+        ] {
+            assert_eq!(super::ev_switch_state(phase), expected, "{phase}");
+        }
+        assert_eq!(super::ev_switch_state("unexpected"), "idle");
     }
 
     #[test]
@@ -1028,6 +1092,84 @@ mod fan_tests {
         handle.join().unwrap()
     }
 
+    fn config_from(sent: &str, entity: &str) -> Option<serde_json::Value> {
+        let topic = format!("homeassistant/{entity}/config");
+        let rest = &sent[sent.find(&topic)? + topic.len()..];
+        let json = &rest[rest.find('{')?..];
+        serde_json::Deserializer::from_str(json)
+            .into_iter()
+            .next()?
+            .ok()
+    }
+
+    fn published_json(sent: &str, topic: &str) -> serde_json::Value {
+        // QoS 0 PUBLISH: 2-byte big-endian topic length (topic < 128 bytes), then
+        // the topic, then the payload immediately.
+        let len = char::from(u8::try_from(topic.len()).unwrap());
+        let needle = format!("\0{len}{topic}");
+        let rest = &sent[sent.rfind(&needle).expect("topic published") + needle.len()..];
+        serde_json::Deserializer::from_str(rest)
+            .into_iter()
+            .next()
+            .expect("JSON payload")
+            .expect("valid JSON payload")
+    }
+
+    #[test]
+    fn control_entities_accept_the_values_they_are_sent() {
+        let mut st = State::default();
+        st.ev.available = true;
+        st.ev.mode = "cheapest".into();
+        st.ev.auto = false;
+        st.ev.session = "waking".into();
+        st.policy.mode = "optimize".into();
+        let sent = capture_mqtt(&st);
+        let config = |entity: &str| config_from(&sent, entity).expect("entity announced");
+        // Everything the settings page accepts has to fit the number entity.
+        for limit in ["charge_limit", "discharge_limit"] {
+            let c = config(&format!("number/HMvTESTDEVICE1/{limit}"));
+            assert_eq!(c["max"], crate::config::MAX_BATTERY_POWER_W);
+            assert!(c["name"].as_str().unwrap().contains("0 = no limit"));
+        }
+        // 0 A while nothing charges.
+        assert_eq!(config("number/HMvTESTDEVICE1/ev_current")["min"], 0);
+        for text in [
+            "select/HMvTESTDEVICE1/ev_mode",
+            "switch/HMvTESTDEVICE1/ev_charging",
+            "select/HMvTESTDEVICE1/heat_film_mode",
+        ] {
+            assert_eq!(config(text)["val_tpl"], UNQUOTE, "{text}");
+        }
+        let ev_mode = config("select/HMvTESTDEVICE1/ev_mode");
+        assert_eq!(ev_mode["stat_t"], "emaldo/powercore/ev/mode");
+        assert_eq!(
+            ev_mode["options"],
+            serde_json::json!(["manual", "pv_excess", "cheapest", "scheduled"])
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/mode"),
+            serde_json::json!("cheapest")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/auto_mode"),
+            serde_json::json!("manual")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/switch_state"),
+            serde_json::json!("charging")
+        );
+        // The pre-existing diagnostic sensor on ev/mode is not orphaned.
+        assert!(config_from(&sent, "sensor/HMvTESTDEVICE1/ev_mode").is_some());
+        assert_eq!(
+            config("sensor/HMvTESTDEVICE1/derate_limit")["val_tpl"],
+            crate::discovery::TEXT
+        );
+        assert_eq!(
+            config("binary_sensor/HMvTESTDEVICE1/inverter_sleep")["val_tpl"],
+            ON_OFF
+        );
+    }
+
     #[test]
     fn water_alarm_is_announced_once_a_cabinet_answered() {
         let mut st = State::default();
@@ -1046,12 +1188,71 @@ mod fan_tests {
     }
 
     #[test]
+    fn water_switch_off_and_status_mqtt_honest_dedup_and_survive_empty_cabinets() {
+        let mut st = State::default();
+        let now = crate::telemetry::now_unix();
+        st.can.water_since = now;
+        st.can.cabinets.clear(); // all cabinets dropped from telemetry while alarm still latched
+        st.can.water_switches_off = false;
+        st.can.water_status = "switch-off NOT confirmed — retrying".into();
+        st.sleep.sleeping = false;
+        let sent = capture_mqtt(&st);
+        assert!(
+            config_from(&sent, "binary_sensor/HMvTESTDEVICE1/cabinet_water").is_some(),
+            "moisture alarm entity stays announced while water_since != 0"
+        );
+        assert!(config_from(&sent, "binary_sensor/HMvTESTDEVICE1/water_switches_off").is_some());
+        assert!(config_from(&sent, "sensor/HMvTESTDEVICE1/water_status").is_some());
+        assert_eq!(
+            sent.matches("water_switches_off/config").count(),
+            1,
+            "no duplicate discovery configs"
+        );
+        assert_eq!(
+            sent.matches("water_status/config").count(),
+            1,
+            "no duplicate status config"
+        );
+        assert_eq!(sent.matches("cabinet_water/config").count(), 1);
+        // Numeric JSON payloads are not self-delimiting in a raw TCP capture;
+        // check the exact bytes right after topic instead of StreamDeserializer.
+        let ws_topic = "emaldo/powercore/can/water_since";
+        let ws_needle = format!(
+            "\0{}{}",
+            char::from(u8::try_from(ws_topic.len()).unwrap()),
+            ws_topic
+        );
+        let ws_pos = sent.rfind(&ws_needle).expect("water_since topic published") + ws_needle.len();
+        assert!(
+            sent[ws_pos..].starts_with(&now.to_string()),
+            "water_since value published even with empty cabinets"
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/can/water_switches_off"),
+            serde_json::json!("off")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/can/water_status"),
+            serde_json::json!("switch-off NOT confirmed — retrying")
+        );
+
+        // Verified physical off during water -> water_switches_off topic flips to on.
+        st.can.water_switches_off = true;
+        st.can.water_status = "inverters switched off (all switch nodes read back 0)".into();
+        let sent2 = capture_mqtt(&st);
+        assert_eq!(
+            published_json(&sent2, "emaldo/powercore/can/water_switches_off"),
+            serde_json::json!("on")
+        );
+    }
+
+    #[test]
     fn gridrewards_entities_only_appear_when_enabled() {
         let off = capture_mqtt(&State::default());
-        assert!(
-            !off.contains("gridrewards"),
-            "disabled grid rewards stays invisible"
-        );
+        // Hand-written entities stay hidden while disabled; generated false
+        // boolean flags may still get diagnostic binary sensors.
+        assert!(config_from(&off, "sensor/HMvTESTDEVICE1/gridrewards_state").is_none());
+        assert!(config_from(&off, "switch/HMvTESTDEVICE1/gridrewards_paused").is_none());
 
         let st = State {
             grid_freq_hz: 50.02,
@@ -1068,5 +1269,11 @@ mod fan_tests {
         assert!(on.contains("grid_frequency/config"), "{on}");
         assert!(on.contains("emaldo/powercore/gridrewards/state"), "{on}");
         assert!(on.contains("emaldo/powercore/grid/freq_hz"), "{on}");
+        let pause = config_from(&on, "switch/HMvTESTDEVICE1/gridrewards_paused").unwrap();
+        assert_eq!(pause["payload_on"], "true");
+        assert_eq!(pause["payload_off"], "false");
+        assert_eq!(pause["state_on"], "on");
+        assert_eq!(pause["state_off"], "off");
+        assert_eq!(pause["val_tpl"], ON_OFF);
     }
 }

@@ -9,7 +9,9 @@
 // never reads vendor tokens or cloud plans. By default (`threshold_source` =
 // `cached_template`) it reads C1..S2 from the local on-disk server template
 // cache file (written by lce's optional vendor_cloud fetch) and falls back to
-// the c1..s2 number settings when no readable cache exists.
+// the c1..s2 number settings when no readable cache exists. `local_econ`
+// computes C1..S2 locally from M2-window price ratios, round-trip efficiency
+// and battery wear cost.
 //
 // The rule engine (`linrules`), ranked time-block allowance engine
 // (`allowance`), local relative-price formula (`vendor_prices`) and schedule
@@ -45,9 +47,17 @@ const SETTING_TEMPLATE_KIND: &str = "template_kind";
 const SETTING_DEBUG_LOGGING: &str = "debug_logging";
 
 const THRESHOLD_SOURCE_CACHED: &str = "cached_template";
+const THRESHOLD_SOURCE_ECON: &str = "local_econ";
 const THRESHOLD_SOURCE_SETTINGS: &str = "settings";
 const TEMPLATE_KIND_MAIN: &str = "main";
 const TEMPLATE_KIND_NON_PV: &str = "non_pv";
+
+// Charge-reference quantile for `local_econ` C1..S2 (20th percentile of M2-window
+// price ratios). Fixed constant: in offline backtests q0.20 was the best-performing
+// economic variant on both SE4 bill savings and FI stability, and keeping it fixed
+// avoids extra tuning knobs. Users tune round-trip losses via `round_trip_eff` and
+// wear via the existing battery wear cost setting (`wear_eur_per_kwh`).
+const ECON_CHARGE_QUANTILE: f64 = 0.20;
 
 static EVENT_LOG: std::sync::OnceLock<std::sync::Arc<crate::eventlog::EventLog>> =
     std::sync::OnceLock::new();
@@ -57,6 +67,17 @@ static EVENT_LOG: std::sync::OnceLock<std::sync::Arc<crate::eventlog::EventLog>>
 /// not registered (e.g. sidecar builds) debug lines still go to stderr.
 pub(crate) fn set_event_log(log: std::sync::Arc<crate::eventlog::EventLog>) {
     let _ = EVENT_LOG.set(log);
+}
+
+/// Directory where `vendor_cloud` writes `vendor_cloud_price_template.json`
+/// (`Store::dir()`, config-file parent). Registered from `main` with
+/// `store.dir()`: in driver role `prices::local_cache_dir()` points to
+/// `<config>/state` (spot cache files), whereas `vendor_cloud` writes to
+/// `store.dir()` — so template lookup must not rely on spot cache dir alone.
+static TEMPLATE_CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn set_template_cache_dir(dir: std::path::PathBuf) {
+    let _ = TEMPLATE_CACHE_DIR.set(dir);
 }
 
 // Stock iotVer != 1 `iostate.CalcOriginalSoc` (`0x55fca0`): input uint8 clamped
@@ -141,9 +162,11 @@ fn charge_power_cap_w(soc: f64) -> f64 {
 }
 
 // Fallback negative discharge power when the host has no load measurement or
-// forecast. On live hardware `policy.rs` follows measured house load whenever
-// Intent::Discharge has negative power; this prior only affects offline power
-// replay / plan display when load is unavailable.
+// forecast. `Vendor` marks all `Discharge` slots with `sell_w = Some(0.0)` so
+// the live host follows measured house load (stock M3P3 is
+// `fullEffortLoadWithoutSell`, which never exports battery power to the grid
+// even when host `sell_from_battery` is on); this prior only affects offline
+// power replay / plan display when load is unavailable.
 const STOCK_DISCHARGE_PRIOR_W: f64 = 1500.0;
 
 // Stock `Limp` mode values from the verified rule engine.
@@ -275,7 +298,7 @@ impl Planner for VendorPlanner {
             SettingSpec {
                 key: SETTING_THRESHOLD_SOURCE.into(),
                 label: "Threshold source (C1..S2)".into(),
-                help: "Cached server template file (default) reads vendor_cloud_price_template.json from the local spot-cache directory — a non-secret file persisted on disk by lce's optional vendor-cloud device-token template fetch (when the vendor servers connection is enabled). This planner itself never uses the network or tokens. Falls back to the manual c1/c2/s1/s2 numbers if no readable cache exists. Choose Manual C1..S2 settings to never read the cache file.".into(),
+                help: "Choose where C1/C2/S1/S2 come from. 'Published by vendor' (default) reads the local on-disk cached server template vendor_cloud_price_template.json (written by lce's optional device-token vendor-cloud fetch) and falls back to the manual c1..s2 numbers below if no readable cache exists. 'Calculated locally' computes C1=C2 and S1=S2 each run from the M2-window price ratios (20th-percentile charge reference, round-trip break-even plus battery wear), using the host's existing 'Round-trip efficiency' and 'Battery wear cost' (EUR/kWh) optimizer settings — modify battery wear cost to shift discharge thresholds. 'Manual C1..S2 settings' always uses the numbers below. This planner itself never uses network or tokens.".into(),
                 kind: SettingKind::Choice,
                 default: SettingValue::Text(THRESHOLD_SOURCE_CACHED.into()),
                 unit: String::new(),
@@ -285,7 +308,11 @@ impl Planner for VendorPlanner {
                 options: vec![
                     api::SettingOption {
                         value: THRESHOLD_SOURCE_CACHED.into(),
-                        label: "Cached server template file".into(),
+                        label: "Published by vendor (cached server template)".into(),
+                    },
+                    api::SettingOption {
+                        value: THRESHOLD_SOURCE_ECON.into(),
+                        label: "Calculated locally (break-even + wear)".into(),
                     },
                     api::SettingOption {
                         value: THRESHOLD_SOURCE_SETTINGS.into(),
@@ -297,7 +324,7 @@ impl Planner for VendorPlanner {
             SettingSpec {
                 key: SETTING_TEMPLATE_KIND.into(),
                 label: "Server template variant".into(),
-                help: "Used when threshold source is 'Cached server template file'. Stock ImportPricesTemplate imports the main PricesTemplate (TemplateType Default) when mppt.IsActive() is true and the Non-PV sub-template when false. 'Default (main template)' uses top-level c1/c2/s1/s2. 'Non-PV (sub-template)' uses the sub_template entry with type 'Non-PV' (falls back to main if none or incomplete).".into(),
+                help: "Used when threshold source is 'Published by vendor'. Stock ImportPricesTemplate imports the main PricesTemplate (TemplateType Default) when mppt.IsActive() is true and the Non-PV sub-template when false. 'Default (main template)' uses top-level c1/c2/s1/s2. 'Non-PV (sub-template)' uses the sub_template entry with type 'Non-PV' (falls back to main if none or incomplete).".into(),
                 kind: SettingKind::Choice,
                 default: SettingValue::Text(TEMPLATE_KIND_MAIN.into()),
                 unit: String::new(),
@@ -356,6 +383,53 @@ fn bool_setting(input: &api::PlannerInput, key: &str, default: bool) -> bool {
         Some(SettingValue::Bool(b)) => *b,
         _ => default,
     }
+}
+
+/// Local economic C1..S2 calculation for `threshold_source = "local_econ"`.
+///
+/// `prices` are the horizon slot prices over the M2 window and `m2` their mean in
+/// the same (per-MWh) scale, so ratios `p/m2` are unit-free and `m2` must be
+/// positive. `eta_rt` is round-trip efficiency (0.3..=1.0) and `wear_eur_kwh` is
+/// battery wear cost in currency/kWh (currency assumed EUR, matching default
+/// `prices.currency`). Charge reference ratio is the `ECON_CHARGE_QUANTILE`
+/// quantile; discharge ratio is the break-even ratio `r_c/eta_rt + wear/m2`.
+/// Returns rounded `[C1, C2, S1, S2]` with `C1 == C2` and `S1 == S2` (matching the
+/// integer server-template convention and the offline backtest formula).
+fn local_econ_thresholds(
+    prices: &[f64],
+    m2: f64,
+    eta_rt: f64,
+    wear_eur_kwh: f64,
+) -> Option<[f64; 4]> {
+    if prices.len() < 10 || !m2.is_finite() || m2 <= 0.0 || !eta_rt.is_finite() {
+        return None;
+    }
+    let mut ratios: Vec<f64> = prices
+        .iter()
+        .filter(|p| p.is_finite())
+        .map(|p| *p / m2)
+        .collect();
+    if ratios.len() < 10 {
+        return None;
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = ratios.len();
+    let pos = (n - 1) as f64 * ECON_CHARGE_QUANTILE;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let r_c = ratios[lo] + (ratios[hi] - ratios[lo]) * (pos - lo as f64);
+    let eta = eta_rt.clamp(0.3, 1.0);
+    let wear_kwh = if wear_eur_kwh.is_finite() {
+        wear_eur_kwh.max(0.0)
+    } else {
+        0.0
+    };
+    // Convert EUR/kWh wear to per-MWh to match `m2` per-MWh scale.
+    let wear_mwh = wear_kwh * 1000.0;
+    let r_s = r_c / eta + wear_mwh / m2;
+    let c = (100.0 * (r_c - 1.0).tanh()).round().clamp(-95.0, 95.0);
+    let s = (100.0 * (r_s - 1.0).tanh()).round().clamp(-95.0, 95.0);
+    Some([c, c, s, s])
 }
 
 fn text_setting(input: &api::PlannerInput, key: &str, default: &str) -> String {
@@ -435,10 +509,24 @@ fn thresholds_from_cached_doc(
     })
 }
 
+fn pick_template_cache_dir(
+    registered: Option<std::path::PathBuf>,
+    spot_cache_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    registered.or(spot_cache_dir)
+}
+
+fn production_template_cache_dir() -> Option<std::path::PathBuf> {
+    pick_template_cache_dir(
+        TEMPLATE_CACHE_DIR.get().cloned(),
+        crate::prices::local_cache_dir(),
+    )
+}
+
 /// Read only the local on-disk cache file (never network, never tokens).
 #[cfg(not(test))]
 fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
-    let dir = crate::prices::local_cache_dir()?;
+    let dir = production_template_cache_dir()?;
     thresholds_from_cache_dir(&dir, template_kind, now)
 }
 
@@ -452,7 +540,7 @@ thread_local! {
 fn load_cached_template_thresholds(template_kind: &str, now: i64) -> Option<ResolvedThresholds> {
     let dir = TEST_TEMPLATE_CACHE_DIR
         .with(|c| c.borrow().clone())
-        .or_else(crate::prices::local_cache_dir)?;
+        .or_else(production_template_cache_dir)?;
     thresholds_from_cache_dir(&dir, template_kind, now)
 }
 
@@ -1269,27 +1357,51 @@ pub fn build_vendor_plan(
     // the same slot-index offsets.
     let threshold_source = text_setting(input, SETTING_THRESHOLD_SOURCE, THRESHOLD_SOURCE_CACHED);
     let template_kind = text_setting(input, SETTING_TEMPLATE_KIND, TEMPLATE_KIND_MAIN);
-    let cached_thresholds = if threshold_source == THRESHOLD_SOURCE_CACHED {
-        load_cached_template_thresholds(&template_kind, input.now)
-    } else {
-        None
+    let manual_thresholds = |fallback_note: &str| -> (f64, f64, f64, f64, String) {
+        let desc = if fallback_note.is_empty() {
+            "manual settings".to_string()
+        } else {
+            format!("manual settings ({fallback_note})")
+        };
+        (
+            number_setting(input, SETTING_C1, STOCK_C1, -100.0, 100.0),
+            number_setting(input, SETTING_C2, STOCK_C2, -100.0, 100.0),
+            number_setting(input, SETTING_S1, STOCK_S1, -100.0, 100.0),
+            number_setting(input, SETTING_S2, STOCK_S2, -100.0, 100.0),
+            desc,
+        )
     };
-    let (c1, c2, s1, s2, thresholds_source_desc) = match cached_thresholds {
-        Some(rt) => (rt.c1, rt.c2, rt.s1, rt.s2, rt.source),
-        None => {
-            let desc = if threshold_source == THRESHOLD_SOURCE_CACHED {
-                "manual settings (no readable cached template)".to_string()
-            } else {
-                "manual settings".to_string()
-            };
-            (
-                number_setting(input, SETTING_C1, STOCK_C1, -100.0, 100.0),
-                number_setting(input, SETTING_C2, STOCK_C2, -100.0, 100.0),
-                number_setting(input, SETTING_S1, STOCK_S1, -100.0, 100.0),
-                number_setting(input, SETTING_S2, STOCK_S2, -100.0, 100.0),
-                desc,
-            )
+    let (c1, c2, s1, s2, thresholds_source_desc) = if threshold_source == THRESHOLD_SOURCE_ECON {
+        let mut econ_prices: Vec<f64> = Vec::new();
+        for (i, (ts, _)) in rels.iter().enumerate() {
+            if *ts >= t_1330 {
+                econ_prices.push(abs_prices[i]);
+            }
         }
+        let wear_in = input.wear_eur_per_kwh;
+        match local_econ_thresholds(&econ_prices, m2, input.round_trip_eff, wear_in) {
+            Some([a, b, c, d]) => {
+                let desc = format!(
+                    "local econ (q{:.2}, eta={:.2}, wear={:.4}/kWh)",
+                    ECON_CHARGE_QUANTILE,
+                    input.round_trip_eff.clamp(0.3, 1.0),
+                    if wear_in.is_finite() {
+                        wear_in.max(0.0)
+                    } else {
+                        0.0
+                    }
+                );
+                (a, b, c, d, desc)
+            }
+            None => manual_thresholds("local econ reference mean not positive"),
+        }
+    } else if threshold_source == THRESHOLD_SOURCE_CACHED {
+        match load_cached_template_thresholds(&template_kind, input.now) {
+            Some(rt) => (rt.c1, rt.c2, rt.s1, rt.s2, rt.source),
+            None => manual_thresholds("no readable cached template"),
+        }
+    } else {
+        manual_thresholds("")
     };
     let smart_setting =
         number_setting(input, SETTING_SMART_RESERVE, STOCK_SMART_DEFAULT, 5.0, 99.0);
@@ -1566,6 +1678,13 @@ pub fn build_vendor_plan(
             reserved_up_w: None,
             reserved_down_w: None,
             balancing_revenue_eur: 0.0,
+            // Stock M3P3 (`fullEffortLoadWithoutSell`) discharges to follow
+            // house load, never to sell into the grid: mark house-covering.
+            sell_w: if intent == Intent::Discharge {
+                Some(0.0)
+            } else {
+                None
+            },
         });
     }
 
@@ -2607,5 +2726,167 @@ mod tests {
         assert!(log.stats().1 > before_off);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vendor_discharge_slots_are_marked_house_covering_through_planner_run() {
+        let mut inp = fixture_input(test_local_midnight() + 12 * 3600);
+        inp.sell_from_battery = true;
+        let plan = build_vendor_plan(&inp, &spot_mwh_of(&inp)).unwrap();
+        let dis = plan
+            .slots
+            .iter()
+            .filter(|s| s.intent == Intent::Discharge)
+            .count();
+        assert!(dis > 0, "fixture should contain discharge slots");
+        for s in &plan.slots {
+            if s.intent == Intent::Discharge {
+                assert_eq!(s.sell_w, Some(0.0));
+            } else {
+                assert_eq!(s.sell_w, None);
+            }
+        }
+
+        // Full host registry path (`run` -> `from_api_plan`) keeps the marker.
+        let (host_plan, used) = crate::planners::run(PLANNER_ID, &inp);
+        assert_eq!(used, PLANNER_ID);
+        for s in &host_plan.slots {
+            if s.intent == crate::optimizer::Intent::Discharge {
+                assert_eq!(s.sell_w, Some(0.0));
+            } else {
+                assert_eq!(s.sell_w, None);
+            }
+        }
+    }
+
+    #[test]
+    fn local_econ_thresholds_pure_math_and_monotonicity() {
+        // Flat curve at ratio 1.0 with eta=1 and zero wear -> r_c = r_s = 1 -> C=0, S=0.
+        let flat = vec![100.0; 192];
+        assert_eq!(
+            local_econ_thresholds(&flat, 100.0, 1.0, 0.0),
+            Some([0.0, 0.0, 0.0, 0.0])
+        );
+        // Same flat curve with wear 0.1 currency/kWh on m2=100 currency/MWh ->
+        // wear/m2 ratio = (0.1*1000)/100 = 1.0 -> r_s = 2.0 -> S = round(100*tanh(1)) = 76.
+        let flat_w = local_econ_thresholds(&flat, 100.0, 1.0, 0.1).unwrap();
+        assert_eq!(flat_w, [0.0, 0.0, 76.0, 76.0]);
+
+        // Non-flat curve: wear raises S1 only (C2 stays identical); lower eta raises S1.
+        let curve: Vec<f64> = (0..192).map(|i| 30.0 + (i % 96) as f64 * 1.5).collect();
+        let m2 = curve.iter().sum::<f64>() / curve.len() as f64;
+        let t_w0 = local_econ_thresholds(&curve, m2, 0.90, 0.0).unwrap();
+        let t_w1 = local_econ_thresholds(&curve, m2, 0.90, 0.03).unwrap();
+        assert_eq!(t_w0[0], t_w0[1]);
+        assert_eq!(t_w0[2], t_w0[3]);
+        assert_eq!(t_w1[1], t_w0[1], "C2 must not depend on wear");
+        assert!(
+            t_w1[2] > t_w0[2],
+            "higher wear must raise S1: {} vs {}",
+            t_w1[2],
+            t_w0[2]
+        );
+
+        let t_eta_low = local_econ_thresholds(&curve, m2, 0.80, 0.0).unwrap();
+        let t_eta_high = local_econ_thresholds(&curve, m2, 0.95, 0.0).unwrap();
+        assert!(
+            t_eta_low[2] > t_eta_high[2],
+            "lower efficiency must raise break-even S1"
+        );
+
+        // Non-positive or degenerate reference mean / too few slots -> None (caller falls back).
+        let neg = vec![-50.0; 192];
+        assert!(local_econ_thresholds(&neg, -50.0, 0.9, 0.0).is_none());
+        assert!(local_econ_thresholds(&flat, 0.0, 0.9, 0.0).is_none());
+        assert!(local_econ_thresholds(&[10.0; 5], 10.0, 0.9, 0.0).is_none());
+    }
+
+    #[test]
+    fn vendor_local_econ_source_uses_host_wear_and_round_trip() {
+        fn th_from_reason(reason: &str) -> (i64, i64, i64, i64) {
+            let tail = reason.split("template C1/C2/C3/S1/S2=").nth(1).unwrap();
+            let parts: Vec<&str> = tail.split('/').collect();
+            let c1: i64 = parts[0].parse().unwrap();
+            let c2: i64 = parts[1].parse().unwrap();
+            let s1: i64 = parts[3].parse().unwrap();
+            let s2: i64 = parts[4].split(' ').next().unwrap().parse().unwrap();
+            (c1, c2, s1, s2)
+        }
+
+        let specs = VendorPlanner.settings();
+        let src_spec = specs
+            .iter()
+            .find(|s| s.key == SETTING_THRESHOLD_SOURCE)
+            .unwrap();
+        assert_eq!(src_spec.options.len(), 3);
+        assert!(src_spec
+            .options
+            .iter()
+            .any(|o| o.value == THRESHOLD_SOURCE_ECON));
+        for o in &src_spec.options {
+            assert!(!o.label.to_lowercase().contains("emaldo"));
+            assert!(!o.value.to_lowercase().contains("emaldo"));
+        }
+
+        let mut inp = fixture_input(test_local_midnight() + 12 * 3600);
+        inp.round_trip_eff = 0.90;
+        inp.wear_eur_per_kwh = 0.0;
+        inp.settings.insert(
+            SETTING_THRESHOLD_SOURCE.into(),
+            SettingValue::Text(THRESHOLD_SOURCE_ECON.into()),
+        );
+        // Deliberately set manual c1..s2 to distinctive numbers to prove local_econ ignores them.
+        for k in [SETTING_C1, SETTING_C2, SETTING_S1, SETTING_S2] {
+            inp.settings.insert(k.into(), SettingValue::Number(99.0));
+        }
+        let spot = spot_mwh_of(&inp);
+
+        let plan_w0 = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(plan_w0.reason.contains("local econ"), "{}", plan_w0.reason);
+        assert!(!plan_w0.reason.to_lowercase().contains("emaldo"));
+        let (c1_0, c2_0, s1_0, s2_0) = th_from_reason(&plan_w0.reason);
+
+        inp.wear_eur_per_kwh = 0.05;
+        let plan_w1 = build_vendor_plan(&inp, &spot).unwrap();
+        let (c1_1, c2_1, s1_1, s2_1) = th_from_reason(&plan_w1.reason);
+        assert_eq!(c2_0, c2_1, "changing battery wear cost must not change C2");
+        assert_eq!(c1_0, c1_1);
+        assert!(
+            s1_1 > s1_0 && s2_1 > s2_0,
+            "higher wear cost setting must raise S1/S2: {} vs {}",
+            s1_1,
+            s1_0
+        );
+
+        // Manual settings mode still honors the manual numbers.
+        inp.settings.insert(
+            SETTING_THRESHOLD_SOURCE.into(),
+            SettingValue::Text(THRESHOLD_SOURCE_SETTINGS.into()),
+        );
+        let plan_man = build_vendor_plan(&inp, &spot).unwrap();
+        assert!(
+            plan_man
+                .reason
+                .contains("template C1/C2/C3/S1/S2=99/99/0/99/99"),
+            "{}",
+            plan_man.reason
+        );
+    }
+
+    #[test]
+    fn template_cache_dir_prefers_registered_store_dir_over_spot_state_dir() {
+        use std::path::PathBuf;
+        assert_eq!(
+            pick_template_cache_dir(
+                Some(PathBuf::from("/etc/lce-cfg")),
+                Some(PathBuf::from("/etc/lce-cfg/state")),
+            ),
+            Some(PathBuf::from("/etc/lce-cfg"))
+        );
+        assert_eq!(
+            pick_template_cache_dir(None, Some(PathBuf::from("/spot/state"))),
+            Some(PathBuf::from("/spot/state"))
+        );
+        assert_eq!(pick_template_cache_dir(None, None), None);
     }
 }

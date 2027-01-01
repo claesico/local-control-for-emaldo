@@ -450,17 +450,13 @@ fn benchmark(
         return Err("stop active balancing tasks before running the bus benchmark".into());
     }
     let samples = pick_i64(v, &["samples"]).unwrap_or(8).clamp(1, 30) as usize;
-    let target_w = ctrl
-        .status()
-        .verified
-        .get(&crate::regs::hs_control::MAX_POWER)
-        .copied()
-        .unwrap_or(0);
+    let set_reg = ctrl.setpoint_register();
+    let target_w = ctrl.status().verified.get(&set_reg).copied().unwrap_or(0);
     let mut times = Vec::with_capacity(samples);
     for _ in 0..samples {
         let before = ctrl.status().write_count;
         ctrl.request_system_fast_verified(
-            crate::regs::hs_control::MAX_POWER,
+            set_reg,
             target_w,
             "gridrewards-bench",
             "bus latency benchmark (holding current setpoint)",

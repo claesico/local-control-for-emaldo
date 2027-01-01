@@ -605,17 +605,6 @@ pub fn export_jsonl(dir: &Path, raw_days: u64) -> String {
     out
 }
 
-fn current_price(t: &TelemStore) -> f64 {
-    let st = t.current();
-    let now = crate::telemetry::now_unix() as i64;
-    st.prices
-        .next_slots
-        .iter()
-        .rfind(|s| s.start as i64 <= now + 900)
-        .map(|s| s.eur_kwh)
-        .unwrap_or(0.0)
-}
-
 /// Spot price of the quarter-hour that contains `t`, EUR/kWh (0 when the
 /// price list does not cover it).
 pub fn spot_now(st: &crate::telemetry::State, t: i64) -> f64 {
@@ -658,7 +647,7 @@ pub fn start(
                         grid: st.grid.net_w + crate::telemetry::display_car_w(&st),
                         pv: st.pv.power_w,
                         load: st.load.net_w + crate::telemetry::display_car_w(&st),
-                        price: current_price(&telem),
+                        price: spot_now(&st, slot),
                         keepon: st.keepon_w,
                         veh: st.vehicle_w,
                         sp: st.policy.setpoint_w as f64,
@@ -733,6 +722,29 @@ mod tests {
             veh: 0.0,
             sp: 0.0,
             sleep: false,
+        }
+    }
+
+    #[test]
+    fn recorded_price_is_the_running_quarters() {
+        let quarter = |start: u64, eur_kwh: f64| crate::telemetry::PriceSlot {
+            start,
+            local_hhmm: String::new(),
+            eur_kwh,
+            estimated: false,
+        };
+        let mut st = crate::telemetry::State::default();
+        st.prices.next_slots = vec![quarter(900, 0.10), quarter(1800, 0.20)];
+        // Every 5-minute sample of a quarter carries that quarter's price.
+        for (t, price) in [
+            (600, 0.0),
+            (900, 0.10),
+            (1200, 0.10),
+            (1500, 0.10),
+            (1800, 0.20),
+            (2700, 0.0),
+        ] {
+            assert_eq!(spot_now(&st, t), price, "sample at {t}");
         }
     }
 

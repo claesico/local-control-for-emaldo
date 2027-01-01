@@ -47,7 +47,9 @@ pub struct Prices {
     pub version_today: Option<i64>,
     pub version_tomorrow: Option<i64>,
     pub fetched_at: i64,
-    /// 96 slots for today then 96 for tomorrow (if known), sorted by start.
+    /// The local day's slots then the 96 of tomorrow's delivery day (if
+    /// known), sorted by start. East of Central European time the local day
+    /// begins in yesterday's delivery day, so those slots are here too.
     pub slots: Vec<Slot>,
 }
 
@@ -281,8 +283,10 @@ pub fn day(
 /// Refresh today (+ tomorrow when published) into one `Prices` object.
 /// Also fetches yesterday's day file once into the per-day cache when it is
 /// not already cached (local planners' M1 reference window spans yesterday
-/// 13:30 to today 24:00 local); yesterday's slots are not part of the
-/// returned `Prices`.
+/// 13:30 to today 24:00 local). Of yesterday's slots only those that fall on
+/// the local date today are part of the returned `Prices`: a delivery day runs
+/// midnight to midnight Central European time, which is 01:00 to 01:00 in
+/// Finland and the Baltics, so their first hour is in yesterday's file.
 /// `offset_secs` is the local UTC offset used to key delivery days.
 /// Delete per-day price cache files (`prices-<area>-YYYY-MM-DD.json`) whose
 /// date is older than `keep_days` relative to `today`. The `-latest.json`
@@ -318,9 +322,21 @@ pub fn refresh_keep(
     currency: &str,
     offset_secs: i64,
     keep_days: u64,
-    mut fetcher: impl FnMut(&str) -> Result<String, String>,
+    fetcher: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Prices, String> {
     let now = timectl::now_unix();
+    refresh_at(now, dir, area, currency, offset_secs, keep_days, fetcher)
+}
+
+fn refresh_at(
+    now: i64,
+    dir: &Path,
+    area: &str,
+    currency: &str,
+    offset_secs: i64,
+    keep_days: u64,
+    mut fetcher: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Prices, String> {
     let today = timectl::date_string(now, offset_secs);
     let tomorrow = timectl::date_string(now + 86400, offset_secs);
 
@@ -342,15 +358,13 @@ pub fn refresh_keep(
     // unavailable yesterday never fails the today/tomorrow refresh.
     let today_days = timectl::ymd_to_unix_days_from_str(&today).unwrap_or(0);
     let yesterday = timectl::date_string((today_days - 1) * 86_400, 0);
-    if matching_day(
-        &cache_path(dir, area, &yesterday),
-        area,
-        currency,
-        &yesterday,
-    )
-    .is_none()
-    {
-        let _ = day(dir, area, currency, &yesterday, &mut fetcher);
+    if let Ok(yslots) = published_day(dir, area, currency, &yesterday, &mut fetcher) {
+        // The local day's first hour, where the delivery day starts later.
+        slots.extend(
+            yslots
+                .into_iter()
+                .filter(|s| timectl::date_string(s.start, offset_secs) == today),
+        );
     }
 
     // Tomorrow is optional: before ~13:00 the API 400s / returns no slots.
@@ -477,7 +491,18 @@ pub fn range(
     for day_number in first..=last {
         let date = timectl::date_string(day_number * 86_400, 0);
         match published_day(dir, area, currency, &date, &mut fetcher) {
-            Ok(found) => slots.extend(found),
+            Ok(found) => {
+                // East of Central European time the local day starts up to an
+                // hour before its delivery day: that hour is in the day before.
+                let gap = found.first().map_or(0, |s| s.start - from);
+                if day_number == first && (1..=3600).contains(&gap) {
+                    let before = timectl::date_string((first - 1) * 86_400, 0);
+                    if let Ok(tail) = published_day(dir, area, currency, &before, &mut fetcher) {
+                        slots.extend(tail);
+                    }
+                }
+                slots.extend(found);
+            }
             Err(_) => missing.push(date),
         }
     }
@@ -820,6 +845,37 @@ fn median(vals: &mut [f64]) -> f64 {
     }
 }
 
+/// The slots the planner sees at `now`: the running one and all known later
+/// ones, then today's mirrored for tomorrow while that is unpublished.
+fn upcoming(p: &Prices, offset: Option<i64>, now: i64) -> Vec<crate::telemetry::PriceSlot> {
+    let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
+    let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
+        start: s.start as u64,
+        local_hhmm: timectl::local_hhmm(s.start, offset_at(offset, s.start)),
+        eur_kwh: s.eur_kwh(),
+        estimated,
+    };
+    let mut next: Vec<crate::telemetry::PriceSlot> = p
+        .slots
+        .iter()
+        .filter(|s| in_window(s.start))
+        .take(192)
+        .map(|s| to_slot(s, false))
+        .collect();
+    if p.tomorrow.is_none() {
+        // Where the delivery day ends after local midnight, tomorrow's first
+        // hour is already published: the estimate starts after it.
+        let known = next.last().map_or(0, |s| s.start as i64);
+        next.extend(
+            estimated_tomorrow(p, offset_at(offset, p.fetched_at))
+                .iter()
+                .filter(|s| s.start > known && in_window(s.start))
+                .map(|s| to_slot(s, true)),
+        );
+    }
+    next
+}
+
 fn publish(
     telem: &crate::telemetry::Store,
     p: &Prices,
@@ -839,28 +895,7 @@ fn publish(
                 .collect()
         })
         .unwrap_or_default();
-    let in_window = |start: i64| start + 900 > now && start <= now + 48 * 3600;
-    let to_slot = |s: &Slot, estimated: bool| crate::telemetry::PriceSlot {
-        start: s.start as u64,
-        local_hhmm: timectl::local_hhmm(s.start, offset_at(offset, s.start)),
-        eur_kwh: s.eur_kwh(),
-        estimated,
-    };
-    let mut next: Vec<crate::telemetry::PriceSlot> = p
-        .slots
-        .iter()
-        .filter(|s| in_window(s.start))
-        .take(192)
-        .map(|s| to_slot(s, false))
-        .collect();
-    if p.tomorrow.is_none() {
-        next.extend(
-            estimated_tomorrow(p, offset_at(offset, p.fetched_at))
-                .iter()
-                .filter(|s| in_window(s.start))
-                .map(|s| to_slot(s, true)),
-        );
-    }
+    let next = upcoming(p, offset, now);
     telem.update(|st| {
         st.prices = crate::telemetry::PricesState {
             enabled: true,
@@ -887,6 +922,92 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finland in winter (UTC+2): midnight on 2026-12-31 there, and the API's
+    /// answers, whose delivery days start at 23:00 UTC the day before. Each
+    /// quarter's price is its own number in the delivery day plus 1000 times
+    /// the day of the month.
+    const FI_OFFSET: i64 = 7200;
+
+    fn fi_midnight() -> i64 {
+        parse_utc("2026-12-30T22:00:00Z").unwrap()
+    }
+
+    fn fi_api(last_published: &str) -> impl FnMut(&str) -> Result<String, String> + '_ {
+        move |url| {
+            let date = url.split("date=").nth(1).unwrap()[..10].to_string();
+            if date.as_str() > last_published {
+                return Ok(String::new());
+            }
+            let first = timectl::ymd_to_unix_days_from_str(&date).unwrap() * 86_400 - 3600;
+            let base = date[8..].parse::<i64>().unwrap() * 1000;
+            let entries: Vec<String> = (0..96)
+                .map(|q| {
+                    let t = first + q * 900;
+                    format!(
+                        r#"{{"deliveryStart":"{}T{}:00Z","entryPerArea":{{"FI":{}.0}}}}"#,
+                        timectl::date_string(t, 0),
+                        timectl::local_hhmm(t, 0),
+                        base + q
+                    )
+                })
+                .collect();
+            Ok(format!(r#"{{"multiAreaEntries":[{}]}}"#, entries.join(",")))
+        }
+    }
+
+    fn fi_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lce-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn first_local_hour_has_prices_where_the_delivery_day_starts_later() {
+        let dir = fi_dir("first-hour");
+        let midnight = fi_midnight();
+        for (minute, price) in [(0, 30_092.0), (50, 30_095.0), (60, 31_000.0)] {
+            let now = midnight + minute * 60;
+            let p = refresh_at(now, &dir, "FI", "EUR", FI_OFFSET, 3, fi_api("2026-12-31")).unwrap();
+            assert_eq!(p.today, "2026-12-31");
+            let next = upcoming(&p, Some(FI_OFFSET), now);
+            assert_eq!(next[0].start as i64, now - now.rem_euclid(900));
+            assert_eq!(next[0].eur_kwh, price / 1000.0, "minute {minute}");
+            assert!(next.windows(2).all(|w| w[1].start == w[0].start + 900));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_published_first_hour_of_tomorrow_is_not_estimated() {
+        let dir = fi_dir("estimate");
+        let now = fi_midnight() + 9 * 3600;
+        let p = refresh_at(now, &dir, "FI", "EUR", FI_OFFSET, 3, fi_api("2026-12-31")).unwrap();
+        assert_eq!(p.tomorrow, None);
+        // The local day in full, plus the hour the delivery day runs past it.
+        assert_eq!(p.slots.len(), 100);
+        assert_eq!(p.slots[0].start, fi_midnight());
+        let next = upcoming(&p, Some(FI_OFFSET), now);
+        assert!(next.windows(2).all(|w| w[1].start == w[0].start + 900));
+        let tomorrow = (fi_midnight() + 86_400) as u64;
+        let first_estimate = next.iter().find(|s| s.estimated).unwrap();
+        assert_eq!(first_estimate.start, tomorrow + 3600);
+        assert_eq!(next.last().unwrap().start, tomorrow + 86_400 - 900);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_from_local_midnight_includes_the_first_hour() {
+        let dir = fi_dir("range-first-hour");
+        let from = fi_midnight();
+        let span = (from, from + 86_400);
+        let (slots, missing) = range(&dir, "FI", "EUR", FI_OFFSET, span, fi_api("2026-12-31"));
+        assert!(missing.is_empty());
+        assert_eq!(slots.len(), 96);
+        assert_eq!((slots[0].start, slots[0].eur_mwh), (from, 30_092.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn day_body(start: &str) -> String {
         format!(

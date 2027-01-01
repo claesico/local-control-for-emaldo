@@ -1,3 +1,43 @@
+## v0.40.6 — 2027-01-01
+
+Patch release superseding `v0.40.5` (whose tag was pushed minutes earlier, had
+its release workflow **cancelled before any GitHub Release or asset was
+published**, and had its unreleased tag removed so the corrected lockout script
+is never distributed under the old tag). Everything in the `v0.40.5` notes
+below (merged PRs **#84, #85, #86** with review fixes, issue #88 vendor-lockout
+script and docs, web/driver protection banner, `files.emaldo.com` host list,
+0 W missing-slot hold; **PR #87 NOT merged**) is part of `v0.40.6` on `main`.
+
+- **Live-unit fixes to `vendor-lockout.sh` (found by read-only inspection of a
+  real Power Core before applying the lockout on it):**
+  - `iot-v2-release` `postinst` installs standalone copies
+    `/usr/bin/rootfsd-upgrade`, `/usr/bin/rootfsd-downgrade` and
+    `/usr/bin/rootfsd-check` **outside `dpkg -L` manifests**, and creates
+    `/etc/cron.daily/rootfsd-upgrade` as a symlink to `/usr/bin/rootfsd-upgrade`.
+    These `/usr/bin` script copies (and `/usr/bin/rootfsd-common` if present)
+    are now included in `config-backup.tar`, deleted by `apply` and verified
+    absent by `status`, and restored from `config-backup.tar` by `restore`
+    (they are small scripts in config backup, not `deleted-files.txt` ELF
+    payloads required from a full rootfs archive).
+  - Older takeovers that used the rename workaround still leave executable
+    `/root/bin/monitor.disabled` and `/root/bin/monitor-dog.disabled` files;
+    these are now backed up in `config-backup.tar` and deleted by `apply` (and
+    restored by `restore` from config backup), while `deleted-files.txt` still
+    tracks only the four `/root/bin` ELF payloads expected in a pre-takeover
+    rootfs archive (so pre-rename archives still pass completeness checks).
+  - `stop_running_rootfsd` also matches running `/usr/bin/rootfsd-*` and
+    relative `rootfsd-upgrade`/`rootfsd-downgrade` invocations (never signals
+    dpkg/apt mid-transaction).
+  - `restore_config_backup` (and `config-missing` removal) now clears immutable
+    flags on **parent directories** as well as target files before unlinking
+    (needed when `/root/bin` itself has `chattr +i`), re-applying original
+    flags afterwards.
+  - New tests mirror the symlinked cron entry and `.disabled` binaries, verify
+    stock `dpkg`/`logrotate` cron jobs survive, test immutable parent dirs in
+    `restore`, and verify restore from NAS-style tar member names
+    (`root/bin/...` without `./` or `/` prefix, even with only the four
+    deleted executables present).
+
 ## v0.40.5 — 2027-01-01
 
 Patch release: merges reviewed PRs **#84** (Finland/Baltics local hour after

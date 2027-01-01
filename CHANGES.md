@@ -1,3 +1,51 @@
+## v0.40.7 — 2027-01-01
+
+Patch release superseding `v0.40.6` (published shortly earlier; its driver
+binary Rust code is identical to `v0.40.7`, but its bundled
+`vendor-lockout.sh` had a shell `set -e` status bug that aborted online
+`apply` early — use `v0.40.7` for the lockout script). Everything in the
+`v0.40.5`/`v0.40.6` notes below is included on `main` in `v0.40.7` (merged
+PRs **#84, #85, #86** with review fixes, issue #88 vendor lockout and takeover
+guide, protection banner, `files.emaldo.com` host list, missing-slot 0 W hold;
+**PR #87 NOT merged**). `v0.40.5` was never published as a GitHub release.
+
+- **Lockout online `set -e` abort fixed and tested on real hardware:**
+  - `kill_vendor_binary_processes` ended its `for sig in TERM KILL` loop with
+    `[ "$sig" = TERM ] && sleep 1`, which returns status `1` on the `KILL`
+    iteration; as the function's last command under `set -e`, it aborted
+    `apply` during Phase 2 — **after** writing the filtered root key and
+    validated sshd drop-in, and **before** stopping vendor units or deleting
+    any vendor files. Replaced that and all other loop-final `[ ] &&`
+    assignments/unlinks (`check_status` enablement-link counters, extra cron
+    checks, `bins_gone`, `cleanup`, restore staging removal) with `if` blocks
+    that return `0`, and made `cleanup` explicitly `return 0`.
+  - Test coverage gap closed: previous online tests stubbed out the process
+    functions and/or called `do_apply`/`check_status` in contexts where `set -e`
+    behavior differed. Added `PROC_ROOT` (default `/proc`) so tests run the
+    **real, unstubbed** `apt_dpkg_busy`, `stop_running_rootfsd` and
+    `kill_vendor_binary_processes` against synthetic process entries with the
+    shell `kill` builtin shadowed by a logging-only function (zero real
+    signals possible), and run `do_apply`/`check_status` directly under
+    `set -e` via `sh -s`. All 15 lockout tests pass.
+  - **Verified on a live Power Core:** applying this exact script completed
+    lockout and `vendor-lockout.sh status` returned `OK` with zero deleted
+    vendor remnants, `emaldo-access.service` removed, all 8 installed
+    `iot-v2-*` packages held and maintainer scripts no-op'd, while the
+    running `lce-driver` PID and a long-running `tail`/`awk`/`grep` logging
+    pipeline all kept their original PIDs and never stopped.
+- **APT `_apt` DNS and soft-failure reporting:**
+  - A root-only `0600` `/etc/resolv.conf` (left over from earlier bridge setup)
+    let root `getent` resolve while APT's unprivileged `_apt` worker failed
+    with `Temporary failure resolving`. `apply` now restores standard Debian
+    `0644` permissions when world-read is missing (nameservers unchanged;
+    original mode saved in `config-backup.tar` and restored by `restore`).
+  - `apt-get update` can exit `0` while printing `Err:` / `Failed to fetch` and
+    ignoring missing indexes; script now checks both exit status and output
+    and prints a clear `WARNING:` on either. With `resolv.conf` at `0644`,
+    normal unmodified `apt-get update` with default `_apt` sandbox passed on
+    the live unit, and `apt-cache policy` showed `iot-v2-*` with only
+    `/var/lib/dpkg/status` versions. Docs corrected accordingly.
+
 ## v0.40.6 — 2027-01-01
 
 Patch release superseding `v0.40.5` (whose tag was pushed minutes earlier, had

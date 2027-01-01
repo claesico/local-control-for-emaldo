@@ -589,9 +589,16 @@ Options reference (`apply`):
      (including `/usr/share/keyrings/emaldo.gpg`, all backed up for restore).
    - Runs `apt-mark hold` on installed `iot-v2-*` packages online (recording
      which were already held so `restore` only unholds the ones lockout added).
-   - Runs a best-effort `apt-get update` (skipping desktop icon indexes and
-     translations to save bandwidth) against the official Debian sources. If
-     the network is down it prints a warning — lockout itself still succeeds.
+   - Checks `/etc/resolv.conf` permissions and restores standard Debian
+     `0644` if it was root-only `0600` (field-verified on a Power Core: `0600`
+     let root `getent` resolve while APT's unprivileged `_apt` worker failed
+     with "Temporary failure resolving"; nameservers are never changed and
+     original mode is restored by `restore`). Runs a best-effort
+     `apt-get update` (skipping desktop icon indexes and translations to save
+     bandwidth) against the official Debian sources. APT sometimes exits `0`
+     even when it prints `Err:` / `Failed to fetch`, so the script checks both
+     exit code and output and prints a `WARNING:` if any index failed — lockout
+     itself still succeeds.
      **It never runs** `apt-get upgrade`, `dist-upgrade`, `autoremove`,
      `apt-get install -f`, `dpkg -i`, or package remove/purge, and never disables
      APT's signature or expiry checks.
@@ -718,7 +725,7 @@ systemctl is-active emaldo-access.service         # inactive (unless you passed 
 pgrep -x app                                      # no output
 ls /root/bin/app /root/bin/monitor /etc/cron.daily/rootfsd-upgrade 2>&1   # No such file
 grep -c 'emaldo' /etc/apt/sources.list           # 0
-apt-cache policy iot-v2-release iot-v2-monitor iot-v2-mcu iot-v2-setting  # no Candidate versions
+apt-cache policy iot-v2-release iot-v2-monitor iot-v2-mcu iot-v2-setting  # only 100 /var/lib/dpkg/status lines, no repo URLs
 getent ahostsv4 files.emaldo.com | head -1       # 0.0.0.0 ... (pinned locally, not a vendor IP)
 ```
 

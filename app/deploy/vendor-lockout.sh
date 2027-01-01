@@ -113,6 +113,8 @@ fi
 ROOT=${ROOT%/}
 [ -n "$ROOT" ] || ROOT=/
 if [ "$ROOT" = "/" ]; then OFFLINE=0; else OFFLINE=1; fi
+# Procfs mount point (override only used by tests of process-matching helpers).
+PROC_ROOT=${PROC_ROOT:-/proc}
 
 target() {
     case "$1" in /*) ;; *) echo "internal non-absolute path: $1" >&2; return 1 ;; esac
@@ -140,9 +142,10 @@ STAGE_DIR=""
 STAGE_PAYLOAD=""
 
 cleanup() {
-    [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
-    [ -n "$STAGE_PAYLOAD" ] && [ -d "$STAGE_PAYLOAD" ] && rm -rf "$STAGE_PAYLOAD"
-    [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ] && rm -rf "$TMP_WORK"
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR" || true; fi
+    if [ -n "$STAGE_PAYLOAD" ] && [ -d "$STAGE_PAYLOAD" ]; then rm -rf "$STAGE_PAYLOAD" || true; fi
+    if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then rm -rf "$TMP_WORK" || true; fi
+    return 0
 }
 trap cleanup 0
 trap 'exit 1' 1 2 15
@@ -430,6 +433,25 @@ vendor_cloud_enabled() {
     }' "$conf"
 }
 
+# Standard Debian /etc/resolv.conf is 0644. A 0600 root-only file breaks DNS for
+# non-root clients — including APT's _apt HTTP worker (field-verified on a Power
+# Core where root getent worked while apt-get failed to resolve). Permission
+# bits only; nameservers are not changed, original mode is in config backup.
+ensure_resolv_conf_readable() {
+    local rc mode other_digit
+    rc=$(target /etc/resolv.conf)
+    [ -f "$rc" ] || return 0
+    [ ! -L "$rc" ] || return 0
+    mode=$(stat -c '%a' "$rc" 2>/dev/null || echo 644)
+    other_digit=$(printf '%s' "$mode" | tail -c 1)
+    case "$other_digit" in
+        4|5|6|7) return 0 ;;
+    esac
+    clear_immutable /etc/resolv.conf
+    chmod 0644 "$rc"
+    note "network: restored 0644 permissions on /etc/resolv.conf (was mode $mode, unreadable by APT _apt/non-root DNS clients); nameservers unchanged"
+}
+
 # Stale bridge local-mode leftover: /etc/resolv.conf points at 127.0.0.1 but no
 # resolver listens on :53, which breaks Nordpool/Debian/GitHub DNS. Only repair
 # from LCE's own saved state/resolv.conf.bak (or clear a pure managed block) and
@@ -704,8 +726,8 @@ neutralize_rc_local() {
 
 # /proc helpers: never use pkill -f or pgrep -f.
 apt_dpkg_busy() {
-    local name p
-    for p in /proc/[0-9]*/comm; do
+    local p name
+    for p in "$PROC_ROOT"/[0-9]*/comm; do
         [ -r "$p" ] || continue
         name=$(cat "$p" 2>/dev/null || true)
         case "$name" in dpkg|apt|apt-get) return 0 ;; esac
@@ -714,7 +736,7 @@ apt_dpkg_busy() {
 }
 
 stop_running_rootfsd() {
-    local i pid args IFS d
+    local i d pid args
     [ "$OFFLINE" = 0 ] || return 0
     i=0
     while apt_dpkg_busy; do
@@ -723,8 +745,8 @@ stop_running_rootfsd() {
         sleep 2
     done
     : > "$TMP_WORK/rootfsd-pids"
-    for d in /proc/[0-9]*; do
-        pid=${d#/proc/}
+    for d in "$PROC_ROOT"/[0-9]*; do
+        pid=${d#"$PROC_ROOT"/}
         [ "$pid" = "$$" ] && continue
         [ -r "$d/cmdline" ] || continue
         args=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null || true)
@@ -743,15 +765,16 @@ stop_running_rootfsd() {
         die "a package transaction started while stopping rootfsd; resumed updater, nothing deleted"
     fi
     while IFS= read -r pid; do kill -KILL "$pid" 2>/dev/null || true; done < "$TMP_WORK/rootfsd-pids"
+    return 0
 }
 
 kill_vendor_binary_processes() {
-    local pid exe sig d
+    local sig d pid exe
     [ "$OFFLINE" = 0 ] || return 0
     pkill -x app >/dev/null 2>&1 || true
     for sig in TERM KILL; do
-        for d in /proc/[0-9]*; do
-            pid=${d#/proc/}
+        for d in "$PROC_ROOT"/[0-9]*; do
+            pid=${d#"$PROC_ROOT"/}
             [ "$pid" = "$$" ] && continue
             exe=$(readlink "$d/exe" 2>/dev/null || true)
             exe=${exe%" (deleted)"}
@@ -761,8 +784,9 @@ kill_vendor_binary_processes() {
                     ;;
             esac
         done
-        [ "$sig" = TERM ] && sleep 1
+        if [ "$sig" = TERM ]; then sleep 1; fi
     done
+    return 0
 }
 
 stop_vendor_units_online() {
@@ -914,7 +938,7 @@ check_status() {
         if [ -e "$full" ] || [ -L "$full" ]; then upd_found=1; fi
     done
     extra_cron=$(collect_extra_cron_files)
-    [ -n "$extra_cron" ] && upd_found=1
+    if [ -n "$extra_cron" ]; then upd_found=1; fi
     if grep -qiE 'rootfsd-|files\.emaldo\.com' "$(target /etc/crontab)" 2>/dev/null; then
         upd_found=1
     fi
@@ -924,7 +948,7 @@ check_status() {
     # 3. Vendor executables and dangerous unit files gone.
     bins_gone=1
     for rel in $VENDOR_BINS; do
-        [ -e "$(target "$rel")" ] || [ -L "$(target "$rel")" ] && bins_gone=0
+        if [ -e "$(target "$rel")" ] || [ -L "$(target "$rel")" ]; then bins_gone=0; fi
     done
     [ "$bins_gone" = 1 ] && ok_line "vendor app/monitor/monitor-dog/ota executables deleted" \
         || bad_line "one or more vendor executables still exist"
@@ -953,7 +977,7 @@ check_status() {
         for wd in "$d"/*.wants "$d"/*.requires; do
             [ -d "$wd" ] || continue
             for n in monitor.service monitor-dog.service; do
-                [ -L "$wd/$n" ] && links=$((links + 1))
+                if [ -L "$wd/$n" ]; then links=$((links + 1)); fi
             done
             if [ "$KA" = 0 ] && [ -L "$wd/emaldo-access.service" ]; then links=$((links + 1)); fi
         done
@@ -1013,7 +1037,7 @@ check_status() {
     # 7. Diag accounts and sudoers.
     sd=$(target /etc/sudoers.d)
     dsudo=0
-    for f in "$sd"/diagchan-*; do [ -f "$f" ] && dsudo=1; done
+    for f in "$sd"/diagchan-*; do if [ -f "$f" ]; then dsudo=1; fi; done
     [ "$dsudo" = 0 ] || bad_line "diagchan-* sudoers files still present"
     pw=$(target /etc/passwd)
     sh=$(target /etc/shadow)
@@ -1086,6 +1110,7 @@ mcu_mod_status() {
 
 do_apply() {
     local CODENAME pw shadow SSHD_BIN OLDIFS IFS b BACKUPS_PARENT BASE n sshd_cfg
+    local apt_rc
     local sshd_mode
     local ok_sshd eff k r apt_d abs d explicit_units OFS pw_mode sh_mode home u pub f
     local sub rel wd
@@ -1394,6 +1419,7 @@ EOF
     fi
 
     repair_stale_loopback_resolver
+    ensure_resolv_conf_readable
 
     note ""
     if check_status; then
@@ -1404,13 +1430,24 @@ EOF
 
     if [ "$OFFLINE" = 0 ] && [ "$SKIP_APT_UPDATE" = 0 ]; then
         note "apt: running apt-get update against official Debian sources (never upgrade)"
+        apt_rc=0
         if command -v timeout >/dev/null 2>&1; then
-            timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::Languages=none -o 'Acquire::IndexTargets::deb::Icons::DefaultEnabled=false' update || \
-                echo "WARNING: apt-get update failed (offline/DNS?); sources are switched—retry manually when online." >&2
+            timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
+                -o Acquire::Languages=none -o 'Acquire::IndexTargets::deb::Icons::DefaultEnabled=false' \
+                update > "$TMP_WORK/apt-update.out" 2>&1 || apt_rc=$?
         else
-            apt-get -o Acquire::Retries=1 -o Acquire::Languages=none -o 'Acquire::IndexTargets::deb::Icons::DefaultEnabled=false' update || \
-                echo "WARNING: apt-get update failed; retry manually when online." >&2
+            apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
+                -o Acquire::Languages=none -o 'Acquire::IndexTargets::deb::Icons::DefaultEnabled=false' \
+                update > "$TMP_WORK/apt-update.out" 2>&1 || apt_rc=$?
         fi
+        cat "$TMP_WORK/apt-update.out"
+        # apt-get can exit 0 while reporting "Err:" / "Failed to fetch" and
+        # ignoring missing indexes; treat both non-zero rc and fetch errors as
+        # a failed fetch so a warning is never silently skipped.
+        if [ "$apt_rc" != 0 ] || grep -Eq '^Err:|Failed to fetch' "$TMP_WORK/apt-update.out"; then
+            echo "WARNING: apt-get update did not fetch all official Debian indexes (rc=$apt_rc); sources and lockout are still applied—fix DNS/network and run 'apt-get update' manually." >&2
+        fi
+        apt_out_clean=1
     fi
 
     note ""
@@ -1500,7 +1537,9 @@ do_restore() {
             cp -a "$STAGE_PAYLOAD/$rel" "$full"
         done < "$MAP_FILE"
     fi
-    [ -n "$STAGE_PAYLOAD" ] && [ -d "$STAGE_PAYLOAD" ] && rm -rf "$STAGE_PAYLOAD"
+    if [ -n "$STAGE_PAYLOAD" ] && [ -d "$STAGE_PAYLOAD" ]; then
+        rm -rf "$STAGE_PAYLOAD"
+    fi
     STAGE_PAYLOAD=""
 
     # Handover safety: never leave lce-driver enabled at boot next to restored,

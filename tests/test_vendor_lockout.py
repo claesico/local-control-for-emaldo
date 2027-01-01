@@ -553,6 +553,16 @@ class VendorLockoutTests(unittest.TestCase):
         # Backup directory itself is retained for audit.
         self.assertTrue(bdir2.exists())
 
+    def test_restrictive_resolv_conf_mode_fixed_and_restorable(self):
+        wfile(self.root, "etc/resolv.conf", "nameserver 192.168.50.1\n", 0o600)
+        bdir = self.apply()
+        self.assertEqual(rmode(self.root / "etc/resolv.conf"), 0o644)
+        self.assertEqual((self.root / "etc/resolv.conf").read_text(), "nameserver 192.168.50.1\n")
+        self.status(check=True)
+        # Restore brings back original mode 0600 and contents from config tar.
+        self.run_script("restore", "--from", bdir, "--yes")
+        self.assertEqual(rmode(self.root / "etc/resolv.conf"), 0o600)
+
     def test_stale_loopback_resolver_repair(self):
         # Case 1: dead 127.0.0.1 pin + valid backup -> repaired offline, left writable.
         wfile(self.root, "etc/resolv.conf", "nameserver 127.0.0.1\n")
@@ -709,6 +719,86 @@ class VendorLockoutTests(unittest.TestCase):
             self.assertEqual((self.root / rel).read_bytes(), before[rel][1])
             self.assertEqual(rmode(self.root / rel), before[rel][2])
 
+    def test_real_process_functions_with_fake_proc_and_set_e(self):
+        # Uses real apt_dpkg_busy, stop_running_rootfsd and kill_vendor_binary_processes
+        # (NOT stubbed), with fake PROC_ROOT and shell kill() shadowed to only log.
+        fakeproc = self.tmp / "fakeproc"
+        def proc_entry(pid: int, comm: str, cmdline: str | None = None, exe: str | None = None):
+            d = fakeproc / str(pid)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "comm").write_text(comm + "\n")
+            if cmdline is not None:
+                (d / "cmdline").write_bytes(cmdline.encode().replace(b" ", b"\x00") + b"\x00")
+            if exe is not None:
+                (d / "exe").symlink_to(exe)
+
+        # Logger-like and sshd processes must never be matched or signalled.
+        proc_entry(501, "tail", "tail -F /root/emaldo-local/driver-stderr.log", "/usr/bin/tail")
+        proc_entry(502, "grep", "grep --line-buffered dbg", "/usr/bin/grep")
+        proc_entry(503, "sshd", "sshd: root@pts/0", "/usr/sbin/sshd")
+        # Vendor rootfsd bash script + monitor binary processes should be targeted.
+        proc_entry(601, "bash", "/bin/bash /usr/bin/rootfsd-upgrade", "/usr/bin/bash")
+        proc_entry(602, "monitor", "/root/bin/monitor", "/root/bin/monitor")
+        # dpkg busy test uses a separate comm entry added later.
+
+        body = (
+            f'export PROC_ROOT="{fakeproc}"\n'
+            f'ROOT="{self.root}"; OFFLINE=0\n'
+            f'TMP_WORK="{self.tmp / "pw-tmp"}"; mkdir -p "$TMP_WORK"\n'
+            # Source library before overriding kill? Source first then override below.
+        )
+        harness = (
+            'set -eu\n'
+            'VENDOR_LOCKOUT_LIB_ONLY=1\n'
+            'VENDOR_LOCKOUT_LIB_ONLY=1\n'
+            f'PROC_ROOT="{fakeproc}" . "{SCRIPT}"\n'
+            f'PROC_ROOT="{fakeproc}"\n'
+            f'ROOT="{self.root}"\n'
+            'OFFLINE=0\n'
+            f'TMP_WORK="{self.tmp / "pw-tmp"}"; mkdir -p "$TMP_WORK"\n'
+            'kill() { echo "stub-kill $*" >> "$ONLINE_LOG"; return 0; }\n'
+            'apt_dpkg_busy && { echo "unexpected busy" >&2; exit 9; } || true\n'
+            'stop_running_rootfsd\n'
+            'kill_vendor_binary_processes\n'
+            'echo "REAL-PROCESS-FUNCTIONS-OK"\n'
+        )
+        log = self.tmp / "proc-kill-calls.log"
+        log.write_text("")
+        env = os.environ.copy()
+        fakebin = self.tmp / "proc-bin"
+        fakebin.mkdir(exist_ok=True)
+        (fakebin / "pkill").write_text("#!/bin/sh\nexit 0\n")
+        (fakebin / "pkill").chmod(0o755)
+        env["PATH"] = f"{fakebin}:{env['PATH']}"
+        env["ONLINE_LOG"] = str(log)
+        env["PROC_ROOT"] = str(fakeproc)
+        r = subprocess.run(["sh", "-s"], input=harness, text=True, capture_output=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+        self.assertIn("REAL-PROCESS-FUNCTIONS-OK", r.stdout)
+        kills = log.read_text()
+        self.assertIn("stub-kill -STOP 601", kills)
+        self.assertIn("stub-kill -KILL 601", kills)
+        self.assertIn("stub-kill -TERM 602", kills)
+        self.assertIn("stub-kill -KILL 602", kills)
+        # Never signal logger or sshd PIDs.
+        for safe_pid in ["501", "502", "503"]:
+            self.assertNotIn(f" {safe_pid}", kills, f"signalled safe process {safe_pid}: {kills}")
+
+        # Busy dpkg detected (tested separately so no 60 s wait).
+        proc_entry(604, "dpkg", "dpkg --configure -a", "/usr/bin/dpkg")
+        harness2 = (
+            'set -eu\n'
+            'VENDOR_LOCKOUT_LIB_ONLY=1\n'
+            'VENDOR_LOCKOUT_LIB_ONLY=1\n'
+            f'PROC_ROOT="{fakeproc}"\n'
+            f'. "{SCRIPT}"\n'
+            f'PROC_ROOT="{fakeproc}"\n'
+            'apt_dpkg_busy && echo DPKG-BUSY-DETECTED\n'
+        )
+        r2 = subprocess.run(["sh", "-s"], input=harness2, text=True, capture_output=True, env=env, timeout=30)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("DPKG-BUSY-DETECTED", r2.stdout)
+
     def _online_harness(self, body: str, pre_hold: str = "iot-v2-release\n"):
         # Run body with ROOT=fake root and OFFLINE=0 and all OS tools stubbed.
         fakebin = self.tmp / "online-bin"
@@ -768,6 +858,10 @@ sys.exit(0)
         exe("apt-get", common + r'''
 if 'update' in args and os.environ.get('APT_UPDATE_FAIL') == '1':
     sys.exit(100)
+if 'update' in args and os.environ.get('APT_UPDATE_SOFT_FAIL') == '1':
+    print("Err:1 http://deb.debian.org/debian bullseye InRelease")
+    print("  Temporary failure resolving 'deb.debian.org'")
+    sys.exit(0)
 sys.exit(0)
 ''')
         exe("sshd", common + r'''
@@ -791,11 +885,14 @@ sys.exit(0)
 
         harness = (
             'VENDOR_LOCKOUT_LIB_ONLY=1\n'
+            'set -eu\n'
             f'. "{SCRIPT}"\n'
             f'ROOT="{self.root}"\n'
             'OFFLINE=0\n'
-            'stop_running_rootfsd() { echo "stub stop_running_rootfsd" >> "$ONLINE_LOG"; }\n'
-            'kill_vendor_binary_processes() { echo "stub kill_vendor_binary_processes" >> "$ONLINE_LOG"; }\n'
+            f'PROC_ROOT="{self.tmp / "fakeproc"}"\n'
+            '( mkdir -p "$PROC_ROOT" )\n'
+            # Override shell kill builtin so tests can never signal real processes.
+            'kill() { echo "stub-kill $*" >> "$ONLINE_LOG"; return 0; }\n'
             + body
             + "\n"
         )
@@ -806,10 +903,24 @@ sys.exit(0)
             "ONLINE_LOG": str(log),
             "FAKE_ROOT": str(self.root),
         })
-        res = subprocess.run(["sh", "-c", harness], capture_output=True, text=True, env=env, timeout=90)
+        env["PROC_ROOT"] = str(self.tmp / "fakeproc")
+        res = subprocess.run(["sh", "-s"], input=harness, capture_output=True, text=True, env=env, timeout=90)
         calls = log.read_text()
         st = json.loads(state.read_text())
         return res, calls, st
+
+    def test_online_apt_soft_failure_warns_despite_exit_zero(self):
+        base_vars = (
+            f'ASSUME_YES=1; KEEP_PUBKEYS="{self.owner_pub}"; KEEP_ALL_ROOT_KEYS=0; '
+            'KEEP_VENDOR_CLOUD=1; KEEP_ACCESS_TUNNEL=0; '
+        )
+        body_soft = base_vars + (
+            'export APT_UPDATE_SOFT_FAIL=1 SKIP_APT_UPDATE=0 APT_UPDATE_FAIL=0\n'
+            'do_apply\n'
+        )
+        res_soft, _, _ = self._online_harness(body_soft)
+        self.assertEqual(res_soft.returncode, 0, res_soft.stderr)
+        self.assertIn("WARNING: apt-get update did not fetch", res_soft.stderr)
 
     def test_online_flow_hold_order_sshd_rollback_and_driver_gate(self):
         base_vars = (
@@ -852,7 +963,7 @@ sys.exit(0)
         res3, calls3, st3 = self._online_harness(body_ok, pre_hold=pre_hold)
         self.assertEqual(res3.returncode, 0, f"stdout={res3.stdout}\nstderr={res3.stderr}")
         self.assertIn("lockout checks PASSED", res3.stdout)
-        self.assertIn("WARNING: apt-get update failed", res3.stderr)
+        self.assertIn("WARNING: apt-get update did not fetch", res3.stderr)
         self.assertLess(calls3.index("systemctl stop monitor-dog.service"), calls3.index("systemctl stop monitor.service"))
         self.assertIn("systemctl daemon-reload", calls3)
         self.assertIn("systemctl reload ssh.service", calls3)

@@ -2371,8 +2371,7 @@ fn main() {
                 let weak = Arc::downgrade(&mc);
                 Arc::new(move |m: mqtt::Message| {
                     if let Some(cmd) = m.topic.strip_prefix(&cmd_prefix) {
-                        let args: serde_json::Value =
-                            serde_json::from_slice(&m.payload).unwrap_or(serde_json::Value::Null);
+                        let args = commands::parse_mqtt_args(&m.payload);
                         let ctx = commands::CmdCtx {
                             cfg: store.clone(),
                             telem: telem.clone(),

@@ -27,14 +27,26 @@ pub fn mode_label(st: &State) -> String {
     }
 }
 
-/// Value template for text states. `publish_state` sends every value as JSON,
-/// so a string arrives with its quotes ("sleep") and Home Assistant showed
-/// them; `policy/mode` is also sent bare (retained). This reads both.
-pub(crate) const UNQUOTE: &str = "{{ value | trim('\"') }}";
-/// On/off values reach the same topic in two spellings: `"on"` from the fast
-/// schedule and `true` from the minute snapshot. Reads both as `on`/`off`.
-pub(crate) const ON_OFF: &str =
-    "{{ 'on' if (value | trim('\"') | lower) in ['true', 'on'] else 'off' }}";
+/// Value template for text states. JSON strings are decoded through
+/// `value_json` (unescaping `\"`, `\n`, `\\`, unicode escapes); bare strings
+/// fall back to `value` (`value_json` is then Undefined or not a string).
+pub(crate) const UNQUOTE: &str = "{{ value_json if value_json is string else value }}";
+/// Text states within the 255 characters Home Assistant accepts as a state.
+pub(crate) const TEXT: &str = "{{ (value_json if value_json is string else value)[:255] }}";
+/// On/off values reach the same topic as `"on"`, `"true"` or `true`. Anything
+/// else renders `None` (Home Assistant's `PAYLOAD_NONE` -> state unknown).
+pub(crate) const ON_OFF: &str = concat!(
+    "{{ 'on' if (value | trim | trim('\"') | trim | lower) in ['true', 'on'] ",
+    "else 'off' if (value | trim | trim('\"') | trim | lower) in ['false', 'off'] else None }}"
+);
+
+/// Switch state label for an EV controller session (`Phase::label`).
+pub(crate) fn ev_switch_state(session: &str) -> &'static str {
+    match session {
+        "waking" | "starting" | "charging" => "charging",
+        _ => "idle",
+    }
+}
 
 /// The topic the Home Assistant mode select reads. Its payload is the bare
 /// label ("simple", not "\"simple\""), because the select matches the text
@@ -100,17 +112,12 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
         "ev/state",
         serde_json::to_value(&st.ev).unwrap_or(serde_json::json!({})),
     );
-    p(
-        "ev/switch_state",
-        if st.ev.session == "charging" || st.ev.session == "starting" {
-            "charging".into()
-        } else {
-            "idle".into()
-        },
-    );
+    p("ev/switch_state", ev_switch_state(&st.ev.session).into());
     p("ev/charging_w", st.ev.charging_w.into());
     p("ev/fuse_headroom_a", st.ev.fuse_headroom_a.into());
     p("ev/target_current_a", st.ev.target_current_a.into());
+    p("ev/mode", st.ev.mode.clone().into());
+    // Kept for external MQTT readers; the HA select reads ev/mode.
     p(
         "ev/auto_mode",
         serde_json::Value::String(if st.ev.auto {
@@ -478,7 +485,7 @@ pub fn publish_discovery(
     add(
         "number",
         "charge_limit",
-        "Max charge power",
+        "Max charge power (0 = no limit)",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_charge_limit"),
         "stat_t": format!("{base}/policy/charge_limit_w"),
@@ -488,7 +495,7 @@ pub fn publish_discovery(
     add(
         "number",
         "discharge_limit",
-        "Max discharge power",
+        "Max discharge power (0 = no limit)",
         serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_discharge_limit"),
         "stat_t": format!("{base}/policy/discharge_limit_w"),
@@ -552,9 +559,9 @@ pub fn publish_discovery(
             "EV mode",
             serde_json::json!({
             "cmd_t": format!("{base}/cmd/ev_mode"),
-            "stat_t": format!("{base}/ev/auto_mode"),
+            "stat_t": format!("{base}/ev/mode"),
             "val_tpl": UNQUOTE,
-            "options": ["auto", "manual"],
+            "options": ["manual", "pv_excess", "cheapest", "scheduled"],
             "entity_category": "config"}),
         );
     }
@@ -609,7 +616,7 @@ pub fn publish_discovery(
         "derate_limit",
         "Battery limit reason",
         serde_json::json!({
-        "stat_t": format!("{base}/derate/limit"), "val_tpl": UNQUOTE, "icon": "mdi:shield-alert-outline"}),
+        "stat_t": format!("{base}/derate/limit"), "val_tpl": TEXT, "icon": "mdi:shield-alert-outline"}),
     );
     add(
         "binary_sensor",
@@ -796,7 +803,7 @@ pub fn publish_discovery(
     }
     // Every other snapshot value gets a diagnostic entity. Values that a
     // hand-written entity already reads are skipped, so nothing appears twice.
-    let covered: std::collections::HashSet<String> = ents
+    let mut covered: std::collections::HashSet<String> = ents
         .iter()
         .filter_map(|(_, obj)| {
             obj.get("stat_t")
@@ -804,6 +811,10 @@ pub fn publish_discovery(
                 .map(str::to_string)
         })
         .collect();
+    // The EV mode select used to read `ev/auto_mode`, so a generated diagnostic
+    // sensor on `ev/mode` may already be retained on brokers. Keep announcing it
+    // rather than orphaning that retained config.
+    covered.remove(&format!("{base}/ev/mode"));
     ents.extend(crate::mqtt_snapshot::discovery_entries(
         st,
         prefix,
@@ -852,6 +863,20 @@ mod tests {
         assert_eq!(mode_label(&st), "optimal");
         st.policy.mode = "idle".into();
         assert_eq!(mode_label(&st), "idle");
+    }
+
+    #[test]
+    fn ev_switch_state_matches_ev_controller_phases() {
+        for (phase, expected) in [
+            ("idle", "idle"),
+            ("waking", "charging"),
+            ("starting", "charging"),
+            ("charging", "charging"),
+            ("stopping", "idle"),
+        ] {
+            assert_eq!(super::ev_switch_state(phase), expected, "{phase}");
+        }
+        assert_eq!(super::ev_switch_state("unexpected"), "idle");
     }
 
     #[test]
@@ -1016,28 +1041,44 @@ mod fan_tests {
         handle.join().unwrap()
     }
 
+    fn config_from(sent: &str, entity: &str) -> Option<serde_json::Value> {
+        let topic = format!("homeassistant/{entity}/config");
+        let rest = &sent[sent.find(&topic)? + topic.len()..];
+        let json = &rest[rest.find('{')?..];
+        serde_json::Deserializer::from_str(json)
+            .into_iter()
+            .next()?
+            .ok()
+    }
+
+    fn published_json(sent: &str, topic: &str) -> serde_json::Value {
+        // QoS 0 PUBLISH: 2-byte big-endian topic length (topic < 128 bytes), then
+        // the topic, then the payload immediately.
+        let len = char::from(u8::try_from(topic.len()).unwrap());
+        let needle = format!("\0{len}{topic}");
+        let rest = &sent[sent.rfind(&needle).expect("topic published") + needle.len()..];
+        serde_json::Deserializer::from_str(rest)
+            .into_iter()
+            .next()
+            .expect("JSON payload")
+            .expect("valid JSON payload")
+    }
+
     #[test]
     fn control_entities_accept_the_values_they_are_sent() {
         let mut st = State::default();
         st.ev.available = true;
+        st.ev.mode = "cheapest".into();
+        st.ev.auto = false;
+        st.ev.session = "waking".into();
         st.policy.mode = "optimize".into();
         let sent = capture_mqtt(&st);
-        let config = |topic: &str| -> serde_json::Value {
-            let topic = format!("homeassistant/{topic}/config");
-            let json = &sent[sent.find(&topic).expect("announced") + topic.len()..];
-            let json = &json[json.find('{').unwrap()..];
-            serde_json::Deserializer::from_str(json)
-                .into_iter()
-                .next()
-                .unwrap()
-                .unwrap()
-        };
+        let config = |entity: &str| config_from(&sent, entity).expect("entity announced");
         // Everything the settings page accepts has to fit the number entity.
         for limit in ["charge_limit", "discharge_limit"] {
-            assert_eq!(
-                config(&format!("number/HMvTESTDEVICE1/{limit}"))["max"],
-                crate::config::MAX_BATTERY_POWER_W
-            );
+            let c = config(&format!("number/HMvTESTDEVICE1/{limit}"));
+            assert_eq!(c["max"], crate::config::MAX_BATTERY_POWER_W);
+            assert!(c["name"].as_str().unwrap().contains("0 = no limit"));
         }
         // 0 A while nothing charges.
         assert_eq!(config("number/HMvTESTDEVICE1/ev_current")["min"], 0);
@@ -1048,6 +1089,30 @@ mod fan_tests {
         ] {
             assert_eq!(config(text)["val_tpl"], UNQUOTE, "{text}");
         }
+        let ev_mode = config("select/HMvTESTDEVICE1/ev_mode");
+        assert_eq!(ev_mode["stat_t"], "emaldo/powercore/ev/mode");
+        assert_eq!(
+            ev_mode["options"],
+            serde_json::json!(["manual", "pv_excess", "cheapest", "scheduled"])
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/mode"),
+            serde_json::json!("cheapest")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/auto_mode"),
+            serde_json::json!("manual")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/ev/switch_state"),
+            serde_json::json!("charging")
+        );
+        // The pre-existing diagnostic sensor on ev/mode is not orphaned.
+        assert!(config_from(&sent, "sensor/HMvTESTDEVICE1/ev_mode").is_some());
+        assert_eq!(
+            config("sensor/HMvTESTDEVICE1/derate_limit")["val_tpl"],
+            crate::discovery::TEXT
+        );
         assert_eq!(
             config("binary_sensor/HMvTESTDEVICE1/inverter_sleep")["val_tpl"],
             ON_OFF
@@ -1057,10 +1122,10 @@ mod fan_tests {
     #[test]
     fn gridrewards_entities_only_appear_when_enabled() {
         let off = capture_mqtt(&State::default());
-        assert!(
-            !off.contains("gridrewards"),
-            "disabled grid rewards stays invisible"
-        );
+        // Hand-written entities stay hidden while disabled; generated false
+        // boolean flags may still get diagnostic binary sensors.
+        assert!(config_from(&off, "sensor/HMvTESTDEVICE1/gridrewards_state").is_none());
+        assert!(config_from(&off, "switch/HMvTESTDEVICE1/gridrewards_paused").is_none());
 
         let st = State {
             grid_freq_hz: 50.02,
@@ -1077,5 +1142,11 @@ mod fan_tests {
         assert!(on.contains("grid_frequency/config"), "{on}");
         assert!(on.contains("emaldo/powercore/gridrewards/state"), "{on}");
         assert!(on.contains("emaldo/powercore/grid/freq_hz"), "{on}");
+        let pause = config_from(&on, "switch/HMvTESTDEVICE1/gridrewards_paused").unwrap();
+        assert_eq!(pause["payload_on"], "true");
+        assert_eq!(pause["payload_off"], "false");
+        assert_eq!(pause["state_on"], "on");
+        assert_eq!(pause["state_off"], "off");
+        assert_eq!(pause["val_tpl"], ON_OFF);
     }
 }

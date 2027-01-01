@@ -1522,6 +1522,35 @@ mod tests {
     }
 
     #[test]
+    fn idle_set_current_zero_stores_default_without_starting_and_1_to_5_fail() {
+        let (dir, ctx) = cmd_ctx("idle-current-zero", true);
+        ctx.telem.update(|st| st.ev.max_current_a = 12);
+        let mut session = None;
+        let msg = handle_command(&ctx, &mut session, Action::SetCurrent, 0, "test").unwrap();
+        assert!(msg.contains("not started"), "{msg}");
+        assert!(session.is_none());
+        assert_eq!(ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst), 12);
+
+        for amps in 1..=5 {
+            let err =
+                handle_command(&ctx, &mut session, Action::SetCurrent, amps, "test").unwrap_err();
+            assert!(err.contains("outside 6..16 A"), "{err}");
+            assert!(session.is_none());
+            assert_eq!(ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst), 12);
+        }
+
+        // Unknown max_current_a falls back to the gun maximum (16 A).
+        ctx.telem.update(|st| st.ev.max_current_a = 0);
+        handle_command(&ctx, &mut session, Action::SetCurrent, 0, "test").unwrap();
+        assert_eq!(ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst), 16);
+        assert!(session.is_none());
+        // The gun rail was never switched on: no start happened.
+        let mcu = ctx.cfg.get().hardware.mcu_sysfs;
+        assert!(!std::path::Path::new(&mcu).join("inverter_0").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn disabled_ev_refuses_every_command_without_touching_the_gun() {
         // The EV thread runs from boot; while ev_enabled is off every
         // command is refused before anything reaches the gun.

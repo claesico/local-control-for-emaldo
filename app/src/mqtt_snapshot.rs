@@ -23,15 +23,18 @@ const SKIPPED_KEYS: &[&str] = &["raw"];
 /// topics.
 const MAX_INDEXED_ARRAY: usize = 32;
 
-/// Text values are published as JSON strings. Removes the quotes and keeps the
-/// text within the 255 characters Home Assistant accepts as a state.
-const TEXT: &str = "{{ (value | trim('\"'))[:255] }}";
+/// Text values are published as JSON strings; shared with hand-written text
+/// sensors and capped at Home Assistant's 255-character state limit.
+const TEXT: &str = crate::discovery::TEXT;
 
 /// Every non-null leaf of the state as (path, value). Paths use '/' and follow
 /// the field names, so `battery.soc_percent` becomes `battery/soc_percent`.
+/// Grid-rewards booleans are always leaves even when `false` is skipped in JSON,
+/// so a binary sensor never gets stuck `on` after the flag clears.
 pub fn leaves(state: &State) -> Vec<(String, Value)> {
     let mut out = Vec::new();
-    if let Ok(Value::Object(root)) = serde_json::to_value(state) {
+    if let Ok(Value::Object(mut root)) = serde_json::to_value(state) {
+        insert_gridrewards_booleans(&mut root, state);
         for (key, value) in &root {
             if SKIPPED_KEYS.contains(&key.as_str()) {
                 continue;
@@ -40,6 +43,32 @@ pub fn leaves(state: &State) -> Vec<(String, Value)> {
         }
     }
     out
+}
+
+fn insert_gridrewards_booleans(root: &mut Map<String, Value>, state: &State) {
+    let gr = &state.gridrewards;
+    let gr_value = root
+        .entry("gridrewards".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(map) = gr_value {
+        for (key, value) in [
+            ("enabled", gr.enabled),
+            ("paused", gr.paused),
+            ("preempt_ev", gr.preempt_ev),
+            ("fast", gr.fast),
+            ("fast_active", gr.fast_active),
+        ] {
+            map.insert(key.to_string(), Value::Bool(value));
+        }
+        if let Some(uplink) = &gr.uplink {
+            let u_value = map
+                .entry("uplink".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(u_map) = u_value {
+                u_map.insert("enabled".to_string(), Value::Bool(uplink.enabled));
+            }
+        }
+    }
 }
 
 fn walk(value: &Value, path: &str, out: &mut Vec<(String, Value)>) {
@@ -208,6 +237,9 @@ pub fn discovery_entries(
             )),
         );
         o.insert("avty_t".into(), json!(format!("{base}/status")));
+        // Two missed minute snapshots make a vanished leaf unavailable instead
+        // of leaving its last value (or `on`) stuck forever.
+        o.insert("expire_after".into(), json!(180));
         o.insert("dev".into(), dev.clone());
         o.insert("entity_category".into(), json!("diagnostic"));
         out.push((
@@ -276,6 +308,62 @@ mod tests {
         let state = State::default();
         let leaves = leaves(&state);
         assert!(leaves.iter().all(|(_, v)| !v.is_null()));
+    }
+
+    #[test]
+    fn gridrewards_false_booleans_stay_leaves() {
+        let paths = [
+            "gridrewards/enabled",
+            "gridrewards/paused",
+            "gridrewards/preempt_ev",
+            "gridrewards/fast",
+            "gridrewards/fast_active",
+        ];
+        let mut state = State {
+            gridrewards: crate::gridrewards::Status {
+                enabled: true,
+                paused: true,
+                preempt_ev: true,
+                fast: true,
+                fast_active: true,
+                uplink: Some(crate::gridrewards::uplink::UplinkStatus {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let get = |st: &State, path: &str| {
+            leaves(st)
+                .into_iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, v)| v)
+        };
+        for p in paths {
+            assert_eq!(get(&state, p), Some(json!(true)), "{p}");
+        }
+        assert_eq!(get(&state, "gridrewards/uplink/enabled"), Some(json!(true)));
+
+        state.gridrewards.enabled = false;
+        state.gridrewards.paused = false;
+        state.gridrewards.preempt_ev = false;
+        state.gridrewards.fast = false;
+        state.gridrewards.fast_active = false;
+        state.gridrewards.uplink.as_mut().unwrap().enabled = false;
+        for p in paths {
+            assert_eq!(get(&state, p), Some(json!(false)), "{p}");
+        }
+        assert_eq!(
+            get(&state, "gridrewards/uplink/enabled"),
+            Some(json!(false))
+        );
+
+        state.gridrewards.uplink = None;
+        assert_eq!(get(&state, "gridrewards/uplink/enabled"), None);
+        for p in paths {
+            assert_eq!(get(&state, p), Some(json!(false)), "{p}");
+        }
     }
 
     #[test]
@@ -351,6 +439,7 @@ mod tests {
         assert!(entries
             .iter()
             .all(|(_, c)| c["entity_category"] == "diagnostic"));
+        assert!(entries.iter().all(|(_, c)| c["expire_after"] == 180));
     }
 
     #[test]
@@ -377,8 +466,11 @@ mod tests {
         assert_eq!(on_off["payload_on"], "on");
         assert_eq!(on_off["payload_off"], "off");
         assert_eq!(on_off["val_tpl"], crate::discovery::ON_OFF);
+        assert_eq!(on_off["expire_after"], 180);
+        assert_eq!(config("grid/net_w")["expire_after"], 180);
         // The payload is `"text"`, quotes included.
         assert_eq!(config("can/iface")["val_tpl"], TEXT);
+        assert_eq!(TEXT, crate::discovery::TEXT);
         // The fast schedule puts the whole charger record on this topic.
         assert!(config("ev/state")["val_tpl"]
             .as_str()

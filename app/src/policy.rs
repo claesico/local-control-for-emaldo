@@ -1716,10 +1716,19 @@ fn current_action(
         .slots
         .iter()
         .find(|s| s.start <= now && s.start + 900 > now);
-    let (w, intent, sell_w) = match cur {
-        Some(s) => (s.power_w as i32, s.intent, s.sell_w),
-        None => (plan.now_power_w, plan.now_intent, None),
+    let Some(slot) = cur else {
+        // Fail safe: never execute a future or stale slot's planned action when
+        // no plan slot covers "now" (e.g. a missing price file at local
+        // midnight or a cache gap). Rest at 0 W rather than following the house
+        // or running plan.now_power_w / slots[0] early.
+        follower.reset();
+        return (
+            0,
+            format!("{} (no current slot: holding 0 W)", plan.reason),
+            Balance::default(),
+        );
     };
+    let (w, intent, sell_w) = (slot.power_w as i32, slot.intent, slot.sell_w);
     let range = zero_aim_range(intent, w, sell_w, policy, st);
     let mut w = follow_house(intent, w, sell_w, policy, st);
     // Where the slot follows the house, approach it in damped steps.
@@ -1747,6 +1756,105 @@ fn current_action(
         w = 0;
     }
     (w, plan.reason.clone(), balance)
+}
+
+#[cfg(test)]
+mod current_slot_tests {
+    use super::*;
+
+    fn slot_at(
+        start: i64,
+        power_w: f64,
+        intent: crate::optimizer::Intent,
+    ) -> crate::optimizer::PlanSlot {
+        crate::optimizer::PlanSlot {
+            start,
+            price: 0.1,
+            pv_w: 0.0,
+            intent,
+            power_w,
+            estimated: false,
+            sell_w: None,
+            soc_end: None,
+            reserved_up_w: None,
+            reserved_down_w: None,
+            balancing_revenue_eur: 0.0,
+        }
+    }
+
+    #[test]
+    fn no_slot_covering_now_holds_zero_instead_of_future_or_stale_slot() {
+        let now = crate::telemetry::now_unix() as i64;
+        let mut policy = crate::config::PolicyConfig::default();
+        policy.optimizer.sell_from_battery = true;
+        let mut st = crate::telemetry::State::default();
+        st.grid.net_w = 2500.0; // would invite house-following if not held at 0
+        st.meter.available = true;
+        st.meter.updated_at = crate::telemetry::now_unix();
+
+        // Future first slot (the FI 00:10 -> 01:00 failure mode).
+        let future = crate::optimizer::Plan {
+            slots: vec![slot_at(
+                now + 600,
+                -2279.0,
+                crate::optimizer::Intent::Discharge,
+            )],
+            now_power_w: -2279,
+            now_intent: crate::optimizer::Intent::Discharge,
+            reason: "test plan".into(),
+            ..Default::default()
+        };
+        let mut follower = HouseFollower::default();
+        let (w, why, bal) = current_action(&future, &policy, &st, &mut follower);
+        assert_eq!(w, 0);
+        assert!(why.contains("no current slot"), "{why}");
+        assert!(!bal.aim);
+
+        // Stale plan whose last slot already ended, also holds 0.
+        let stale = crate::optimizer::Plan {
+            slots: vec![slot_at(
+                now - 3600,
+                -1800.0,
+                crate::optimizer::Intent::Discharge,
+            )],
+            now_power_w: -1800,
+            now_intent: crate::optimizer::Intent::Discharge,
+            reason: "stale".into(),
+            ..Default::default()
+        };
+        assert_eq!(current_action(&stale, &policy, &st, &mut follower).0, 0);
+
+        // Empty plan slots likewise hold 0.
+        let empty = crate::optimizer::Plan {
+            now_power_w: 2000,
+            reason: "empty".into(),
+            ..Default::default()
+        };
+        assert_eq!(current_action(&empty, &policy, &st, &mut follower).0, 0);
+    }
+
+    #[test]
+    fn slot_covering_now_still_uses_that_slot() {
+        let now = crate::telemetry::now_unix() as i64;
+        let start = now - (now % 900);
+        let plan = crate::optimizer::Plan {
+            slots: vec![
+                slot_at(start - 900, 1500.0, crate::optimizer::Intent::Charge),
+                slot_at(start, 800.0, crate::optimizer::Intent::Charge),
+            ],
+            now_power_w: 1500,
+            reason: "ok".into(),
+            ..Default::default()
+        };
+        let mut follower = HouseFollower::default();
+        let (w, _, _) = current_action(
+            &plan,
+            &crate::config::PolicyConfig::default(),
+            &crate::telemetry::State::default(),
+            &mut follower,
+        );
+        assert_eq!(w, 800);
+    }
 }
 
 /// What the within-slot balancing did to a setpoint.

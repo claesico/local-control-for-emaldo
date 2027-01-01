@@ -104,5 +104,5 @@ test('index.html ships a hidden banner with a safe external lockout link', () =>
   assert.ok(html.includes('id="vendor_protection_banner"'));
   assert.ok(html.includes('id="vendor_protection_text"'));
   assert.match(html, /id="vendor_protection_link"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/);
-  assert.ok(html.includes('https://github.com/local-control-for-emaldo/local-control-for-emaldo/blob/main/docs/takeover/INSTALL.md'));
+  assert.ok(html.includes('https://github.com/local-control-for-emaldo/local-control-for-emaldo/blob/main/docs/takeover/INSTALL.md#step-5a-vendor-lockout-and-debian-apt-sources'));
 });

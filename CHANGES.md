@@ -1,3 +1,17 @@
+## Unreleased
+
+- **New living public doc `docs/VENDOR_PRICE_THRESHOLDS.md`:** brainstorm,
+  components inventory and formula-testing log for Emaldo server `C1..S2`
+  thresholds — general invariants tested on all samples seen (`C3=0`, `C1=C2`,
+  range `-30..+40`, divisibility-by-5 and `S1==S2` already falsified as universal),
+  9 hypothesis/formula families (`F1`–`F9` including break-even/wear, quantiles,
+  affine/ridge fits, discrete presets, recency-weighted multi-day fits, clean-ratio
+  targets, weekday schedule and Danish manual/preset curation `F9a`/`F9b`) with
+  script-computed MAE/CV and strict pre-`O7` forward tests on the new `2027-01-01`
+  non-change observation, price-change sensitivity squeeze checks, falsification
+  criteria, master scoreboard and a tested stdlib-only Python checker script for
+  contributors. Cross-linked from `docs/VENDOR_PLANS.md` §2.14.
+
 ## v0.40.7 — 2027-01-01
 
 Patch release superseding `v0.40.6` (published shortly earlier; its driver

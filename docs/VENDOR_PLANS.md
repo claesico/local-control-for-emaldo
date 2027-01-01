@@ -3217,6 +3217,8 @@ experiment ledger `TRIED_UNTRIED.md`. Key corrections are folded into §2.9–§
 
 ### 2.14 Cached server price-template bridge, periodic fetch and planner debug logging
 
+> Living public brainstorm and formula-testing log for server `C1..S2` (components, general invariants, specific formula fits, falsification criteria and scoreboard): [VENDOR_PRICE_THRESHOLDS.md](VENDOR_PRICE_THRESHOLDS.md).
+
 Goal: replace guessed `C1..S2` constants with the **exact** `C1..S2` values the
 vendor server currently serves for this unit — without putting network calls
 or credential access inside `Vendor` — and collect a dated series of `C1..S2`

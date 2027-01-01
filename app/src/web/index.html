@@ -165,6 +165,9 @@
   .up-banner { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; padding:12px 18px; border-color:var(--acc); }
   .up-banner button { margin-top:0; padding:6px 12px; }
   .up-banner .x { margin-left:auto; }
+  .vp-banner { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; padding:12px 18px; border-color:var(--warn); background:var(--warn-bg); }
+  .vp-banner .vp-text { flex:1 1 480px; min-width:0; font-size:13px; line-height:1.45; }
+  .vp-banner a { color:var(--acc2); font-weight:600; font-size:13px; white-space:nowrap; }
   #changelog_dlg { max-width:min(720px, 94vw); max-height:84vh; width:100%; padding:0; border:1px solid var(--line);
     border-radius:18px; background:var(--card2); color:var(--fg); }
   #changelog_dlg::backdrop { background:#000a; }
@@ -402,6 +405,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </header>
 
 <main>
+<!-- ------------------------------------------------------------ vendor lockout notice -->
+<div id="vendor_protection_banner" class="card vp-banner" role="alert" hidden>
+  <div class="vp-text"><strong>Vendor protection warning:</strong> <span id="vendor_protection_text"></span></div>
+  <a id="vendor_protection_link" href="https://github.com/local-control-for-emaldo/local-control-for-emaldo/blob/main/docs/takeover/INSTALL.md" target="_blank" rel="noopener noreferrer">Lockout instructions</a>
+</div>
 <!-- ------------------------------------------------------------ update notice -->
 <div id="update_banner" class="card up-banner" role="status" hidden>
   <span id="update_banner_text"></span>

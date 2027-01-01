@@ -432,6 +432,8 @@ impl WebServer {
             }
             ("GET", "/api/v1/role") => {
                 let user = self.current_user(&headers);
+                let vendor_protection = serde_json::to_value(crate::vendor_protection::current())
+                    .unwrap_or(serde_json::Value::Null);
                 let body = serde_json::json!({
                     "role": "driver",
                     "brand": self.cfg.get().web.brand_name,
@@ -445,6 +447,7 @@ impl WebServer {
                     "user": user.as_ref().map(|u| &u.name),
                     "access": user.as_ref().map(|u| u.access),
                     "emaldo_enabled": self.emaldo_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                    "vendor_protection": vendor_protection,
                 });
                 let _ = respond_json(stream, 200, &body);
             }

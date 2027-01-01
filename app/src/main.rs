@@ -104,6 +104,7 @@ mod vendor_cloud;
 mod vendor_hysteresis;
 mod vendor_planner;
 mod vendor_prices;
+mod vendor_protection;
 mod web;
 
 use std::path::PathBuf;

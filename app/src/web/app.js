@@ -1130,6 +1130,45 @@ async function loadCreds() {
   if (u && !u.value && Array.isArray(names) && names.length === 1) u.value = names[0];
 }
 
+// ---------------------------------------------------------------- vendor protection
+// Issue #88: vendor apt/rootfsd/monitor files or a staged mcu_driver.ko can
+// undo Driver mode. Read-only backend check; this only renders its summary.
+
+function vendorProtectionWarning(protection) {
+  if (!protection || typeof protection !== "object") return "";
+  const unprotected = protection.protected === false;
+  const mcuDrift = protection.mcu_module_on_disk_different === true;
+  if (!unprotected && !mcuDrift) return "";
+  const summary = [];
+  if (unprotected) {
+    summary.push("Vendor app/update files are still present; lockout not applied or has been undone.");
+  }
+  if (mcuDrift) {
+    const loaded = protection.loaded_mcu_module_version || "unknown";
+    const disk = protection.disk_mcu_module_version || "unknown";
+    summary.push("MCU module mismatch (loaded " + loaded + ", on disk " + disk + "); the on-disk module loads on next reboot.");
+  }
+  const details = Array.isArray(protection.warnings)
+    ? protection.warnings.filter((w) => typeof w === "string" && w.trim()).slice(0, 3)
+    : [];
+  return summary.concat(details).join(" ");
+}
+
+function renderVendorProtectionBanner(roleData) {
+  const banner = $("vendor_protection_banner");
+  if (!banner) return;
+  const text = ROLE === "driver" && roleData ? vendorProtectionWarning(roleData.vendor_protection) : "";
+  const textEl = $("vendor_protection_text");
+  if (textEl) textEl.textContent = text;
+  banner.hidden = !text;
+}
+
+async function refreshVendorProtection() {
+  if (ROLE !== "driver") { renderVendorProtectionBanner(null); return; }
+  const r = await call("/api/v1/role");
+  if (r.ok && r.j) renderVendorProtectionBanner(r.j);
+}
+
 async function boot() {
   const r = await call("/api/v1/role");
   const j = r.j || {};
@@ -1144,6 +1183,7 @@ async function boot() {
   // Access first: the Logs tab is hidden from viewers by applyRolePanes.
   applyAccess(j);
   applyRolePanes();
+  renderVendorProtectionBanner(j);
   setShowSavings(j.show_savings === true);
   UPDATE_CHECK_AT_LOGIN = j.update_check_at_login === true;
   await loadCreds();
@@ -1337,6 +1377,7 @@ async function startApp() {
   // Re-assert the deep link now that EV tab visibility is known.
   openTab(tabOfPath(location.pathname));
   if (!app.ocppTimer) app.ocppTimer = setInterval(loadOcpp, 5000);
+  if (!app.vendorProtectionTimer) app.vendorProtectionTimer = setInterval(refreshVendorProtection, 60000);
   startStream();
   wireHistoryChart();
   resetHistDates();

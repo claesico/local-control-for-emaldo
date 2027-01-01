@@ -1237,6 +1237,11 @@ async function doLogout() {
   if (es) { es.close(); es = null; }
   clearInterval(timer);
   timer = null;
+  if (app.vendorProtectionTimer) {
+    clearInterval(app.vendorProtectionTimer);
+    app.vendorProtectionTimer = null;
+  }
+  renderVendorProtectionBanner(null);
   // Another user may log in next: drop the cached history and the range.
   HIST2 = null;
   HIST = [];
@@ -1384,6 +1389,7 @@ async function startApp() {
   openTab(tabOfPath(location.pathname));
   if (!app.ocppTimer) app.ocppTimer = setInterval(loadOcpp, 5000);
   if (!app.vendorProtectionTimer) app.vendorProtectionTimer = setInterval(refreshVendorProtection, 60000);
+  refreshVendorProtection();
   startStream();
   wireHistoryChart();
   resetHistDates();

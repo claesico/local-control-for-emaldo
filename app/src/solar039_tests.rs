@@ -4,6 +4,9 @@ use super::*;
 use crate::history::{self, learning, Sample};
 use std::path::{Path, PathBuf};
 
+#[path = "solar0407_pipeline_tests.rs"]
+mod solar0407_pipeline_tests;
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {

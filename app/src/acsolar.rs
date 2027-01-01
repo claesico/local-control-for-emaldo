@@ -174,6 +174,49 @@ pub fn eligibility(cfg: &crate::config::ExternalPvConfig) -> Result<(), &'static
     }
     Ok(())
 }
+
+/// Scoped exception to the legacy -2 kW derived-load floor. A complete,
+/// validated external group may explain negative net demand, but must not
+/// bless an impossible balance or stale internal measurements. Core-MPPT
+/// installations retain the old rule until their freshness path is verified.
+pub(crate) fn net_export_balance(st: &crate::telemetry::State, external: f64) -> Option<f64> {
+    let cfg = current_config()?;
+    if cfg.planning_mode() != AcPlanning::Net || eligibility(&cfg).is_err() {
+        return None;
+    }
+    let now = crate::telemetry::now_unix();
+    let fresh = |at: u64| at > 0 && at <= now && now - at <= 5;
+    if st.pv.power_w != 0.0
+        || st.pv.mppts != 0
+        || !fresh(st.grid.updated_at)
+        || !st.can.enabled
+        || st.can.batteries.is_empty()
+        || st.battery.modules as usize != st.can.batteries.len()
+        || !crate::can_poll::bank_ready(&st.can, now)
+        || !st.can.expected_seats.iter().all(|id| {
+            st.can
+                .batteries
+                .iter()
+                .any(|b| (b.cabinet, b.position) == *id)
+        })
+        || !st.can.batteries.iter().all(|b| fresh(b.last_seen))
+        || !st.grid.net_w.is_finite()
+        || !st.battery.power_w.is_finite()
+        || !external.is_finite()
+        || external < 0.0
+        || external > f64::from(cfg.external_limit_w)
+    {
+        return None;
+    }
+    let balance = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    if balance >= -2000.0
+        || measurement_reason(balance, st.pv.power_w, external, 1.0, cfg.external_limit_w).is_some()
+        || !(0.0..=50000.0).contains(&(balance + external))
+    {
+        return None;
+    }
+    Some(balance)
+}
 /// Derived load is explicitly core PV + grid - charging battery, hence it
 /// is net of separate AC PV. It cannot truthfully be declared gross. Also
 /// reject the frozen value derive_load retains outside its accepted range.
@@ -189,6 +232,9 @@ pub fn derived_reason(
         return Some("derived load is net: gross mode inconsistent");
     }
     let balance = st.pv.power_w + st.grid.net_w - st.battery.power_w;
+    if balance < -2000.0 && net_export_balance(st, external).is_none() {
+        return Some("strong net export lacks fresh verified measurements");
+    }
     if !balance.is_finite() || (st.load.net_w - balance).abs() > 50.0_f64.max(balance.abs() * 0.05)
     {
         return Some("derived net load is stale/inconsistent with power balance");
@@ -372,5 +418,57 @@ mod tests {
         }
         obs.mode = AcPlanning::Off;
         assert_eq!(obs.sample(at), None);
+    }
+
+    #[test]
+    fn solar0407_expired_ac_cannot_extend_the_derived_load_bound() {
+        let _g = test_guard();
+        configure(&ExternalPvConfig {
+            enabled: true,
+            host: "offline.invalid".into(),
+            planning: AcPlanning::Net,
+            topology_confirmed: true,
+            external_limit_w: 24500,
+            ..Default::default()
+        });
+        let cfg = current_config().unwrap();
+        assert!(eligibility(&cfg).is_ok());
+        let now = crate::telemetry::now_unix();
+        let mut initial = crate::telemetry::State::default();
+        initial.load.derived = true;
+        initial.load.net_w = 600.0;
+        initial.grid.net_w = -2400.0;
+        initial.grid.updated_at = now;
+        initial.battery.modules = 1;
+        initial.can.enabled = true;
+        initial.can.active_poll = true;
+        initial.can.expected_seats = vec![(1, 1)];
+        initial.can.batteries = vec![crate::telemetry::CanBattery {
+            cabinet: 1,
+            position: 1,
+            last_seen: now,
+            ..Default::default()
+        }];
+        assert_eq!(net_export_balance(&initial, 3000.0), Some(-2400.0));
+
+        // Positive control: this exact internal state admits a fresh AC handoff.
+        publish_checked(&cfg, Some(3000.0), false);
+        assert_eq!(snapshot(), Some((3000.0, 1.0)));
+        let mut fresh = initial.clone();
+        crate::telemetry::derive_load(&mut fresh);
+        assert_eq!(fresh.load.net_w, -2400.0);
+
+        // Change only handoff age. Internal samples/configuration stay identical.
+        LATEST.lock().unwrap().as_mut().unwrap().1.at = Instant::now() - Duration::from_secs(31);
+        let mut expired = initial.clone();
+        crate::telemetry::derive_load(&mut expired);
+        assert_eq!(expired.load.net_w, 600.0);
+        assert_eq!(snapshot(), Some((-1.0, 1.0)));
+
+        // A newly published group restores acceptance without changing the state.
+        publish_checked(&cfg, Some(3000.0), false);
+        let mut recovered = initial;
+        crate::telemetry::derive_load(&mut recovered);
+        assert_eq!(recovered.load.net_w, -2400.0);
     }
 }

@@ -841,7 +841,15 @@ pub fn derive_load(st: &mut State) {
         return;
     }
     let inv = st.pv.power_w + st.grid.net_w - st.battery.power_w;
-    // Sanity: the balance can only go this wrong when one input is stale or
+    // A verified, fresh external AC group can explain strong negative net
+    // demand. Without that evidence retain the original stale/glitch guard.
+    if inv < -2000.0 {
+        if let Some((external, 1.0)) = crate::acsolar::snapshot() {
+            derive_load_with_external(st, external);
+        }
+        return;
+    }
+    // Sanity: the balance can go this wrong when one input is stale or
     // misdecoded (a frozen grid value plus an 8 kW charge spike produced
     // -7.6 kW "load" live). Keep the previous value instead of publishing
     // nonsense; the next consistent update recomputes.
@@ -850,6 +858,19 @@ pub fn derive_load(st: &mut State) {
     }
     st.load.net_w = inv;
     st.load.derived = true;
+}
+
+/// Also used on a private candidate snapshot by the complete-group collector,
+/// before its consistency check. This breaks the frozen-load rejection loop
+/// without publishing any unvalidated watts or changing direct load readings.
+pub(crate) fn derive_load_with_external(st: &mut State, external: f64) {
+    if !st.load.derived && st.load.net_w != 0.0 {
+        return;
+    }
+    if let Some(balance) = crate::acsolar::net_export_balance(st, external) {
+        st.load.net_w = balance;
+        st.load.derived = true;
+    }
 }
 
 /// "Addition": the household load left over once the known sinks are
@@ -894,6 +915,10 @@ impl State {
 }
 
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = solar0407_tests::test_now() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1388,3 +1413,7 @@ mod flow_ampere_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "solar0407_tests.rs"]
+pub(crate) mod solar0407_tests;

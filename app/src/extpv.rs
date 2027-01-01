@@ -448,11 +448,12 @@ pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
                     Ok(r)
                 });
                 if cfg.planning_mode() != crate::config::AcPlanning::Off {
-                    let st = telem.current();
+                    let mut st = telem.current();
                     if let Err(e) = crate::acsolar::eligibility(&cfg) {
                         result = Err(e.into());
                     }
                     if let Ok(r) = &result {
+                        crate::telemetry::derive_load_with_external(&mut st, r.ac_power_w);
                         let restore = if cfg.planning_mode() == crate::config::AcPlanning::Net {
                             1.0
                         } else {
@@ -494,7 +495,10 @@ pub fn start(config: Arc<ConfigStore>, telem: Arc<crate::telemetry::Store>) {
                     }
                     was_ok = Some(ok);
                 }
-                telem.update(|st| publish(&mut st.external_pv, result, now_unix()));
+                telem.update(|st| {
+                    publish(&mut st.external_pv, result, now_unix());
+                    crate::telemetry::derive_load(st);
+                });
                 std::thread::sleep(Duration::from_secs(if ok { POLL_SECS } else { RETRY_SECS }));
             }
         })

@@ -7124,6 +7124,61 @@ mod bank_tests {
     }
 
     #[test]
+    fn solar0407_strong_export_keeps_controller_bank_loss_and_recovery() {
+        let _g = crate::acsolar::test_guard();
+        let mut f = Fixture::new("solar0407-bank", true);
+        crate::acsolar::configure(&crate::config::ExternalPvConfig {
+            enabled: true,
+            host: "offline.invalid".into(),
+            planning: crate::config::AcPlanning::Net,
+            topology_confirmed: true,
+            external_limit_w: 24500,
+            ..Default::default()
+        });
+        let c = crate::acsolar::current_config().unwrap();
+        crate::acsolar::publish_checked(&c, Some(3000.0), false);
+        f.telem.update(|s| {
+            s.load.derived = true;
+            s.load.net_w = 600.0;
+            s.grid.net_w = -2400.0;
+            s.grid.updated_at = crate::telemetry::now_unix();
+            crate::telemetry::derive_load(s);
+        });
+        assert_eq!(f.telem.current().load.net_w, -2400.0);
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(1500));
+        set_bank(&f.telem, false);
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(0));
+        set_bank(&f.telem, true);
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(1500));
+        // Losing optional PV cannot strand manual autonomous operation.
+        crate::acsolar::publish_checked(&c, None, true);
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(1500));
+        f.src.policy.write().unwrap().mode = "discharge".into();
+        f.tick();
+        // Selling is disabled: a following discharge correctly stands down
+        // while PV already covers the house. Import then permits discharge.
+        assert_eq!(f.act.status().confirmed_w, Some(0));
+        f.telem.update(|s| {
+            s.grid.net_w = 3000.0;
+            s.grid.updated_at = crate::telemetry::now_unix();
+            crate::telemetry::derive_load(s);
+        });
+        // Advance only the detached fixture's settle clock; the production
+        // follower correctly refuses an immediate response to a new sample.
+        f.run.follower.moved_at -= 60;
+        f.tick();
+        assert!(f.act.status().confirmed_w.unwrap() < 0);
+        f.src.policy.write().unwrap().mode = "idle".into();
+        f.tick();
+        assert_eq!(f.act.status().confirmed_w, Some(0));
+        f.cleanup();
+    }
+
+    #[test]
     fn bank_startup_without_first_report_holds_zero() {
         let _guard = crate::acsolar::test_guard();
         let mut f = Fixture::new("startup", true);

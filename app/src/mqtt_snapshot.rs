@@ -23,6 +23,10 @@ const SKIPPED_KEYS: &[&str] = &["raw"];
 /// topics.
 const MAX_INDEXED_ARRAY: usize = 32;
 
+/// Text values are published as JSON strings. Removes the quotes and keeps the
+/// text within the 255 characters Home Assistant accepts as a state.
+const TEXT: &str = "{{ (value | trim('\"'))[:255] }}";
+
 /// Every non-null leaf of the state as (path, value). Paths use '/' and follow
 /// the field names, so `battery.soc_percent` becomes `battery/soc_percent`.
 pub fn leaves(state: &State) -> Vec<(String, Value)> {
@@ -166,8 +170,22 @@ pub fn discovery_entries(
         }
         let object_id = object_id(&path);
         let (component, mut config) = match value {
-            Value::Bool(_) => ("binary_sensor", json!({})),
-            Value::Number(_) | Value::String(_) => ("sensor", json!({})),
+            Value::Bool(_) => (
+                "binary_sensor",
+                json!({
+                    "val_tpl": crate::discovery::ON_OFF,
+                    "payload_on": "on",
+                    "payload_off": "off",
+                }),
+            ),
+            // The fast schedule sends the whole charger record on this topic.
+            Value::Number(_) if path == "ev/state" => (
+                "sensor",
+                json!({"val_tpl":
+                    "{{ value_json.state if value_json is mapping else value }}"}),
+            ),
+            Value::Number(_) => ("sensor", json!({})),
+            Value::String(_) => ("sensor", json!({"val_tpl": TEXT})),
             _ => continue,
         };
         if let (Some(meta), true) = (classify(&path), component == "sensor" && value.is_number()) {
@@ -333,6 +351,40 @@ mod tests {
         assert!(entries
             .iter()
             .all(|(_, c)| c["entity_category"] == "diagnostic"));
+    }
+
+    #[test]
+    fn generated_entities_can_read_the_published_json() {
+        let entries = discovery_entries(
+            &State::default(),
+            "homeassistant",
+            "x",
+            &json!({"ids": ["x"]}),
+            "emaldo/t",
+            "u",
+            &HashSet::new(),
+        );
+        let config = |path: &str| {
+            let topic = format!("emaldo/t/{path}");
+            entries
+                .iter()
+                .find(|(_, c)| c["stat_t"] == topic.as_str())
+                .map(|(_, c)| c.clone())
+                .unwrap_or_else(|| panic!("{path} has an entity"))
+        };
+        // The payload is `true`, Home Assistant's default is `ON`.
+        let on_off = config("meter/available");
+        assert_eq!(on_off["payload_on"], "on");
+        assert_eq!(on_off["payload_off"], "off");
+        assert_eq!(on_off["val_tpl"], crate::discovery::ON_OFF);
+        // The payload is `"text"`, quotes included.
+        assert_eq!(config("can/iface")["val_tpl"], TEXT);
+        // The fast schedule puts the whole charger record on this topic.
+        assert!(config("ev/state")["val_tpl"]
+            .as_str()
+            .unwrap()
+            .contains("value_json.state"));
+        assert!(config("grid/net_w").get("val_tpl").is_none());
     }
 
     #[test]

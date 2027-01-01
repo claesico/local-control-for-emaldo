@@ -247,8 +247,10 @@ pub fn parse_power_flow(p: &[u8]) -> Option<PowerFlow> {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct BatteryInfo {
     pub state_flags: u32,
-    pub discharging: bool,
-    pub charging: bool,
+    /// Switch state, not current direction: bit 0 = discharge switch ON.
+    pub discharge_switch_on: bool,
+    /// Switch state, not current direction: bit 1 = charge switch ON.
+    pub charge_switch_on: bool,
     pub faults: u32,
     pub bms_temp_c: f64,
     pub electrode_a_temp_c: f64,
@@ -270,7 +272,9 @@ fn dkelvin(v: u32) -> f64 {
     (v as f64) / 10.0 - 273.15
 }
 
-/// `0x06` mode 0x10 battery info, >= 80 bytes.
+/// `0x06` mode 0x10 battery info: 24-byte fixed header, three length-prefixed
+/// strings (`id_info`, `version`, `barcode`), then the trailing
+/// `cabinet_index`, `position_index`, `index` and `capacity_wh` (u16 LE).
 pub fn parse_battery_info(p: &[u8]) -> Option<BatteryInfo> {
     if p.len() < 24 {
         return None;
@@ -296,8 +300,8 @@ pub fn parse_battery_info(p: &[u8]) -> Option<BatteryInfo> {
     let wh = |raw: u32| (f64::from(raw) * f64::from(u16(p, 8)) / 100_000.0).round() as u32;
     let info = BatteryInfo {
         state_flags: flags,
-        discharging: flags & 1 == 1,
-        charging: flags & 2 == 2,
+        discharge_switch_on: flags & 1 != 0,
+        charge_switch_on: flags & 2 != 0,
         faults: flags & !3,
         bms_temp_c: dkelvin(u16(p, 2)),
         electrode_a_temp_c: dkelvin(u16(p, 4)),
@@ -802,14 +806,54 @@ mod tests {
 
     #[test]
     fn battery_info_soc_and_temps() {
-        let mut p = vec![0u8; 40];
-        p[0] = 2; // charging
-        p[2..4].copy_from_slice(&3011u16.to_le_bytes()); // 27.96 C
-        p[14..16].copy_from_slice(&61u16.to_le_bytes());
+        for (flags, dis_sw, chg_sw) in [
+            (0, false, false),
+            (1, true, false),
+            (2, false, true),
+            (3, true, true),
+        ] {
+            let mut p = vec![0u8; 40];
+            p[0] = flags; // bit 0 = discharge switch on, bit 1 = charge switch on
+            p[2..4].copy_from_slice(&3011u16.to_le_bytes()); // 27.96 C
+            p[14..16].copy_from_slice(&61u16.to_le_bytes());
+            let b = parse_battery_info(&p).unwrap();
+            assert_eq!(b.discharge_switch_on, dis_sw, "flags {flags}");
+            assert_eq!(b.charge_switch_on, chg_sw, "flags {flags}");
+            assert_eq!(b.soc, 61);
+            assert!((b.bms_temp_c - 27.96).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn battery_info_trailing_fields_follow_barcode_in_order() {
+        let lp = |s: &str| {
+            let mut v = vec![s.len() as u8];
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        let mut p = vec![0u8; 24];
+        p[0..2].copy_from_slice(&3u16.to_le_bytes());
+        for at in [2usize, 4, 6] {
+            p[at..at + 2].copy_from_slice(&2981u16.to_le_bytes()); // ~24.95 degC
+        }
+        p[8..10].copy_from_slice(&52_000u16.to_le_bytes());
+        p[16..18].copy_from_slice(&6011u16.to_le_bytes());
+        p[18..20].copy_from_slice(&9855u16.to_le_bytes());
+        for s in ["lce", "lce 0.40.4", "1-2"] {
+            p.extend_from_slice(&lp(s));
+        }
+        let tail_off = p.len();
+        p.extend_from_slice(&[2u8, 3, 7]); // cabinet_index, position_index, index
+        p.extend_from_slice(&5249u16.to_le_bytes()); // capacity_wh LE
         let b = parse_battery_info(&p).unwrap();
-        assert!(b.charging);
-        assert_eq!(b.soc, 61);
-        assert!((b.bms_temp_c - 27.96).abs() < 0.01);
+        assert_eq!(b.barcode, "1-2");
+        assert_eq!(b.full_energy_wh, 5125);
+        assert_eq!(b.current_energy_wh, 3126);
+        // Tail bytes are physically after barcode in the wire order
+        // cabinet_index, position_index, index, capacity_wh LE.
+        assert_eq!(&p[tail_off..tail_off + 3], &[2, 3, 7]);
+        assert_eq!(u16::from_le_bytes([p[tail_off + 3], p[tail_off + 4]]), 5249);
+        assert_eq!(p.len(), tail_off + 5);
     }
 
     #[test]

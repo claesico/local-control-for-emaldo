@@ -44,7 +44,7 @@ const TYPE_SET_BATTERY_STATUS: u8 = 2;
 /// poll. One missed reply must not swing the bank SoC: with packs at
 /// 14/15/31 %, dropping one low pack moved the average 20 -> 23 % and a
 /// policy tick wrote 0 W mid-charge (live, 2026-12-03).
-const PACK_STALE_SECS: u64 = 30;
+pub(crate) const PACK_STALE_SECS: u64 = 30;
 /// Warn when the fresh packs disagree on SoC by at least this many points
 /// (LFP gauge drift hides behind the capacity-weighted average).
 const SOC_SPREAD_WARN: u16 = 10;
@@ -378,6 +378,7 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 reassert_data: bak.has_soc
                     && bak.has_current
                     && bak.state.get(2).is_some_and(|v| v & 0x20 == 0),
+                state_byte2: bak.state.get(2).copied(),
                 charge_mos_open: bak.charge_mos_open(),
                 discharge_mos_open: bak.discharge_mos_open(),
                 charging: bak.charging(),
@@ -497,7 +498,7 @@ pub fn restart_seat_on(
     if cab == 0 {
         return Err("invalid cabinet 0 (expected >= 1)".into());
     }
-    let discovered = discover(sock, Duration::from_secs(2));
+    let discovered = discover(sock, Duration::from_secs(2)).packs;
     if !discovered.contains(&(cab, seat)) {
         return Err(format!(
             "seat {cab}:{seat} did not answer discovery (present: {discovered:?}); refusing to power-cycle an absent seat"
@@ -595,42 +596,106 @@ pub fn poll_once(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec
     out
 }
 
+/// Destination byte of a frame addressed to us (`canapp` is `0x00` and only
+/// accepts `0x00` or `0xFF`, see `emulator/README.md` "The bus").
+fn valid_reply_dst(dst: u8) -> bool {
+    dst == 0x00 || dst == 0xFF
+}
+
 /// Status answer: `[state, b1, mask, water_hi, water_lo, temp_hi, temp_lo, ..]`
-/// from `src = cab << 4`.
+/// from a cabinet's own source address `src = cab << 4` (`cab != 0`, seat
+/// nibble 0) to `dst` `0x00`/`0xFF`. Live frame ID `0x93011000` decodes through
+/// `parse_din` to `typ = 9`, `src = 0x10` (cabinet 1), `dst = 0x00`.
 fn parse_cabinet_status(m: &crate::can::DinMessage) -> Option<CabinetStatus> {
-    if m.typ != TYPE_CABINET_STATUS || m.src & 0x0F != 0 || m.data.len() < 7 {
+    let cabinet = m.src >> 4;
+    if m.typ != TYPE_CABINET_STATUS
+        || cabinet == 0
+        || m.src & 0x0F != 0
+        || !valid_reply_dst(m.dst)
+        || m.data.len() < 7
+    {
         return None;
     }
     Some(CabinetStatus {
-        cabinet: m.src >> 4,
+        cabinet,
         water_raw: u16::from_be_bytes([m.data[3], m.data[4]]),
         last_seen: crate::telemetry::now_unix(),
     })
 }
 
-/// Ask every cabinet for its status. Read-only. Returns as soon as all have
-/// answered, or after `timeout`.
-fn poll_cabinets(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec<CabinetStatus> {
-    let mut cabinets: Vec<u8> = packs.iter().map(|(cab, _)| *cab).collect();
-    cabinets.sort_unstable();
-    cabinets.dedup();
-    for cab in &cabinets {
+/// Feed one type-9 frame into `asm` only if it comes from a requested cabinet's
+/// own address with a valid destination; append its decoded status to `out`
+/// once per cabinet. Filtering before `asm.push` also keeps foreign-dst or
+/// unrequested pages out of multi-page reassembly state.
+fn push_cabinet_reply(
+    f: &DinFrame,
+    requested: &std::collections::BTreeSet<u8>,
+    asm: &mut Assembler,
+    out: &mut Vec<CabinetStatus>,
+) {
+    let cabinet = f.src >> 4;
+    if f.typ != TYPE_CABINET_STATUS
+        || cabinet == 0
+        || f.src & 0x0F != 0
+        || !requested.contains(&cabinet)
+        || !valid_reply_dst(f.dst)
+    {
+        return;
+    }
+    if let Some(s) = asm.push(f.clone()).and_then(|m| parse_cabinet_status(&m)) {
+        if !out.iter().any(|o| o.cabinet == s.cabinet) {
+            out.push(s);
+        }
+    }
+}
+
+/// One frame read while waiting for cabinet status replies: type-7 tunnel
+/// traffic belongs to the pack poll (packs also answer late during this
+/// window) and must not be dropped or fed to the type-9 assembler.
+fn ingest_cabinet_poll_frame(
+    f: &DinFrame,
+    requested: &std::collections::BTreeSet<u8>,
+    cab_asm: &mut Assembler,
+    cab_out: &mut Vec<CabinetStatus>,
+    pack_asm: &mut Assembler,
+    pack_out: &mut Vec<CanBattery>,
+) {
+    if f.typ == TYPE_TUNNEL {
+        collect(f.clone(), pack_asm, pack_out);
+    } else {
+        push_cabinet_reply(f, requested, cab_asm, cab_out);
+    }
+}
+
+/// Ask every cabinet in `requested` (sorted) for its status. Read-only.
+/// Returns as soon as all requested cabinets have answered (and only
+/// requested cabinets count toward `out`), or after `timeout`. Type-7 pack
+/// frames heard meanwhile are appended to `pack_replies` for the caller.
+fn poll_cabinets(
+    sock: &CanSocket,
+    requested: &std::collections::BTreeSet<u8>,
+    timeout: Duration,
+    pack_replies: &mut Vec<CanBattery>,
+) -> Vec<CabinetStatus> {
+    for cab in requested {
         let _ = send_paged(sock, TYPE_CABINET_STATUS, 0x00, cab << 4, &[0x00]);
     }
-    let mut asm = Assembler::new();
+    let mut cab_asm = Assembler::new();
+    let mut pack_asm = Assembler::new();
     let mut out: Vec<CabinetStatus> = Vec::new();
     let deadline = Instant::now() + timeout;
-    while out.len() < cabinets.len() && Instant::now() < deadline {
+    while out.len() < requested.len() && Instant::now() < deadline {
         match sock.recv(Duration::from_millis(50)) {
             Ok(Some((id, data))) => {
-                let status = crate::can::parse_din(id, &data)
-                    .filter(|f| f.typ == TYPE_CABINET_STATUS)
-                    .and_then(|f| asm.push(f))
-                    .and_then(|m| parse_cabinet_status(&m));
-                if let Some(s) = status {
-                    if !out.iter().any(|o| o.cabinet == s.cabinet) {
-                        out.push(s);
-                    }
+                if let Some(f) = crate::can::parse_din(id, &data) {
+                    ingest_cabinet_poll_frame(
+                        &f,
+                        requested,
+                        &mut cab_asm,
+                        &mut out,
+                        &mut pack_asm,
+                        pack_replies,
+                    );
                 }
             }
             Ok(None) => {}
@@ -641,7 +706,9 @@ fn poll_cabinets(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec
 }
 
 fn collect(f: DinFrame, asm: &mut Assembler, out: &mut Vec<CanBattery>) {
-    if f.typ != TYPE_TUNNEL {
+    // Like passive decode (`parse_battery_cells`), position 0 is a cabinet
+    // address, never a battery pack seat.
+    if f.typ != TYPE_TUNNEL || f.src & 0x0F == 0 {
         return;
     }
     let seat_addr = f.src;
@@ -688,11 +755,67 @@ pub fn stuck_seats(
 /// stuck. At ~2.5 s/cycle this is a comfortable margin over transient misses.
 const STUCK_AFTER_CYCLES: u32 = 5;
 
-/// Discover cabinets via type-5 broadcast; returns (cab, seat) pairs. The
-/// reply mask has bit 7 = seat 1.
-pub fn discover(sock: &CanSocket, timeout: Duration) -> Vec<(u8, u8)> {
+/// Result of a type-5 discovery pass: the enumerated `(cab, seat)` pack
+/// addresses plus every physical cabinet that answered — including cabinets
+/// whose seat mask was 0 (no seats enumerated, but the cabinet is on the bus).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    pub packs: Vec<(u8, u8)>,
+    pub cabinets: std::collections::BTreeSet<u8>,
+}
+
+/// Decode one reassembled type-5 reply `[05, mask, uuid...]` into its source
+/// cabinet and enumerated `(cab, seat)` pairs.
+fn parse_discovery_reply(m: &crate::can::DinMessage) -> Option<(u8, Vec<(u8, u8)>)> {
+    let cabinet = m.src >> 4;
+    if m.typ != TYPE_DISCOVERY || cabinet == 0 || m.data.len() < 2 || m.data[0] != 0x05 {
+        return None;
+    }
+    let mask = m.data[1];
+    // Seat mask: real cabinets put seat 1 in bit 7 (PR #2: "mask bit 7 =
+    // seat 1"), so 0xE0 = seats 1..3. Some emulators use LSB-first
+    // (0x07 = seats 1..3). Detect by which half is set so both layouts
+    // map to seats 1..N.
+    let msb_first = mask >= 0x10 || mask & 0xF0 != 0;
+    let mut seats = Vec::new();
+    for bit in 0..8u8 {
+        let set = if msb_first {
+            mask & (0x80 >> bit) != 0
+        } else {
+            mask & (1 << bit) != 0
+        };
+        if set {
+            // 0x80>>bit for MSB-first and 1<<bit for LSB-first both
+            // enumerate seat 1 first.
+            seats.push((cabinet, bit + 1));
+        }
+    }
+    Some((cabinet, seats))
+}
+
+/// Union nonzero cabinet IDs from configuration, current pack targets and
+/// type-5 discovery replies into the persistent cabinet status roster. Never
+/// removes an ID from `known`, so a cabinet dropped by a partial 60 s
+/// discovery keeps being polled for water/status.
+fn update_known_cabinets(
+    known: &mut std::collections::BTreeSet<u8>,
+    configured_seats: &[(u8, u8)],
+    packs: &[(u8, u8)],
+    discovered_cabinets: &std::collections::BTreeSet<u8>,
+) {
+    for (cab, _) in configured_seats.iter().chain(packs.iter()) {
+        if *cab != 0 {
+            known.insert(*cab);
+        }
+    }
+    known.extend(discovered_cabinets.iter().copied().filter(|cab| *cab != 0));
+}
+
+/// Discover cabinets via type-5 broadcast: `(cab, seat)` pairs (reply mask
+/// bit 7 = seat 1) and all answering cabinet IDs (even with seat mask 0).
+pub fn discover(sock: &CanSocket, timeout: Duration) -> Discovery {
     let _ = send_paged(sock, TYPE_DISCOVERY, 0x00, 0xff, &[0x04]);
-    let mut packs = Vec::new();
+    let mut out = Discovery::default();
     let deadline = Instant::now() + timeout;
     let mut asm = Assembler::new();
     while Instant::now() < deadline {
@@ -703,28 +826,9 @@ pub fn discover(sock: &CanSocket, timeout: Duration) -> Vec<(u8, u8)> {
                         continue;
                     }
                     if let Some(m) = asm.push(f) {
-                        // reply: [05, mask, uuid...]
-                        if m.data.len() >= 2 && m.data[0] == 0x05 {
-                            let cabinet = m.src >> 4;
-                            let mask = m.data[1];
-                            // Seat mask: real cabinets put seat 1 in bit 7
-                            // (PR #2: "mask bit 7 = seat 1"), so 0xE0 =
-                            // seats 1..3. Some emulators use LSB-first
-                            // (0x07 = seats 1..3). Detect by which half is
-                            // set so both layouts map to seats 1..N.
-                            let msb_first = mask >= 0x10 || mask & 0xF0 != 0;
-                            for bit in 0..8u8 {
-                                let set = if msb_first {
-                                    mask & (0x80 >> bit) != 0
-                                } else {
-                                    mask & (1 << bit) != 0
-                                };
-                                if set {
-                                    // 0x80>>bit for MSB-first and 1<<bit for
-                                    // LSB-first both enumerate seat 1 first.
-                                    packs.push((cabinet, bit + 1));
-                                }
-                            }
+                        if let Some((cabinet, seats)) = parse_discovery_reply(&m) {
+                            out.cabinets.insert(cabinet);
+                            out.packs.extend(seats);
                         }
                     }
                 }
@@ -733,15 +837,15 @@ pub fn discover(sock: &CanSocket, timeout: Duration) -> Vec<(u8, u8)> {
             Err(_) => break,
         }
     }
-    packs.sort();
-    packs.dedup();
-    packs
+    out.packs.sort();
+    out.packs.dedup();
+    out
 }
 
 /// One-shot probe used by `--can-poll`.
 pub fn probe(iface: &str, seconds: u64) -> Result<Vec<CanBattery>, String> {
     let sock = CanSocket::open(iface)?;
-    let mut packs = discover(&sock, Duration::from_secs(3));
+    let mut packs = discover(&sock, Duration::from_secs(3)).packs;
     let telem = TelemStore::new();
     let _ = telem;
     // If discovery is unanswered, fall back to the known 1:1..3 layout.
@@ -808,7 +912,7 @@ pub fn poke(iface: &str, cab: u8, seat: u8, seconds: u64) -> Result<PokeReport, 
         iface: iface.to_string(),
         target: (cab, seat),
         target_addr,
-        discovered: discover(&sock, Duration::from_secs(3)),
+        discovered: discover(&sock, Duration::from_secs(3)).packs,
         ..Default::default()
     };
     let req = bak_basic_request();
@@ -1195,7 +1299,18 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     });
     telem.add_event("info", "can", format!("active BMS poll on {iface}"));
     // Discover once; refresh every 60 s.
-    let (mut packs, mut assumed) = poll_targets(discover(&sock, Duration::from_secs(3)));
+    let initial_disc = discover(&sock, Duration::from_secs(3));
+    let (mut packs, mut assumed) = poll_targets(initial_disc.packs);
+    // Dedicated type-9 cabinet roster, separate from the type-7 BMS `packs`
+    // targets: cabinet IDs ever configured/observed are never removed, so a
+    // partial rediscovery cannot strand a cabinet with an unpolled stale entry.
+    let mut known_cabinets = std::collections::BTreeSet::new();
+    update_known_cabinets(
+        &mut known_cabinets,
+        &cfg.get().hardware.expected_bak_seats,
+        &packs,
+        &initial_disc.cabinets,
+    );
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     let mut last_cabinets: Option<Instant> = None;
@@ -1207,26 +1322,52 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut hfilm = HeatFilm::new();
     let mut hfilm_prev = false;
     loop {
+        let mut disc_cabinets = std::collections::BTreeSet::new();
         if last_disc.elapsed() > Duration::from_secs(60) {
-            let p = discover(&sock, Duration::from_secs(2));
-            if !p.is_empty() {
-                packs = p;
+            let d = discover(&sock, Duration::from_secs(2));
+            if !d.packs.is_empty() {
+                packs = d.packs;
                 assumed = false;
             }
+            disc_cabinets = d.cabinets;
             last_disc = Instant::now();
         }
+        update_known_cabinets(
+            &mut known_cabinets,
+            &cfg.get().hardware.expected_bak_seats,
+            &packs,
+            &disc_cabinets,
+        );
         // Fallback probe addresses are guesses. Only actual discovery and
         // replies can extend the configured roster, never shrink it on a retry.
         if !assumed {
             telem.track_seats(&packs);
         }
-        let got = poll_once(&sock, &packs, Duration::from_millis(2500));
-        frames += got.len() as u64;
+        let mut raw_got = poll_once(&sock, &packs, Duration::from_millis(2500));
         if last_cabinets.is_none_or(|t| t.elapsed() >= CABINET_STATUS_EVERY) {
             last_cabinets = Some(Instant::now());
-            let answers = poll_cabinets(&sock, &packs, Duration::from_millis(300));
-            telem.set_cabinets(answers);
+            let answers = poll_cabinets(
+                &sock,
+                &known_cabinets,
+                Duration::from_millis(300),
+                &mut raw_got,
+            );
+            telem.set_cabinets(answers, &known_cabinets);
         }
+        // Packs answering during the cabinet-status window also count for
+        // SeatWatch, pack telemetry and MOS watch; dedup one sample per seat.
+        let mut got: Vec<CanBattery> = Vec::with_capacity(raw_got.len());
+        for b in raw_got {
+            if let Some(old) = got
+                .iter_mut()
+                .find(|x| (x.cabinet, x.position) == (b.cabinet, b.position))
+            {
+                *old = b;
+            } else {
+                got.push(b);
+            }
+        }
+        frames += got.len() as u64;
         let stuck = watch.observe(telem, &packs, assumed, &got);
         if got.is_empty() {
             climit.below_release_since = None;
@@ -1385,30 +1526,407 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
 mod tests {
     use super::*;
 
+    fn din_pages(typ: u8, src: u8, dst: u8, data: &[u8]) -> Vec<DinFrame> {
+        let pages = data.len().div_ceil(8).max(1);
+        let mut out = Vec::new();
+        let mut off = 0;
+        for page in 1..=pages {
+            let end = (off + 8).min(data.len());
+            let complete = page == 1;
+            let p = if complete { pages as u8 } else { page as u8 };
+            out.push(
+                crate::can::parse_din(din_id(typ, complete, p, src, dst), &data[off..end]).unwrap(),
+            );
+            off = end;
+        }
+        out
+    }
+
     #[test]
     fn cabinet_status_reads_the_water_word() {
-        let msg = |src, data: &[u8]| crate::can::DinMessage {
+        let msg = |src, dst, data: &[u8]| crate::can::DinMessage {
             typ: TYPE_CABINET_STATUS,
             src,
-            dst: 0,
+            dst,
             data: data.to_vec(),
         };
         // Live answer of a dry cabinet 1.
         let live = [0x02, 0xF8, 0x00, 0x02, 0xD4, 0x00, 0x00, 0x00];
-        let s = parse_cabinet_status(&msg(0x10, &live)).unwrap();
+        let s = parse_cabinet_status(&msg(0x10, 0, &live)).unwrap();
         assert_eq!((s.cabinet, s.water_raw, s.water()), (1, 724, false));
-        let mut wet = live;
-        wet[3..5].copy_from_slice(&619u16.to_be_bytes());
-        assert!(parse_cabinet_status(&msg(0x10, &wet)).unwrap().water());
-        assert!(parse_cabinet_status(&msg(0x10, &live[..6])).is_none());
-        assert!(parse_cabinet_status(&msg(0x11, &live)).is_none(), "a pack");
+        for (raw, wet) in [(0u16, true), (619, true), (620, false)] {
+            let mut w = live;
+            w[3..5].copy_from_slice(&raw.to_be_bytes());
+            let got = parse_cabinet_status(&msg(0x10, 0, &w)).unwrap();
+            assert_eq!(got.water(), wet, "water_raw {raw}");
+        }
+        assert!(parse_cabinet_status(&msg(0x10, 0, &live[..6])).is_none());
+        assert!(
+            parse_cabinet_status(&msg(0x10, 0, &live[..7])).is_some(),
+            "exact 7B minimum"
+        );
+        assert!(
+            parse_cabinet_status(&msg(0x11, 0, &live)).is_none(),
+            "a pack seat"
+        );
+        assert!(
+            parse_cabinet_status(&msg(0x00, 0, &live)).is_none(),
+            "cabinet 0"
+        );
+        assert!(
+            parse_cabinet_status(&msg(0x10, 0x10, &live)).is_none(),
+            "foreign dst"
+        );
+        assert!(
+            parse_cabinet_status(&msg(0x10, 0x01, &live)).is_none(),
+            "seat dst"
+        );
+        assert!(
+            parse_cabinet_status(&msg(0x10, 0xFF, &live)).is_some(),
+            "broadcast dst"
+        );
+        let wrong_typ = crate::can::DinMessage {
+            typ: 7,
+            src: 0x10,
+            dst: 0,
+            data: live.to_vec(),
+        };
+        assert!(parse_cabinet_status(&wrong_typ).is_none());
 
-        // A silent cabinet keeps its last answer.
+        // A silent but still-requested cabinet keeps its last answer with its
+        // original last_seen; unrequested entries/answers are pruned/refused.
         let t = TelemStore::new();
-        t.set_cabinets(vec![s.clone()]);
-        t.set_cabinets(vec![]);
-        assert_eq!(t.current().can.cabinets, [s]);
+        let keep = std::collections::BTreeSet::from([1u8, 2u8]);
+        t.set_cabinets(vec![s.clone()], &keep);
+        t.set_cabinets(vec![], &keep);
+        assert_eq!(
+            t.current().can.cabinets.as_slice(),
+            std::slice::from_ref(&s),
+            "silent cabinet retains last_seen and reading"
+        );
         assert_eq!(t.current().updated_at, 0);
+        let s3 = CabinetStatus {
+            cabinet: 3,
+            water_raw: 700,
+            last_seen: s.last_seen + 1,
+        };
+        t.set_cabinets(vec![s3], &keep);
+        assert_eq!(
+            t.current().can.cabinets.as_slice(),
+            std::slice::from_ref(&s),
+            "unrequested cab 3 ignored"
+        );
+        t.set_cabinets(vec![], &std::collections::BTreeSet::from([2u8]));
+        assert!(
+            t.current().can.cabinets.is_empty(),
+            "cab 1 dropped from roster"
+        );
+    }
+
+    #[test]
+    fn live_can_frame_0x93011000_flows_to_cabinet_water() {
+        // Real CAN ID 0x93011000 = EFF | type 9 | complete flag | page 1 |
+        // src 0x10 (cabinet 1, seat 0) | dst 0x00 (canapp).
+        let payload = [0x02, 0xF8, 0x00, 0x02, 0xD4, 0x00, 0x00];
+        let f = crate::can::parse_din(0x9301_1000, &payload).unwrap();
+        assert_eq!(
+            (f.typ, f.src, f.dst, f.complete, f.page),
+            (9, 0x10, 0x00, true, 1)
+        );
+        let requested = std::collections::BTreeSet::from([1u8]);
+        let mut asm = Assembler::new();
+        let mut out = Vec::new();
+        push_cabinet_reply(&f, &requested, &mut asm, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].cabinet, out[0].water_raw, out[0].water()),
+            (1, 724, false)
+        );
+
+        // Same live ID shape for cabinet 3 (0x93013000) is ignored when only
+        // cabinets {1, 2} were requested.
+        let f3 = crate::can::parse_din(0x9301_3000, &payload).unwrap();
+        push_cabinet_reply(&f3, &requested, &mut asm, &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn push_cabinet_reply_filters_roster_dst_and_duplicates() {
+        let requested = std::collections::BTreeSet::from([1u8, 2u8]);
+        let body = |raw: u16| {
+            let [hi, lo] = raw.to_be_bytes();
+            vec![0x02, 0xF8, 0x00, hi, lo, 0x00, 0x00]
+        };
+        let mut asm = Assembler::new();
+        let mut out = Vec::new();
+        let early_exit = |out: &Vec<CabinetStatus>| out.len() < requested.len();
+
+        // Unrequested cabinet 3, cabinet 0, foreign dst from requested cab 1,
+        // and non-cabinet seat src must never enter `out` or reach the target
+        // count of the early exit.
+        let bad_frames = [
+            crate::can::parse_din(din_id(9, true, 1, 0x30, 0x00), &body(600)).unwrap(),
+            crate::can::parse_din(din_id(9, true, 1, 0x00, 0x00), &body(600)).unwrap(),
+            crate::can::parse_din(din_id(9, true, 1, 0x10, 0x10), &body(600)).unwrap(),
+            crate::can::parse_din(din_id(9, true, 1, 0x10, 0x12), &body(600)).unwrap(),
+            crate::can::parse_din(din_id(9, true, 1, 0x11, 0x00), &body(600)).unwrap(),
+            crate::can::parse_din(din_id(7, true, 1, 0x10, 0x00), &body(600)).unwrap(),
+        ];
+        for f in &bad_frames {
+            push_cabinet_reply(f, &requested, &mut asm, &mut out);
+            assert!(early_exit(&out), "unexpected reply accepted: {f:?}");
+        }
+
+        // Two replies from cabinet 1 count once (dedup by cabinet).
+        for f in din_pages(9, 0x10, 0x00, &body(619)) {
+            push_cabinet_reply(&f, &requested, &mut asm, &mut out);
+        }
+        assert_eq!(out.len(), 1);
+        for f in din_pages(9, 0x10, 0xFF, &body(620)) {
+            push_cabinet_reply(&f, &requested, &mut asm, &mut out);
+        }
+        assert_eq!(
+            out.len(),
+            1,
+            "duplicate cab 1 via broadcast dst still deduped"
+        );
+        assert!(early_exit(&out), "still waiting for cabinet 2");
+
+        // Cabinet 2 answers -> only now both requested cabinets are in `out`.
+        for f in din_pages(9, 0x20, 0x00, &body(720)) {
+            push_cabinet_reply(&f, &requested, &mut asm, &mut out);
+        }
+        assert!(!early_exit(&out));
+        assert_eq!(
+            out.iter().map(|c| c.cabinet).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(out[0].water_raw, 619);
+        assert_eq!(out[1].water_raw, 720);
+
+        // A multi-page reply whose continuation page has a foreign dst cannot
+        // be completed from stale/mixed assembler chunks.
+        let mut out2 = Vec::new();
+        let mut asm2 = Assembler::new();
+        let long_body = [body(500).as_slice(), &[0xAA; 16]].concat(); // 23 bytes -> 3 pages
+        let p1 = &din_pages(9, 0x10, 0x00, &long_body)[..1];
+        for f in p1 {
+            push_cabinet_reply(f, &requested, &mut asm2, &mut out2);
+        }
+        // Page 2 addressed to another host (dst 0x11) is dropped before asm.
+        let p2_wrong_dst: DinFrame =
+            crate::can::parse_din(din_id(9, false, 2, 0x10, 0x11), &long_body[8..16]).unwrap();
+        push_cabinet_reply(&p2_wrong_dst, &requested, &mut asm2, &mut out2);
+        assert!(out2.is_empty());
+        // Replaying page 2 to us but from unrequested cabinet 3 is also dropped.
+        for f in din_pages(9, 0x10, 0x11, &long_body) {
+            push_cabinet_reply(&f, &requested, &mut asm2, &mut out2);
+        }
+        assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn interleaved_multipage_cabinet_replies_assemble_independently() {
+        let requested = std::collections::BTreeSet::from([1u8, 2u8]);
+        let body = |raw: u16, fill: u8| {
+            let [hi, lo] = raw.to_be_bytes();
+            let mut v = vec![0x02, 0xF8, 0x00, hi, lo, 0x00, 0x00];
+            v.extend(std::iter::repeat_n(fill, 14)); // 21 bytes -> 3 pages
+            v
+        };
+        let c1 = din_pages(9, 0x10, 0x00, &body(610, 0x11));
+        let c2 = din_pages(9, 0x20, 0x00, &body(620, 0x22));
+        let c3 = din_pages(9, 0x30, 0x00, &body(630, 0x33)); // unrequested
+        assert!(c1.len() >= 3 && c2.len() >= 3);
+        // Interleave pages from cabinets 1, 2 and unrequested 3.
+        let mut interleaved = Vec::new();
+        for (i, f1) in c1.iter().enumerate() {
+            interleaved.push(f1.clone());
+            if let Some(f) = c3.get(i) {
+                interleaved.push(f.clone());
+            }
+            if let Some(f) = c2.get(i) {
+                interleaved.push(f.clone());
+            }
+        }
+        let mut asm = Assembler::new();
+        let mut out = Vec::new();
+        for f in &interleaved {
+            push_cabinet_reply(f, &requested, &mut asm, &mut out);
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].cabinet, out[0].water_raw), (1, 610));
+        assert_eq!((out[1].cabinet, out[1].water_raw), (2, 620));
+    }
+
+    fn tunnel_bak_report(state_record: &[u8]) -> Vec<u8> {
+        let mut tlv = vec![
+            0x01, 0x01, 0x0C, 0xDA, 0x03, 0x01, 0x13, 0x88, 0x08, 0x01, 0x14, 0x50,
+        ];
+        tlv.extend_from_slice(state_record);
+        bak_control_frame(0x7C, 1, &tlv)
+    }
+
+    #[test]
+    fn cabinet_poll_window_preserves_type7_packs_and_collect_skips_position0() {
+        let requested = std::collections::BTreeSet::from([1u8, 2u8]);
+        let cab_status = [0x02, 0xF8, 0x00, 0x02, 0xD4, 0x00, 0x00];
+        let mut cab_asm = Assembler::new();
+        let mut cab_out = Vec::new();
+        let mut pack_asm = Assembler::new();
+        let mut pack_out = Vec::new();
+
+        // Type-7 multi-page pack report on seat 2 (src 0x12) and type-7 on
+        // cabinet address seat 0 (src 0x10, must NOT decode as a pack),
+        // interleaved with type-9 status from cabinet 1.
+        let pack_data = tunnel_bak_report(&[0x06, 0x05, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0]);
+        let cab_tunnel = tunnel_bak_report(&[]);
+        for (typ, src, data) in [
+            (7u8, 0x10u8, cab_tunnel.as_slice()),
+            (7, 0x12, pack_data.as_slice()),
+            (9, 0x10, cab_status.as_slice()),
+        ] {
+            for f in din_pages(typ, src, 0x00, data) {
+                ingest_cabinet_poll_frame(
+                    &f,
+                    &requested,
+                    &mut cab_asm,
+                    &mut cab_out,
+                    &mut pack_asm,
+                    &mut pack_out,
+                );
+            }
+        }
+        assert_eq!(cab_out.len(), 1, "cabinet status still assembled");
+        assert_eq!(cab_out[0].cabinet, 1);
+        assert_eq!(
+            pack_out.len(),
+            1,
+            "late type-7 pack kept, seat-0 tunnel dropped"
+        );
+        assert_eq!((pack_out[0].cabinet, pack_out[0].position), (1, 2));
+        assert!(pack_out[0].discharge_mos_open);
+        assert_eq!(pack_out[0].state_byte2, Some(0x20));
+
+        // Direct collect check for position == 0 and cabinet 0 type-7 noise.
+        let mut asm = Assembler::new();
+        let mut out = Vec::new();
+        for f in din_pages(7, 0x10, 0, &pack_data) {
+            collect(f, &mut asm, &mut out);
+        }
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn raw_bak_discharge_mos_bit_0x20_reaches_battery_flags() {
+        let decode = |state_rec: &[u8]| -> crate::telemetry::CanBattery {
+            let data = tunnel_bak_report(state_rec);
+            let mut asm = Assembler::new();
+            let mut out = Vec::new();
+            for f in din_pages(7, 0x12, 0x00, &data) {
+                collect(f, &mut asm, &mut out);
+            }
+            assert_eq!(out.len(), 1, "pack decoded from multi-page CAN frames");
+            out.pop().unwrap()
+        };
+        // Raw BAK state block byte[2] values -> 0x06 switch flags.
+        // bit0 = discharge switch ON, bit1 = charge switch ON: discharge MOS
+        // open (0x20) leaves only charge ON -> flags 2; charge MOS open (0x10)
+        // leaves only discharge ON -> flags 1.
+        for (byte2, want_flags, dis_open, chg_open) in [
+            (0x20u8, 2u8, true, false),
+            (0x10u8, 1u8, false, true),
+            (0x00u8, 3u8, false, false),
+            (0x30u8, 0u8, true, true),
+        ] {
+            let rec = [0x06, 0x05, 0, 0, byte2, 0, 0, 0, 0, 0, 0, 0];
+            let b = decode(&rec);
+            assert_eq!(
+                (b.discharge_mos_open, b.charge_mos_open),
+                (dis_open, chg_open)
+            );
+            assert_eq!(b.state_byte2, Some(byte2));
+            let p = crate::vendor_cloud::commands::battery_info_payload(&b, 0, 1, 0);
+            assert_eq!(p[0], want_flags, "state byte 0x{byte2:02x} flags");
+            let bi = lce_proto::cmds::parse_battery_info(&p).unwrap();
+            assert_eq!(bi.discharge_switch_on, byte2 & 0x20 == 0);
+            assert_eq!(bi.charge_switch_on, byte2 & 0x10 == 0);
+        }
+
+        // Missing state byte 2 (no block 6, or block 6 shorter than 3 bytes)
+        // never claims both switches closed (flags != 3).
+        for rec in [
+            &[][..],
+            &[0x06, 0x01, 0, 0][..], // 1 word = 2 data bytes, state[2] missing
+        ] {
+            let b = decode(rec);
+            assert_eq!(b.state_byte2, None);
+            let p = crate::vendor_cloud::commands::battery_info_payload(&b, 0, 1, 0);
+            assert_ne!(p[0], 3, "unknown switch state must not claim both on");
+            assert_eq!(p[0], 0);
+            let bi = lce_proto::cmds::parse_battery_info(&p).unwrap();
+            assert!(!bi.discharge_switch_on && !bi.charge_switch_on);
+        }
+    }
+
+    #[test]
+    fn discovery_observes_cabinets_even_with_zero_mask_and_keeps_them() {
+        let msg = |typ: u8, src: u8, data: &[u8]| crate::can::DinMessage {
+            typ,
+            src,
+            dst: 0,
+            data: data.to_vec(),
+        };
+        // Mask 0 still reports cabinet 2 on the bus, with zero seats.
+        let (cab, seats) = parse_discovery_reply(&msg(5, 0x20, &[0x05, 0x00, 0x11, 0x22])).unwrap();
+        assert_eq!(cab, 2);
+        assert!(seats.is_empty());
+        // Normal MSB mask and emulator LSB mask still map seats as before.
+        assert_eq!(
+            parse_discovery_reply(&msg(5, 0x10, &[0x05, 0xE0])).unwrap(),
+            (1, vec![(1, 1), (1, 2), (1, 3)])
+        );
+        assert_eq!(
+            parse_discovery_reply(&msg(5, 0x10, &[0x05, 0x07])).unwrap(),
+            (1, vec![(1, 1), (1, 2), (1, 3)])
+        );
+        // Rejects own [04] broadcast, cabinet 0, short and non-type-5. Seat src
+        // still maps to its cabinet high nibble, exactly as discover did before.
+        assert!(parse_discovery_reply(&msg(5, 0x20, &[0x04, 0x00])).is_none());
+        assert!(parse_discovery_reply(&msg(5, 0x00, &[0x05, 0xE0])).is_none());
+        assert_eq!(
+            parse_discovery_reply(&msg(5, 0x21, &[0x05, 0xE0]))
+                .unwrap()
+                .0,
+            2
+        );
+        assert!(parse_discovery_reply(&msg(5, 0x20, &[0x05])).is_none());
+        assert!(parse_discovery_reply(&msg(9, 0x20, &[0x05, 0xE0])).is_none());
+
+        // Persistent roster: config seeds cab 3 (and ignores cab 0), discovery
+        // adds cab 1 and mask-0 cab 2, packs add cab 4; a later partial
+        // discovery (only cab 1) never removes cabs 2, 3, 4.
+        let configured = [(3u8, 1u8), (0u8, 2u8)];
+        let mut known = std::collections::BTreeSet::new();
+        update_known_cabinets(
+            &mut known,
+            &configured,
+            &[(1, 1)],
+            &std::collections::BTreeSet::from([1, 2]),
+        );
+        update_known_cabinets(
+            &mut known,
+            &configured,
+            &[(4, 1)],
+            &std::collections::BTreeSet::from([1]),
+        );
+        update_known_cabinets(
+            &mut known,
+            &configured,
+            &[(1, 1)],
+            &std::collections::BTreeSet::from([1]),
+        );
+        assert_eq!(known.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
     }
 
     #[test]

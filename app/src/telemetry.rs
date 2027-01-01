@@ -346,6 +346,11 @@ pub struct CanBattery {
     /// Keep the BAK resolution internally without changing the pack API or MQTT keys.
     #[serde(skip)]
     pub soc_hundredths: Option<u16>,
+    /// BAK state block 6 byte[2] (switch/MOS status bits). `None` when the
+    /// report had no state block (or it was shorter than 3 bytes), in which
+    /// case switch positions are unknown — never assumed closed.
+    #[serde(skip)]
+    pub state_byte2: Option<u8>,
     pub full_charge: u16,
     pub discharges: u16,
     pub health_percent: u16,
@@ -956,17 +961,28 @@ impl Store {
         self.inner.lock().unwrap().state.can.stuck = seats;
     }
 
-    /// Store the cabinets' status answers; a silent cabinet keeps its last one,
-    /// with its age. Not a bank measurement, so `updated_at` stays as it is.
-    pub(crate) fn set_cabinets(&self, answers: Vec<CabinetStatus>) {
+    /// Store the cabinets' status answers, limited to the currently requested
+    /// roster `keep`; a silent but still-requested cabinet keeps its last one
+    /// with its original `last_seen`. Not a bank measurement, so `updated_at`
+    /// stays as it is.
+    pub(crate) fn set_cabinets(
+        &self,
+        answers: Vec<CabinetStatus>,
+        keep: &std::collections::BTreeSet<u8>,
+    ) {
         let mut g = self.inner.lock().unwrap();
         let known = &mut g.state.can.cabinets;
+        known.retain(|c| keep.contains(&c.cabinet));
         for a in answers {
+            if !keep.contains(&a.cabinet) {
+                continue;
+            }
             match known.iter_mut().find(|c| c.cabinet == a.cabinet) {
                 Some(old) => *old = a,
                 None => known.push(a),
             }
         }
+        known.sort_by_key(|c| c.cabinet);
     }
 
     // Discovery is not a measurement. Do not refresh updated_at here.

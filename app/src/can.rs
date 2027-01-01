@@ -179,7 +179,6 @@ pub fn parse_din(can_id: u32, data: &[u8]) -> Option<DinFrame> {
 pub struct DinMessage {
     pub typ: u8,
     pub src: u8,
-    #[allow(dead_code)]
     pub dst: u8,
     pub data: Vec<u8>,
 }
@@ -467,6 +466,7 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         // Passive samples never authorize an active MOS request.
         mos_clear: false,
         reassert_data: false,
+        state_byte2: bak.state.get(2).copied(),
         charge_mos_open: bak.charge_mos_open(),
         discharge_mos_open: bak.discharge_mos_open(),
         charging: bak.charging(),
@@ -968,5 +968,52 @@ mod tests {
         assert!(b.charge_mos_open);
         assert!(!b.mos_clear);
         assert!(!b.reassert_data);
+    }
+
+    #[test]
+    fn passive_discharge_mos_open_bit_0x20_and_missing_state_byte() {
+        // Raw BAK block 6: byte[2] = 0x20 (discharge MOS open, charge MOS closed).
+        let tlv = |state_rec: &[u8]| {
+            let mut t = hexbytes("01010ce008011495"); // 1 cell 3296 mV, 52.56 V
+            t.extend_from_slice(state_rec);
+            framed_bak(&t)
+        };
+        let cells = |data: Vec<u8>| {
+            parse_battery_cells(&DinMessage {
+                typ: 7,
+                src: 0x12,
+                dst: 0,
+                data,
+            })
+            .expect("valid pack report")
+        };
+        // Record 6, 5 words (10 data bytes): byte[2] is index 2 of the data.
+        let b = cells(tlv(&hexbytes("060500002000000000000000")));
+        assert!(b.discharge_mos_open);
+        assert!(!b.charge_mos_open);
+        assert_eq!(b.state_byte2, Some(0x20));
+
+        let b = cells(tlv(&hexbytes("060500001000000000000000")));
+        assert!(!b.discharge_mos_open);
+        assert!(b.charge_mos_open);
+        assert_eq!(b.state_byte2, Some(0x10));
+
+        // Block 6 shorter than byte 2 (1 word = 2 data bytes): unknown, None.
+        let b = cells(tlv(&hexbytes("06010000")));
+        assert_eq!(b.state_byte2, None);
+        assert!(!b.discharge_mos_open && !b.charge_mos_open);
+
+        // No block 6 at all: unknown, None.
+        let b = cells(tlv(&[]));
+        assert_eq!(b.state_byte2, None);
+
+        // Low nibble of src = 0 is a cabinet, never a pack position.
+        assert!(parse_battery_cells(&DinMessage {
+            typ: 7,
+            src: 0x10,
+            dst: 0,
+            data: tlv(&hexbytes("060500002000000000000000")),
+        })
+        .is_none());
     }
 }

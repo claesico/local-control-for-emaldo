@@ -483,7 +483,7 @@ endpoint the app itself carried.
 | `0x01` | `0xA0` | Write | `[on u8, start u32le, end u32le]` 9B (zeros=cancel) | ACK 161B |
 | `0x04` | `0x10` | Read | `[inverter_idx u8]` 1B | InverterInfo ≥19B (§7.11) |
 | `0x05` | `0xA0` | Write | `[on u8, len u8, user_id utf8]` | set_virtualpowerplant – Sell Back to Grid (fire-and-forget; user_id required for auth) |
-| `0x06` | `0x10` | Read | `[cabinet_idx u8]` 1B | Battery info ≥80B |
+| `0x06` | `0x10` | Read | `[cabinet_idx u8]` 1B | Battery info (§7.3) |
 | `0x06` | `0xA0` | Subscribe | (empty) | get_virtualpowerplant – sell-back state 1B |
 | `0x0D` | `0x10` | Read | `[cabinet_idx u8]` 1B | CabinetState ≥5B (§7.12) |
 | `0x0E` | `0x10` | Read | (empty) | CabinetAllInfo — first byte NOT a reliable count; never drives discovery |
@@ -587,11 +587,13 @@ often `0x00` for round Wh capacities) as a "subscription tag", bytes 4–7 as an
 hold, non-zero converted via `calcOriginalSocInt8`) are identical to §4.7 because
 this is the same schedule store.
 
-### 7.3 Battery Info (`0x06`, ≥80 bytes, request mode `0x10`)
+### 7.3 Battery Info (`0x06`, ≥32 bytes variable, request mode `0x10`)
+
+Minimum 32 bytes = 24-byte fixed header + three 1-byte length prefixes (empty strings) + 5-byte tail; actual size grows with the string lengths.
 
 | Offset | Type | Field | Notes |
 |--------|------|-------|-------|
-| 0–1 | `u16` | `state_flags` | bit0=discharge switch on, bit1=charge switch on (a healthy pack sends 3, whatever its current), bits2+= faults |
+| 0–1 | `u16` | `state_flags` | bit0=discharge switch ON, bit1=charge switch ON, bits2+= faults. Switch state, not current direction: `3` (`03 00`) is the common healthy-header signature when both switches are closed; stock can also send 1, 2 or 0 per BAK state when a switch is open |
 | 2–3 | `u16` | `bms_temp` | deciKelvin (÷10 − 273.15 = °C) |
 | 4–5 | `u16` | `electrode_a_temp` | deciKelvin |
 | 6–7 | `u16` | `electrode_b_temp` | deciKelvin |
@@ -602,11 +604,15 @@ this is the same schedule store.
 | 18–19 | `u16` | `full_charge` | Full charge, 0.01 Ah |
 | 20–21 | `u16` | `cycle_count` | Charge cycle count |
 | 22–23 | `u16` | `soh` | State of health % |
-| 24+ | variable | `id_info`, `version`, `barcode` | Length-prefixed strings |
-| + | `u8` | `index` | Cabinet index |
-| + | `u8` | `cabinet_index` | Cabinet index (redundant) |
-| + | `u8` | `cabinet_position` | Position in cabinet |
-| + | `u16` | `capacity` | Capacity Wh |
+| 24+ | variable | `id_info`, `version`, `barcode` | Length-prefixed strings (`u8` length + bytes) |
+| + | `u8` | `cabinet_index` | Cabinet index |
+| + | `u8` | `cabinet_position_index` | Position within cabinet (0-based) |
+| + | `u8` | `index` | Battery instance / slot index |
+| + | `u16` | `capacity` | Pack capacity Wh |
+
+Energy fields 16–19 are charge in **0.01 Ah** (not Wh ticks); energy in Wh = `round(raw * voltage_mv / 100_000)` (rounded half up, matching Rust `f64::round()`). The five tail bytes immediately after `barcode` are mandatory (`cabinet_index`, `cabinet_position_index`, `index`, then `capacity` u16 LE in Wh) — without them the app decoder throws and marks packs Unknown.
+
+lce's vendor_cloud leg answers `0x06` only from a fresh CAN pack at the requested slot (fresh `last_seen`: `0 < last_seen <= now` and age ≤ 30 s, with meaningful pack data). Empty or stale-only slots get **no reply** — never a synthetic bank-aggregate module labelled `1-1`, which would poison `ha-emaldo` initial discovery into one fake module. `soh` is clamped to ≤ 100 and `soc` to ≤ 100. Switch flags come from BAK state byte 2 (`0x10` = charge MOS open, `0x20` = discharge MOS open); when byte 2 was not reported, flags are not faked closed (`03 00` is never sent for unknown/open switches). `barcode` carries the seat label `"cab-pos"` (e.g. `"1-2"`), keeping physical slots distinct without pack serial numbers.
 
 ### 7.4 FCR/mFRR State (`0x45`, 2–4 bytes)
 
@@ -728,10 +734,10 @@ Parsed by `parse_inverter_info` (e2e.py). Layout per `sd/v0.smali` in the app.
 | 13–14 | `u16le` | `dc_exceptions` | bitmap |
 | 15 | `u8` len + N | `id_info` | ASCII |
 | var | `u8` len + M | `version` | firmware version, ASCII |
-| var | `u8` | `fan_state` | raw 0 = stopped, 1 = running → FanState 1=STOP, 2=RUNNING, else unknown |
+| var | `u8` | `fan_state` | raw 0 = stopped, 1 = running, 0xFF = unknown (no reading) → FanState 1=STOP, 2=RUNNING; 0xFF/other → -1 ("unknown") |
 | var | `u8` | `index` | inverter index |
 
-The parser maps `fan_state` to the app's `InverterFanState` codes (1 = STOP, 2 = RUNNING); the enum cannot represent a fan fault — that arrives via `InverterSystemException` Fan = 13 in `system_exceptions`.
+The parser maps `fan_state` to the app's `InverterFanState` codes (1 = STOP, 2 = RUNNING); raw `0xFF` (or any other value outside 0/1) maps to `-1` / `"unknown"` in e2e.py, the official app and ha-emaldo (`lce-proto` keeps the raw byte `0xFF`). The enum cannot represent a fan fault — that arrives via `InverterSystemException` Fan = 13 in `system_exceptions`. lce reports `0xFF` when its `fan_raw` is `None` or not `0`/`1`, and returns **no reply** for an absent inverter index instead of fabricating a `state = 0` (ShutDown) inverter with a valid version string.
 
 ### 7.12 Cabinet State (`0x0D`, ≥5 bytes, request mode `0x10`)
 
@@ -739,14 +745,18 @@ Parsed by `parse_cabinet_state` (e2e.py). Layout per `Mcu.Cabinet` enums + `sd/f
 
 | Offset | Type | Field | Notes |
 |--------|------|-------|-------|
-| 0 | `u8` | `water_state` | 0 = valid/dry, 1 = exception/water |
+| 0 | `u8` | `water_state` | 0 = valid/dry, 1 = exception/water, 0xFF = unknown (unread or stale) |
 | 1 | `u8` | `smoke_state` | 0 = valid, 1 = exception |
 | 2 | `u8` | `fan_state` | 0 = stopped, 1 = running, 2 = exception |
 | 3 | `u8` | `exceptions_bitmap` | bit 0 = Communication |
-| 4 | `u8` len + N | `firmware_version` | ASCII |
+| 4 | `u8` len + N | `firmware_version` | ASCII (all `0x00` with N > 0 = phantom cabinet) |
 | 5+N | `u8` | `index` | cabinet index |
 
-Parser normalises to app enum codes: water/smoke 1=valid, 2=exception; fan 1=stop, 2=running, 3=exception; -1 = unknown. The device also pushes unsolicited `cabinet_state_changed` frames (wire byte 0x07, opcode 8199) with the same layout; only the request/response types are polled.
+e2e.py normalises to app enum codes: water 0→1 (dry/valid), 1→2 (water), `0xFF`→-1 (unknown); smoke 1=valid, 2=exception; fan 1=stop, 2=running, 3=exception; -1 = unknown (`lce-proto` keeps raw `water_state` u8 with `0xFF` for unknown). The e2e.py probe validator accepts water `0`/`1`/`255` (`0xFF` unknown water parses immediately), smoke `0`/`1` and fan `0`–`2`. The device also pushes unsolicited `cabinet_state_changed` frames (wire byte 0x07, opcode 8199) with the same layout; only the request/response types are polled.
+
+Absent `0x0D` cabinet indices are **not** left silent by stock: the device answers immediately with a stock-shaped NUL-version phantom reply — header bytes `00 00 00 00` (`water=0`, `smoke=0`, `fan=0`, `exceptions=0`, all valid so byte validators pass), a **non-zero-length** firmware version whose bytes are all `0x00` (N > 0), and the echoed `index`. `lce-proto::parse_cabinet_state` and e2e.py `parse_cabinet_state` return `None` for these, and ha-emaldo's external version guard discards them — so an absent index is rejected immediately on the version guard instead of costing a ~1.5–2 s probe timeout. lce's vendor_cloud leg emits this exact NUL-version phantom for every index outside its canonical fresh cabinet roster (sorted physical cabinet IDs with either a fresh type-9 status — `0 < last_seen <= now` and age ≤ 120 s — or a fresh BAK pack; `0x0D` water is `0xFF` when that cabinet's own water status is stale or future-dated). `0x0D` presence is never bounded by the `0x0E` count byte: lce's `0x0E` still clamps to at least 1 for app compatibility, so absent index 0 also gets the NUL-version phantom even when `0x0E` reads `01`.
+
+**External `ha-emaldo` client compatibility:** current external `ha-emaldo` checks a strict `03 00` start header on `0x06` and probes water on `0x0D` with `p[0] in (0, 1)`. Open-MOS switch-flag values `0`, `1` or `2` (wire `00 00`, `01 00`, `02 00`) and `0xFF` unknown water on `0x0D` are therefore **not fully consumed by that external integration yet** — the official Emaldo app and our Python client (`emaldo_re/e2e.py`) handle them (`0x06` switch flags `0..3` with byte 1 = `0`; `0x0D` `0xFF` → unknown). Seat labels (`cab-pos` in `barcode`) keep physical slots distinct without serial numbers. When `ha-emaldo` drops non-`03 00` / open-MOS `0x06` records during a scan, it may retain previously cached module values until it times out or refreshes — operators should know about that stale-cache behaviour. lce never changes wire flags to fake `03 00` on open MOS switches (that would lie to the official app).
 
 ---
 
@@ -969,7 +979,7 @@ Hardcoded in APK, extracted via `emaldo/extract_keys.py`:
 - **Multiple responses**: Subscribe commands (`0xA0` mode) may return multiple UDP packets. The first is often a relay echo/ACK; the actual data arrives in a subsequent packet.
 - **Battery probing**: Send one `0x06` request per *physical* slot index. Slots are addressed by their position in the cabinet (a module in the third slot answers at index 2; empty lower slots stay silent), so probing walks fixed index tiers (e.g. 0–2, 3–7, 8–12) to also cover a second cabinet whose modules start at a higher base index. Stop probing a tier after two consecutive short (<250B) or missing responses, but continue into the next tier rather than aborting the whole scan. A short per-probe timeout (≈1.5 s, vs. the full handshake timeout) keeps empty slots cheap.
 - **Accessory probing (fans + water sensor — 0x0E / 0x0D / 0x04):** probe order is deliberate — InverterInfo (0x04) first, then CabinetState (0x0D), then CabinetAllInfo (0x0E) last (result unused). The probe set and order exist to bound cost: every probe shares one `max_duration` budget (default **12.0 s**, `read_accessories_state`), checked once per loop before each probe. When the first datagram fails its `payload_validator` (often a subscription ACK) a follow-up `recvfrom` waits up to ~1.5 s and is silently swallowed on timeout — a stall costs up to ~2.1 s per probe. This budget/timing interplay caused the β32 regression: a late-added InverterInfo loop, a 6.0 s budget and 4×~2.1 s cabinet stalls meant the InverterInfo loop broke before its first iteration and fans stayed `unknown` (fixed by reordering 0x04 first + raising the budget to 12.0 s).
-- **Phantom cabinet guard (#63):** `0x0D` replies from absent cabinets carry an all-zero firmware version — discard a cabinet whose version is all NUL bytes. The `0x0E` first byte is NOT a reliable cabinet count (large/unstable on real firmware), so the per-cabinet loop binds to a constant (`ACCESSORY_MAX_CABINETS = 4`) and keeps whichever cabinets actually reply.
+- **Phantom cabinet guard (#63):** stock does **not** leave absent `0x0D` cabinet indices silent — it sends a NUL-version phantom reply (safe `00` state bytes and an all-zero firmware version with non-zero length). Discard a cabinet whose version (length N > 0) is all NUL bytes; `lce-proto::parse_cabinet_state` and e2e.py `parse_cabinet_state` both return `None` for it, and lce's vendor_cloud `0x0D` deliberately mirrors this stock reply so absent indices fail fast without a probe timeout. The `0x0E` first byte is NOT a reliable cabinet count (large/unstable on real firmware), so the per-cabinet loop binds to a constant (`ACCESSORY_MAX_CABINETS = 4`) and keeps whichever cabinets actually reply.
 
 ---
 

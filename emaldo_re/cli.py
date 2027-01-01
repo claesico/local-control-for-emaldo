@@ -293,11 +293,11 @@ def cmd_battery_detail(args):
 
     for b in batteries:
         status_parts = []
-        if b["discharge_on"]:
+        if b.get("discharge_switch_on", b["discharge_on"]):
             status_parts.append("discharge")
-        if b["charge_on"]:
+        if b.get("charge_switch_on", b["charge_on"]):
             status_parts.append("charge")
-        status = ", ".join(status_parts) if status_parts else "off"
+        status = ", ".join(status_parts) if status_parts else "both open"
 
         soc_color = C_OK if b["soc"] >= 50 else C_WARN if b["soc"] >= 20 else "\033[31m" if use_color else ""
         soh_color = C_OK if b["soh"] >= 90 else C_WARN
@@ -306,14 +306,14 @@ def cmd_battery_detail(args):
         print(f"    Model:       {b['model']}")
         print(f"    SoC:         {soc_color}{b['soc']}%{C_R}   SoH: {soh_color}{b['soh']}%{C_R}   Cycles: {b['cycle_count']}")
         print(f"    Voltage:     {b['voltage_v']:.2f} V")
-        print(f"    Current:     {b['current_a']:.2f} A ({status})")
+        print(f"    Current:     {b['current_a']:.2f} A (switches: {status})")
         print(f"    Energy:      {b['current_energy_wh']:,} / {b['full_energy_wh']:,} Wh")
         print(f"    BMS Temp:    {b['bms_temp_c']:.1f} °C")
         print(f"    Cell Temps:  A={b['electrode_a_temp_c']:.1f} °C  B={b['electrode_b_temp_c']:.1f} °C")
         if b["fault_bits"]:
             print(f"    {C_WARN}Faults:      0x{b['fault_bits']:04x}{C_R}")
         if b["capacity"]:
-            print(f"    Capacity:    {b['capacity']} W")
+            print(f"    Capacity:    {b['capacity']} Wh")
         print()
 
 

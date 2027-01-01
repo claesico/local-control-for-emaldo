@@ -358,9 +358,15 @@ def build_wake_packet(
 
 # Known payload header signatures for different message types.
 HEADER_OVERRIDE = (0x48, 0x14)    # Override state (type 0x1b) — default markers 72/20
-HEADER_BATTERY = (0x03, 0x00)     # Battery info (type 0x06)
+HEADER_BATTERY = (0x03, 0x00)     # Battery info (type 0x06), both MOS switches ON
+# Bytes 0-1 of a battery-info record are a LE uint16 of switch flags:
+# bit 0 = discharge switch ON, bit 1 = charge switch ON. ``0x03 0x00`` is the
+# common healthy-header signature (both switches closed), not a magic marker:
+# stock also sends flags 0, 1 or 2 when a BAK switch is open (byte 1 stays 0).
+BATTERY_SWITCH_FLAGS = (0, 1, 2, 3)
+BATTERY_HEADERS = {(flags, 0x00) for flags in BATTERY_SWITCH_FLAGS}
 
-_DEFAULT_HEADERS = {HEADER_OVERRIDE, HEADER_BATTERY}
+_DEFAULT_HEADERS = {HEADER_OVERRIDE} | BATTERY_HEADERS
 
 
 def _is_override_payload(payload: bytes) -> bool:
@@ -664,18 +670,21 @@ def parse_override_state(payload: bytes) -> dict | None:
 def parse_battery_data(payload: bytes) -> dict | None:
     """Parse a type 0x06 battery-info response payload.
 
-    The decrypted payload starts with the 2-byte battery signature
-    (``0x03 0x00``) which the HP5000 firmware also uses as ``state_flags``.
+    The first two bytes are the little-endian switch-flag word (``state_flags``):
+    bit 0 = discharge switch ON, bit 1 = charge switch ON. ``0x03 0x00`` (3) is
+    the common healthy-header signature with both switches closed; switch flags
+    0, 1 and 2 (with high byte 0) are equally valid and are accepted here.
     Fixed battery fields follow, then length-prefixed strings, and finally
-    the trailing cabinet/position/index/capacity fields.
+    the trailing cabinet_index/position_index/index/capacity fields.
 
-    Payload layout (≥80 bytes, variable due to length-prefixed strings):
+    Payload layout (minimum 32 bytes: 24-byte fixed header + three 1-byte length
+    prefixes + 5-byte tail; grows with the length-prefixed strings):
 
     ======  ====  =========================  ================================
     Offset  Size  Field                      Description
     ======  ====  =========================  ================================
-    0-1     2     state_flags                LE uint16 (bit0=discharge on,
-                                             bit1=charge on, bits 2-15=faults)
+    0-1     2     state_flags                LE uint16 (bit0=discharge switch on,
+                                             bit1=charge switch on, bits 2+=faults)
     2-3     2     bms_temp_raw               LE uint16 deciKelvin
     4-5     2     electrode_a_temp_raw       LE uint16 deciKelvin
     6-7     2     electrode_b_temp_raw       LE uint16 deciKelvin
@@ -683,8 +692,8 @@ def parse_battery_data(payload: bytes) -> dict | None:
     10-13   4     current_ma                 LE int32 signed milliamps
                                              (negative = discharging)
     14-15   2     soc                        LE uint16 percent
-    16-17   2     current_energy_wh_raw      LE uint16 in 0.5 Wh ticks
-    18-19   2     full_energy_wh_raw         LE uint16 in 0.5 Wh ticks
+    16-17   2     current_charge_raw         LE uint16 charge in 0.01 Ah
+    18-19   2     full_charge_raw            LE uint16 charge in 0.01 Ah
     20-21   2     cycle_count                LE uint16
     22-23   2     soh                        LE uint16 percent
     24      1     id_info_len                length N₁ (usually 0)
@@ -692,12 +701,15 @@ def parse_battery_data(payload: bytes) -> dict | None:
     +1      1     version_len                length N₂
     …       N₂    version                    ASCII model string
     +1      1     barcode_len                length N₃
-    …       N₃    barcode                    ASCII serial number
+    …       N₃    barcode                    ASCII serial or seat label ("cab-pos")
     +1      1     cabinet_index              cabinet slot index
     +1      1     cabinet_position_index     position within cabinet
     +1      1     index                      battery instance index
-    +2      2     capacity                   LE uint16
+    +2      2     capacity                   LE uint16 capacity in Wh
     ======  ====  =========================  ================================
+
+    Energy in Wh is computed as ``round(raw * voltage_mv / 100_000)`` (0.01 Ah
+    units times pack voltage in mV), rounded half up like Rust's ``f64::round``.
 
     Returns:
         Dict with decoded fields, or *None* if payload is invalid.
@@ -730,10 +742,10 @@ def parse_battery_data(payload: bytes) -> dict | None:
     if len(payload) < 26:
         _LOGGER.debug("parse_battery_data: payload too short (%d bytes)", len(payload))
         return None
-    if payload[0] != HEADER_BATTERY[0] or payload[1] != HEADER_BATTERY[1]:
+    if payload[1] != 0x00 or payload[0] not in BATTERY_SWITCH_FLAGS:
         _LOGGER.debug(
-            "parse_battery_data: wrong start marker (got 0x%02x 0x%02x, want 0x%02x 0x%02x)",
-            payload[0], payload[1], HEADER_BATTERY[0], HEADER_BATTERY[1],
+            "parse_battery_data: invalid switch flags (got 0x%02x 0x%02x, want p[0] in %s and p[1]==0)",
+            payload[0], payload[1], BATTERY_SWITCH_FLAGS,
         )
         return None
     _LOGGER.debug("parse_battery_data: raw payload length %d", len(payload))
@@ -741,8 +753,7 @@ def parse_battery_data(payload: bytes) -> dict | None:
     def _deci_kelvin_to_c(raw: int) -> float:
         return round(raw / 10.0 - 273.15, 1)
 
-    # Fixed fields.  The first two bytes pass the HEADER_BATTERY check but are
-    # also interpreted as state_flags by the HP5000 firmware.
+    # Fixed fields. Bytes 0-1 are the u16 switch flags (0..3 with byte 1 == 0).
     state_flags = struct.unpack_from("<H", payload, 0)[0]
     bms_temp_raw = struct.unpack_from("<H", payload, 2)[0]
     electrode_a_raw = struct.unpack_from("<H", payload, 4)[0]
@@ -750,11 +761,13 @@ def parse_battery_data(payload: bytes) -> dict | None:
     voltage_mv = struct.unpack_from("<H", payload, 8)[0]
     current_ma = struct.unpack_from("<i", payload, 10)[0]
     soc = struct.unpack_from("<H", payload, 14)[0]
-    # Battery energy fields are encoded in 0.5 Wh ticks.
+    # Charge fields on the wire are 0.01 Ah units: Wh = raw * mV / 100_000.
+    # Integer half-up rounding matches Rust's f64::round() for non-negative u16
+    # values bit-for-bit (Python round() is banker's rounding on half ties).
     current_energy_raw = struct.unpack_from("<H", payload, 16)[0]
     full_energy_raw = struct.unpack_from("<H", payload, 18)[0]
-    current_energy_wh = int(round(current_energy_raw * 0.5))
-    full_energy_wh = int(round(full_energy_raw * 0.5))
+    current_energy_wh = (current_energy_raw * voltage_mv + 50_000) // 100_000
+    full_energy_wh = (full_energy_raw * voltage_mv + 50_000) // 100_000
     cycle_count = struct.unpack_from("<H", payload, 20)[0]
     soh = struct.unpack_from("<H", payload, 22)[0]
 
@@ -801,6 +814,8 @@ def parse_battery_data(payload: bytes) -> dict | None:
 
     return {
         "state_flags": state_flags,
+        "discharge_switch_on": bool(state_flags & 0x01),
+        "charge_switch_on": bool(state_flags & 0x02),
         "discharge_on": bool(state_flags & 0x01),
         "charge_on": bool(state_flags & 0x02),
         "fault_bits": (state_flags >> 2) & 0x3FFF,
@@ -841,13 +856,30 @@ _INVERTER_INFO_TYPE = 0x04
 ACCESSORY_MAX_CABINETS = 4
 
 
+def _is_cabinet_state_payload(p: bytes) -> bool:
+    """Probe validator for 0x0D replies: water 0/1/0xFF, smoke 0/1, fan 0-2.
+
+    Constrains the state bytes so decrypted JSON status frames cannot pass a
+    bare length check, while accepting 0xFF unknown water immediately (never
+    making unknown water wait out a probe timeout). Absent cabinets still pass
+    here with safe header bytes and are rejected by the NUL-version guard.
+    """
+    return (
+        p is not None
+        and len(p) >= 5
+        and p[0] in (0, 1, 255)
+        and p[1] in (0, 1)
+        and p[2] in (0, 1, 2)
+    )
+
+
 def parse_cabinet_state(payload: bytes | None) -> dict | None:
     """Parse a ``get_cabinet_state`` (type 0x0D) response payload.
 
     Layout (per ``Mcu.Cabinet`` enums + ``sd/f0.java`` in the app; values
     on the wire are the enums' *stateValue*, not their code):
 
-        byte 0   water state  (0 = valid/dry, 1 = exception/water)
+        byte 0   water state  (0 = valid/dry, 1 = exception/water, 0xFF = unknown)
         byte 1   smoke state  (0 = valid, 1 = exception)
         byte 2   fan state    (0 = stopped, 1 = running, 2 = exception)
         byte 3   exception bitmap (bit 0 = Communication)
@@ -855,8 +887,13 @@ def parse_cabinet_state(payload: bytes | None) -> dict | None:
         bytes 5..5+N   firmware version (ASCII)
         byte 5+N cabinet index
 
-    Returns a dict with ``water``, ``smoke``, ``fan``, ``exceptions`` and
-    ``index`` keys, or *None* if the payload is too short.
+    Phantom guard (#63): absent cabinet indices get a stock-shaped reply whose
+    firmware version is non-zero length of all NUL bytes; this function returns
+    *None* for those (matching ``lce-proto``'s ``parse_cabinet_state``).
+
+    Returns a dict with ``water`` (1 = dry/valid, 2 = water, -1 = unknown),
+    ``smoke``, ``fan``, ``exceptions``, ``version`` and ``index`` keys, or
+    *None* if the payload is invalid or a phantom cabinet reply.
     """
     if not payload or len(payload) < 5:
         return None
@@ -871,15 +908,21 @@ def parse_cabinet_state(payload: bytes | None) -> dict | None:
     offset = 5 + ver_len
     if len(payload) < offset + 1:
         return None
+    ver_bytes = payload[5 : 5 + ver_len]
+    if ver_len > 0 and not any(ver_bytes):
+        # Phantom-cabinet guard: absent cabinets answer with an all-NUL version
+        # (length N > 0). Reject immediately like lce-proto::parse_cabinet_state.
+        return None
     index = payload[offset]
     return {
         # Normalise to the app's enum codes: 1 = valid/stop, 2 = exception,
-        # 2 = running for fans, 3 = fan exception (CabinetFanState codes).
+        # 2 = running for fans, 3 = fan exception (CabinetFanState codes);
+        # water 0xFF and any other non-0/1 value map to -1 (unknown).
         "water": 2 if water == 1 else 1 if water == 0 else -1,
         "smoke": 2 if smoke == 1 else 1 if smoke == 0 else -1,
         "fan": 3 if fan == 2 else 2 if fan == 1 else 1 if fan == 0 else -1,
         "exceptions": exceptions,
-        "version": payload[5 : 5 + ver_len].decode("utf-8", "replace") if ver_len else "",
+        "version": ver_bytes.decode("utf-8", "replace") if ver_len else "",
         "index": index,
     }
 
@@ -1051,7 +1094,7 @@ def read_accessories(
 
         # 2) Per-cabinet state (0x0D, payload [index]) for a BOUNDED set of
         # cabinet indices. Validators also constrain the raw state bytes
-        # (0/1 water+smoke, 0-2 fan) so the relay's decrypted JSON status
+        # (0/1/255 water, 0/1 smoke, 0-2 fan) so the relay's decrypted JSON status
         # frames (``{"__time"...``) cannot pass a bare length check.
         cabinets: dict[int, dict] = {}
         for cidx in range(ACCESSORY_MAX_CABINETS):
@@ -1061,8 +1104,7 @@ def read_accessories(
             )
             dec = _probe(
                 f"CabinetState(idx={cidx})", pkt,
-                lambda p: len(p) >= 5 and p[0] in (0, 1) and p[1] in (0, 1)
-                and p[2] in (0, 1, 2),
+                _is_cabinet_state_payload,
             )
             if dec is not None:
                 state = parse_cabinet_state(dec)
@@ -1513,7 +1555,7 @@ def read_battery_info(
         """Attempt to decrypt + parse a battery response."""
         decrypted = decrypt_response(
             resp, e2e_creds["chat_secret"],
-            accepted_headers={HEADER_BATTERY},
+            accepted_headers=BATTERY_HEADERS,
             # Benign relay frames are not battery payloads; silence the
             # per-call decrypt failure flood (#47 decrypt-noise, beta16m).
             silent=True,
@@ -1558,8 +1600,8 @@ def read_battery_info(
         # Responses shorter than the AES framing overhead (~50 B) cannot
         # possibly contain a valid encrypted payload, so skip them as clearly
         # empty or corrupt.  Everything ≥ 50 B is handed to decrypt + parse so
-        # the protocol header check (HEADER_BATTERY) decides, not a magic size
-        # threshold.  Previous threshold of 250 was too aggressive for HP5000
+        # the battery switch-flag check (BATTERY_HEADERS / BATTERY_SWITCH_FLAGS)
+        # decides, not a magic size threshold.  Previous threshold of 250 was too aggressive for HP5000
         # firmware whose valid responses are ~243 B (#23).
         if len(resp_raw) < 50:
             if log:
@@ -5195,8 +5237,7 @@ class PersistentE2ESession:
                 )
                 dec = _probe(
                     f"CabinetState(idx={cidx})", pkt,
-                    lambda p: len(p) >= 5 and p[0] in (0, 1) and p[1] in (0, 1)
-                    and p[2] in (0, 1, 2),
+                    _is_cabinet_state_payload,
                 )
                 if dec is None:
                     _consecutive_timeouts += 1
@@ -5663,7 +5704,7 @@ class PersistentE2ESession:
         try:
             decrypted = decrypt_response(
                 resp, self._creds["chat_secret"],
-                accepted_headers={HEADER_BATTERY},
+                accepted_headers=BATTERY_HEADERS,
                 # Benign relay frames are not battery payloads; silence the
                 # per-call decrypt failure flood (#47 decrypt-noise, beta16m).
                 silent=True,

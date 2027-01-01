@@ -368,7 +368,23 @@ impl Poller {
 
     fn poll_mcu(&self) {
         let cfg = self.cfg.get();
-        if cfg.hardware.inverter_switches && !self.bmtp_on(&cfg) {
+        let can = self.telem.current().can;
+        let water_hold = can.water_hold();
+        let bmtp = self.bmtp_on(&cfg);
+        // Water switch-off must reach the MCU even when `inverter_switches` is
+        // false: the kernel drops `inverter_*` stores with success return
+        // unless `sport->users > 0`. Hold `/dev/mcu1` open for the whole water
+        // hold (persistent fd, never per-write opens) — including when Bmtp
+        // runs on a separate tty (`bmtp_on` is only true when `mcu_port` is NOT
+        // the `mcu_driver` node, so opening `/dev/mcu1` never collides with Bmtp).
+        let water_gate_port = if bmtp {
+            "/dev/mcu1".to_string()
+        } else {
+            cfg.hardware.mcu_port.clone()
+        };
+        let want_gate = cfg.hardware.inverter_switches
+            || (water_hold && std::path::Path::new(&water_gate_port).exists());
+        if want_gate && (!bmtp || water_hold) {
             let base = std::path::Path::new(&cfg.hardware.mcu_sysfs);
             let mut gate = self.mcu_gate.lock().unwrap();
             if !base.is_dir() {
@@ -377,14 +393,18 @@ impl Poller {
                 match std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .open(&cfg.hardware.mcu_port)
+                    .open(&water_gate_port)
                 {
                     Ok(f) => *gate = Some(f),
-                    Err(e) => self.telem.add_event(
-                        "warn",
-                        "mcu",
-                        format!("gate open {}: {e}", cfg.hardware.mcu_port),
-                    ),
+                    Err(e) => {
+                        if !water_hold || cfg.hardware.inverter_switches {
+                            self.telem.add_event(
+                                "warn",
+                                "mcu",
+                                format!("gate open {}: {e}", cfg.hardware.mcu_port),
+                            );
+                        }
+                    }
                 }
             }
         } else {
@@ -404,7 +424,10 @@ impl Poller {
         // their UART then never settles (read cycles time out), the standby
         // saving is lost, and the battery power telemetry flaps. Yield to
         // sleep while it holds the inverters off.
-        let sleeping = self.telem.current().sleep.sleeping;
+        // Never re-assert inverter switches ON during any water hold (also
+        // pre-alarm wet and before switch-off is verified): that would fight
+        // SleepController's switch-off and re-energize a wet cabinet.
+        let sleeping = self.telem.current().sleep.sleeping || water_hold;
         if cfg.hardware.inverter_switches && m.present && !sleeping {
             // Keep the three inverter outputs switched on (vendor app does
             // the same). Re-asserted every poll; only writes when a node is
@@ -461,7 +484,7 @@ impl Poller {
                     // only answers for a short window after boot, so if enabled
                     // this must fire at once, then on every poll, to keep the
                     // EV gun enabled (see docs/EV_PROTOCOL.md).
-                    if cfg.hardware.mcu_control {
+                    if cfg.hardware.mcu_control && !self.telem.current().can.water_hold() {
                         match client.control_burst() {
                             Ok(()) => self.telem.add_event(
                                 "info",
@@ -476,7 +499,7 @@ impl Poller {
                     }
                     loop {
                         self.poll_mcu();
-                        if cfg.hardware.mcu_control {
+                        if cfg.hardware.mcu_control && !self.telem.current().can.water_hold() {
                             let _ = client.control_burst();
                         }
                         let snap = mcu_proto::read_snapshot(&mut client, true);

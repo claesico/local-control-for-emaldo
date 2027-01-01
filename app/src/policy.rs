@@ -199,6 +199,53 @@ pub struct ExternalDirective {
 /// even if the producing controller failed to expire it itself.
 pub const EXTERNAL_DIRECTIVE_TTL_SECS: u64 = 15;
 
+/// Honest plain-language water summary. Never says the battery is stopped or
+/// the inverters are off unless physical switch-off was verified by read-back
+/// (or explicitly describes the verified 0 W setpoint state).
+pub(crate) fn water_policy_summary(
+    alarm: bool,
+    writes_enabled: bool,
+    switches_off: bool,
+    confirmed_zero_w: bool,
+    can: &crate::telemetry::CanState,
+) -> String {
+    if !writes_enabled {
+        return if alarm {
+            "WATER in the battery cabinet (read-only): control.writes_enabled is false — 0 W and switch-off were NOT sent. Check the cabinet.".into()
+        } else {
+            "Water protection hold (read-only): control.writes_enabled is false — setpoints and switches were NOT written.".into()
+        };
+    }
+    if switches_off {
+        return if alarm {
+            "WATER in the battery cabinet: inverters switched off and held off (all switch nodes read back 0). Check the cabinet.".into()
+        } else {
+            "Water protection hold: inverters verified switched off and kept off until all expected cabinets report dry.".into()
+        };
+    }
+    let zero_txt = if confirmed_zero_w {
+        "0 W setpoint written and verified"
+    } else {
+        "holding/driving 0 W setpoint (not yet confirmed)"
+    };
+    let detail = if !can.water_status.is_empty() {
+        can.water_status.as_str()
+    } else if !alarm
+        || can
+            .water_switch_after
+            .is_some_and(|t| t > std::time::Instant::now())
+    {
+        "inverter switch-off pending (10 s grace or waiting for dry roster)"
+    } else {
+        "inverter switch-off pending or unavailable on this unit"
+    };
+    if alarm {
+        format!("WATER in the battery cabinet: {zero_txt}; {detail}. Check the cabinet.")
+    } else {
+        format!("Water protection hold: {zero_txt}; {detail}.")
+    }
+}
+
 pub struct Engine {
     src: Arc<dyn PolicySource>,
     telem: Arc<TelemStore>,
@@ -296,11 +343,21 @@ impl Engine {
         if let Some(limits) = limits {
             limits.current().apply_to_policy(&mut cfg);
         }
+        let st = self.telem.current();
+        let now = crate::telemetry::now_unix();
+        // Water-leak interlock sits ABOVE `policy.enabled`: disabling the
+        // planner must never disable water 0 W enforcement or status updates.
+        // Also covers pre-alarm wet hold and fail-closed startup water hold.
+        if st.can.water_hold() {
+            self.water_tick(state, &st, &control);
+            return;
+        }
+        state.water_hold_logged = false;
+        state.water_zero_sent_at = None;
+        state.water_prev_switches_off = false;
         if !cfg.enabled {
             return;
         }
-        let st = self.telem.current();
-        let now = crate::telemetry::now_unix();
         if let Some(level) = state.loop_level.step(st.inverters.len()) {
             // The plant changed (an inverter dropped out or came back): the
             // setpoint worked out for the old bank no longer fits.
@@ -401,8 +458,10 @@ impl Engine {
 
         // A live meter, UI update or one responsive module must not
         // mask an incomplete active CAN bank. Use the existing stop path.
+        // Water in a cabinet counts as an unusable bank.
         if !crate::can_poll::bank_ready(&st.can, now) {
-            if !state.missing_bank {
+            let water = st.can.water_since != 0;
+            if !state.missing_bank && !water {
                 self.telem.add_event(
                     "error",
                     "policy",
@@ -426,7 +485,14 @@ impl Engine {
                         .last_result
                         .ends_with(" -> written+verified"))
             {
-                self.act.apply_safety(0, "watchdog: incomplete BAK bank");
+                self.act.apply_safety(
+                    0,
+                    if water {
+                        "watchdog: water in the battery cabinet"
+                    } else {
+                        "watchdog: incomplete BAK bank"
+                    },
+                );
             }
             state.export_wake.reset();
             state.missing_bank = true;
@@ -436,6 +502,14 @@ impl Engine {
             state.plan_cache = None;
             state.fuse_guard = Default::default();
             self.update_policy_state("watchdog", 0);
+            if water {
+                self.telem.update(|s| {
+                    s.policy.reason = "water in the battery cabinet".into();
+                    s.policy.summary = "WATER in the battery cabinet: the battery is stopped and \
+                                        the inverters are switched off. Check the cabinet."
+                        .into();
+                });
+            }
             return;
         }
         if state.missing_bank {
@@ -1043,6 +1117,113 @@ impl Engine {
         }
     }
 
+    /// Water-leak safety interlock tick (runs on alarm, pre-alarm wet hold and
+    /// fail-closed startup water hold, even when `policy.enabled == false`).
+    ///
+    ///   * Never calls `act.poke()` (Controller::poke also refuses during water),
+    ///     so a failed/rejected 0 W write can never keep the setpoint dead-man quiet.
+    ///   * While physical switch-off is NOT verified (`can.water_switches_off`
+    ///     false, which requires every `inverter_*` node to read back `0`), keeps
+    ///     enforcing family-correct verified 0 W via `apply_safety(0)` regardless
+    ///     of `sleep.sleeping`. Once switches ARE verified physically off, stops
+    ///     spamming Modbus writes to powered-down inverters, but immediately
+    ///     resumes 0 W enforcement if any switch stops reading `0`.
+    ///   * Honours `writes_enabled`: read-only mode writes nothing and reports
+    ///     that nothing was written (never claims battery stopped or switches off).
+    fn water_tick(
+        &self,
+        state: &mut EngineState,
+        st: &crate::telemetry::State,
+        control: &crate::config::ControlConfig,
+    ) {
+        let alarm = st.can.water_since != 0;
+        let act = self.act.status();
+        let writes = control.writes_enabled && act.writes_enabled;
+        let switches_off = st.can.water_switches_off;
+
+        state.last_sent = None;
+        state.ticks_since_send = 0;
+        state.last_split = None;
+        state.follower.reset();
+        state.plan_cache = None;
+        state.export_wake.reset();
+        state.fuse_guard = Default::default();
+        state.missing_bank = false;
+
+        if let Some(sc) = &self.sleep {
+            sc.set_desired(
+                true,
+                if alarm {
+                    "water in the battery cabinet"
+                } else {
+                    "water protection hold"
+                },
+            );
+        }
+
+        if writes && !switches_off {
+            const ZERO_RETRY_SECS: u64 = 2;
+            const ZERO_REASSERT_SECS: u64 = 5;
+            let now_mono = std::time::Instant::now();
+            let confirmed_zero = act.confirmed_w == Some(0);
+            let came_back_on = state.water_prev_switches_off && !switches_off;
+            let due = match state.water_zero_sent_at {
+                None => true,
+                Some(last) if act.pending_power == 0 => {
+                    let age = now_mono.saturating_duration_since(last).as_secs();
+                    if !confirmed_zero {
+                        age >= ZERO_RETRY_SECS
+                    } else {
+                        age >= ZERO_REASSERT_SECS
+                    }
+                }
+                Some(_) => false,
+            };
+            let first = state.water_zero_sent_at.is_none();
+            if first || (act.pending_power == 0 && (came_back_on || due)) {
+                self.act.apply_safety(
+                    0,
+                    if alarm {
+                        "watchdog: water in the battery cabinet"
+                    } else {
+                        "watchdog: cabinet water protection hold"
+                    },
+                );
+                state.water_zero_sent_at = Some(now_mono);
+            }
+        }
+        state.water_prev_switches_off = switches_off;
+
+        let reason = if alarm {
+            "water in the battery cabinet"
+        } else {
+            "cabinet water protection hold"
+        };
+        let summary = water_policy_summary(
+            alarm,
+            writes,
+            switches_off,
+            act.confirmed_w == Some(0),
+            &st.can,
+        );
+        if !state.water_hold_logged {
+            state.water_hold_logged = true;
+            self.telem.add_event(
+                if alarm { "error" } else { "warn" },
+                "policy",
+                summary.clone(),
+            );
+        }
+        self.telem.update_no_ts(|s| {
+            s.policy.mode = "watchdog".into();
+            s.policy.setpoint_w = 0;
+            s.policy.reason = reason.into();
+            s.policy.summary = summary;
+            s.policy.boost_until = 0;
+            s.control.writes_enabled = act.writes_enabled;
+        });
+    }
+
     fn update_policy_state(&self, mode: &str, setpoint: i32) {
         self.telem.update(|s| {
             s.policy.mode = mode.into();
@@ -1099,6 +1280,10 @@ struct EngineState {
     /// written.
     phases: crate::phasebal::PhaseBalancer,
     last_split: Option<[i32; 3]>,
+    /// Water interlock bookkeeping (monotonic last 0 W attempt and edge flags).
+    water_zero_sent_at: Option<std::time::Instant>,
+    water_prev_switches_off: bool,
+    water_hold_logged: bool,
 }
 
 impl EngineState {
@@ -1123,6 +1308,9 @@ impl EngineState {
             last_split: None,
             loop_level: LoopLevel::default(),
             period_ms: 5000,
+            water_zero_sent_at: None,
+            water_prev_switches_off: false,
+            water_hold_logged: false,
         }
     }
 }
@@ -6890,6 +7078,48 @@ mod bank_tests {
         assert_eq!(st.calls.last().unwrap().0, 1500);
         assert!(!st.calls.last().unwrap().2);
         drop(st);
+        f.cleanup();
+    }
+
+    #[test]
+    fn water_in_the_cabinet_stops_the_battery_until_the_alarm_ends() {
+        let _guard = crate::acsolar::test_guard();
+        let mut f = Fixture::new("water", true);
+        f.tick();
+        assert_eq!(f.act.state.lock().unwrap().calls[0].0, 1500);
+
+        let pokes_before_water = f.act.state.lock().unwrap().pokes;
+        f.telem
+            .set_water_alarm_for_test(true, Some(std::time::Instant::now()));
+        f.tick();
+        {
+            let st = f.act.state.lock().unwrap();
+            assert_eq!(st.calls.len(), 2);
+            assert_eq!((st.calls[1].0, st.calls[1].2), (0, true));
+            assert_eq!(st.calls[1].1, "watchdog: water in the battery cabinet");
+        }
+        let ps = f.telem.current().policy;
+        assert_eq!((ps.mode.as_str(), ps.setpoint_w), ("watchdog", 0));
+        assert!(ps.summary.starts_with("WATER"), "{}", ps.summary);
+        assert!(bank_events(&f.telem).is_empty(), "the bank itself is fine");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["0", "0", "0"]);
+
+        assert_eq!(
+            f.act.state.lock().unwrap().pokes,
+            pokes_before_water,
+            "water path never pokes the setpoint dead-man"
+        );
+        f.telem.set_water_alarm_for_test(false, None);
+        f.sleep.set_desired(false, "alarm over");
+        f.sleep.tick_for_test();
+        assert_eq!(f.switch_states(), ["1", "1", "1"]);
+        f.tick();
+        assert_eq!(
+            f.act.state.lock().unwrap().calls.last().unwrap().0,
+            1500,
+            "charging goes on"
+        );
         f.cleanup();
     }
 

@@ -38,7 +38,16 @@ Types handled:
 Environment:
   BMS_CABINETS  "cab:batteries,..." (default "1:3"; e.g. "1:3,2:5" adds an
                 external cabinet with five batteries)
-  BMS_WATER     water sensor word (default 1000 = dry; below 620 = water alarm)
+  BMS_WATER     water sensor word (default 1000 = dry; below 620 = water alarm).
+                Either one word for every cabinet ("1000") or per-cabinet
+                entries ("1:720,2:600", optional "default:720" for the rest).
+  BMS_WATER_SILENT  comma-separated cabinet IDs (e.g. "2" or "1,3") that still
+                answer discovery (type 5) and battery polls (type 7) but stay
+                silent on type-9 cabinet status — tests partial silence.
+  BMS_WATER_FILE  optional JSON file re-read on every type-9 poll so emulator
+                tests can change wet/dry/silent per cabinet LIVE without
+                restarting fake_bms:
+                {"default": 720, "water": {"1": 600}, "silent": [2]}
   BMS_STUCK_SEATS  comma list of "cab_seat" (e.g. "1_2"): seats that answer
                 discovery but stay silent on 7C 01 until power-cycled off/on
                 with CAN type 2 (models SE4 User's stuck module).
@@ -60,7 +69,64 @@ CABINETS = {int(c): int(n) for c, n in
 VERSION = b"HW1.0.0\x00" + b"SW1.0.0\x00"   # two 8-byte strings; the cabinet uuid follows
 STATUS = int(os.environ.get("BMS_STATUS", "1"), 0)   # status byte 0: bits 0-1 state, bit 3 = bootloader
 
-WATER = int(os.environ.get("BMS_WATER", "1000"), 0) & 0xFFFF   # < 620 = water detected
+def parse_water(raw):
+    """Parse BMS_WATER into (default_word, {cabinet: word})."""
+    raw = (raw or "").strip()
+    if not raw:
+        return 1000, {}
+    if ":" not in raw:
+        return int(raw, 0) & 0xFFFF, {}
+    default = 1000
+    per_cab = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, v = item.split(":", 1)
+        k, val = k.strip(), int(v.strip(), 0) & 0xFFFF
+        if k in ("default", "*"):
+            default = val
+        else:
+            per_cab[int(k, 0)] = val
+    return default, per_cab
+
+
+def parse_silent_cabs(raw):
+    out = set()
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if item:
+            out.add(int(item, 0))
+    return out
+
+
+WATER, WATER_BY_CAB = parse_water(os.environ.get("BMS_WATER", "1000"))
+WATER_SILENT = parse_silent_cabs(os.environ.get("BMS_WATER_SILENT", ""))
+WATER_FILE = os.environ.get("BMS_WATER_FILE", "")
+
+
+def water_status_words(cab, file_state=None):
+    """(water_word, silent) for cabinet `cab`'s type-9 status reply."""
+    if file_state is not None:
+        default = file_state.get("default", WATER)
+        wm = file_state.get("water", {})
+        w = wm.get(str(cab), wm.get(cab, WATER_BY_CAB.get(cab, default)))
+        silent_ids = {int(x) for x in file_state.get("silent", list(WATER_SILENT))}
+        return int(w) & 0xFFFF, cab in silent_ids
+    return WATER_BY_CAB.get(cab, WATER), cab in WATER_SILENT
+
+
+def read_water_file():
+    if not WATER_FILE:
+        return None
+    try:
+        import json
+        with open(WATER_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception as e:
+        say(f"BMS_WATER_FILE read error (using env water): {e}")
+        return None
 STUCK = set()
 REJECT_OFF = set()
 for _env, _set in (("BMS_STUCK_SEATS", STUCK), ("BMS_REJECT_OFF", REJECT_OFF)):
@@ -184,8 +250,12 @@ def main():
             send(s, 2, cab << 4, [0 if rejected else 1])
             say(f"cabinet {cab}: set battery status [{a:02x}, {b:02x}] -> ACK {0 if rejected else 1:02x}")
         elif type_ == 9:
-            send(s, 9, cab << 4, [STATUS, 0, mask(CABINETS[cab]), WATER >> 8, WATER & 0xFF, 0, 0])
-            say(f"cabinet {cab}: status request {msg.hex()} -> replied")
+            w, silent_w = water_status_words(cab, read_water_file())
+            if silent_w:
+                say(f"cabinet {cab}: status request silent (BMS_WATER_SILENT)")
+            else:
+                send(s, 9, cab << 4, [STATUS, 0, mask(CABINETS[cab]), w >> 8, w & 0xFF, 0, 0])
+                say(f"cabinet {cab}: status request {msg.hex()} -> replied (water {w})")
         elif type_ == 10:
             send(s, 10, cab << 4, VERSION + uuid(cab))
             say(f"cabinet {cab}: version request {msg.hex()} -> replied")

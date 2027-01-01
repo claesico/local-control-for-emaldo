@@ -92,15 +92,14 @@ impl WebServer {
                 eprintln!("user import: {name}: {e}");
             }
         }
+        let updater = crate::update::Updater::new(cfg.dir(), env!("CARGO_PKG_VERSION"));
+        updater.set_telem(telem.clone());
         Arc::new(WebServer {
             cfg: cfg.clone(),
             telem,
             sessions: auth::Sessions::default(),
             accounts,
-            updater: std::sync::Arc::new(crate::update::Updater::new(
-                cfg.dir(),
-                env!("CARGO_PKG_VERSION"),
-            )),
+            updater: std::sync::Arc::new(updater),
             started: Instant::now(),
             on_config_change: Mutex::new(None),
             on_cmd: Mutex::new(None),

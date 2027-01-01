@@ -262,6 +262,19 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
             p(&format!("inverter/{}/fan_raw", inv.index), raw.into());
         }
     }
+    // Always published (not only when `cabinets` is non-empty) so an active
+    // water alarm or cleared switches-off flag never goes stale on HA if all
+    // cabinets drop out of telemetry while the hold is still on.
+    p("can/water_since", st.can.water_since.into());
+    p(
+        "can/water_switches_off",
+        if st.can.water_switches_off {
+            serde_json::Value::String("on".into())
+        } else {
+            serde_json::Value::String("off".into())
+        },
+    );
+    p("can/water_status", st.can.water_status.clone().into());
     // MCU sysfs snapshot (raw; encoding still being validated).
     if st.mcu.present {
         for (i, v) in st.mcu.inverter.iter().enumerate() {
@@ -345,16 +358,17 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
 /// engine, the meter and the price fetch have produced anything; the caller
 /// compares this value and announces again when it changes, so those entities
 /// appear (and pick up changed configs) without waiting for a reconnect.
-pub fn discovery_groups(st: &State) -> u8 {
-    (!st.policy.mode.is_empty()) as u8
-        | (st.ev.available as u8) << 1
-        | ((st.prices.enabled || !st.prices.today.is_empty()) as u8) << 2
-        | ((st.policy.mode == "optimize") as u8) << 3
-        | (st.meter.available as u8) << 4
-        | (st.solar.enabled as u8) << 5
+pub fn discovery_groups(st: &State) -> u16 {
+    (!st.policy.mode.is_empty()) as u16
+        | (st.ev.available as u16) << 1
+        | ((st.prices.enabled || !st.prices.today.is_empty()) as u16) << 2
+        | ((st.policy.mode == "optimize") as u16) << 3
+        | (st.meter.available as u16) << 4
+        | (st.solar.enabled as u16) << 5
         // Fan packs: how many inverters have reported one (0-3), so a pack
         // whose inverter answers later is still announced.
-        | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u8) << 6
+        | (st.inverters.iter().filter(|i| i.fan_raw.is_some()).count().min(3) as u16) << 6
+        | ((!st.can.cabinets.is_empty() || st.can.water_since != 0 || st.can.water_hold()) as u16) << 8
 }
 
 pub fn publish_discovery(
@@ -634,6 +648,38 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": "true", "payload_off": "false",
         "dev_cla": "problem"}),
     );
+    if !st.can.cabinets.is_empty() || st.can.water_since != 0 || st.can.water_hold() {
+        add(
+            "binary_sensor",
+            "cabinet_water",
+            "Water in the battery cabinet",
+            serde_json::json!({
+            "stat_t": format!("{base}/can/water_since"),
+            "val_tpl": "{{ 'off' if value | int(0) == 0 else 'on' }}",
+            "payload_on": "on", "payload_off": "off",
+            "dev_cla": "moisture"}),
+        );
+    }
+    // Honest switch-off verification + detail (distinct from the moisture
+    // alarm itself: the alarm stays on until 10 dry minutes, while this says
+    // whether the switches are actually verified off right now).
+    add(
+        "binary_sensor",
+        "water_switches_off",
+        "Water protection: inverters switched off",
+        serde_json::json!({
+        "stat_t": format!("{base}/can/water_switches_off"),
+        "val_tpl": ON_OFF, "payload_on": "on", "payload_off": "off",
+        "icon": "mdi:electric-switch", "entity_category": "diagnostic"}),
+    );
+    add(
+        "sensor",
+        "water_status",
+        "Water protection status",
+        serde_json::json!({
+        "stat_t": format!("{base}/can/water_status"),
+        "val_tpl": TEXT, "entity_category": "diagnostic"}),
+    );
     add(
         "binary_sensor",
         "current_limiting",
@@ -811,6 +857,11 @@ pub fn publish_discovery(
                 .map(str::to_string)
         })
         .collect();
+    // Read by "Water in the battery cabinet", which is announced only once a
+    // cabinet has answered (or while its alarm is still active).
+    covered.insert(format!("{base}/can/water_since"));
+    covered.insert(format!("{base}/can/water_switches_off"));
+    covered.insert(format!("{base}/can/water_status"));
     // The EV mode select used to read `ev/auto_mode`, so a generated diagnostic
     // sensor on `ev/mode` may already be retained on brokers. Keep announcing it
     // rather than orphaning that retained config.
@@ -1116,6 +1167,82 @@ mod fan_tests {
         assert_eq!(
             config("binary_sensor/HMvTESTDEVICE1/inverter_sleep")["val_tpl"],
             ON_OFF
+        );
+    }
+
+    #[test]
+    fn water_alarm_is_announced_once_a_cabinet_answered() {
+        let mut st = State::default();
+        let before = discovery_groups(&st);
+        let sent = capture_mqtt(&st);
+        assert!(!sent.contains("cabinet_water"));
+        assert!(!sent.contains("/can_water_since/config"));
+        st.can.cabinets = vec![crate::telemetry::CabinetStatus::default()];
+        assert_ne!(discovery_groups(&st), before, "re-announce");
+        let sent = capture_mqtt(&st);
+        assert!(sent.contains("binary_sensor/HMvTESTDEVICE1/cabinet_water/config"));
+        assert!(
+            !sent.contains("/can_water_since/config"),
+            "one entity, not a second one from the snapshot"
+        );
+    }
+
+    #[test]
+    fn water_switch_off_and_status_mqtt_honest_dedup_and_survive_empty_cabinets() {
+        let mut st = State::default();
+        let now = crate::telemetry::now_unix();
+        st.can.water_since = now;
+        st.can.cabinets.clear(); // all cabinets dropped from telemetry while alarm still latched
+        st.can.water_switches_off = false;
+        st.can.water_status = "switch-off NOT confirmed — retrying".into();
+        st.sleep.sleeping = false;
+        let sent = capture_mqtt(&st);
+        assert!(
+            config_from(&sent, "binary_sensor/HMvTESTDEVICE1/cabinet_water").is_some(),
+            "moisture alarm entity stays announced while water_since != 0"
+        );
+        assert!(config_from(&sent, "binary_sensor/HMvTESTDEVICE1/water_switches_off").is_some());
+        assert!(config_from(&sent, "sensor/HMvTESTDEVICE1/water_status").is_some());
+        assert_eq!(
+            sent.matches("water_switches_off/config").count(),
+            1,
+            "no duplicate discovery configs"
+        );
+        assert_eq!(
+            sent.matches("water_status/config").count(),
+            1,
+            "no duplicate status config"
+        );
+        assert_eq!(sent.matches("cabinet_water/config").count(), 1);
+        // Numeric JSON payloads are not self-delimiting in a raw TCP capture;
+        // check the exact bytes right after topic instead of StreamDeserializer.
+        let ws_topic = "emaldo/powercore/can/water_since";
+        let ws_needle = format!(
+            "\0{}{}",
+            char::from(u8::try_from(ws_topic.len()).unwrap()),
+            ws_topic
+        );
+        let ws_pos = sent.rfind(&ws_needle).expect("water_since topic published") + ws_needle.len();
+        assert!(
+            sent[ws_pos..].starts_with(&now.to_string()),
+            "water_since value published even with empty cabinets"
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/can/water_switches_off"),
+            serde_json::json!("off")
+        );
+        assert_eq!(
+            published_json(&sent, "emaldo/powercore/can/water_status"),
+            serde_json::json!("switch-off NOT confirmed — retrying")
+        );
+
+        // Verified physical off during water -> water_switches_off topic flips to on.
+        st.can.water_switches_off = true;
+        st.can.water_status = "inverters switched off (all switch nodes read back 0)".into();
+        let sent2 = capture_mqtt(&st);
+        assert_eq!(
+            published_json(&sent2, "emaldo/powercore/can/water_switches_off"),
+            serde_json::json!("on")
         );
     }
 

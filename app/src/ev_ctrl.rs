@@ -118,6 +118,10 @@ struct Session {
     from_button: bool,
     /// Timed "Charge now" end time (unix seconds), if any.
     deadline: Option<u64>,
+    /// Monotonic instant we entered `Phase::Stopping` (lazily set in `tick`),
+    /// so a gun powered off (e.g. by water switch-off) cannot stay in
+    /// `"stopping"` — and keep the EV rail hold — forever.
+    stopping_since: Option<Instant>,
 }
 
 impl Session {
@@ -133,6 +137,7 @@ impl Session {
             adopted: false,
             from_button: false,
             deadline: None,
+            stopping_since: None,
         }
     }
 }
@@ -301,6 +306,13 @@ fn gate(
     if vendor_app {
         return Err("vendor app running, hardware is not ours".into());
     }
+    if st.can.water_hold() {
+        return Err(if st.can.water_since != 0 {
+            "water in the battery cabinet".into()
+        } else {
+            "cabinet water protection hold (wet sensor or unconfirmed dry status)".into()
+        });
+    }
     // [gridrewards] seam: auto EV charging yields while balancing is active
     // so the car's draw does not distort grid-meter balancing delivery.
     if for_auto_start && st.gridrewards.preempt_ev {
@@ -371,6 +383,10 @@ struct Ctx {
     /// (button or web) uses it (0 = the charger's default). Changing the
     /// slider with no session must NOT start charging.
     idle_amps: Arc<std::sync::atomic::AtomicU8>,
+    /// Water-stop serial rate limit and once-per-hold bookkeeping so a command
+    /// flood or 200 ms loop slices never spam stop frames or event logs.
+    last_water_stop: Mutex<Option<Instant>>,
+    water_hold_noted: Mutex<bool>,
 }
 
 struct View {
@@ -552,12 +568,26 @@ impl Ctx {
         hw: &crate::config::HardwareConfig,
         f: impl FnOnce(&mut EvGun) -> Result<T, EvError>,
     ) -> Result<T, String> {
-        let _lock = ev::PortLock::acquire(&self.state_dir, Duration::from_secs(10))?;
-        let mut gun = EvGun::open(
-            &hw.ev_port,
-            hw.ev_baud,
+        self.with_gun_timed(
+            hw,
+            Duration::from_secs(10),
             Duration::from_millis(hw.ev_timeout_ms.max(100)),
-        )?;
+            f,
+        )
+    }
+
+    /// `with_gun` with explicit port-lock wait and serial response timeout so
+    /// an emergency water stop has a strictly bounded worst-case latency even
+    /// if the user configured a huge `ev_timeout_ms` or the port lock is held.
+    fn with_gun_timed<T>(
+        &self,
+        hw: &crate::config::HardwareConfig,
+        lock_wait: Duration,
+        io_timeout: Duration,
+        f: impl FnOnce(&mut EvGun) -> Result<T, EvError>,
+    ) -> Result<T, String> {
+        let _lock = ev::PortLock::acquire(&self.state_dir, lock_wait)?;
+        let mut gun = EvGun::open(&hw.ev_port, hw.ev_baud, io_timeout)?;
         f(&mut gun).map_err(|e| e.to_string())
     }
 
@@ -573,6 +603,21 @@ impl Ctx {
         self.with_gun(hw, |gun| gun.stop_charging().map(|_| ()))
     }
 
+    /// Bounded emergency stop for water holds: <= 800 ms port-lock wait and
+    /// <= 800 ms serial response timeout (default 400 ms), so water stop
+    /// latency cannot be stretched by serial stalls.
+    fn send_water_stop(&self, hw: &crate::config::HardwareConfig) -> Result<(), String> {
+        if hw.ev_port.is_empty() {
+            return Err("ev_port not configured".into());
+        }
+        self.with_gun_timed(
+            hw,
+            Duration::from_millis(800),
+            Duration::from_millis(hw.ev_timeout_ms.clamp(100, 800)),
+            |gun| gun.stop_charging().map(|_| ()),
+        )
+    }
+
     fn send_current(&self, hw: &crate::config::HardwareConfig, amps: u8) -> Result<(), String> {
         self.with_gun(hw, |gun| gun.set_max_current(amps).map(|_| ()))
     }
@@ -582,12 +627,20 @@ impl Ctx {
     /// EV LEDs on. The gun controller is powered from the inverter rail and
     /// needs a few seconds after that before it answers on its serial port, so
     /// the caller must wait ~5 s afterwards before talking to it.
-    fn ev_enable_sysfs(&self, hw: &crate::config::HardwareConfig) {
+    fn ev_enable_sysfs(&self, hw: &crate::config::HardwareConfig) -> Result<(), String> {
+        // Water interlock FIRST: never write inverter switches `1` during a
+        // water alarm, pre-alarm wet hold or fail-closed startup water hold.
+        if self.telem.current().can.water_hold() {
+            return Err("water protection hold: refusing to energize EV rail".into());
+        }
         if !self.cfg.get().control.writes_enabled {
-            return;
+            return Ok(());
         }
         let base = std::path::Path::new(&hw.mcu_sysfs);
         for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            if self.telem.current().can.water_hold() {
+                return Err("water protection hold started during EV rail enable".into());
+            }
             let _ = std::fs::write(base.join(n), b"1");
         }
         // EV LEDs (light mode): both on, as the vendor's `echo 1` does.
@@ -595,24 +648,38 @@ impl Ctx {
             let _ = std::fs::write(base.join(n), b"1");
         }
         // Power the EV-gun board: enable the inverter AC output with Modbus
-        // FC16 0x0FD3 = 1 (ToggleAlternatingCurrent) on every inverter (Joel's
-        // fork `enable_ac_output_all`). Without this the gun board has no AC
-        // and never answers serial, even with the inverters "on" in sysfs.
-        if let Some(bus) = &self.bus {
-            if bus.is_connected() {
-                let timeout = std::time::Duration::from_millis(
-                    self.cfg.get().control.inverter_timeout_ms.max(400),
-                );
-                let (ok, _errs) = bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
-                if ok > 0 {
-                    self.telem.add_event(
-                        "info",
-                        "evgun",
-                        format!("enabled inverter AC output (0x0FD3=1) on {ok} inverter(s)"),
+        // FC16 0x0FD3 = 1 on HiSolar inverters (never on BST, where 0x0FD3 is
+        // not a writable register). Re-check water immediately before this
+        // direct bus write, which bypasses Controller's queue.
+        if self.telem.current().can.water_hold() {
+            return Err("water protection hold started before AC output enable".into());
+        }
+        let is_bst = if hw.inverter_family != "auto" {
+            hw.inverter_family == "bst"
+        } else {
+            self.telem.current().inverter_family == "bst"
+        };
+        if !is_bst {
+            if let Some(bus) = &self.bus {
+                if bus.is_connected() && !self.telem.current().can.water_hold() {
+                    let timeout = std::time::Duration::from_millis(
+                        self.cfg.get().control.inverter_timeout_ms.clamp(200, 1500),
                     );
+                    let (ok, _errs) = bus.enable_ac_output_all(hw.inverter_slave_id, timeout);
+                    if ok > 0 {
+                        self.telem.add_event(
+                            "info",
+                            "evgun",
+                            format!("enabled inverter AC output (0x0FD3=1) on {ok} inverter(s)"),
+                        );
+                    }
                 }
             }
         }
+        if self.telem.current().can.water_hold() {
+            return Err("water protection hold active".into());
+        }
+        Ok(())
     }
 }
 
@@ -659,7 +726,11 @@ fn handle_command(
             // has not been re-adopted yet). A stop is always safe to send.
             let drawing = st.ev.charging_w > 200.0 || st.ev.state != 0;
             if active || drawing {
-                let sent = ctx.send_stop(&hw);
+                let sent = if st.can.water_hold() {
+                    ctx.send_water_stop(&hw)
+                } else {
+                    ctx.send_stop(&hw)
+                };
                 journal_send(ctx, "ev_gun_stop", 0, source, &sent, "user request");
                 if let Some(s) = session.as_mut() {
                     s.phase = Phase::Stopping;
@@ -690,6 +761,18 @@ fn handle_command(
             ))
         }
         Action::Start | Action::SetCurrent | Action::ChargeNow => {
+            // Gate every start AND every active-session current change on the
+            // water/wet/startup hold (previously active-session SetCurrent and
+            // ChargeNow bypassed `gate` completely).
+            if st.can.water_hold() {
+                let why = if st.can.water_since != 0 {
+                    "water in the battery cabinet"
+                } else {
+                    "cabinet water protection hold"
+                };
+                ctx.journal("ev_gun_command", amps as i32, source, "rejected", why);
+                return Err(format!("refused: {why}"));
+            }
             // Start, or change the current of an already-running session.
             // For a fresh Start, prefer the current the user set while idle.
             let idle = ctx.idle_amps.load(std::sync::atomic::Ordering::SeqCst);
@@ -722,6 +805,23 @@ fn handle_command(
                         Some(head) => amps.min(head).max(min_amps(&hw)),
                         None => amps,
                     };
+                    // Re-check water immediately before talking to the gun.
+                    let live_st = ctx.telem.current();
+                    if live_st.can.water_hold() {
+                        let sent = ctx.send_water_stop(&hw);
+                        journal_send(
+                            ctx,
+                            "ev_gun_stop",
+                            0,
+                            "watchdog",
+                            &sent,
+                            "water hold during current command",
+                        );
+                        s.phase = Phase::Stopping;
+                        s.stopping_since = Some(Instant::now());
+                        s.target_amps = 0;
+                        return Err("refused: water protection hold started".into());
+                    }
                     let sent = ctx.send_current(&hw, send_amps);
                     journal_send(
                         ctx,
@@ -764,7 +864,10 @@ fn handle_command(
             // the "activate the inverters, wait, then charge" sequence. The
             // Waking phase does that and starts the gun once the inverters are
             // healthy (fuse-clamped at that point from `requested_amps`).
-            ctx.ev_enable_sysfs(&hw);
+            if let Err(e) = ctx.ev_enable_sysfs(&hw) {
+                ctx.journal("ev_gun_start", amps as i32, source, "rejected", &e);
+                return Err(format!("refused: {e}"));
+            }
             let mut s = Session::new(Phase::Waking, amps, true);
             s.requested_amps = amps;
             if action == Action::ChargeNow {
@@ -954,14 +1057,91 @@ fn auto_step(
 
 fn watchdog_stop(ctx: &Ctx, session: &mut Session, reason: &str, source: &str) -> String {
     let hw = ctx.hw();
-    let sent = ctx.send_stop(&hw);
+    let water = ctx.telem.current().can.water_hold();
+    let sent = if water {
+        ctx.send_water_stop(&hw)
+    } else {
+        ctx.send_stop(&hw)
+    };
     journal_send(ctx, "ev_gun_stop", 0, source, &sent, reason);
     session.phase = Phase::Stopping;
+    session.stopping_since = Some(Instant::now());
     session.target_amps = 0;
     reason.to_string()
 }
 
+/// Water-leak EV safety gate: called before serial `read_once`, before
+/// draining non-urgent commands, during startup `settle_until`, and on every
+/// command-loop slice. Returns true when water/wet/startup hold is active (in
+/// which case no rail enable, start, current change or normal poll may run).
+///
+/// Stops an active session or a physically drawing gun with a bounded
+/// `send_water_stop` (throttled to at most once per 2 s, plus once on entry to
+/// catch a restart-orphaned gun before telemetry shows draw), clears the
+/// session immediately so `Waking` can never keep energizing the rail, and
+/// publishes the block reason only when it changes (no event/telemetry spam).
+fn water_safety_gate(ctx: &Ctx, session: &mut Option<Session>) -> bool {
+    let st = ctx.telem.current();
+    if !st.can.water_hold() {
+        *ctx.water_hold_noted.lock().unwrap() = false;
+        return false;
+    }
+    let hw = ctx.hw();
+    let reason = if st.can.water_since != 0 {
+        "water in the battery cabinet".to_string()
+    } else {
+        "water protection hold (wet sensor or cabinet dry status unconfirmed)".to_string()
+    };
+    let first = {
+        let mut noted = ctx.water_hold_noted.lock().unwrap();
+        let f = !*noted;
+        *noted = true;
+        f
+    };
+    if first {
+        ctx.telem.add_event(
+            "warn",
+            "evgun",
+            format!("EV charging blocked/stopped by {reason}"),
+        );
+    }
+
+    let active = session.as_ref().is_some_and(|s| s.phase.active());
+    let drawing = st.ev.charging_w > 200.0 || st.ev.state != 0;
+    let due = ctx
+        .last_water_stop
+        .lock()
+        .unwrap()
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+    if hw.ev_enabled && due && (first || active || drawing || session.is_some()) {
+        *ctx.last_water_stop.lock().unwrap() = Some(Instant::now());
+        let sent = ctx.send_water_stop(&hw);
+        journal_send(ctx, "ev_gun_stop", 0, "watchdog", &sent, &reason);
+    }
+    // Abort Waking / active session immediately (never leave `Waking` around
+    // to call `ev_enable_sysfs` or start the gun).
+    *session = None;
+    let view = ctx.view(&hw, None, Some(&reason), 0);
+    let needs_pub = {
+        let cur = &ctx.telem.current().ev;
+        cur.session != view.session
+            || cur.blocked_reason != view.blocked_reason
+            || cur.desired_current_a != 0
+            || cur.target_current_a != view.target_current_a
+            || cur.charge_now_left_s != 0
+    };
+    if needs_pub {
+        ctx.publish_control(&view);
+    }
+    true
+}
+
 fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
+    // Water check BEFORE serial `read_once`: an unanswered/slow gun must not
+    // delay the stop or keep charging load flowing while water is detected.
+    if water_safety_gate(ctx, session) {
+        return;
+    }
     let hw = ctx.hw();
     let fuse = ctx.fuse();
     let reading = ev::read_once(
@@ -1008,6 +1188,17 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     }
     if reading.error.is_some() {
         *error_streak += 1;
+        // A gun switched off (or silent after water) cannot answer to confirm
+        // Stopping: release the session after 30 s so it cannot hold the EV
+        // inverter rail forever.
+        if let Some(s) = session.as_ref() {
+            if s.phase == Phase::Stopping
+                && s.stopping_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                *session = None;
+            }
+        }
     } else {
         *error_streak = 0;
         if let Some(s) = session.as_mut() {
@@ -1045,39 +1236,49 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                     "policy",
                 ));
             } else if s.phase == Phase::Waking {
-                // Bring the rail + EV LEDs up the vendor way (sysfs) and keep
-                // re-asserting it (sleep may still be dropping it until the
-                // EV-busy signal is seen). Once the inverters are healthy,
-                // start the gun. Give up after a minute.
-                ctx.ev_enable_sysfs(&hw);
-                let settled =
-                    telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
-                if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
+                // Never write switches 1 or 0x0FD3=1 during water/wet hold, and
+                // abort `Waking` IMMEDIATELY on water gate failure (never just
+                // skip `send_start` while continuing to energize the rail).
+                if st.can.water_hold() {
+                    blocked = Some(watchdog_stop(
+                        ctx,
+                        s,
+                        "water in the battery cabinet",
+                        "watchdog",
+                    ));
+                } else if telemetry::now_unix().saturating_sub(s.started_at) > 60 {
                     s.phase = Phase::Stopping;
+                    s.stopping_since = Some(Instant::now());
                     s.target_amps = 0;
                     blocked = Some("gave up waiting for inverters to power the EV gun".to_string());
-                } else if settled
-                    && gate(&fuse, &hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok()
-                {
-                    let start_amps = match amps_ceiling(&fuse, &hw, &st) {
-                        Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
-                        None => s.requested_amps,
-                    };
-                    let sent = ctx.send_start(&hw, start_amps);
-                    journal_send(
-                        ctx,
-                        "ev_gun_start",
-                        start_amps as i32,
-                        "policy",
-                        &sent,
-                        "inverters awake",
-                    );
-                    if sent.is_ok() {
-                        s.phase = Phase::Starting;
-                        s.target_amps = start_amps;
-                        s.started_at = telemetry::now_unix();
-                    } else if let Err(e) = sent {
-                        blocked = Some(format!("start after wake failed: {e}"));
+                } else if let Err(e) = ctx.ev_enable_sysfs(&hw) {
+                    blocked = Some(watchdog_stop(ctx, s, &e, "watchdog"));
+                } else {
+                    // Once the rail was brought up, start the gun when
+                    // inverters are healthy and all gates pass (~5 s settle).
+                    let settled =
+                        telemetry::now_unix().saturating_sub(s.started_at) >= WAKING_SETTLE_SECS;
+                    if settled && gate(&fuse, &hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok() {
+                        let start_amps = match amps_ceiling(&fuse, &hw, &st) {
+                            Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
+                            None => s.requested_amps,
+                        };
+                        let sent = ctx.send_start(&hw, start_amps);
+                        journal_send(
+                            ctx,
+                            "ev_gun_start",
+                            start_amps as i32,
+                            "policy",
+                            &sent,
+                            "inverters awake",
+                        );
+                        if sent.is_ok() {
+                            s.phase = Phase::Starting;
+                            s.target_amps = start_amps;
+                            s.started_at = telemetry::now_unix();
+                        } else if let Err(e) = sent {
+                            blocked = Some(format!("start after wake failed: {e}"));
+                        }
                     }
                 }
             } else if *error_streak >= WATCHDOG_MISSES {
@@ -1195,6 +1396,8 @@ pub fn start(
                 state_dir,
                 bus,
                 idle_amps: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                last_water_stop: Mutex::new(None),
+                water_hold_noted: Mutex::new(false),
             };
             let mut session: Option<Session> = None;
             let mut error_streak = 0u32;
@@ -1210,15 +1413,64 @@ pub fn start(
                 Instant::now()
             };
             loop {
-                let interval = Duration::from_secs(ctx.hw().ev_poll_interval_secs.max(1));
+                // ---- Water hold active: highest priority on this thread ----
+                // Runs regardless of `ev_poll_interval_secs`, command floods or
+                // the 20 s startup `settle_until` skip.
+                if water_safety_gate(&ctx, &mut session) {
+                    // Drain queued commands in bounded batches (32 per 10 ms),
+                    // checking water between batches. Non-urgent commands are
+                    // refused immediately WITHOUT serial I/O or disk journaling
+                    // so even a 10,000-command flood cannot delay water stop or
+                    // fill `writes.log`. User `Stop` is always honoured with
+                    // the bounded water stop.
+                    'drain: for _ in 0..32 {
+                        match rx.try_recv() {
+                            Ok(cmd) => {
+                                if cmd.action == Action::Stop {
+                                    let res = handle_command(
+                                        &ctx,
+                                        &mut session,
+                                        cmd.action,
+                                        cmd.amps,
+                                        &cmd.source,
+                                    );
+                                    if let Err(e) = &res {
+                                        ctx.telem.add_event("warn", "evctrl", e.clone());
+                                    }
+                                    let _ = cmd.reply.send(res);
+                                } else {
+                                    let res: Result<String, String> =
+                                        Err("refused: water protection hold".into());
+                                    let _ = cmd.reply.send(res);
+                                }
+                            }
+                            Err(_) => break 'drain,
+                        }
+                    }
+                    water_safety_gate(&ctx, &mut session);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+
+                let interval = Duration::from_secs(ctx.hw().ev_poll_interval_secs.clamp(1, 30));
                 let deadline = Instant::now() + interval;
-                loop {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
+                let mut water_now = false;
+                // Wake at least every 200 ms (and before EVERY command) to
+                // check water, so non-urgent command floods cannot starve the
+                // water watchdog between scheduled poll intervals.
+                while Instant::now() < deadline {
+                    if water_safety_gate(&ctx, &mut session) {
+                        water_now = true;
                         break;
                     }
-                    match rx.recv_timeout(left) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let slice = left.min(Duration::from_millis(200));
+                    match rx.recv_timeout(slice) {
                         Ok(cmd) => {
+                            if water_safety_gate(&ctx, &mut session) {
+                                water_now = true;
+                                break;
+                            }
                             let res = handle_command(
                                 &ctx,
                                 &mut session,
@@ -1238,9 +1490,12 @@ pub fn start(
                             );
                             ctx.publish_control(&view);
                         }
-                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
+                }
+                if water_now || water_safety_gate(&ctx, &mut session) {
+                    continue;
                 }
                 // Off in the settings: no polling, and the UI drops the car at
                 // once. A session still running when it was switched off keeps
@@ -1256,6 +1511,8 @@ pub fn start(
                 if Instant::now() >= settle_until {
                     tick(&ctx, &mut session, &mut error_streak);
                 }
+                // Before `settle_until` we skip normal gun polling but the loop
+                // still checks water every <=200 ms via `water_safety_gate`.
             }
         })
         .expect("spawn evctrl");
@@ -1452,6 +1709,17 @@ mod tests {
     }
 
     #[test]
+    fn gate_blocks_on_water_in_the_cabinet() {
+        let mut h = hw();
+        h.ev_require_inverters = false;
+        let mut s = st();
+        assert!(gate(&fuse(0, 100), &h, 0, &s, false, false).is_ok());
+        s.can.water_since = crate::telemetry::now_unix();
+        let err = gate(&fuse(0, 100), &h, 0, &s, false, false).unwrap_err();
+        assert_eq!(err, "water in the battery cabinet");
+    }
+
+    #[test]
     fn gate_blocks_on_unhealthy_inverters_and_import() {
         let mut h = hw();
         h.ev_require_inverters = true;
@@ -1517,6 +1785,8 @@ mod tests {
             state_dir: dir.clone(),
             bus: None,
             idle_amps: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            last_water_stop: Mutex::new(None),
+            water_hold_noted: Mutex::new(false),
         };
         (dir, ctx)
     }
@@ -1655,5 +1925,556 @@ mod tests {
         assert_eq!(min_amps(&h), 6);
         h.ev_min_current_a = 32;
         assert_eq!(min_amps(&h), 16);
+    }
+
+    /// Fake gun on PTY: keeps one slave fd open so `EvGun::open` per transaction
+    /// never sees PTY hangup, answers write frames with valid replies, and
+    /// counts stop vs non-stop traffic (plus forbidden non-stop during water).
+    struct FakeGunServer {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+        non_stop_reqs: Arc<std::sync::atomic::AtomicUsize>,
+        forbidden_in_water: Arc<std::sync::atomic::AtomicUsize>,
+        water_window: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for FakeGunServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn spawn_fake_gun() -> (FakeGunServer, String) {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut master, path) = crate::ptytest::open_pty();
+        let keepalive = crate::serial::SerialPort::open(&path, 9600).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let non_stop_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forbidden_in_water = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let water_window = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s_s, s_n, s_f, s_w, s_t) = (
+            stops.clone(),
+            non_stop_reqs.clone(),
+            forbidden_in_water.clone(),
+            water_window.clone(),
+            stop.clone(),
+        );
+        let handle = std::thread::spawn(move || {
+            let _keepalive = keepalive;
+            while !s_t.load(SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                if rc <= 0 || pfd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let mut h = [0u8; 6];
+                if master.read_exact(&mut h).is_err() {
+                    break;
+                }
+                let mut req = h.to_vec();
+                // Read-input (0x04) requests are 6 bytes total; write / other requests 8 bytes.
+                if h[1] != 0x04 {
+                    let mut crc = [0u8; 2];
+                    if master.read_exact(&mut crc).is_err() {
+                        break;
+                    }
+                    req.extend_from_slice(&crc);
+                }
+                let stop_req = crate::ev::stop_charging();
+                let is_stop = req.len() >= 6 && req[..6] == stop_req[..6];
+                if is_stop {
+                    s_s.fetch_add(1, SeqCst);
+                } else {
+                    s_n.fetch_add(1, SeqCst);
+                    if s_w.load(SeqCst) {
+                        s_f.fetch_add(1, SeqCst);
+                    }
+                }
+                let is_write = req[1] == 0x10 || (req[1] == 0x03 && req.get(4) == Some(&1));
+                let mut body = if is_write {
+                    req[..6].to_vec()
+                } else {
+                    vec![req[0], req[1] | 0x80, 0x02]
+                };
+                body.extend_from_slice(&crate::ev::crc_hi_first(&body));
+                if master.write_all(&body).is_err() {
+                    break;
+                }
+            }
+        });
+        (
+            FakeGunServer {
+                stop,
+                handle: Some(handle),
+                stops,
+                non_stop_reqs,
+                forbidden_in_water,
+                water_window,
+            },
+            path,
+        )
+    }
+
+    fn water_cmd_ctx(tag: &str, ev_port: &str, mcu_dir: &std::path::Path) -> (PathBuf, Ctx) {
+        let dir =
+            std::env::temp_dir().join(format!("emaldo-ev-water-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::Store::load(&dir.join("config.json")).unwrap();
+        let mut c = cfg.get();
+        c.hardware.ev_enabled = true;
+        c.hardware.ev_port = ev_port.to_string();
+        c.hardware.ev_baud = 9600;
+        c.hardware.ev_timeout_ms = 3000; // deliberately slow user serial timeout
+        c.hardware.ev_poll_interval_secs = 30;
+        c.hardware.mcu_sysfs = mcu_dir.to_string_lossy().into_owned();
+        c.hardware.ev_require_inverters = false;
+        c.policy.fuse_guard.main_fuse_a = 0;
+        c.control.writes_enabled = true;
+        cfg.set_runtime(c);
+        let ctx = Ctx {
+            cfg,
+            telem: TelemStore::new(),
+            state_dir: dir.clone(),
+            bus: None,
+            idle_amps: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            last_water_stop: Mutex::new(None),
+            water_hold_noted: Mutex::new(false),
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn ev_poll_interval_and_water_hold_gate_bounds() {
+        let mut h = crate::config::HardwareConfig {
+            ev_poll_interval_secs: 999,
+            ..Default::default()
+        };
+        h.resolve();
+        assert_eq!(h.ev_poll_interval_secs, 30, "poll interval bounded above");
+        h.ev_poll_interval_secs = 0;
+        h.resolve();
+        assert_eq!(h.ev_poll_interval_secs, 1, "poll interval bounded below");
+
+        // `gate` blocks on all three water-hold layers, not only confirmed alarm.
+        let mut hw = hw();
+        hw.ev_require_inverters = false;
+        let f = fuse(0, 100);
+        for kind in 0..3 {
+            let mut s = st();
+            match kind {
+                0 => s.can.water_since = telemetry::now_unix(),
+                1 => s.can.water_wet_hold = true,
+                _ => s.can.water_startup_hold = true,
+            }
+            assert!(s.can.water_hold());
+            assert!(
+                gate(&f, &hw, 0, &s, false, false).is_err(),
+                "gate blocks kind {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn waking_aborts_immediately_on_water_without_writing_switches_or_ac() {
+        for kind in 0..3 {
+            let dir_base = std::env::temp_dir().join(format!(
+                "emaldo-ev-wake-sys-{}-{kind}-{}",
+                std::process::id(),
+                telemetry::now_unix()
+            ));
+            let _ = std::fs::create_dir_all(&dir_base);
+            let mcu = dir_base.join("mcu");
+            std::fs::create_dir_all(&mcu).unwrap();
+            for n in ["inverter_0", "inverter_1", "inverter_2"] {
+                std::fs::write(mcu.join(n), b"0").unwrap();
+            }
+            // Nonexistent EV port with 3000 ms timeout: if `tick` called `read_once`
+            // before water it would waste open/timeouts; it must skip it and return fast.
+            let missing_port = dir_base.join("no-ev-port").to_string_lossy().into_owned();
+            let (_dir, ctx) = water_cmd_ctx(&format!("wake-{kind}"), &missing_port, &mcu);
+            let mut session = Some(Session::new(Phase::Waking, 10, true));
+            ctx.telem.update_can(|c| match kind {
+                0 => c.water_since = telemetry::now_unix(),
+                1 => c.water_wet_hold = true,
+                _ => c.water_startup_hold = true,
+            });
+            let t0 = std::time::Instant::now();
+            let mut err_streak = 0;
+            tick(&ctx, &mut session, &mut err_streak);
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "water check ran before serial read"
+            );
+            assert!(
+                session.is_none(),
+                "Waking session aborted immediately, kind {kind}"
+            );
+            let ev = ctx.telem.current().ev;
+            assert_eq!(
+                ev.desired_current_a, 0,
+                "EV desired current zeroed so sleep rail hold not kept"
+            );
+            assert!(
+                ev.blocked_reason.contains("water"),
+                "blocked_reason: {}",
+                ev.blocked_reason
+            );
+            for n in ["inverter_0", "inverter_1", "inverter_2"] {
+                assert_eq!(
+                    std::fs::read_to_string(mcu.join(n)).unwrap(),
+                    "0",
+                    "{n} never written 1"
+                );
+            }
+            assert!(ctx.ev_enable_sysfs(&ctx.hw()).is_err());
+            let _ = std::fs::remove_dir_all(&dir_base);
+            let _ = std::fs::remove_dir_all(&_dir);
+        }
+    }
+
+    #[test]
+    fn active_session_commands_gated_on_water_and_prehold_with_fake_gun() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (gun_srv, gun_path) = spawn_fake_gun();
+        let mcu_dir =
+            std::env::temp_dir().join(format!("emaldo-ev-cmd-mcu-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&mcu_dir);
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu_dir.join(n), b"0").unwrap();
+        }
+        let (_dir, ctx) = water_cmd_ctx("cmd-gate", &gun_path, &mcu_dir);
+        let mut session = Some(Session::new(Phase::Charging, 10, true));
+        session.as_mut().unwrap().target_amps = 10;
+
+        for kind in 0..3 {
+            ctx.telem.update_can(|c| {
+                c.water_since = 0;
+                c.water_wet_hold = false;
+                c.water_startup_hold = false;
+            });
+            ctx.telem.update_can(|c| match kind {
+                0 => c.water_since = telemetry::now_unix(),
+                1 => c.water_wet_hold = true,
+                _ => c.water_startup_hold = true,
+            });
+            let ns0 = gun_srv.non_stop_reqs.load(SeqCst);
+            for action in [Action::Start, Action::SetCurrent, Action::ChargeNow] {
+                let err = handle_command(&ctx, &mut session, action, 14, "test").unwrap_err();
+                assert!(
+                    err.contains("water"),
+                    "kind {kind} action {action:?}: {err}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(
+                gun_srv.non_stop_reqs.load(SeqCst),
+                ns0,
+                "zero start/current serial frames reached gun during water hold kind {kind}"
+            );
+        }
+
+        // User Stop is still accepted during water and reaches gun as a stop frame.
+        let stops0 = gun_srv.stops.load(SeqCst);
+        ctx.telem.update(|s| {
+            s.ev.charging_w = 2500.0; // gun physically drawing
+            s.ev.state = 2;
+        });
+        let res = handle_command(&ctx, &mut session, Action::Stop, 0, "test").unwrap();
+        assert_eq!(res, "stop sent");
+        assert!(
+            gun_srv.stops.load(SeqCst) > stops0,
+            "stop frame reached gun"
+        );
+        assert_eq!(gun_srv.forbidden_in_water.load(SeqCst), 0);
+
+        drop(gun_srv);
+        let _ = std::fs::remove_dir_all(&mcu_dir);
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn water_stop_survives_command_flood_startup_settle_and_long_poll_interval() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (gun_srv, gun_path) = spawn_fake_gun();
+        let dir = std::env::temp_dir().join(format!("emaldo-ev-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mcu = dir.join("mcu");
+        std::fs::create_dir_all(&mcu).unwrap();
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu.join(n), b"1").unwrap();
+        }
+        let cfg = crate::config::Store::load(&dir.join("config.json")).unwrap();
+        {
+            let mut c = cfg.get();
+            c.hardware.ev_enabled = true;
+            c.hardware.ev_port = gun_path.clone();
+            c.hardware.ev_baud = 9600;
+            c.hardware.ev_timeout_ms = 2000;
+            c.hardware.ev_poll_interval_secs = 30; // 30 s configured poll interval
+            c.hardware.mcu_sysfs = mcu.to_string_lossy().into_owned();
+            c.control.writes_enabled = true;
+            cfg.set_runtime(c);
+        }
+        let telem = TelemStore::new();
+        telem.update(|s| {
+            s.ev.available = true;
+            s.ev.charging_w = 2500.0;
+            s.ev.state = 2;
+        });
+        let (tx, rx) = std::sync::mpsc::channel::<EvCmd>();
+        start(cfg, telem.clone(), dir.clone(), None, rx);
+
+        // Flood non-urgent SetCurrent/Start commands from a producer thread.
+        let flood_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flood_stop2 = flood_stop.clone();
+        let tx_flood = tx.clone();
+        let producer = std::thread::spawn(move || {
+            while !flood_stop2.load(SeqCst) {
+                for action in [Action::SetCurrent, Action::Start] {
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    if tx_flood
+                        .send(EvCmd {
+                            action,
+                            amps: 15,
+                            source: "flood".into(),
+                            reply: rtx,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Bounded in-flight wait so the producer also exercises replies.
+                    let _ = rrx.recv_timeout(Duration::from_millis(50));
+                }
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(150));
+        // Trigger water immediately — EV thread is still inside its 20 s `settle_until`
+        // window and configured with 30 s poll interval and 2 s serial timeout.
+        let water_at = std::time::Instant::now();
+        gun_srv.water_window.store(true, SeqCst);
+        telem.update_can(|c| c.water_since = telemetry::now_unix());
+
+        assert!(
+            wait_until_ev(Duration::from_secs(5), || gun_srv.stops.load(SeqCst) > 0),
+            "EV water stop sent promptly despite flood, settle_until and long timeouts"
+        );
+        let elapsed = water_at.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "water EV stop took {elapsed:?} — must be well under the 10 s switch-off delay"
+        );
+
+        // While water holds: direct command requests are refused and never hit gun non-stop.
+        let forb0 = gun_srv.forbidden_in_water.load(SeqCst);
+        for action in [Action::Start, Action::SetCurrent, Action::ChargeNow] {
+            for _ in 0..20 {
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                tx.send(EvCmd {
+                    action,
+                    amps: 14,
+                    source: "test".into(),
+                    reply: rtx,
+                })
+                .unwrap();
+                let res = rrx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("prompt reply during water flood");
+                assert!(
+                    res.is_err(),
+                    "non-Stop command refused during water: {res:?}"
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            gun_srv.forbidden_in_water.load(SeqCst),
+            forb0,
+            "zero non-stop gun frames sent while water hold active"
+        );
+        // User Stop commands also answered during flood.
+        {
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            tx.send(EvCmd {
+                action: Action::Stop,
+                amps: 0,
+                source: "user".into(),
+                reply: rtx,
+            })
+            .unwrap();
+            assert!(rrx.recv_timeout(Duration::from_secs(2)).is_ok());
+        }
+
+        // Cleanup: stop flood producer, clear water so normal loop exits on disconnect, drop tx.
+        flood_stop.store(true, SeqCst);
+        let _ = producer.join();
+        telem.update_can(|c| {
+            c.water_since = 0;
+            c.water_wet_hold = false;
+        });
+        drop(tx);
+        std::thread::sleep(Duration::from_millis(150));
+        drop(gun_srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_until_ev(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let end = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        f()
+    }
+
+    #[test]
+    fn ev_enable_sysfs_never_sends_0fd3_during_water_or_on_bst_with_live_bus() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (mut master, slave_path) = crate::ptytest::open_pty();
+        let bus = crate::bus::Bus::new();
+        bus.attach(crate::serial::SerialPort::open(&slave_path, 9600).unwrap());
+        assert!(bus.is_connected());
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ac_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stop_t, ac_t) = (stop.clone(), ac_writes.clone());
+        let srv = std::thread::spawn(move || {
+            while !stop_t.load(SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                if rc <= 0 || pfd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let mut h = [0u8; 6];
+                if master.read_exact(&mut h).is_err() {
+                    break;
+                }
+                let mut req = h.to_vec();
+                if h[1] == 0x10 {
+                    let mut rest = [0u8; 5]; // bc(1) + 2 data bytes(2) + crc(2) for count=1
+                    if master.read_exact(&mut rest).is_err() {
+                        break;
+                    }
+                    req.extend_from_slice(&rest);
+                    let addr = u16::from_be_bytes([req[2], req[3]]);
+                    if addr == 0x0FD3 {
+                        ac_t.fetch_add(1, SeqCst);
+                    }
+                    let mut body = req[..6].to_vec();
+                    body.extend(crate::modbus::crc16(&body));
+                    if master.write_all(&body).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("emaldo-ev-ac-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mcu = dir.join("mcu");
+        std::fs::create_dir_all(&mcu).unwrap();
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu.join(n), b"0").unwrap();
+        }
+        let cfg = crate::config::Store::load(&dir.join("config.json")).unwrap();
+        let ctx = Ctx {
+            cfg: cfg.clone(),
+            telem: TelemStore::new(),
+            state_dir: dir.clone(),
+            bus: Some(bus.clone()),
+            idle_amps: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            last_water_stop: Mutex::new(None),
+            water_hold_noted: Mutex::new(false),
+        };
+        let mut hw = cfg.get().hardware;
+        hw.mcu_sysfs = mcu.to_string_lossy().into_owned();
+        hw.inverter_family = "hisolar".into();
+        hw.inverter_slave_id = 1;
+        {
+            let mut c = cfg.get();
+            c.control.writes_enabled = true;
+            c.control.inverter_timeout_ms = 400;
+            c.hardware = hw.clone();
+            cfg.set_runtime(c);
+        }
+
+        // Dry, writes enabled, HiSolar: normal vendor sequence sends 0x0FD3=1 and switches on.
+        assert!(ctx.ev_enable_sysfs(&hw).is_ok());
+        assert_eq!(
+            ac_writes.load(SeqCst),
+            1,
+            "dry HiSolar enable sent one 0x0FD3=1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mcu.join("inverter_0")).unwrap(),
+            "1"
+        );
+
+        // Pre-alarm wet hold: refuses and sends NO 0x0FD3, leaves switches at 0.
+        for n in ["inverter_0", "inverter_1", "inverter_2"] {
+            std::fs::write(mcu.join(n), b"0").unwrap();
+        }
+        let ac0 = ac_writes.load(SeqCst);
+        ctx.telem.update_can(|c| c.water_wet_hold = true);
+        assert!(ctx.ev_enable_sysfs(&hw).is_err());
+        assert_eq!(
+            ac_writes.load(SeqCst),
+            ac0,
+            "wet hold sent zero 0x0FD3 writes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mcu.join("inverter_0")).unwrap(),
+            "0"
+        );
+
+        // Confirmed alarm: same.
+        ctx.telem.update_can(|c| {
+            c.water_wet_hold = false;
+            c.water_since = telemetry::now_unix();
+        });
+        assert!(ctx.ev_enable_sysfs(&hw).is_err());
+        assert_eq!(ac_writes.load(SeqCst), ac0);
+        assert_eq!(
+            std::fs::read_to_string(mcu.join("inverter_0")).unwrap(),
+            "0"
+        );
+
+        // BST family even when DRY: never sends 0x0FD3 on bus.
+        ctx.telem.update_can(|c| c.water_since = 0);
+        hw.inverter_family = "bst".into();
+        ctx.telem.update_no_ts(|s| s.inverter_family = "bst".into());
+        assert!(ctx.ev_enable_sysfs(&hw).is_ok());
+        assert_eq!(
+            ac_writes.load(SeqCst),
+            ac0,
+            "BST never receives 0x0FD3=1 from EV enable"
+        );
+
+        bus.detach();
+        stop.store(true, SeqCst);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -226,6 +226,10 @@ pub struct Controller {
     last_full_verify: Mutex<Option<Instant>>,
     /// Rate-limiter for STOP_ZERO missing-port error events (message, when).
     last_stop_zero_log: Mutex<Option<(Instant, String)>>,
+    /// Rate-limiter for water-gate refusal events (result string, when): the
+    /// write journal still records every refused request, but an external
+    /// caller retrying in a loop must not flood the event ring / OTLP / stderr.
+    last_water_reject_log: Mutex<Option<(Instant, String)>>,
 }
 
 /// The setpoint register per inverter family: HiSolar `0x0FD8` (signed
@@ -250,6 +254,13 @@ impl Controller {
             return cfg.hardware.inverter_family.clone();
         }
         self.telem.current().inverter_family
+    }
+
+    /// The steering setpoint register for the effective inverter family:
+    /// HiSolar `0x0FD8`, BST `0xFE1D`. Use this for every system-watt setpoint
+    /// request (policy, safety stop, API, benchmark) — never hardcode `0x0FD8`.
+    pub fn setpoint_register(&self) -> u16 {
+        setpoint_reg_fam(&self.effective_family())
     }
 
     /// Effective slave id: BST inverters answer on 255 unless a Store
@@ -317,6 +328,7 @@ impl Controller {
             setpoint_template: Mutex::new(None),
             last_full_verify: Mutex::new(None),
             last_stop_zero_log: Mutex::new(None),
+            last_water_reject_log: Mutex::new(None),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -341,8 +353,12 @@ impl Controller {
     /// Public liveness poke for callers that hold a setpoint steady: the
     /// dead-man watches *decisions*, not writes, so an unchanged setpoint
     /// must still beat the heart (keepalive_secs can exceed deadman_secs).
+    /// Never beats during a cabinet water/wet/startup hold: while water holds
+    /// the bank down, the setpoint dead-man is part of the stop defence.
     pub fn poke(&self) {
-        self.beat();
+        if !self.telem.current().can.water_hold() {
+            self.beat();
+        }
     }
 
     /// Setpoint dead-man. A latched setpoint (`0x0FD8`) keeps the inverter
@@ -353,62 +369,93 @@ impl Controller {
     /// `ExecStopPost` `--zero-setpoint` covers a process exit; this covers the
     /// process staying up but no longer deciding.
     fn deadman_loop(&self) {
-        // A zeroing write that fails (inverters powered off or the bus
-        // gone) is retried at this pace rather than every check.
-        const RETRY: Duration = Duration::from_secs(60);
         let mut last_zero: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
-            let cfg = self.cfg.get();
-            let secs = cfg.control.deadman_secs;
-            if !cfg.control.writes_enabled || secs == 0 {
-                last_zero = None;
-                continue;
-            }
-            let silent = self
-                .heartbeat
-                .lock()
-                .map(|h| h.elapsed().as_secs())
-                .unwrap_or(0);
-            if silent < secs {
-                last_zero = None;
-                continue;
-            }
-            let fam = self.effective_family();
-            let reg = setpoint_reg_fam(&fam);
-            let latched = self
-                .status
-                .lock()
-                .map(|s| s.verified.get(&reg).copied().unwrap_or(0))
-                .unwrap_or(0);
-            if latched == 0 {
-                last_zero = None;
-                continue;
-            }
-            if last_zero.is_some_and(|t| t.elapsed() < RETRY) {
-                continue;
-            }
-            last_zero = Some(Instant::now());
-            self.telem.add_event(
-                "error",
-                "control",
-                format!(
-                    "dead-man: no setpoint decision for {silent}s with {latched} W latched — zeroing"
-                ),
-            );
-            // Through the worker so it is journaled and verified like any
-            // other write; the "deadman" source bypasses the rate limit.
-            self.enqueue(WriteRequest {
-                register: reg,
-                value: 0,
-                source: "deadman".into(),
-                reason: "dead-man: setpoint callers silent".into(),
-                system_watts: true,
-                phase_offsets: None,
-                fast: false,
-                force_bus: false,
-            });
+            self.deadman_step(&mut last_zero);
         }
+    }
+
+    /// One setpoint dead-man check (separated from the 2 s thread loop so tests
+    /// can drive the exact production logic synchronously).
+    fn deadman_step(&self, last_zero: &mut Option<Instant>) {
+        // A zeroing write that fails (inverters powered off or the bus
+        // gone) is retried at this pace rather than every check.
+        const RETRY: Duration = Duration::from_secs(60);
+        let cfg = self.cfg.get();
+        let secs = cfg.control.deadman_secs;
+        if !cfg.control.writes_enabled || secs == 0 {
+            *last_zero = None;
+            return;
+        }
+        let silent = self
+            .heartbeat
+            .lock()
+            .map(|h| h.elapsed().as_secs())
+            .unwrap_or(0);
+        if silent < secs {
+            *last_zero = None;
+            return;
+        }
+        let fam = self.effective_family();
+        let reg = setpoint_reg_fam(&fam);
+        let latched = self
+            .status
+            .lock()
+            .map(|s| s.verified.get(&reg).copied().unwrap_or(0))
+            .unwrap_or(0);
+        if latched == 0 {
+            *last_zero = None;
+            return;
+        }
+        if last_zero.is_some_and(|t| t.elapsed() < RETRY) {
+            return;
+        }
+        *last_zero = Some(Instant::now());
+        self.telem.add_event(
+            "error",
+            "control",
+            format!(
+                "dead-man: no setpoint decision for {silent}s with {latched} W latched — zeroing"
+            ),
+        );
+        // Through the worker so it is journaled and verified like any
+        // other write; the "deadman" source bypasses the rate limit.
+        self.enqueue(WriteRequest {
+            register: reg,
+            value: 0,
+            source: "deadman".into(),
+            reason: "dead-man: setpoint callers silent".into(),
+            system_watts: true,
+            phase_offsets: None,
+            fast: false,
+            force_bus: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deadman_step_for_test(&self) {
+        self.deadman_step(&mut None);
+    }
+
+    /// Test hook: backdate the setpoint heartbeat by `secs` so the production
+    /// `deadman_step` sees a silent caller without sleeping `deadman_secs`.
+    #[cfg(test)]
+    pub(crate) fn backdate_heartbeat_for_test(&self, secs: u64) {
+        if let Ok(mut h) = self.heartbeat.lock() {
+            *h = Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
+    /// Test hook: current setpoint heartbeat age in seconds.
+    #[cfg(test)]
+    pub(crate) fn heartbeat_age_for_test(&self) -> u64 {
+        self.heartbeat
+            .lock()
+            .map(|h| h.elapsed().as_secs())
+            .unwrap_or(0)
     }
 
     /// Enqueue a write. Never blocks; returns immediately.
@@ -430,7 +477,6 @@ impl Controller {
     /// 2026-11-30: a "3000 W" charge written to all three inverters pulled
     /// ~8 kW — the register is per-phase, so the bank delivered 3x).
     pub fn request_system(&self, register: u16, watts: i32, source: &str, reason: &str) {
-        self.beat();
         self.enqueue(WriteRequest {
             register,
             value: watts,
@@ -447,9 +493,9 @@ impl Controller {
     /// planner write rate limits and uses the cached block template between
     /// periodic full read-modify-write verifications. When the setpoint has
     /// not changed since the last confirmed value, skips the bus write
-    /// entirely (still beating the dead-man).
+    /// entirely (a verified result still beats the dead-man; a rejected or
+    /// failed write never does).
     pub fn request_system_fast(&self, register: u16, watts: i32, source: &str, reason: &str) {
-        self.beat();
         self.enqueue(WriteRequest {
             register,
             value: watts,
@@ -471,7 +517,6 @@ impl Controller {
         source: &str,
         reason: &str,
     ) {
-        self.beat();
         self.enqueue(WriteRequest {
             register,
             value: watts,
@@ -494,7 +539,6 @@ impl Controller {
         source: &str,
         reason: &str,
     ) {
-        self.beat();
         self.enqueue(WriteRequest {
             register,
             value: watts,
@@ -533,7 +577,6 @@ impl Controller {
     ) -> crate::derate::Verdict {
         let cfg = self.cfg.get();
         let st = self.telem.current();
-        self.beat();
         let v = crate::derate::apply(
             &cfg.policy.derate,
             watts,
@@ -646,7 +689,7 @@ impl Controller {
                 st.verified.insert(req.register, req.value);
             }
             if power {
-                st.pending_power -= 1;
+                st.pending_power = st.pending_power.saturating_sub(1);
                 if st.pending_power == 0
                     && rec.result == "written+verified"
                     && !(rec.value == 0 && req.phase_offsets.is_some_and(|o| o != [0; 3]))
@@ -656,6 +699,17 @@ impl Controller {
             }
             let snap = st.clone();
             drop(st);
+            // Only a setpoint that actually reached and verified on hardware
+            // proves the caller's setpoint decision is running. Rejected,
+            // dry-run, rate-limited or failed requests must NOT beat the
+            // dead-man — otherwise a rejected 0 W retry loop (or wrong-register
+            // retry on BST) keeps a latched non-zero setpoint alive forever.
+            // Callers holding a steady verified setpoint use `poke()` (which
+            // itself refuses to beat during water holds). Heartbeat lock is
+            // taken only after `status` has been released.
+            if power && req.system_watts && rec.result == "written+verified" {
+                self.beat();
+            }
             self.telem.update(|s| {
                 s.control.writes_enabled = self.cfg.get().control.writes_enabled;
                 s.control.write_count = snap.write_count;
@@ -745,6 +799,59 @@ impl Controller {
                 ),
             );
             return rec;
+        }
+        // Water interlock (above every caller source: policy, API raw write,
+        // MQTT, external directives, fast lane, benchmark):
+        //   * while any water hold is active (confirmed alarm, pre-alarm wet,
+        //     or fail-closed startup water status not yet known), refuse every
+        //     non-zero setpoint — including a `value == 0` request whose
+        //     `phase_offsets` would fan out to non-zero per-phase watts;
+        //   * during a confirmed water alarm (`water_since != 0`) refuse all
+        //     other writable registers too (AC output `0x0FD3 = 1`, boost,
+        //     charge voltages and non-zero power caps must not energize or
+        //     enable power into a wet cabinet).
+        // Zeroing the family setpoint register (`0x0FD8` or `0xFE1D` -> 0,
+        // zero offsets) is always allowed and bypasses rate limits via
+        // SAFETY_SOURCE/deadman as before. Placed before hard-limit events and
+        // Gate 3 rate accounting so refusals neither spam clamp events nor
+        // consume the caller's rate budget. Runs before Gate 4 so refusals
+        // are reported as refusals (never "would-write") and never touch the bus.
+        let can = self.telem.current().can;
+        if can.water_hold() {
+            let set_reg = setpoint_reg_fam(&fam);
+            let alarm = can.water_since != 0;
+            let nonzero_offsets = req.phase_offsets.is_some_and(|o| o.iter().any(|&x| x != 0));
+            let refuse = if req.register == set_reg {
+                req.value != 0 || nonzero_offsets
+            } else {
+                alarm
+            };
+            if refuse {
+                let why = if alarm {
+                    "water in the battery cabinet".to_string()
+                } else {
+                    "cabinet water protection hold (wet sensor or cabinet dry status not yet confirmed)"
+                        .to_string()
+                };
+                rec.result = format!("rejected: {why}");
+                let mut last = self.last_water_reject_log.lock().unwrap();
+                let due = last
+                    .as_ref()
+                    .map(|(t, prev)| t.elapsed() >= Duration::from_secs(10) || prev != &rec.result)
+                    .unwrap_or(true);
+                if due {
+                    self.telem.add_event(
+                        "warn",
+                        "control",
+                        format!(
+                            "refused write {:#06x}={} ({}): {why}",
+                            req.register, req.value, req.source
+                        ),
+                    );
+                    *last = Some((Instant::now(), rec.result.clone()));
+                }
+                return rec;
+            }
         }
         // Gate 2b: hard limits. A violating setpoint is lowered rather than
         // refused, because refusing would leave the previous one latched.
@@ -853,9 +960,16 @@ impl Controller {
                 }
             }
             // Check after potentially slow startup readbacks, also for phase-only orders.
-            if (value != 0 || split) && !self.telem.bank_ready(cfg.hardware.can_poll) {
-                rec.result = "rejected: incomplete or stale BAK bank".into();
-                return rec;
+            if value != 0 || split {
+                let can = &self.telem.current().can;
+                if can.water_hold() {
+                    rec.result = "rejected: cabinet water protection hold".into();
+                    return rec;
+                }
+                if !self.telem.bank_ready(cfg.hardware.can_poll) {
+                    rec.result = "rejected: incomplete or stale BAK bank".into();
+                    return rec;
+                }
             }
         }
         if bst {
@@ -1188,8 +1302,10 @@ impl Controller {
             && missing.is_empty();
         let unchanged = || {
             let live = self.cfg.get();
-            let after = self.telem.current().sleep;
+            let telem_now = self.telem.current();
+            let after = telem_now.sleep;
             !after.sleeping
+                && !telem_now.can.water_hold()
                 && after.since == sleep.since
                 && configured_ports(&live.hardware) == expected
                 && self.effective_family() == fam
@@ -1514,23 +1630,36 @@ impl Controller {
     /// Restore the pre-write snapshot and return to a safe state.
     /// Bypasses rate limits; never bypasses verification.
     pub fn rollback(&self) -> Result<String, String> {
+        let cfg = self.cfg.get();
+        if !cfg.control.writes_enabled {
+            return Err(
+                "rollback refused: control.writes_enabled is false (read-only mode)".into(),
+            );
+        }
+        if self.telem.current().can.water_hold() {
+            return Err("rollback refused: cabinet water protection hold is active".into());
+        }
+        if self.telem.current().sleep.sleeping {
+            return Err("rollback refused: inverters are switched off (sleeping)".into());
+        }
         let path = self.state_dir.join("prerollback.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("no snapshot at {}: {e}", path.display()))?;
         let snap: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let cfg = self.cfg.get();
         let fam = self.effective_family();
+        if fam.is_empty() {
+            return Err("rollback refused: inverter family not detected yet".into());
+        }
+        let bst = fam == "bst";
         let slave = self.effective_slave(&fam, &cfg);
         let timeout = Duration::from_millis(2000);
-        // The inverter rejects FC06 writes to the 0x0FD8..0x0FDD setpoint
-        // block (same restriction as the normal write path), so restore that
-        // block with one FC16 per port and everything else with FC06. On
-        // BST the writable set is the single 0xFE1D register (FC06), which
-        // the generic single-write path below already handles.
+        // The HiSolar inverter rejects FC06 writes to the 0x0FD8..0x0FDD setpoint
+        // block, so restore that block with one FC16 per port and everything
+        // else with FC06. On BST only 0xFE1D (FC06 single write) is writable.
         const BLK_START: u16 = 0x0FD8;
         const BLK_LEN: u16 = 6; // 0x0FD8..0x0FDD
-        let in_block = |a: u16| (BLK_START..BLK_START + BLK_LEN).contains(&a);
-        let want: Vec<(u16, u16)> = snap
+        let in_block = |a: u16| !bst && (BLK_START..BLK_START + BLK_LEN).contains(&a);
+        let mut want: Vec<(u16, u16)> = snap
             .as_object()
             .ok_or("bad snapshot format")?
             .iter()
@@ -1538,17 +1667,61 @@ impl Controller {
                 let addr = u16::from_str_radix(k.trim_start_matches("0x"), 16)
                     .map_err(|e| e.to_string())?;
                 let val = v.as_u64().ok_or("bad snapshot value")? as u16;
+                if reg_spec_for(bst, addr).is_none() {
+                    return Err(format!(
+                        "snapshot register {addr:#06x} not in {fam} writable table"
+                    ));
+                }
                 Ok((addr, val))
             })
             .collect::<Result<_, String>>()?;
-        // Per-port read-modify-write of the setpoint block and FC06 for the
-        // rest, then verify EVERY register on EVERY port. Done per port, so
-        // a slow inverter is never asked to answer a new request before its
-        // previous reply has been read.
-        // The setpoint block is restored with ONE FC16 per port (FC06 is
-        // rejected there); the remaining writable registers are written only
-        // where they differ and read back singly. Per port, so a slow
-        // inverter is never asked for a new frame before its last reply.
+        if want.is_empty() {
+            return Err("rollback snapshot contains no writable registers".into());
+        }
+        // Non-zero restored setpoints must also respect BAK bank readiness and
+        // the hard safety limits (previously rollback restored any snapshot
+        // power straight to hardware with no bank or hard-limit check).
+        let set_reg = setpoint_reg_fam(&fam);
+        let phases = self.bus.len().max(1) as i32;
+        if let Some((_, raw)) = want.iter_mut().find(|(a, _)| *a == set_reg) {
+            let per_w = if bst {
+                crate::regs::bst_decode_setpoint(*raw)
+            } else {
+                *raw as i16 as i32
+            };
+            if per_w != 0 && !self.telem.bank_ready(cfg.hardware.can_poll) {
+                return Err(
+                    "rollback refused: non-zero snapshot setpoint with incomplete or stale BAK bank"
+                        .into(),
+                );
+            }
+            let gated_req = WriteRequest {
+                register: set_reg,
+                value: per_w,
+                source: "rollback".into(),
+                reason: "rollback hard-limit gate".into(),
+                system_watts: false,
+                phase_offsets: None,
+                fast: false,
+                force_bus: false,
+            };
+            let (gated_w, why) = self
+                .hard_limited(&gated_req, phases)
+                .map_err(|e| format!("rollback refused: {e}"))?;
+            if why.is_some() {
+                self.telem.add_event(
+                    "warn",
+                    "control",
+                    format!("rollback setpoint {per_w} W limited to {gated_w} W by hard limits"),
+                );
+            }
+            *raw = if bst {
+                crate::regs::bst_encode_setpoint(gated_w)
+                    .map_err(|e| format!("rollback setpoint encode: {e}"))?
+            } else {
+                (gated_w as i64 & 0xFFFF) as u16
+            };
+        }
         let block_writes: Vec<(u16, u16)> =
             want.iter().copied().filter(|(a, _)| in_block(*a)).collect();
         let single_writes: Vec<(u16, u16)> = want
@@ -1557,10 +1730,25 @@ impl Controller {
             .filter(|(a, _)| !in_block(*a))
             .collect();
         let mut done: Vec<String> = Vec::new();
-        let mut ok_ports: Vec<(usize, Vec<(u16, u16)>)> = Vec::new();
+        type RegPairs = Vec<(u16, u16)>;
+        type PortRestore = (usize, RegPairs, Vec<u16>);
+        let mut ok_ports: Vec<PortRestore> = Vec::new();
         let mut port_errors = Vec::new();
         for i in self.bus.port_indices() {
-            let r = (|| -> Result<Vec<(u16, u16)>, String> {
+            // Fail closed if an interlock tripped since rollback started.
+            if self.telem.current().can.water_hold() {
+                return Err(
+                    "rollback aborted: water protection hold started during restore".into(),
+                );
+            }
+            let live_cfg = self.cfg.get();
+            if !live_cfg.control.writes_enabled {
+                return Err("rollback aborted: control.writes_enabled turned off".into());
+            }
+            if self.telem.current().sleep.sleeping {
+                return Err("rollback aborted: inverters went to sleep during restore".into());
+            }
+            let r = (|| -> Result<(RegPairs, Vec<u16>), String> {
                 let mut verified = Vec::new();
                 if !block_writes.is_empty() {
                     let b = retry_stale_s(|| {
@@ -1587,6 +1775,11 @@ impl Controller {
                         verified.push((addr, val));
                     }
                     if changed {
+                        if self.telem.current().can.water_hold()
+                            || !self.cfg.get().control.writes_enabled
+                        {
+                            return Err("water hold or read-only mode started mid-port".into());
+                        }
                         retry_stale_s(|| {
                             self.bus
                                 .write_block_at_retry(i, slave, BLK_START, &vals, timeout)
@@ -1595,6 +1788,11 @@ impl Controller {
                     }
                 }
                 for &(addr, val) in &single_writes {
+                    if self.telem.current().can.water_hold()
+                        || !self.cfg.get().control.writes_enabled
+                    {
+                        return Err("water hold or read-only mode started mid-port".into());
+                    }
                     // One-register FC03 is not used anywhere: a 7-byte
                     // request is framed as 8 bytes by the inverter and the
                     // answer desynchronises. Write and confirm with the FC06
@@ -1603,8 +1801,8 @@ impl Controller {
                         .map_err(|e| format!("write {addr:#06x}: {e}"))?;
                     verified.push((addr, val));
                 }
-                // Verify: block read for the setpoint, single reads for the
-                // rest; FC03 cannot read 0x0FD3..0x0FD7 (write-only).
+                // Verify: block read for the setpoint, FC06 echo for the rest
+                // (0x0FD3..0x0FD7 are write-only and reported as such).
                 let vals: Vec<u16> = if block_writes.is_empty() {
                     Vec::new()
                 } else {
@@ -1623,9 +1821,6 @@ impl Controller {
                     let got = if in_block(addr) {
                         vals.get((addr - BLK_START) as usize).copied()
                     } else {
-                        // Out-of-block registers are confirmed by their FC06
-                        // echo; 0x0FD3..0x0FD7 are write-only and reported
-                        // as such in the journal instead of being "verified".
                         Some(val)
                     };
                     if got != Some(val) {
@@ -1637,10 +1832,10 @@ impl Controller {
                         return Err(format!("verify {addr:#06x} {got:?} != {val}"));
                     }
                 }
-                Ok(verified)
+                Ok((verified, vals))
             })();
             match r {
-                Ok(v) => ok_ports.push((i, v)),
+                Ok((v, vals)) => ok_ports.push((i, v, vals)),
                 Err(e) => port_errors.push(format!("port{i}: {e}")),
             }
         }
@@ -1658,7 +1853,7 @@ impl Controller {
                 ),
             );
         }
-        for (port, verified) in ok_ports.iter() {
+        for (port, verified, _) in ok_ports.iter() {
             self.telem.add_event(
                 "info",
                 "control",
@@ -1669,17 +1864,66 @@ impl Controller {
                 ),
             );
         }
+        // Update the controller's hardware caches from what was actually
+        // restored and verified (previously rollback left `verified` claiming
+        // 0 W and `confirmed` at the old value while hardware ran restored
+        // non-zero power). `confirmed` is cleared rather than claimed: policy
+        // must re-confirm its own setpoint through the normal verified path.
+        {
+            let mut st = self.status.lock().unwrap();
+            for &(addr, raw) in &want {
+                let w = if addr == set_reg {
+                    let per = if bst {
+                        crate::regs::bst_decode_setpoint(raw)
+                    } else {
+                        raw as i16 as i32
+                    };
+                    per.saturating_mul(self.bus.len().max(1) as i32)
+                } else {
+                    raw as i32
+                };
+                st.verified.insert(addr, w);
+            }
+            st.confirmed = None;
+            st.last_result = format!(
+                "rollback: restored {} register(s) on {} inverter port(s)",
+                want.len(),
+                ok_ports.len()
+            );
+            st.last_plain = st.last_result.clone();
+            let snap_st = st.clone();
+            drop(st);
+            self.telem.update_no_ts(|s| {
+                s.control.last_result = snap_st.last_result;
+                s.control.last_plain = snap_st.last_plain;
+            });
+        }
+        *self.startup_zeroed.lock().unwrap() = None;
+        if let Some((_, _, vals)) = ok_ports.iter().find(|(_, _, vals)| vals.len() >= 6) {
+            *self.setpoint_template.lock().unwrap() =
+                Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+        }
+        self.beat();
+        let full = port_errors.is_empty();
         for &(addr, val) in &want {
             done.push(format!("{addr:#06x}={val}"));
             self.journal(&WriteRecord {
                 ts: crate::telemetry::now_unix(),
                 source: "rollback".into(),
                 register: format!("{addr:#06x}"),
-                name: reg_spec_for(fam == "bst", addr)
+                name: reg_spec_for(bst, addr)
                     .map(|s| s.name.into())
                     .unwrap_or_default(),
                 value: val as i32,
-                result: "written+verified".into(),
+                result: if full {
+                    "written+verified".into()
+                } else {
+                    format!(
+                        "partial: {} of {} port(s)",
+                        ok_ports.len(),
+                        ok_ports.len() + port_errors.len()
+                    )
+                },
                 reason: format!(
                     "rollback to pre-write snapshot ({} inverter(s))",
                     ok_ports.len()
@@ -1796,6 +2040,10 @@ pub struct Applied {
     pub snapshot_taken: bool,
     /// Setpoint the actuator has confirmed, in watts (+ = charging).
     pub confirmed_w: Option<i32>,
+    /// Number of setpoint requests still in the controller worker queue (or
+    /// currently being written). Callers retrying an unverified safety 0 W
+    /// check this so they never pile duplicate requests onto the queue.
+    pub pending_power: usize,
 }
 
 /// The driver's actuator: one register in the inverter's setpoint block.
@@ -1819,35 +2067,25 @@ impl Actuator for RegisterActuator {
     }
 
     fn apply(&self, watts: i32, reason: &str) {
-        // Watts here are SYSTEM-wide and 0x0FD8 holds *plain signed watts*
-        // per phase (docs/REGISTERS.md, live-verified: `[0, 3600, 560, ...]`
-        // for a 3.6 kW limit). The controller divides by the phase count and
-        // applies the per-phase range check. Do NOT scale the setpoint here:
-        // dividing it (the old `power_scale` default of 10) asked for 10x
-        // less power than the user set — "Max charge 10000 W" charged at
-        // 1000 W (issue #20). Clamp only against absurd values so an
-        // i32::MAX bug cannot wrap the u16 cast. The system-wide value is
-        // clamped to 3 phase-inverters x the per-phase limit, which is the
-        // real whole-bank ceiling (10800 W); the controller re-checks it
-        // against the attached phase count and divides it per phase.
+        // Watts here are SYSTEM-wide and the family setpoint register holds
+        // plain signed watts per phase (docs/REGISTERS.md; HiSolar `0x0FD8`,
+        // BST `0xFE1D` — family selection via `Controller::setpoint_register`).
+        // The controller divides by the phase count and applies the per-phase
+        // range check. Clamp only against absurd values so an i32::MAX bug
+        // cannot wrap the u16 cast: the system-wide value is clamped to 3
+        // phase-inverters x the per-phase limit (10800 W); the controller
+        // re-checks it against the attached phase count and divides per phase.
         let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
         let reg = watts.clamp(-sys_max, sys_max);
-        // Live-verified 2026-11-29: 0x0FD8 (SetMaximumPower, signed watts,
-        // + = charge) is the register that actually steers battery flow;
-        // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
-            .request_system(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
+            .request_system(self.ctrl.setpoint_register(), reg, "policy", reason);
     }
 
     fn apply_fast(&self, watts: i32, reason: &str) {
         let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
         let reg = watts.clamp(-sys_max, sys_max);
-        self.ctrl.request_system_fast(
-            crate::regs::hs_control::MAX_POWER,
-            reg,
-            "policy-fast",
-            reason,
-        );
+        self.ctrl
+            .request_system_fast(self.ctrl.setpoint_register(), reg, "policy-fast", reason);
     }
 
     fn apply_split(&self, watts: i32, offsets: [i32; 3], reason: &str) {
@@ -1857,7 +2095,7 @@ impl Actuator for RegisterActuator {
             return self.apply(watts, reason);
         }
         self.ctrl.request_system_split(
-            crate::regs::hs_control::MAX_POWER,
+            self.ctrl.setpoint_register(),
             reg,
             offsets,
             "policy",
@@ -1866,16 +2104,12 @@ impl Actuator for RegisterActuator {
     }
 
     fn apply_safety(&self, watts: i32, reason: &str) {
-        // Same register path as `apply`, but through the safety source so the
-        // rate limits cannot delay a demanded reduction.
+        // Same family register path as `apply`, but through the safety source
+        // so the rate limits cannot delay a demanded reduction (or water 0 W).
         let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
         let reg = watts.clamp(-sys_max, sys_max);
-        self.ctrl.request_system(
-            crate::regs::hs_control::MAX_POWER,
-            reg,
-            SAFETY_SOURCE,
-            reason,
-        );
+        self.ctrl
+            .request_system(self.ctrl.setpoint_register(), reg, SAFETY_SOURCE, reason);
     }
 
     fn status(&self) -> Applied {
@@ -1889,6 +2123,7 @@ impl Actuator for RegisterActuator {
             confirmed_w: st
                 .confirmed
                 .and_then(|(key, w)| (Some(key) == self.ctrl.power_context()).then_some(w)),
+            pending_power: st.pending_power,
         }
     }
 }

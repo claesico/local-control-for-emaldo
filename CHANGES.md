@@ -1,5 +1,59 @@
 ## Unreleased
 
+- **Water in the battery cabinet switches the inverters off (PR #87, with safety review hardening).**
+  When any expected cabinet's water sensor reads below 620 for 5 seconds (the
+  vendor app's error-0400 limit), the driver raises a water alarm: it holds a
+  verified family-correct 0 W setpoint (`0x0FD8` on HiSolar, `0xFE1D` on BST) and
+  refuses non-zero setpoints from every source (including `rollback`), stops
+  and blocks starts on the built-in EV charger, and 10 monotonic seconds later
+  switches the inverters off over the MCU and keeps them off — only reporting
+  them off after switch-node read-back confirms every switch reads `0`. While
+  switch-off is unverified (or unavailable, e.g. no MCU switch nodes on Power
+  Store/BST), family-correct verified 0 W is kept enforced independently of
+  `sleep.sleeping` and nothing beats the setpoint dead-man.
+  - **Dry clear and roster:** the alarm ends only after 10 continuous minutes of
+    fresh dry answers from every expected cabinet (configured
+    `expected_bak_seats`, type-5 discovery including `mask == 0`, non-fallback
+    discovered packs, and every cabinet that ever answered type-9). Silence or a
+    CAN blackout resets the dry timer; a cabinet that last said "wet" and went
+    silent still counts as wet. A persistent polling roster keeps asking cabinets
+    that dropped out of rediscovery. Explicit operator overrides for a
+    permanently absent cabinet or unmonitored wake live in `policy.water`
+    (`allow_absent_cabinets`, `allow_unmonitored_wake`). Configured
+    `expected_bak_seats` are also merged into type-7 BMS `packs` poll targets
+    as their config doc promises.
+  - **Startup and restart:** with active CAN polling on (`hardware.can_poll`,
+    required to read sensors; default on for Power Store, off for Power Core),
+    waking switches that were off at startup and writing non-zero setpoints are
+    held fail-closed until every expected cabinet has reported fresh dry (no
+    30 s blind-wake timeout). An active water alarm is persisted in
+    `water_hold.json` and restored across restarts with switch-off due
+    immediately (switches can auto-wake during downtime). Software updates via
+    `Updater::install` are refused while a water hold is active, checked again
+    after download/test-run right before arming rollback and swapping the binary.
+  - **EV, power-cycle, CAN poller and dead-man hardening:** EV `ev_enable_sysfs`
+    never writes switches `1` or `0x0FD3=1` during a water/wet/startup hold,
+    aborts `Waking` immediately on water, gates active-session current changes,
+    checks water before serial reads and non-urgent command floods (bounded
+    command-loop slices and bounded water-stop serial/lock timeouts), and never
+    sends `0x0FD3` on BST. Power-cycling is non-blocking in the sleep tick and
+    re-checks water before turning switches back on. During water the CAN poller
+    inhibits charge-MOS closing, current-limit changes and heat-film ON, and the
+    MCU poller yields `assert_inverters_on` and sidecar control bursts while
+    holding the `/dev/mcu1` gate open when possible. Rejected or failed
+    Controller writes no longer beat the setpoint dead-man; `rollback` enforces
+    `writes_enabled` and water/sleep/bank gates and updates controller caches.
+  - **Coverage, read-only and UI/HA honesty:** water protection needs
+    `hardware.can_poll` for sensor reads; loud startup warnings state when
+    `can_poll` is off (Power Core default), read-only mode is active, Modbus bus
+    writes are off, or MCU inverter switches are unavailable (Power Store/BST
+    stops via verified `0xFE1D = 0` setpoint only, not physical switch
+    isolation). `sleep.sleeping` during water, `can.water_switches_off`,
+    `can.water_status`, `policy.summary` and the web page report verified state
+    (never claiming switches off in read-only or on failed/unverified switch
+    writes). Home Assistant gets "Water in the battery cabinet" plus diagnostic
+    water switch-off/status entities. Emulator `fake_bms.py` supports per-cabinet
+    `BMS_WATER` maps and `BMS_WATER_SILENT` for mixed wet/dry/silent testing.
 - **New living public doc `docs/VENDOR_PRICE_THRESHOLDS.md`:** brainstorm,
   components inventory and formula-testing log for Emaldo server `C1..S2`
   thresholds — general invariants tested on all samples seen (`C3=0`, `C1=C2`,

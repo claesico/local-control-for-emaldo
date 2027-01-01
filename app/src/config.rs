@@ -278,6 +278,9 @@ pub struct HardwareConfig {
     pub ev_baud: u32,
     #[serde(default = "default_ev_timeout_ms")]
     pub ev_timeout_ms: u64,
+    /// Gun polling interval, seconds. Bounded to 1..=30 on load/resolve; the
+    /// water-leak EV stop runs on its own faster loop check independent of
+    /// this interval so a long poll interval cannot delay a water stop.
     #[serde(default = "default_ev_interval")]
     pub ev_poll_interval_secs: u64,
     #[serde(default = "default_ev_voltage")]
@@ -588,6 +591,11 @@ pub struct PolicyConfig {
     /// the entire housekeeping bleed (live-verified: packs read 0.00 A).
     #[serde(default)]
     pub sleep: SleepConfig,
+    /// Cabinet water-leak protection over CAN type-9 status polls (requires
+    /// `hardware.can_poll`). Reads sensors always when active; all setpoint,
+    /// switch, EV and CAN control writes still honour `control.writes_enabled`.
+    #[serde(default)]
+    pub water: WaterConfig,
     /// Battery-protection derating: measured pack temperature, lowest cell
     /// voltage and SOC reduce the charge/discharge power that actually
     /// reaches the inverter, and hard blocks stop the unsafe direction
@@ -1128,6 +1136,37 @@ impl Default for HeatFilmConfig {
     }
 }
 
+/// Cabinet water-leak protection settings (`policy.water`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaterConfig {
+    /// Monitor cabinet water sensors via CAN type-9 polls (`hardware.can_poll`
+    /// must also be on for any cabinet status to arrive). Default true.
+    pub enabled: bool,
+    /// Cabinet IDs explicitly declared absent by the operator (e.g. a
+    /// permanently removed or broken cabinet): they are not polled for type-9
+    /// status, their old telemetry entry is pruned, and their silence or last
+    /// reading does not block startup wake or reset the 10-minute dry timer.
+    /// Every other expected cabinet must still report fresh dry. Empty by
+    /// default — never silently drop a cabinet on silence alone.
+    pub allow_absent_cabinets: Vec<u8>,
+    /// Explicit operator override for fail-closed startup: allow waking
+    /// switches that were off at startup (and non-zero setpoints) before every
+    /// expected cabinet has reported fresh dry. Default false (fail closed —
+    /// a wet cabinet with no CAN reply can otherwise be woken blindly).
+    pub allow_unmonitored_wake: bool,
+}
+
+impl Default for WaterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_absent_cabinets: Vec::new(),
+            allow_unmonitored_wake: false,
+        }
+    }
+}
+
 /// Sleep-mode settings. The switches auto-revert ~15-20 s after a single
 /// write, so while sleeping the controller re-asserts them every
 /// `reassert_secs`; a dead-man switch wakes the inverters if the policy
@@ -1516,6 +1555,7 @@ impl Default for PolicyConfig {
             override_set_at: 0,
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
+            water: WaterConfig::default(),
             derate: DerateConfig::default(),
             heat_film: HeatFilmConfig::default(),
             fuse_guard: FuseGuardConfig::default(),
@@ -2210,6 +2250,7 @@ impl HardwareConfig {
         self.ev_charge_now_hours = self
             .ev_charge_now_hours
             .clamp(1, crate::ev_charge_now::MAX_CHARGE_NOW_HOURS);
+        self.ev_poll_interval_secs = self.ev_poll_interval_secs.clamp(1, 30);
         let Some(fx) = profile_fixed(&self.profile) else {
             return;
         };

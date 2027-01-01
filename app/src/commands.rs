@@ -403,7 +403,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                 let pol = ctx.cfg.get().policy;
                 if pol.mode == "auto" && pol.override_default == 0x80 {
                     ctx.ctrl.request_system(
-                        crate::regs::hs_control::MAX_POWER,
+                        ctx.ctrl.setpoint_register(),
                         0,
                         "cmd",
                         "set_override clear: stop setpoint",
@@ -437,9 +437,12 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "write_register" => {
             let reg = parse_u16(&args["register"])?;
             let value = args["value"].as_i64().ok_or("missing value")? as i32;
-            // A setpoint write to 0x0FD8 also passes the protection derating
+            // A setpoint write to the family steering register (HiSolar
+            // 0x0FD8, BST 0xFE1D) also passes protection derating
             // (temperature/cell-voltage/SOC), like any policy setpoint.
-            if reg == crate::regs::hs_control::MAX_POWER {
+            // The other family's MAX_POWER address is not a setpoint here and
+            // goes to `request` where Gate 1 refuses it cleanly.
+            if reg == ctx.ctrl.setpoint_register() {
                 let v = ctx
                     .ctrl
                     .request_system_derated(value, "api", "api write_register");

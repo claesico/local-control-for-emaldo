@@ -105,6 +105,8 @@ mod vendor_hysteresis;
 mod vendor_planner;
 mod vendor_prices;
 mod vendor_protection;
+#[cfg(test)]
+mod water_tests;
 mod web;
 
 use std::path::PathBuf;
@@ -2259,6 +2261,10 @@ fn main() {
         }
     };
     let _ = std::fs::create_dir_all(&state_dir);
+    // Water interlock boot state BEFORE Controller/policy/sleep threads can
+    // write or wake: restores any persisted active water alarm (switch-off due
+    // immediately) and arms fail-closed startup hold on CAN-polled units.
+    can_poll::init_water_boot(&telem, &store);
     // Before the poll thread opens the MCU node: the kernel module signals
     // whoever has it open when the MCU reports a power-off.
     powerfail::install();
@@ -2327,7 +2333,7 @@ fn main() {
     // The optional entity groups last announced to Home Assistant
     // (`discovery::discovery_groups`), so they are announced again when the
     // policy engine, meter or prices come up after the MQTT connect.
-    let discovery_groups = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let discovery_groups = Arc::new(std::sync::atomic::AtomicU16::new(0));
     // The closure that (re)starts MQTT. A config change restarts it, and the
     // web handlers call `start_mqtt` inline, so the wrapped version below runs
     // it on its own thread: a slow broker (connect can block for seconds) must
@@ -2722,6 +2728,43 @@ fn main() {
             "hermes",
             "service mode: MCU/Bmtp telemetry polled once per bus tick alongside the inverters",
         );
+    }
+
+    // Water-leak protection coverage warnings: make unmet prerequisites and
+    // model-specific limits loud at startup (stderr + event ring), never
+    // implied by the feature headline.
+    {
+        let has_mcu_switches =
+            !sleep::SleepController::nodes(&cfg0.policy.sleep.mcu_dir).is_empty();
+        let is_bst = cfg0.hardware.inverter_family == "bst";
+        if !cfg0.policy.water.enabled {
+            let m = "WATER PROTECTION DISABLED: policy.water.enabled=false — cabinet water sensors are ignored";
+            telem.add_event("warn", "battery", m);
+            eprintln!("WARNING: {m}");
+        } else if !cfg0.hardware.can_poll {
+            let m = "WATER PROTECTION INACTIVE: hardware.can_poll is false — cabinet water sensors (CAN type 9) are not polled, so water will NOT stop or switch off inverters (set hardware.can_poll=true in exclusive-CAN takeover mode to enable)";
+            telem.add_event("warn", "battery", m);
+            eprintln!("WARNING: {m}");
+        } else {
+            if !cfg0.control.writes_enabled {
+                let m = "WATER PROTECTION IN READ-ONLY MODE: control.writes_enabled=false — water alarms are raised and reported, but 0 W setpoints, inverter switch-off and EV stop are NOT written";
+                telem.add_event("warn", "battery", m);
+                eprintln!("WARNING: {m}");
+            }
+            if !cfg0.hardware.bus_enabled || cfg0.hardware.simulate {
+                let m = "WATER PROTECTION 0 W PATH LIMITED: Modbus writes are off (bus_enabled=false or simulate) — 0 W setpoint stop cannot reach real inverters; MCU switch-off and EV stop still apply where armed";
+                telem.add_event("warn", "battery", m);
+                eprintln!("WARNING: {m}");
+            }
+            if !has_mcu_switches || is_bst {
+                let m = "WATER SWITCH-OFF LAYER UNAVAILABLE (no MCU inverter_* switch nodes and/or BST family): on water the driver enforces verified family 0 W setpoint (0xFE1D on BST) and stops EV charging, but cannot physically switch off inverters via MCU sysfs — setpoint 0 is NOT power isolation";
+                telem.add_event("warn", "battery", m);
+                eprintln!("WARNING: {m}");
+            } else if !cfg0.hardware.inverter_switches {
+                let m = "water protection note: hardware.inverter_switches=false (normal sleep switching off); water hold still opens /dev/mcu1 gate (when Bmtp does not own it as a separate tty gate is opened directly) and forces switches off with read-back verification";
+                telem.add_event("info", "battery", m);
+            }
+        }
     }
 
     // An unbounded power limit (0) resolves to the hardware ceiling, 10 kW
